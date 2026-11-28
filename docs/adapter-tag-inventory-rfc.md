@@ -15,9 +15,10 @@ v0.3 revisions:
   removed; one total order with named tie-breaks replaces the precedence list (3.5, 7).
 - The summary is deleted everywhere; the envelope shrinks to `status`, `rows`, `event_files`, or `status` and `code`; core
   derives every total; the four `selectable_*` and `selected_*` fields are gone (2, 6).
-- Limits are restated honestly: an init-parity column, density arithmetic for the entry cap, the 256-pattern replay limit
-  (3.5, 5). A pattern is null above 1,024 code points or on U+0000 (4). An over-cap file refuses from metadata without
-  reading (3.2). Two assertions are added: core never imports `runevidence_tensorboard`, and `iter_files` is unchanged (9).
+- Limits are restated honestly: an init-parity column narrowed to the three caps that can refuse an accepted folder, the
+  density arithmetic and 256-pattern replay limit (3.5, 5). A pattern is null above 1,024 code points or on U+0000 (4).
+  An over-cap file refuses from metadata without reading; each returned size is added to the invocation-wide `read_so_far`
+  (3.2). Two assertions are added: core never imports `runevidence_tensorboard`, and `iter_files` is unchanged (9).
 
 | Rejection theme | Design element that removes it |
 | --- | --- |
@@ -130,10 +131,12 @@ alone. Then:
 2. If `st_size > cap`, return `("over-cap", None, st_size)` from descriptor metadata without reading a byte. This is a
    deliberate divergence from the delivered reader, which stream-hashes the whole file before reporting over-cap
    (`files.py:1427-1499`), and the route makes no digest claim; a file that shrinks below the cap still reports over-cap.
-3. Otherwise the same fstat size is charged to the 512 MiB total read budget, and crossing it returns `over-total` before
-   the read. One buffer is sized from the fstat and extended only as bytes arrive, never above `cap + 1`; reads stop at
-   EOF or at `cap + 1` bytes. `total > cap` is `over-cap`; `total != st_size` is `changed`; otherwise `ok`. This mirrors
-   the delivered state machine for an at-or-below-cap fstat exactly, while never reading past `cap + 1`.
+3. Otherwise the same fstat size is checked against a 512 MiB budget that spans the invocation, not one file: crossing it
+   returns `over-total` before the read and adds nothing to `read_so_far`. For `ok`, `over-cap`, and `changed` the caller
+   adds the returned size, the bytes read, to `read_so_far`. One buffer is sized from the fstat and extended only as bytes
+   arrive, never above `cap + 1`; reads stop at EOF or at `cap + 1` bytes. `total > cap` is `over-cap`; `total != st_size`
+   is `changed`; otherwise `ok`. This mirrors the delivered state machine for an at-or-below-cap fstat exactly, while
+   never reading past `cap + 1`.
 4. The leaf is re-stat'ed by `_post_read_stat` (`files.py:548-552`) and identities compared (`files.py:1468-1473`); a
    missing post-stat is `changed`, any other `OSError` is `unreadable`. Descriptors close in a `finally` through
    `_close_protected` (`files.py:534-540`), including every early return. The helper retains no value and reads at most
@@ -188,8 +191,10 @@ Every cap refuses the whole listing; fixed texts are in section 7, and the parit
 | Retained | distinct rows | 10,000 | `ROW_LIMIT` | Same constant, wider scope | Exactly `adapter.MAX_RESULTS`; more distinct tags than one `init` can select. |
 | Retained | distinct tag bytes | 16 MiB | `RETAINED_BYTE_LIMIT` | Same constant, wider scope | Exactly `adapter.MAX_TAG_BYTES`; not `tag_filter.MAX_TAG_BYTES = 4096` (`tag_filter.py:20`), which bounds one tag. |
 
-Several caps can refuse a folder `init` accepts: event files, path bytes, total read, entries, tag bytes, rows, and
-retained bytes. Only the per-file 128 MiB size check and the depth and folder caps are `init`'s own.
+Only event files, retained path bytes, and total read can refuse a folder unfiltered `init` accepts; the per-file
+128 MiB size check, depth, and folders are `init`'s own. Entries, tag bytes, rows, and retained bytes cannot: `init`
+charges one result and the tag bytes on every entry, so 10,001 distinct rows or 16 MiB plus one byte of distinct tag
+bytes already exceeds its 10,000-result or 16 MiB budget, and 2,000,000 entries or 64 MiB scanned bytes exceeds it sooner.
 
 ### 3.6 Memory and work
 
@@ -273,9 +278,11 @@ disagree with them.
 The route resolves the adapter with `get_adapter` (`src/runevidence/adapters/__init__.py:41-45`), then requires
 `getattr(adapter, "_tag_inventory", None)` to be callable and `inspect.signature(method).bind(root)` to succeed with no
 required keyword-only parameter left. Only then is the method called; a missing method or failed bind returns
-`ADAPTER_UNSUPPORTED` before a walk, following the style of the `extract` check (`cli.py:1008-1020`). The adapter imports
-the helper inside `_tag_inventory`, not at module import. No core module imports `runevidence_tensorboard`; core reaches
-adapters only through the entry-point registry (`adapters/__init__.py:27-38`).
+`ADAPTER_UNSUPPORTED` before a walk, following the style of the `extract` check (`cli.py:1008-1020`). A `TypeError` or
+`ValueError` from `inspect.signature` or its `bind`, as for a builtin or C callable, is caught the same way and returns
+`ADAPTER_UNSUPPORTED` before the walk. The adapter imports the helper inside `_tag_inventory`, not at module import.
+No core module imports `runevidence_tensorboard`; core reaches adapters only through the entry-point registry
+(`adapters/__init__.py:27-38`).
 
 ### 6.4 Compatibility
 
@@ -296,8 +303,8 @@ reached, and an adapter with no `_tag_inventory` remains `ADAPTER_UNSUPPORTED` (
 
 ### 6.5 CLI entry points
 
-- `sub.add_parser("adapter-tags", ...)` with `p.set_defaults(func=cmd_adapter_tags)`, registered immediately after
-  `adapters` so the pinned `ROUTES` order is extended at the end.
+- `sub.add_parser("adapter-tags", ...)` with `p.set_defaults(func=cmd_adapter_tags)`, appended last in the subparser
+  block, after the current last subcommand `adapters` (`src/runevidence/cli.py:3444`), so `ROUTES` is extended at the end.
 - `--json` is read from raw argv by `_adapter_tags_main(raw)`, mirroring `_migrate_main` (`cli.py:3485-3504`): build the
   parser, parse under `redirect_stderr`, and on a non-zero `SystemExit` emit exactly the `INVALID_ARGUMENTS` document or
   text. Diagnostics are discarded, so usage errors never print an argparse line, and `--json` is honoured even after the
@@ -313,8 +320,10 @@ patterns, importing only the tag-pattern constants and the adapter registry.
 
 There is no migration: the route reads no manifest, writes none, and changes no schema. Every refusal exits 2 with a text
 ending in `; nothing was written`; success exits 0, including zero rows for files but no event files. The five core-only
-codes are `INVALID_ARGUMENTS`, `NOT_A_DIRECTORY`, `UNKNOWN_ADAPTER`, `ADAPTER_UNSUPPORTED` and
-`INVALID_ADAPTER_RESULT`; the other fifteen come from the adapter.
+codes are `INVALID_ARGUMENTS`, `NOT_A_DIRECTORY`, `UNKNOWN_ADAPTER`, `ADAPTER_UNSUPPORTED` and `INVALID_ADAPTER_RESULT`.
+The fifteen adapter-returnable codes are `ADAPTER_INCOMPATIBLE`, `SCAN_LIMIT`, `PATH_UNREPRESENTABLE`,
+`TOO_MANY_EVENT_FILES`, `EVENT_PATH_LIMIT`, `NO_FILES`, `EVENT_PATH_BACKSLASH`, `FILE_OVER_CAP`, `EVENT_PROFILE`,
+`TAG_UNREPRESENTABLE`, `TOTAL_READ_OVER_CAP`, `ENTRY_LIMIT`, `TAG_BYTE_SCAN_LIMIT`, `ROW_LIMIT`, `RETAINED_BYTE_LIMIT`.
 
 | Condition | Code | Exit | Fixed text |
 | --- | --- | --- | --- |
@@ -372,7 +381,7 @@ nothing else: no summary header, no rows, no elision line, in either mode.
 | --- | --- | --- |
 | `src/runevidence/checks/files.py` | One private walk generator, `iter_files` delegating, `iter_scan_files`, `_read_scan_parts` | The walk and the protected read live in one module |
 | `src/runevidence/adapter_tags.py` (new) | Envelope validation, totals, sort, patterns, streams, driver | Read-only policy stays out of the writer-bearing CLI |
-| `src/runevidence/cli.py` | Subparser after `adapters`, `cmd_adapter_tags`, `_adapter_tags_main`, dispatch | One public route; no lock, load, or write |
+| `src/runevidence/cli.py` | Subparser appended last, after `adapters`, `cmd_adapter_tags`, `_adapter_tags_main`, dispatch | One public route; no lock, load, or write |
 | `packages/runevidence-tensorboard/src/runevidence_tensorboard/adapter.py` | `_tag_inventory`, caps, compatibility guard, envelope | Profile knowledge stays in the optional package |
 | `packages/runevidence-tensorboard/tests/test_tensorboard_adapter.py` | Inventory, incompatible-pair, and constant/text equality tests | No version or floor literal changes |
 | `tests/test_cli_adapter_tags.py` (new) | Route, streams, caps, total order, envelope, race cases, `iter_files` unchanged, core-import assertion | One focused module |
@@ -413,6 +422,7 @@ historical union (`:240-243`) and both exclusion checks (`:230-238`, `:287-291`)
    a file at the cap parses; cap plus one refuses; a file that grows past the cap during the read refuses over-cap; a file
    that shrinks reports `changed`; an fstat over the cap refuses without a read, proven by a read sentinel. With a small
    total cap, two files refuse before the second read, and a per-file over-cap there reports `FILE_OVER_CAP` first.
+   `read_so_far` sums the returned sizes for `ok`, over-cap, and `changed`, and stays put on over-total.
 6. **Streams, no partial output, and no writes.** A text refusal leaves stdout empty and writes one `ERROR: ` line to
    stderr; a JSON refusal writes one parseable document with no partial rows; a failure in the last file behaves
    identically. AST assertions forbid write calls in `adapter_tags.py` and `cmd_adapter_tags` (`open` write mode,
@@ -427,12 +437,13 @@ historical union (`:240-243`) and both exclusion checks (`:230-238`, `:287-291`)
 8. **Total order ties.** Each tie-break is asserted with a fixture that trips both sides: entry cap against a surrogate
    entry, event count against path bytes, `ENTRY_LIMIT` against `TAG_BYTE_SCAN_LIMIT`, `ROW_LIMIT` against
    `RETAINED_BYTE_LIMIT`, a profile failure against a later tag failure, an observed failure against a scan cap.
-9. **Compatibility, pins, and docs.** Remove `_tag_inventory`: `ADAPTER_UNSUPPORTED`, exit 2, no walk. Simulate a core
-   without `iter_scan_files` or `_read_scan_parts`: `ADAPTER_INCOMPATIBLE`, its text, exit 2, no traceback, adapter still
-   imports. Add a test that no module under `src/runevidence` imports `runevidence_tensorboard`; the existing tool-library
-   test (`tests/test_adapters.py:353-359`) matches only the bare `tensorboard`. Put the constant/text equality assertions
-   in the package tests or guard them with `pytest.importorskip`, then run the parser contract, both route sets, the
-   subcommand count, the docs contract, and `runevidence adapters`.
+9. **Compatibility, pins, and docs.** Remove `_tag_inventory`: `ADAPTER_UNSUPPORTED`, exit 2, no walk; a builtin method
+   where `inspect.signature` raises refuses identically. Simulate a core without `iter_scan_files` or `_read_scan_parts`:
+   `ADAPTER_INCOMPATIBLE`, its text, exit 2, no traceback, adapter still imports. Add a test that no module under
+   `src/runevidence` imports `runevidence_tensorboard`; the existing tool-library test (`tests/test_adapters.py:353-359`)
+   matches only the bare `tensorboard`. Put the constant/text equality assertions in the package tests or guard them with
+   `pytest.importorskip`, then run the parser contract, both route sets, the subcommand count, the docs contract, and
+   `runevidence adapters`.
 
 ## 10. Decisions requested
 
