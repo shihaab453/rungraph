@@ -146,6 +146,17 @@ is refused with the fixed sentence `the artifact reads a <kind> result, which
 this command does not refresh`; result values on unrelated artifacts do not
 block.
 
+After the per-file lines, any `NOTE` lines and the claims it re-reads, the
+command prints one indented per-kind tally of the results it checked:
+
+```
+  Checked 2 results: 2 tensorboard
+```
+
+A dry run says `Would check` and changes nothing. Both the result count and the
+kind count read singular at one (`Checked 1 result: 1 tensorboard`) and plural
+above it.
+
 ## Deliberate limits
 
 - TF2 `tf.summary.image`/`tf.summary.audio` are read under `--include-tf2-media` (0.10).

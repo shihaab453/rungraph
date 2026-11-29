@@ -285,7 +285,9 @@ or TF2 histogram) or a `jsonl`, `csv-cell`, JSON-pointer or locator-less
 result, because that value would go unverified. Those refusals print the fixed
 sentence `the artifact reads a <kind> result, which this command does not
 refresh`, naming the first such result in manifest order. Unrelated artifacts
-are still accepted.
+are still accepted. After the per-file lines, notes and claims, it prints one
+indented per-kind tally, `Checked N result(s): N tensorboard`; a dry run prints
+`Would check` instead, and both counts are singular at one.
 
 **RE-10: MLflow metric summaries are verified and refreshed.** For MLflow
 text metric results on schema 0.1/0.2, `validate` re-reads the summary through
