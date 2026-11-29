@@ -142,11 +142,15 @@ preserved in order.
 
 ## TensorBoard scalar byte refresh (`runevidence rehash PATH ID --refresh-locators`)
 
-On a schema 0.5 manifest, this verifies every recorded TensorBoard scalar
-locator from one protected read and updates only the artifact `sha256` and
-`size_bytes`. Result values must already match; record an intentional change
-with `result edit` first. Only explicit exact IDs are accepted, and `--all`,
-volatile, directory, mixed-locator and schema 0.6+ targets are refused.
+On a schema 0.5 through 0.11 manifest, this verifies every recorded TensorBoard
+scalar locator from one protected read, using the scanner `validate` uses for
+that schema, and updates only the artifact `sha256` and `size_bytes`. Result
+values must already match; record an intentional change with `result edit`
+first. Only explicit exact IDs are accepted, and `--all`, volatile and directory
+targets are refused. A target that also reads a non-scalar TensorBoard kind or a
+`jsonl`, `csv-cell`, JSON-pointer or locator-less result is refused with the
+fixed sentence `the artifact reads a <kind> result, which this command does not
+refresh`; unrelated artifacts are accepted.
 
 ## Run (`runevidence run PATH --add|--edit --file RUN.json`)
 

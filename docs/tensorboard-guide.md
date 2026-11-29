@@ -135,11 +135,16 @@ comparability covers 0.2–0.11, and `init --force` refuses to regenerate a
 declared manifest whose schema it cannot carry over. An event artifact can never
 be marked `--volatile`.
 
-For a schema 0.5 manifest, `rehash PATH ID --refresh-locators` verifies every
-recorded TensorBoard scalar locator from one protected read and updates only the
-artifact digest and size. Values must already match; record an intentional
-change with `result edit` first. It accepts explicit exact IDs only and refuses
-`--all`, volatile, directory, mixed-locator and schema 0.6+ targets.
+For a schema 0.5 through 0.11 manifest, `rehash PATH ID --refresh-locators`
+verifies every recorded TensorBoard scalar locator from one protected read,
+using the scanner `validate` uses for that schema, and updates only the artifact
+digest and size. Values must already match; record an intentional change with
+`result edit` first. It accepts explicit exact IDs only and refuses `--all`,
+volatile and directory targets. A target that also reads a non-scalar
+TensorBoard kind or a `jsonl`, `csv-cell`, JSON-pointer or locator-less result
+is refused with the fixed sentence `the artifact reads a <kind> result, which
+this command does not refresh`; result values on unrelated artifacts do not
+block.
 
 ## Deliberate limits
 

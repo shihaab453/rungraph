@@ -266,18 +266,26 @@ recorded digest (or no digest to have been kept while volatile). A wrong
 value next to an unchanged, hash-checked file stays an error.
 
 Structured `jsonl`, `csv-cell`, `tensorboard` and TF2 media locators have no
-general rehash refresh rule. A manifest that contains them can still rehash any
-artifact those locators do not read. An artifact read through a structured
-locator is refused with `LOCATOR_REFRESH_UNSUPPORTED`, because accepting its
-bytes while keeping the recorded value would be a false pass; restore the file
-or regenerate the manifest with the adapter.
+general rehash refresh rule; TensorBoard scalars are the one opt-in exception,
+below. A manifest that contains them can still rehash any artifact those
+locators do not read. An artifact read through any other structured locator is
+refused with `LOCATOR_REFRESH_UNSUPPORTED`, because accepting its bytes while
+keeping the recorded value would be a false pass; restore the file or
+regenerate the manifest with the adapter.
 
-Schema-0.5 TensorBoard **scalar** locators have one opt-in exception:
-`rehash PATH ID --refresh-locators` verifies every recorded `(tag, step,
-occurrence)` against one protected read, then updates only the artifact digest
-and size. The result values must already match; use `result edit` first for an
-intentional value change. Only explicit exact IDs are accepted, and `--all`,
-volatile, directory, mixed-locator and schema-0.6+ targets are refused.
+Schema 0.5 through 0.11 TensorBoard **scalar** locators have one opt-in
+exception: `rehash PATH ID --refresh-locators` verifies every recorded `(tag,
+step, occurrence)` against one protected read, using the same schema-keyed
+scanner as `validate`, then updates only the artifact digest and size. The
+result values must already match; use `result edit` first for an intentional
+value change. Only explicit exact IDs are accepted, and `--all`, volatile and
+directory targets are refused. So is a target that also reads a non-scalar
+TensorBoard kind (string, histogram, image, audio, tensor, TF2 image, TF2 audio
+or TF2 histogram) or a `jsonl`, `csv-cell`, JSON-pointer or locator-less
+result, because that value would go unverified. Those refusals print the fixed
+sentence `the artifact reads a <kind> result, which this command does not
+refresh`, naming the first such result in manifest order. Unrelated artifacts
+are still accepted.
 
 **RE-10: MLflow metric summaries are verified and refreshed.** For MLflow
 text metric results on schema 0.1/0.2, `validate` re-reads the summary through
@@ -356,7 +364,7 @@ diverged job. Write-up: [docs/dogfood-mlp-sweep-20261025.md](https://github.com/
 | `runevidence migrate PATH --to 0.2\|0.3\|0.4\|0.5\|0.6\|0.7\|0.8\|0.9\|0.10\|0.11 [--dry-run] [--json]` | Declare an existing valid manifest as the chosen schema without changing any recorded value. Exits `0` on success, no-op or dry run; `2` on refusal or failure. There is no inference and no downgrade. See [Migrating a manifest to 0.2](#migrating-a-manifest-to-02), [Schema 0.4 CSV cell locators](#schema-04-csv-cell-locators-slice-c) and [Schema 0.5 TensorBoard scalar locators](#schema-05-tensorboard-scalar-locators-slice-d). |
 | `runevidence conditions PATH --run RUN_ID [--patch FILE\|-] [--clear FIELD]... [--dry-run] [--json]` | Set or clear recorded run conditions on a schema 0.2 or later manifest from a local JSON patch; no condition values on the command line. Exits `0` on success, no-op or dry run; `2` on refusal or failure. See [Authoring run conditions](#authoring-run-conditions). |
 | `runevidence capture PATH --run RUN_ID [--dry-run] [--json]` | Record the run's git `HEAD` as `source_revision` and a small environment snapshot (Python, platform, machine, dirty state). Requires schema 0.2+ and a git repository. |
-| `runevidence rehash PATH TARGET... \| --all` | Accept intended changes: re-record digest and size, and re-read values only for supported, resolvable scalar JSON-located results in changed files (`--volatile`, `--no-volatile`, `--dry-run`). `--refresh-locators` on explicit exact IDs verifies recorded schema-0.5 TensorBoard scalar locators and re-records only artifact bytes; values must already match. An artifact read through another structured locator is refused; unrelated artifacts are accepted. `--directory` re-records one exact directory artifact ID. |
+| `runevidence rehash PATH TARGET... \| --all` | Accept intended changes: re-record digest and size, and re-read values only for supported, resolvable scalar JSON-located results in changed files (`--volatile`, `--no-volatile`, `--dry-run`). `--refresh-locators` on explicit exact IDs verifies recorded schema-0.5 to 0.11 TensorBoard scalar locators with the schema's scanner and re-records only artifact bytes; values must already match. A target that also reads another TensorBoard kind or a `jsonl`, `csv-cell`, JSON-pointer or locator-less result is refused; unrelated artifacts are accepted. `--directory` re-records one exact directory artifact ID. |
 | `runevidence add PATH FILE...` | Track new files or folders without re-running `init` (`--id`, `--kind`, `--run`, `--no-run`, `--volatile`, `--dry-run`). `add PATH DIR --directory --id ID` records one folder as a directory artifact. |
 | `runevidence result add\|edit\|remove PATH --file RESULT\|--id ID [--dry-run] [--json]` | Add, edit or remove a recorded result. References must resolve; the edited manifest is validated and written atomically with a stale-byte check. |
 | `runevidence evidence add\|edit\|remove PATH --file CLAIM\|--id ID [--dry-run] [--json]` | Add, edit or remove a claim/evidence entry and its `supports`/`contradicts` IDs. |
