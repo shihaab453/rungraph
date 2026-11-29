@@ -392,7 +392,10 @@ def test_path_unrepresentable(tmp_path, capsys):
     _adapter_module()
     folder = _folder(tmp_path)
     name = os.fsdecode(b"bad\xff.tfevents.1")
-    _write(folder, name, _events(b"score"))
+    try:
+        _write(folder, name, _events(b"score"))
+    except OSError as exc:
+        pytest.skip(f"this filesystem rejects an invalid UTF-8 filename: {exc}")
     assert _run(folder) == 2
     _assert_text_refusal(capsys, "PATH_UNREPRESENTABLE", 2)
 
@@ -896,7 +899,9 @@ def test_cli_hash_pair_matches_this_checkout():
 
 def test_reader_pin_covers_the_route_set():
     data = (ROOT / "tests" / "test_experimental_staged_reader.py").read_bytes()
-    assert hashlib.sha256(data).hexdigest() == READER_HASH
+    # Git may check the reviewed LF source out as CRLF on Windows. The pin
+    # names the reviewed LF bytes, so hash that canonical form.
+    assert hashlib.sha256(data.replace(b"\r\n", b"\n")).hexdigest() == READER_HASH
     assert b'"adapter-tags"' in data or b"'adapter-tags'" in data
     assert PREVIOUS_READER_PIN in HISTORICAL_READER_HASHES
     assert READER_HASH not in HISTORICAL_READER_HASHES

@@ -418,6 +418,11 @@ def test_read_scan_parts_an_identity_mismatch_is_changed(
 def test_read_scan_parts_a_replaced_inode_after_the_read_is_changed(
     tmp_path: Path, monkeypatch
 ):
+    if not file_checks._DIR_FD:
+        pytest.skip(
+            "dir_fd is unavailable on this host, so _post_read_stat returns None "
+            "and the post-read identity check does not run"
+        )
     (tmp_path / "f.bin").write_bytes(b"abcd")
     real_post = file_checks._post_read_stat
 
