@@ -148,6 +148,50 @@ locator from one protected read and updates only the artifact `sha256` and
 with `result edit` first. Only explicit exact IDs are accepted, and `--all`,
 volatile, directory, mixed-locator and schema 0.6+ targets are refused.
 
+## Rescanning beside authored files (`runevidence rescan PATH`)
+
+`rescan` merges new adapter observations into an existing manifest. It reads the
+manifest, appends new runs, artifacts and results, and rewrites only an artifact
+digest or an accepted result value. Evidence, relationships, run conditions,
+run and artifact metadata, and every authored ID are carried through untouched.
+The only removal option is `--prune-stale`, and it removes only a result no
+claim or relationship cites.
+
+What happens to what you authored:
+
+- **Claims and relationships** always survive. A claim that cites a result the
+  merge changed, found stale, or reported as an orphan, or an artifact that
+  disappeared, is named in `claims_at_risk`. When `--prune-stale` would remove a
+  cited result the merge refuses (`RESCAN_CITED_PRUNE`, exit 2, nothing written).
+- **Conditions and run metadata** survive because recorded runs are never
+  rewritten; a run is appended only when a new artifact or result needs it.
+- **Results the adapter never compares** are kept and reported as
+  `authored_preserved` with a reason: `no-locator`, `locator-string`,
+  `foreign-locator` (another tool's locator), `not-event-file` (an event locator
+  on a file the adapter did not parse), `no-artifact`, `unknown-artifact`,
+  `excluded-path` (a file discovery legitimately does not yield) or
+  `type-conflict`.
+- **Results outside the selected surface** are `out_of_scope` with
+  `kind-not-enabled` or `tag-not-selected`, and stay in the manifest.
+- **Results on a file that disappeared** are `orphaned`; the artifact itself is
+  `not_found`. Neither is pruned.
+
+The report is the audit trail. It lists every entry by class with its `kind` and
+`id`: `added`, `unchanged`, `changed_conflict`, `changed_digest_conflict`,
+`changed_type_conflict`, `stale`, `out_of_scope`, `orphaned`,
+`authored_preserved`, `not_found` and `skipped` (a path outside the ten
+classes). `stale` and `refused_cited` name the claim ids that cite each stale
+result, and a citation through a relationship is written `relationship:<index>`.
+The report also carries `pruned`, the byte writes in `metrics.bytes_updated`,
+the replaced values in `metrics.accepted_values`, `claims_at_risk` and advisory
+`notes`. Each count equals its array length, so you can assert that a merge
+touched only what you expected.
+
+For a declared 0.5 to 0.11 manifest, `init --force` is the wrong tool: it
+refuses. If you do force `init` over a schema 0.1 manifest that holds authored
+data, it requires `--accept-loss`, prints the loss report first, and keeps the
+previous manifest as the usual backup generation.
+
 ## Run (`runevidence run PATH --add|--edit --file RUN.json`)
 
 Required for `add`: `id`. Optional: `name`, `started_at` (ISO 8601), `params`, `metadata`,

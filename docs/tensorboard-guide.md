@@ -1,7 +1,7 @@
 # TensorBoard in RunEvidence: the complete surface
 
 This page is the one-stop guide to reading TensorBoard event files with
-RunEvidence. It covers every delivered schema from 0.5 to 0.9, the flags that
+RunEvidence. It covers every delivered schema from 0.5 to 0.11, the flags that
 select them, what is recorded, how verification works, and the limits that are
 deliberate.
 
@@ -126,6 +126,91 @@ logits @ 6 (tensor) = tensor(float32[2x3], 6 elements)
 `--json` emits the exact stored value. `compare` adds per-kind flags
 (`baseline_image`, `target_tensor`, …); the leaderboard excludes non-numeric
 kinds.
+
+## Resumed runs and rescan
+
+TensorBoard starts a new event file whenever a new process opens a writer, and
+many setups keep a file per process beside the old ones. A fresh `init` would
+replace the manifest and drop everything you authored in it: claims, extra
+results, run conditions, relationships. `rescan` is the merge instead:
+
+```bash
+runevidence rescan logs/ --adapter tensorboard --dry-run
+runevidence rescan logs/ --adapter tensorboard
+runevidence validate logs/
+```
+
+It appends new event files, new `(tag, step)` observations and the runs that
+own them, refreshes the digest of files that grew, and leaves every authored
+entry where it was. A resumed run that also accepted one intended value change,
+so it passes `--accept-values`, commonly looks like this:
+
+```text
+Rescanned /lab/runs with tensorboard (schema 0.5)
+  5 added, 4 unchanged, 1 changed, 0 digest conflicts, 0 type conflicts, 1 stale (0 pruned, 0 cited)
+  + run tb-run-1dc948642de0e637 (logs-r2)
+  + tb-art-8e69dc768ca19754 logs-r2/events.out.tfevents.1
+  + tb-res-918acbafa2fd92ca loss @ 3 (logs-r2/events.out.tfevents.1)
+  + tb-res-95c32a76d65273f5 val_loss @ 3 (logs-r2/events.out.tfevents.1)
+  + tb-res-337a904d77d69d5c val_loss @ 2 (logs/events.out.tfevents.2)
+  ! tb-res-8698e53500d9fb2d acc @ 1: recorded 0.5, observed 0.6000000238418579 (accepted)
+  ~ tb-res-664389e5d9033b7a loss @ 2: no longer observed
+Wrote /lab/runs/runevidence.json
+Next: runevidence validate /lab/runs
+```
+
+Scalars are float32, so a recorded 0.6 reads back as `0.6000000238418579`;
+the comparison is exact.
+
+Pass the same `--include-*` flags you used with `init`: they select both what
+is compared and the schema the adapter would write, and that has to equal the
+manifest's declared version. A 0.8 manifest therefore rescans with
+`--include-images --include-audio`; without one of them the recorded audio
+results are `out_of_scope` and stay exactly as they were. The flags are not a
+filter you can use to delete kinds.
+
+`--tags` is the narrowing filter. It applies to the comparison only: a result
+whose tag no pattern matches is reported `out_of_scope` and kept, and it is
+never counted stale. If you used `--tags` at `init`, reuse the same patterns.
+A recorded result that falls outside the filter is never compared, so a changed
+artifact that still has one is a digest conflict and needs `--accept-digest`
+even when every result inside the filter still matches. No filter means every
+tag is in scope.
+
+### The positional hazard
+
+An occurrence is a position within one event file for one `(tag, step)` pair,
+not a permanent identity. Appending new steps is safe. Rewriting a file and
+inserting a duplicate `(tag, step)` earlier in it is not: every later
+occurrence at that pair shifts down by one, so the recorded values no longer
+sit at the positions they were recorded at.
+
+```text
+recorded:  loss @ 1 (occurrence 0) = 1.0,  loss @ 1 #1 (occurrence 1) = 0.9
+rewritten: loss @ 1 = 0.5, loss @ 1 = 1.0, loss @ 1 = 0.9
+compare:   occurrence 0 recorded 1.0, observed 0.5   (changed)
+           occurrence 1 recorded 0.9, observed 1.0   (changed)
+           occurrence 2                         (new, would be added)
+```
+
+A changed value is a refusal, so that run exits `2` and writes nothing, not even
+the new occurrence. `--accept-values` then records what the file now says. If
+you did not intend to change a value, treat that refusal as a signal that the
+file was rewritten under the same step numbers. Give each process its own
+event file, or make sure a restarted run continues at a later step, and the
+merge stays purely additive.
+
+A tag that disappears from the folder is not an error: its result is reported
+`stale` and kept, and `validate` then reports the missing observation as
+`locator-mismatch`. Remove it deliberately with `--prune-stale`, which refuses
+while a claim or relationship still cites it, or edit it with `result edit`.
+An event file that is deleted entirely is `not_found`, and its results are
+`orphaned`; `--prune-stale` does not remove orphaned results.
+
+`--dry-run` prints the same report with `Dry run: nothing was written.` in
+place of the write and takes no lock. `--json` prints one
+`runevidence-rescan-v1` document with a count and an array for every class, so
+a script can check each count against its array length.
 
 ## Migration and refusals
 
