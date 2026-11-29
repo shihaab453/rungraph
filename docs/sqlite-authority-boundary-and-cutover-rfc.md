@@ -181,9 +181,9 @@ rule above.
 
 ## Dated note - 2026-11-29: standing authority decision
 
-The body of this document reviewed for this decision hashed to
-`4a27d89ecaa18bef0bd0faafb7c536866801849ff8c78f47a82d4f130a924dd0` before this note;
-the 2026-11-29 addendum above and this note are later appends. On that basis the standing
+The document as reviewed for this decision, including the 2026-11-29 addendum above, hashed
+to `4a27d89ecaa18bef0bd0faafb7c536866801849ff8c78f47a82d4f130a924dd0` before this note;
+this note is a later append. On that basis the standing
 decision is recorded: JSON manifests and workspace documents remain the sole production
 authority. The private SQLite modules remain a disposable synthetic shadow. The seven public
 `db-*` routes are derived caches: five read-only, and the two bounded `db-import` routes, which
