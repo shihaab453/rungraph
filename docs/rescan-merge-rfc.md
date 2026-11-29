@@ -4,19 +4,23 @@ Status: DESIGN PROPOSAL. Nothing is implemented.
 
 ## 0. Changes in this version
 
-v7.8 refines v7.7. Ids are deterministic and idempotent: the reservation rule and the slug allocation order are
-`init`'s (4.1, 4.3), and a second rescan over the merged document reproduces the same ids. An id differs from a fresh
-`init` exactly where the loaded manifest already holds the base, because the manifest's used set is the earlier
-document's, not a fresh extraction's: it holds evidence ids, the slugs of existing non-event artifacts and the ids of
-`not_found` artifacts. A `notes.txt` renamed away and kept as `not_found` still holds its slug, so a new file with that
-base takes `-2`, while a matched result whose id was hand-authored keeps that custom id and reserves no adapter-shaped
-name (4.1). If a hand-edited result keeps an id that
-no longer matches its locator, a new observation at the old key can hash to the same id and refuse
-`RESCAN_ID_COLLISION` every run; the refused plan is safe, and the fix is an authored result edit or removal. Table 4.2
-gives no automatic remedy (4.1, 4.2). Anchors are corrected: `_unique` is at `tb/adapter.py:1209-1214`, `save_raw`'s
-body ends at `manifest.py:578`, and test 23 says a 3.13+ resolve result does not match the loaded manifest (2.1, 4.1,
-9). The verification plan adds the slug path, a caller-chosen id equal to a new fixed id, and the suffix shifted by a
-`not_found` slug (9). `_edit_error` is reused only for the stale-bytes line and `RESCAN_WRITE_FAILED` keeps its own
+v7.9 refines v7.8. Fixed hashed ids come from `_run_id`, `_artifact_id` and `_result_id`; `_unique` applies only to
+newly allocated non-event slugs; and rescan and `init` give the same suffix only while their used sets agree along
+`_unique`'s candidate chain, which they need not, in either direction (4.1). Parity is stated as that chain rule, with
+the `foo`/`foo-2`/`foo~` and custom-id examples and with the case where sorting hands the base to a new path and the
+suffix to a matched artifact (4.1). Idempotence holds for every run with the same flag set, and every illustrative id in
+6.3 carries sixteen hex digits. Slug examples pair each name with the base its path produces: `foo~` has base `foo`,
+`logs/notes.txt` has base `logs-notes.txt` (4.1, 9). The hand-edited-locator escape is an authored edit that restores
+the id's locator, which is always available, while removal refuses when a claim or relationship cites the result (4.1).
+Tests 24 and 26 include a companion event file or pass `--adapter tensorboard`, because inference refuses a manifest
+with no `tensorboard*` locator, and test 25 covers the custom-id direction (9). The stale-bytes refusal puts the
+delivered sentence alone in `error`, because `ok: false` and exit 2 carry the appended `Nothing was written.` line
+(6.3, 7.2). No schema, locator kind or value changes; anchors are verified against `main` at `9ca95e6`.
+
+v7.8 refines v7.7. Anchors are corrected: `_unique` is at `tb/adapter.py:1209-1214`, `save_raw`'s body ends at
+`manifest.py:578`, and test 23 says a 3.13+ resolve result does not match the loaded manifest (2.1, 4.1, 9). The
+verification plan adds the slug path, a caller-chosen id equal to a new fixed id, and the suffix shifted by a
+`not_found` slug (9). `_edit_error` is reused only for the stale-bytes refusal and `RESCAN_WRITE_FAILED` keeps its own
 two-line form (2.1, 7.2); the TensorBoard adapter's new capability members are future additions beside its existing
 flags, not present today (6.1); the v7.6 three-pass description is marked superseded (below). No schema, locator kind
 or value changes; anchors are verified against `main` at `9ca95e6`.
@@ -24,7 +28,7 @@ or value changes; anchors are verified against `main` at `9ca95e6`.
 v7.7 refines v7.6. Pass 1 reserves only the fixed hashed ids of entries selected to append, so a matched run,
 artifact or result keeps its manifest id without being reserved again, and `RESCAN_ID_COLLISION` fires only when a
 new fixed id names an existing manifest entry (4.1). The slug pass reserves each id as `_unique` allocates it, in
-sorted discovery order, the order `init` uses, so there is no third pass and a `-2` suffix matches `init` (4.1).
+sorted discovery order, the order `init` uses, so there is no third pass and the allocation order is `init`'s (4.1).
 `save_raw` raises `OSError` and a real write failure can be a subclass such as `PermissionError`; only the
 stale-bytes comparison carries the delivered sentence, so that sentence remains the discriminator, and a failing
 staged cleanup in `save_raw`'s `finally` can report `RESCAN_WRITE_FAILED` instead of stale bytes with the manifest
@@ -44,20 +48,7 @@ while it is already non-regular at discovery, the adapter's used set also accumu
 a detail line is one per entry rather than one per count (4.2, 4.1, 6.3, 9). The resolve-failure note names an embedded
 U+0000 for `ValueError` and a lone surrogate for the UTF-8 spelling check, the loaded manifest's own `_real` is never
 `None` in practice, and artifact-before-result order can differ from `init` for a filename shaped like a result id,
-with the same safe refusal (3, 4.1). No schema, locator kind or value changes; the anchors of v7.5 still hold.
-
-v7.5 refines v7.4. Own-file exclusion resolves through the delivered `_real` helper (`checks/files.py:51-59`), which
-catches `OSError`, `ValueError` and `RuntimeError` and returns `None`. On Python 3.10 to 3.12, `Path.resolve()` raises
-`RuntimeError` for a symlink loop rather than `OSError`, and a non-strict resolve does not raise for a missing path, so
-the only failures are a loop or an unresolvable spelling, and `None` leaves the candidate in the extraction set for the
-post-discovery `lstat`; the preflight recorded-path comparison resolves the same way. A non-event regular file is no
-longer described as something the adapter cannot produce: extraction emits one for each such file it reads
-(`tb/adapter.py:427-434`), against an extraction-local id set, so rescan re-derives that id against the manifest's own
-used set instead of copying the extracted one. Both summaries list detail lines in count order, and the no-op lists a
-line for every nonzero conditional count. `skipped` also covers a discovered path that later swaps to any non-regular
-kind. `_State.raise_first` is cited at `tb/adapter.py:717-721`, and the JSON `error` of the two-line
-`RESCAN_WRITE_FAILED` is defined. No schema, locator kind or value changes; anchors are verified against `main` at
-`9ca95e6`, and `tb/adapter.py` is the TensorBoard adapter module.
+with the same safe refusal (3, 4.1). No schema, locator kind or value changes.
 
 ## 1. Problem and scope
 
@@ -350,18 +341,39 @@ allocates in two passes, both before any append, so a slug can never take a fixe
    `init` allocates, against the manifest's used set plus every pass-1 reservation, with
    `_unique(valid_slug(rel), used)`. `_unique` adds each candidate to the set as it allocates it
    (`tb/adapter.py:1209-1214`), so a later slug never reuses an earlier one and no separate reservation pass
-   exists. Every fixed id is already in the set, a matched one through the manifest and an appended one through
-   pass 1, so `_unique` suffixes past any fixed id and produces the same `-2` suffix `init` chooses.
+   exists. Every candidate the two routes share is already in the set, so `_unique` suffixes past it in both; the two
+   sets need not agree, and the next paragraph fixes exactly where they differ.
 
-The rule is deterministic and idempotent: every id comes from the same `_unique` over the same used set, and a second
-rescan over the merged document reproduces the ids the first one wrote. An id differs from a fresh `init` exactly where
-the loaded manifest already holds the base, because its used set is the earlier document's, not a fresh extraction's:
-it holds evidence ids, the slug ids of existing non-event artifacts and the id of every artifact that is now
-`not_found`. A recorded `notes.txt` that is `not_found` keeps `notes.txt`, so a later addition whose slug base is
-`notes.txt` takes `notes.txt-2` (for example `logs/notes.txt` and a root `logs-notes.txt` share the base
-`logs-notes.txt`), while a matched result whose id was hand-authored keeps that custom id and reserves no
-adapter-shaped name, so a new file named like the adapter result id takes the base.
-Listing order still differs from `init` in the artifact-before-result case below (4.3).
+Fixed hashed ids come from `_run_id`, `_artifact_id` and `_result_id`, which derive them from the run, the artifact
+path or the observation key (`tb/adapter.py:756-788`); a matched entry keeps its manifest id; and `_unique` applies
+only to newly allocated non-event slugs. A second rescan with the same flag set over the merged document reproduces
+every id the first one wrote. Rescan and `init` give the same suffix only while their used sets agree along `_unique`'s
+candidate chain: `_unique` returns the first candidate its set does not hold, walking `base`, `base-2`, `base-3` and so
+on (`tb/adapter.py:1209-1214`), so a difference at any earlier candidate changes the result. Rescan's set is the
+loaded manifest's ids, its project, run, artifact, result and evidence ids, plus the pass-1 reservations; `init`'s is
+the extraction's, the project id and its own run, event artifact and result ids plus each slug it allocated earlier in
+the same pass (`tb/adapter.py:282-304`). The sets differ in both directions.
+
+(a) The manifest holds a candidate a fresh extraction lacks: an evidence id, which `extract` never emits; the id of an
+    artifact that is now `not_found`, whose file is gone; the slug of an existing non-event artifact; the id of a stale
+    result, whose key is no longer observed; or the custom id of a matched result, which no extraction allocates.
+(b) A fresh extraction reserves an adapter-shaped id the manifest lacks: a matched entry whose manifest id is a
+    caller-chosen custom id leaves that id free, so extraction reserves it for its own result and rescan does not.
+
+A differing candidate changes an allocated id only when it sits earlier on the chain than the first candidate both sets
+share; anywhere else it changes nothing, so a held base can still yield the same suffix. With a manifest that holds
+`foo` and a folder that still holds `foo`, a new root file named `foo~`, whose `valid_slug` base is also `foo`
+(`adapters/generic.py:33-41`), takes `foo-2` on rescan and on a fresh `init`, because both sets hold `foo`. With `foo`
+held only by the manifest, as a `not_found` artifact or a stale result id, rescan still gives `foo~` `foo-2`, and a
+fresh `init` over the same folder gives it `foo`. The custom-id direction mirrors that: an observation's
+adapter-shaped id is `tb-res-1f2e3d4c5b6a7089`, and its matched manifest result was authored with the custom id
+`loss-custom`; a new root file named `tb-res-1f2e3d4c5b6a7089` takes that base on rescan, because the manifest holds
+`loss-custom` and not the adapter id, while a fresh `init` reserves the adapter id for its own result before it
+allocates any slug and gives the file `tb-res-1f2e3d4c5b6a7089-2`. Order can move the suffix too: a matched artifact
+`logs-notes.txt` keeps that id, and a new `logs notes.txt`, which shares the base `logs-notes.txt` and sorts before it,
+takes `logs-notes.txt-2` on rescan, while a fresh `init` allocates `logs notes.txt` first and gives the suffix to the
+matched artifact, so the two swap. Listing order still differs from `init` in the artifact-before-result case below
+(4.3).
 
 Only a new fixed id can trigger `RESCAN_ID_COLLISION`, and only when it names an existing manifest entry. The slug
 allocation never collides, because `_unique` suffixes until the base is free. A new non-event artifact carries no
@@ -369,12 +381,14 @@ results, as `add` leaves it. The merged document lists artifacts before results 
 ahead of a result with a similar id, but the two passes run before any append and do not depend on that order: a
 non-event file whose name is shaped like a result id, such as `tb-res-0a1b2c3d4e5f6a7b`, takes the `-2` suffix because
 that id is already in the used set, as a pass-1 reservation when the result is appended or as its manifest id when a
-matched result already holds that id, exactly as `init` allocates it; where the fixed id instead names a different
-manifest entry, the run
-refuses `RESCAN_ID_COLLISION` instead of writing a duplicate. A hand-edited result can make that refusal permanent: if
-it keeps an id that no longer matches its locator, a new observation at the old key hashes to that same id, which names
-the existing entry, so every rescan refuses `RESCAN_ID_COLLISION`; the refused plan is safe (nothing is written), and
-the fix is an authored result edit or removal. Table 4.2 gives no automatic remedy.
+matched result holds it, exactly as `init` allocates it; where the fixed id instead names a different manifest entry,
+the run refuses `RESCAN_ID_COLLISION` instead of writing a duplicate. A hand-edited result can make that refusal
+permanent: if it keeps an id that no longer matches its locator, a new observation at the old key hashes to that same
+id, which names the existing entry, so every rescan refuses `RESCAN_ID_COLLISION`; the refused plan is safe (nothing is
+written), and the fix is an authored result edit that restores the locator the id was derived from, so the new
+observation matches that entry instead of colliding with it. That edit is always available, where removal is not:
+`remove_result` refuses while a claim or relationship cites the result (`authoring.py:310-320`), so the citation must be
+edited first. Table 4.2 gives no automatic remedy.
 The tree in 2.3 classifies by artifact first, so a result whose artifact is `not_found` is `orphaned` whatever its
 locator kind; a csv-cell result on a TensorBoard rescan is `authored_preserved` only while its artifact is present, and
 `orphaned` and never pruned once it is missing.
@@ -457,17 +471,17 @@ adapter, and foreign kinds do not block.
 Rescanned /lab/runs with tensorboard (schema 0.5)
   3 added, 4 unchanged, 1 changed, 1 digest conflict, 0 type conflicts, 1 stale (0 pruned, 1 cited),
   1 out of scope, 1 orphaned, 1 authored-preserved, 1 not found, 1 skipped
-  + run tb-run-7c1d2e3f (logs-2)
-  + tb-art-9f8e7d6c logs-2/events.out.tfevents.1
-  + tb-res-0a1b2c3d4e5f6a7b loss @ 5 (logs-2/events.out.tfevents.1)
-  ! tb-res-4d5e6f70 val_loss @ 3: recorded 0.5, observed 0.42 (accepted)
+  + run tb-run-7c1d2e3f4a5b6071 (logs-2)
+  + tb-art-9f8e7d6c5b4a3021 logs-2/events.out.tfevents.1
+  + tb-res-0a1b2c3d4e5f6071 loss @ 5 (logs-2/events.out.tfevents.1)
+  ! tb-res-4d5e6f708192a3b4 val_loss @ 3: recorded 0.5, observed 0.42 (accepted)
   artifact logs/events.out.tfevents.2: sha256 1a2b -> 3c4d, 4096 -> 8192 bytes
     (digest accepted; 1 result was not compared)
-  ~ tb-res-77889900 acc @ 1: no longer observed (cited by claim-baseline)
-  = tb-res-33333333 val_acc @ 2: tag not selected (preserved)
-  o tb-res-3c4d5e6f loss @ 1: artifact no longer in the folder (kept)
-  = tb-res-55555555 acc @ 1: not an event result (preserved)
-  ? tb-art-6f7a8b9c logs/events.out.tfevents.1: no longer in the folder (kept)
+  ~ tb-res-77889900aabbccdd acc @ 1: no longer observed (cited by claim-baseline)
+  = tb-res-3333333344445555 val_acc @ 2: tag not selected (preserved)
+  o tb-res-6a7b8c9d0e1f2031 loss @ 1: artifact no longer in the folder (kept)
+  = tb-res-5555555566667777 acc @ 1: not an event result (preserved)
+  ? tb-art-6f7a8b9c0d1e2f30 logs/events.out.tfevents.1: no longer in the folder (kept)
   - logs/linked-events: not a regular file (skipped)
 Re-read these claims; they rest on what changed: claim-baseline
 Wrote /lab/runs/runevidence.json
@@ -494,22 +508,29 @@ repeat stale ids as subset views and are not counts. `cited_by` uses bare ids, w
  "counts": {"added": 3, "unchanged": 4, "changed_conflict": 1, "changed_digest_conflict": 1,
             "changed_type_conflict": 0, "stale": 1, "out_of_scope": 1, "orphaned": 1, "authored_preserved": 1,
             "not_found": 1, "skipped": 1},
- "added": [{"kind": "run", "id": "tb-run-7c1d2e3f", "name": "logs-2"},
-           {"kind": "artifact", "id": "tb-art-9f8e7d6c", "path": "logs-2/events.out.tfevents.1"},
-           {"kind": "result", "id": "tb-res-0a1b2c3d4e5f6a7b", "name": "loss @ 5"}],
- "unchanged": [{"kind": "result", "id": "tb-res-11111111"}, {"kind": "result", "id": "tb-res-22222222"},
-               {"kind": "artifact", "id": "tb-art-3c4d5e6f"}, {"kind": "artifact", "id": "tb-art-5e6f7a8b"}],
- "changed_conflict": [{"kind": "result", "id": "tb-res-4d5e6f70", "recorded": 0.5, "observed": 0.42, "accepted": true}],
- "changed_digest_conflict": [{"kind": "artifact", "id": "tb-art-1a2b", "outside": ["tb-res-33333333"], "accepted": true}],
- "changed_type_conflict": [], "pruned": [], "stale": [{"kind": "result", "id": "tb-res-77889900",
+ "added": [{"kind": "run", "id": "tb-run-7c1d2e3f4a5b6071", "name": "logs-2"},
+           {"kind": "artifact", "id": "tb-art-9f8e7d6c5b4a3021", "path": "logs-2/events.out.tfevents.1"},
+           {"kind": "result", "id": "tb-res-0a1b2c3d4e5f6071", "name": "loss @ 5"}],
+ "unchanged": [{"kind": "result", "id": "tb-res-1111111122223333"},
+               {"kind": "result", "id": "tb-res-2222222233334444"},
+               {"kind": "artifact", "id": "tb-art-2b3c4d5e6f708192"},
+               {"kind": "artifact", "id": "tb-art-5e6f7a8b9c0d1e2f"}],
+ "changed_conflict": [{"kind": "result", "id": "tb-res-4d5e6f708192a3b4", "recorded": 0.5,
+                       "observed": 0.42, "accepted": true}],
+ "changed_digest_conflict": [{"kind": "artifact", "id": "tb-art-44f0a1b2c3d4e5f6",
+                              "outside": ["tb-res-3333333344445555"], "accepted": true}],
+ "changed_type_conflict": [], "pruned": [], "stale": [{"kind": "result", "id": "tb-res-77889900aabbccdd",
    "cited_by": ["claim-baseline"], "pruned": false}],
- "refused_cited": [{"kind": "result", "id": "tb-res-77889900", "cited_by": ["claim-baseline"]}],
- "out_of_scope": [{"kind": "result", "id": "tb-res-33333333", "reason": "tag-not-selected"}],
- "orphaned": [{"kind": "result", "id": "tb-res-3c4d5e6f"}], "not_found": [{"kind": "artifact", "id": "tb-art-6f7a8b9c"}],
- "authored_preserved": [{"kind": "result", "id": "tb-res-55555555", "reason": "not-event-file"}],
+ "refused_cited": [{"kind": "result", "id": "tb-res-77889900aabbccdd", "cited_by": ["claim-baseline"]}],
+ "out_of_scope": [{"kind": "result", "id": "tb-res-3333333344445555", "reason": "tag-not-selected"}],
+ "orphaned": [{"kind": "result", "id": "tb-res-6a7b8c9d0e1f2031"}],
+ "not_found": [{"kind": "artifact", "id": "tb-art-6f7a8b9c0d1e2f30"}],
+ "authored_preserved": [{"kind": "result", "id": "tb-res-5555555566667777", "reason": "not-event-file"}],
  "skipped": [{"path": "logs/linked-events", "reason": "not-a-regular-file"}],
- "metrics": {"bytes_updated": [{"kind": "artifact", "id": "tb-art-1a2b", "sha256": ["1a2b", "3c4d"], "size_bytes": [4096, 8192]}],
-             "accepted_values": [{"kind": "result", "id": "tb-res-4d5e6f70", "recorded": 0.5, "observed": 0.42}]},
+ "metrics": {"bytes_updated": [{"kind": "artifact", "id": "tb-art-44f0a1b2c3d4e5f6",
+                                "sha256": ["1a2b", "3c4d"], "size_bytes": [4096, 8192]}],
+             "accepted_values": [{"kind": "result", "id": "tb-res-4d5e6f708192a3b4",
+                                  "recorded": 0.5, "observed": 0.42}]},
  "claims_at_risk": ["claim-baseline"], "notes": []}
 ```
 
@@ -522,7 +543,10 @@ far. `error` is the printed sentence after its label, after `ERROR: ` for a `RES
 `ERROR (LOCK_UNAVAILABLE): ` for an admission refusal, which keeps its delivered labeled text on stdout but is not a
 `RESCAN_*` line, so `BUSY` carries `another RunEvidence writer is updating the manifest. Nothing was written.` The one
 two-line text, `RESCAN_WRITE_FAILED`, puts only its first line in `error`, after `ERROR: `, and drops the second
-sentence, because `backup` already names the generation. A type conflict under `--dry-run` is reported this way:
+sentence, because `backup` already names the generation. The stale-bytes refusal takes the same shape: `error` is the
+delivered `Manifest changed since it was loaded. Review the current manifest and retry.` alone, without the
+`Nothing was written.` line that `_edit_error` appends, because `ok: false` and exit 2 already carry it. A type
+conflict under `--dry-run` is reported this way:
 `ok: false`, `code` `RESCAN_TYPE_CONFLICT`, the computed `changed_type_conflict` array, exit 2.
 
 Exit codes reuse the delivered constants (`src/runevidence/checks/__init__.py:46-48`): `0` when the merge wrote, when a
@@ -533,11 +557,11 @@ prints the text below, exits 0, reports `backup: null`, creates no backup and ne
 ```text
 Rescanned /lab/runs with tensorboard (schema 0.5)
   Nothing to merge: 0 added, 337 unchanged, 0 changed, 0 digest conflicts, 0 type conflicts, 1 stale (0 pruned, 0 cited), 1 out of scope, 1 orphaned, 1 authored-preserved, 1 not found, 1 skipped
-  ~ tb-res-77889900 acc @ 1: no longer observed
-  = tb-res-33333333 val_acc @ 2: tag not selected (preserved)
-  o tb-res-3c4d5e6f loss @ 1: artifact no longer in the folder (kept)
-  = tb-res-55555555 acc @ 1: not an event result (preserved)
-  ? tb-art-6f7a8b9c logs/events.out.tfevents.1: no longer in the folder (kept)
+  ~ tb-res-77889900aabbccdd acc @ 1: no longer observed
+  = tb-res-3333333344445555 val_acc @ 2: tag not selected (preserved)
+  o tb-res-6a7b8c9d0e1f2031 loss @ 1: artifact no longer in the folder (kept)
+  = tb-res-5555555566667777 acc @ 1: not an event result (preserved)
+  ? tb-art-6f7a8b9c0d1e2f30 logs/events.out.tfevents.1: no longer in the folder (kept)
   - logs/linked-events: not a regular file (skipped)
 The manifest is unchanged and no backup was made
 Next: runevidence validate /lab/runs
@@ -668,8 +692,9 @@ stale-bytes sentence is the delivered `Manifest changed since it was loaded. Rev
 (`manifest.py:567`) followed by `Nothing was written.` as `_edit_error` prints it; only this path reuses
 `_edit_error` (`cli.py:1957-1963`), which prints `ERROR: ` and appends the `Nothing was written.` suffix. It can come
 from the step-5 comparison or from the one inside `save_raw` (`manifest.py:566-567`), which runs after the backup was
-written. Every `save_raw` failure is an `OSError`, and only the stale-bytes comparison carries that sentence, so the
-sentence is the discriminator between a stale-bytes refusal and `RESCAN_WRITE_FAILED`, including a subclass such as
+written. Its JSON `error` is the delivered sentence alone, because the appended line is carried by `ok: false` and exit
+2, as 6.3 defines. Every `save_raw` failure is an `OSError`, and only the stale-bytes comparison carries that sentence,
+so the sentence is the discriminator between a stale-bytes refusal and `RESCAN_WRITE_FAILED`, including a subclass such
 `PermissionError` from the replace and a failing cleanup that replaces the sentence (2.1).
 `BUSY_TEXT` and `LOCK_UNAVAILABLE_TEXT` keep their delivered bytes (`cli.py:154-165`). `RESCAN_WRITE_FAILED` does not
 use `_edit_error`: it is not a refusal, it runs after the backup exists, and it prints its own two-line form
@@ -696,7 +721,7 @@ The citation index in 8 is a complexity bound, not a cap: it bounds work, not ac
 | Module | Change | Reason |
 | --- | --- | --- |
 | `src/runevidence/rescan.py` (new) | `_rescan_key`, the surface checks, own-file exclusion (four named inputs, no refusal when `_real` returns `None`), the post-discovery decision tree, classify/compare, plan build, report, `skipped` and JSON | one testable core, no I/O |
-| `src/runevidence/cli.py` | `cmd_rescan` and parser, `rescan` appended last in the subparser block; reuse `_writer_lock`, `save_raw` and the backup generation factored out of `_backup_existing`, with `_edit_error` only for the stale-bytes line; filter the loaded manifest path, backup generations, resolved-equal paths and `is_own_file` from discovery before the spelling check, keeping any candidate `_real` cannot resolve; load through rescan's own one-line refusals, not `_load_or_report`; `init` gains `--accept-loss` only | no duplicate lock, backup or write path; value-free load refusal |
+| `src/runevidence/cli.py` | `cmd_rescan` and parser, `rescan` appended last in the subparser block; reuse `_writer_lock`, `save_raw` and the backup generation factored out of `_backup_existing`, with `_edit_error` only for the stale-bytes refusal; filter the loaded manifest path, backup generations, resolved-equal paths and `is_own_file` from discovery before the spelling check, keeping any candidate `_real` cannot resolve; load through rescan's own one-line refusals, not `_load_or_report`; `init` gains `--accept-loss` only | no duplicate lock, backup or write path; value-free load refusal |
 | `src/runevidence/cli.py` (`init --force` write) | replace the `save_manifest` call at `cli.py:1510-1524` with one `save_raw` call carrying the exact bytes the loss report described; `test_init_force_holds_the_lock_across_backup_and_save` (`tests/test_cli_writer_admission.py:1287-1309`) patches `cli.save_raw`, not `cli.save_manifest` | the acknowledgement is bound to the snapshot it names; `save_manifest` never compares, and the lock must be held across the new call |
 | `src/runevidence/adapters/base.py` | `supports_rescan_merge = False`; `schema_for_flags` returning `None` | explicit, defaulted capability |
 | TensorBoard adapter | both members; one `schema_for_flags` shared with `extract` | first merge-capable adapter; one version rule, not two |
@@ -812,19 +837,26 @@ recomputes `CLI_HASH` and the flag surface, and `init` gains no `--json`. The `c
     path reaches both the exclusion comparison, which has no matching key either way, `None` on Python 3.10 to 3.12
     and a result that does not match the loaded manifest on 3.13 and later, and the post-discovery `lstat`, which then
     reports `changed_type_conflict`, exit 2.
-24. Slug allocation: a 0.5 manifest from `init` over a folder holding `notes.txt` records it with id `notes.txt`; add
-    `logs notes.txt`, `logs-notes.txt` and `logs/notes.txt` and rescan. In sorted discovery order the three additions
-    take `logs-notes.txt`, `logs-notes.txt-2` and `logs-notes.txt-3`; `notes.txt` is unchanged, exit 0, `validate`
-    passes, and a second rescan writes nothing and keeps every id.
-25. Caller-chosen fixed id: take the result id a separate `init` gives an event observation, then author a result with
-    that id at a different locator (`result add --file`, `authoring.add_result`) so the observation's key is absent.
-    Rescan reserves the fixed id for the new observation and finds it on the existing entry, refusing
-    `RESCAN_ID_COLLISION`, exit 2, no write, no backup; the same id on a result matched at the observation's own key
-    keeps the caller-chosen id and merges.
-26. Shifted suffix beside `not_found`: record `logs/notes.txt`, delete it, add root `logs-notes.txt`, and rescan. The
-    recorded artifact stays `not_found` with id `logs-notes.txt`; the new artifact takes `logs-notes.txt-2`, exit 0,
-    and no digest crosses the pair. A fresh `init` over the same folder gives the new file the base, so the test pins
-    the used-set difference in 4.1.
+24. Slug allocation: a 0.5 manifest from `init` over a folder holding an event file and `notes.txt` records that
+    file with id `notes.txt` (the event file supplies the `tensorboard*` locator inference needs, or the test passes
+    `--adapter tensorboard`); add `logs notes.txt`, `logs-notes.txt` and `logs/notes.txt` and rescan. In sorted
+    discovery order the three additions take `logs-notes.txt`, `logs-notes.txt-2` and `logs-notes.txt-3`; `notes.txt`
+    is unchanged, exit 0, `validate` passes, and a second rescan with the same flags writes nothing and keeps every id.
+25. Caller-chosen fixed id, in both directions. First, take the result id a separate `init` gives an event
+    observation, then author a result with that id at a different locator (`result add --file`,
+    `authoring.add_result`, `authoring.py:82`) so the observation's key is absent. Rescan reserves the fixed id for
+    the new observation and finds it on the existing entry, refusing `RESCAN_ID_COLLISION`, exit 2, no write, no
+    backup; the same id on a result matched at the observation's own key keeps the caller-chosen id and merges.
+    Second, the custom-id direction: remove the adapter result at an observation's key and `result add` one at that
+    same key with the custom id `loss-custom`, so the entry matches and its adapter-shaped id
+    `tb-res-1f2e3d4c5b6a7089` is free, then add a root file named exactly `tb-res-1f2e3d4c5b6a7089`. Rescan gives
+    that file the base, exit 0, while a fresh `init` over the same folder gives it `tb-res-1f2e3d4c5b6a7089-2`,
+    because extraction reserves the adapter id for its own result before any slug (4.1).
+26. Shifted suffix beside `not_found`: record an event file and `logs/notes.txt`, delete `logs/notes.txt`, add root
+    `logs-notes.txt`, and rescan (the event file supplies the `tensorboard*` locator, or the test passes `--adapter
+    tensorboard`). The recorded artifact stays `not_found` with id `logs-notes.txt`; the new artifact takes
+    `logs-notes.txt-2`, exit 0, and no digest crosses the pair. A fresh `init` over the same folder gives the new file
+    the base, so the test pins the used-set difference in 4.1.
 
 ## 10. Decisions requested
 
