@@ -10,6 +10,8 @@ comparable (`changed_digest_conflict`, `--accept-digest`); value equality compar
 the delivered NaN rule; and the backup follows validation, immediately before the write. No schema, locator kind or
 value kind changes.
 
+Every code anchor below is verified against `main` at `9ca95e6`.
+
 ## 1. Problem and scope
 
 A resumed TensorBoard run adds observations to a folder that already has an authored manifest, and no delivered
@@ -51,7 +53,7 @@ A real run writes exactly this:
    unverified bytes. Rewriting it would treat bytes as current that an uncompared result was recorded against; for
    a structured locator, `rehash` will not refresh those bytes without re-verifying each value (`edit.py:250-263`,
    `549-555`), and with no write `validate` reports `hash-mismatch` and leaves the artifact untrusted
-   (`checks/files.py:1207-1239`).
+   (`checks/files.py:1298-1330`).
 3. Change nothing else, and keep the existing entries and their field order.
 
 `--accept-values` adds a fourth write: replace `value` on a result whose key matched and whose recorded value
@@ -85,8 +87,8 @@ manifest untouched and the same backup in place.
 
 A matched result keeps its recorded `name` (`result edit` may have replaced an adapter name, and a sibling file
 renames bare results without changing ids; `test_tensorboard_adapter.py:1207-1224`), and a matched artifact keeps
-its manifest `id`: `add` derives a slug id (`edit.py:731-732`) while the adapter hashes the path
-(`adapter.py:573-579`), so matching by id would duplicate every such artifact.
+its manifest `id`: `add` derives a slug id (`edit.py:730`) while the adapter hashes the path
+(`adapter.py:760-766`), so matching by id would duplicate every such artifact.
 
 Equality at a matched key is exact over the decoded JSON value: same JSON kind and value, no tolerance, so JSON `5`
 (int) and `5.0` (float) differ. Two NaNs match (the rule `values_match` applies; `checks/results.py:138-144`); only
@@ -111,13 +113,13 @@ adapter.discover(root)  then  adapter.extract(root, discovery, project_id=..., p
 ```
 
 The include flags are the init flags with the same names and capability checks (`cli.py:1347-1462`,
-`cli.py:3253-3335`). Passing the manifest's project id and name keeps the extraction's ids and names identical to
+`cli.py:3258-3340`). Passing the manifest's project id and name keeps the extraction's ids and names identical to
 the earlier `init`; the extracted project is otherwise discarded.
 
 Preflight, before discovery or any read:
 
 1. **Adapter**: installed and merge-capable (section 6).
-2. **Schema target**: apply the adapter's flag-to-version rule without reading (`adapter.py:226-259`) and require
+2. **Schema target**: apply the adapter's flag-to-version rule without reading (`adapter.py:234-267`) and require
    equality with `manifest.schema_version`.
 3. **Kind coverage**: every structured locator kind present must be enabled by its flag: `tensorboard-string`
    `--include-strings`, `tensorboard-histogram` `--include-histograms`, `tensorboard-image` `--include-images`,
@@ -147,7 +149,7 @@ folder the adapter discovers stays separate, because run identity is the id, and
 
 The key is `(artifact.path, locator.kind, locator.tag, locator.step, locator.occurrence, locator.element or 0)`;
 the result `id` is deliberately not part of it: `result add` accepts a caller-chosen id (`authoring.py:82-98`), and
-a result id embeds the run id and the adapter's artifact id (`adapter.py:581-600`), so two manifests describing the
+a result id embeds the run id and the adapter's artifact id (`adapter.py:768-787`), so two manifests describing the
 same bytes can hold two ids; key matching compares the observations, while id matching would append a duplicate. A
 result the extraction adds takes the adapter's id, but its `artifact_id` and `run_id` are rewritten to the matched
 artifact's and run's manifest ids, so it references entries that exist.
@@ -191,7 +193,7 @@ already makes (`test_tensorboard_adapter.py:1188-1205`), and existing entries ar
 
 No checker change is required or proposed. `validate` keeps its meaning: stale results surface as the existing
 `locator-mismatch` and `result-value-mismatch` (`checks/results.py:525-575`), a kept digest as `hash-mismatch`
-(`checks/files.py:1207-1239`), and missing artifacts as missing files; no new finding code, so no consumer learns
+(`checks/files.py:1298-1330`), and missing artifacts as missing files; no new finding code, so no consumer learns
 one. `check_graph` is reused as `rehash` uses it, changed ids as `broken` and `claim_at_risk` subjects printed
 (`src/runevidence/checks/graph.py:135-157`, `407-446`; `edit.py:412-416`). `inspect`, `report`, `db_export`, the
 workspace reader, `add` and `rehash` are unchanged, `--refresh-locators` stays 0.5-only, and `init --force` changes
@@ -206,8 +208,8 @@ digest.
 ### 6.1 Capability
 
 `Adapter` gains one class attribute, following the delivered optional-protocol precedent
-(`src/runevidence/adapters/base.py:80-96`): `supports_rescan_merge: ClassVar[bool] = False`; only the TensorBoard
-adapter sets `True` (`adapter.py:181-188`). The merge is adapter-neutral, comparing two validated manifests by the
+(`src/runevidence/adapters/base.py:80-93`): `supports_rescan_merge: ClassVar[bool] = False`; only the TensorBoard
+adapter sets `True` (`adapter.py:189-196`). The merge is adapter-neutral, comparing two validated manifests by the
 key in section 4, so no adapter method is added and the frozen `extract` signature does not change, and the flag
 keeps a future adapter from being merged by accident.
 
@@ -293,7 +295,7 @@ conflict exits `0`, because keeping a stale result is the designed outcome. A re
    `--force` is a usage error.
 
 The loss report is corrected before it becomes the gate: it must count a removed artifact by path (`cli.py:2899`,
-`2904-2906`), compare the authored `dataset_id` as well as `run_id`, `kind` and `metadata` (`authoring.py:121`),
+`2908-2910`), compare the authored `dataset_id` as well as `run_id`, `kind` and `metadata` (`authoring.py:121`),
 and report a byte count and digest for an unparseable file.
 
 ### 7.2 Fixed texts
@@ -323,8 +325,9 @@ PATH was not replaced. Its previous contents are also saved in BACKUP.
 
 The fixed entries interpolate nothing: no manifest id, path, count, schema, flag or adapter name, and no second
 paragraph follows. That follows the delivered adapter refusals
-(`packages/runevidence-tensorboard/src/runevidence_tensorboard/adapter.py:132-171`, each one sentence ending
-`; nothing was written`), and it is what lets a test pin the whole line (`tests/test_tensorboard_adapter.py:54-56`);
+(`packages/runevidence-tensorboard/src/runevidence_tensorboard/adapter.py:140-179`, each one sentence ending
+`; nothing was written`), and it is what lets a test pin the whole line
+(`packages/runevidence-tensorboard/tests/test_tensorboard_adapter.py:54-56`);
 a message that echoed a manifest or request value could not be pinned and could replay untrusted text. Guidance
 (`migrate` first, add the missing kind flag, remove a cited reference, `--accept-values`, `--accept-digest`,
 `--prune-stale`) lives only in the user guide and the successful report's `Next:` line (`cli.py:1976`). Ids and
@@ -335,17 +338,17 @@ the OS detail, then `Nothing was written; PATH is unchanged.` (`cli.py:1516-1517
 detail, then `PATH was not replaced. Its previous contents are also saved in BACKUP.` (`cli.py:1522-1524`). They are
 the documented exception: the texts interpolate the manifest path passed and the backup chosen, and the write text
 cannot claim nothing was written once the backup exists. Lock (`cli.py:154-165`), stale-bytes (`manifest.py:567`) and
-load (`cli.py:118-150`) texts are kept; an empty folder reports the adapter's own text (`adapter.py:221-226`).
+load (`cli.py:118-150`) texts are kept; an empty folder reports the adapter's own text (`adapter.py:229-234`).
 
 ### 7.3 Caps
 
 | Bound | Limit and source |
 | --- | --- |
 | artifacts, folders, depth | 1,000,000 files, 10,000 folders, 64 deep (`checks/files.py:30-32`) |
-| results and entries after merge | 10,000 each (`checks/__init__.py:60`), also the adapter's extract budget (`adapter.py:125`) |
+| results and entries after merge | 10,000 each (`checks/__init__.py:60`), also the adapter's extract budget (`adapter.py:126`) |
 | tag bytes after merge | 16 MiB (`checks/__init__.py:61`) |
-| per-file reads | 128 MiB event file (`checks/files.py:191`), 50 MiB other structured reads (`locator_profiles.py:15`) |
-| extraction text and histogram bytes | 16 MiB each (`adapter.py:127-129`) |
+| per-file reads | 128 MiB event file (`checks/files.py:282`), 50 MiB other structured reads (`locator_profiles.py:15`) |
+| extraction text and histogram bytes | 16 MiB each (`adapter.py:128-130`) |
 | evidence and relationship scans | one pass over the loaded manifest, bounded by the manifest cap |
 | manifest text | 64 MiB, staged in memory before any write |
 | when each is checked | before the backup and before any write; exceeding one refuses with the text above |
