@@ -358,12 +358,22 @@ load (`cli.py:118-150`) texts are kept; an empty folder reports the adapter's ow
 | Module | Change | Reason |
 | --- | --- | --- |
 | `src/runevidence/rescan.py` (new) | pure plan/apply: classify, compare, build document and report | one testable core, no I/O |
-| `src/runevidence/cli.py` | `cmd_rescan` and parser; reuse `_writer_lock`, `_load_or_report`, `_edit_error`; factor backup generation out of `_backup_existing`; add `--accept-loss`/`--json` to `init` | no duplicate lock, backup or error paths |
+| `src/runevidence/cli.py` | `cmd_rescan` and parser, `rescan` appended last in the subparser block; reuse `_writer_lock`, `_load_or_report`, `_edit_error`; factor backup generation out of `_backup_existing`; `init` gains `--accept-loss`/`--json` | no duplicate lock, backup or error paths |
 | `src/runevidence/adapters/base.py` | `supports_rescan_merge = False` | explicit capability |
 | TensorBoard adapter | `supports_rescan_merge = True`; expose `schema_for_flags(...)` shared with `extract` | first merge-capable adapter; one version rule, not two |
 | `src/runevidence/authoring.py` | public `cited_by(raw, target)` over `_citations` | same citation rule as `result remove` (`authoring.py:310-322`) |
 | `checks/*`, `manifest.py` | no change; reuse `_tensorboard_cap`, `check_graph`, `load_raw`, `save_raw` | no new code or finding |
 | `tests/test_rescan*.py` (new), `tests/test_init_backups.py` | section 9; `--accept-loss` cases | behavior, refusal and replacement coverage |
+
+`ROUTES` pins registration order: `rescan` appends last and the tuple and its count move together, 39 today (adapter-tags) to 40. Pins:
+`tests/test_experimental_cli_parser_contract.py` (`ROUTES`, the count, both route projections, the recomputed CLI LF/CRLF pair with the previous pair added to
+`HISTORICAL_26_ROUTE_CLI_HASH` for both disjointness checks and the `source()` union, `READER_HASH` and its historical tuple plus the staged-reader route set),
+`tests/test_experimental_versioned_manifest.py`'s route set, `tests/test_cli_adapter_tags.py`'s `ROUTES[-1]` and count pin, `tests/test_cli_writer_admission.py`'s count and
+classification. A real `rescan` is a writer: it takes the existing lock and joins `WRITERS` with `writer_argv`/`writer_exp`; `--dry-run` takes none and stays with
+`test_read_only_and_out_of_scope_writers_do_not_take_the_lock`. `init --accept-loss` and `init --json` change the CLI bytes and the flag surface (`init` has no `--json`
+today, so it is added): recompute `CLI_HASH` and name `--accept-loss` in the README. Docs: a README route row and flag reference, `docs/tensorboard-guide.md` (resumed runs,
+init acknowledgement), the `docs/adapters.md` capability bullet, and `tests/test_docs_contract.py::test_readme_names_every_public_cli_route` plus
+`::test_every_public_route_flag_is_named_in_the_reference`.
 
 ## 9. Verification plan
 
@@ -399,6 +409,8 @@ load (`cli.py:118-150`) texts are kept; an empty folder reports the adapter's ow
     `--accept-digest`: digest updated, merge written, exit 0, the uncompared result named.
 19. Backup order: a refusal, a dry run and a failed `validate_manifest` create no backup; a failed write leaves the
     manifest unchanged, and retrying from the same bytes reuses that identical backup, not `.bak.2`.
+20. Pins and docs: 40 routes with `rescan` last and the order intact, the recomputed LF/CRLF pair and `READER_HASH` passing every disjointness
+    check, the writer and read-only admission classification holding, and the docs contract green with `rescan`, `init --accept-loss` and `init --json` named.
 
 ## 10. Decisions requested
 
