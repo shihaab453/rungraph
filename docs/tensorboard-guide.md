@@ -30,7 +30,14 @@ runevidence init logs/ --adapter tensorboard \
   --include-images --include-audio --include-tensors --include-tf2-media
 runevidence validate logs/
 runevidence inspect logs/
+runevidence adapter-tags logs/ --adapter tensorboard
+runevidence adapter-tags logs/ --adapter tensorboard --json
 ```
+
+`adapter-tags` is the read-only companion to `init --tags`: it lists the
+distinct supported scalar tags in one folder with their entry counts and a
+literal pattern for each, so you can choose filters without reading binary
+event files. It reads and writes no manifest and produces no schema.
 
 ## Identity
 
@@ -97,6 +104,11 @@ If a default scalar scan hits the 10,000-result limit, the refusal includes up
 to 20 tags ordered by entry count, with each tag JSON-escaped on its own line.
 That is enough to form `--tags` patterns without reading binary event files. It
 is a bounded diagnostic, not a complete inventory of every tag or kind.
+
+For a complete inventory of the supported scalar tags in a folder, run
+`runevidence adapter-tags logs/ --adapter tensorboard` (add `--json` for one
+machine-readable document); it lists every retained scalar tag with its entry
+count and a literal `init --tags` pattern.
 
 ## Human output
 

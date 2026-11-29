@@ -368,6 +368,7 @@ diverged job. Write-up: [docs/dogfood-mlp-sweep-20261025.md](https://github.com/
 | `runevidence db-query --db FILE --sql SELECT` | Run one read-only SELECT/WITH query against the derived cache (`--limit`, JSON); writes are refused. |
 | `runevidence db-import --db FILE --output FILE` | Rebuild a JSON manifest from a derived cache (`--force`, `--json`); the imported JSON is validated before writing. A replaced output is kept as a new `.bak` generation, and the write takes the normal admission lock where supported. |
 | `runevidence adapters` | List installed adapters (`--json` for names, descriptions and modules). The optional packages are Hydra, MLflow, TensorBoard, Sacred, Keras, Lightning and W&B summary. |
+| `runevidence adapter-tags PATH --adapter NAME [--json]` | Read-only scalar tag inventory for one folder: every distinct supported scalar tag with its entry count and a literal `init --tags` pattern. Prints one listing in text or `--json` in one `runevidence-adapter-tags-v1` document; never reads or writes a manifest, produces no schema or result, and does not assess claim validity. See the [TensorBoard guide](https://github.com/shihaab453/rungraph/blob/main/docs/tensorboard-guide.md). |
 
 ### Analysis and review commands
 
@@ -1476,8 +1477,9 @@ Read these before relying on a green `validate` for anything important.
 Two envelope families are stable:
 
 - `runevidence-*`: `validate`/`inspect` reports, the comparability result and error
-  documents, the `assess` document, fingerprints and the review/diff routes. `--json` is
-  available on every analysis route; `comparability --preflight` is deliberately text-only.
+  documents, the `assess` document, fingerprints, the review/diff routes and the
+  `adapter-tags` inventory. `--json` is available on every analysis route and on
+  `adapter-tags`; `comparability --preflight` is deliberately text-only.
 - `rungraph-*`: `discover`, `init`, `validate`, `report`, `compare`, `matrix`, `leaderboard`,
   `stats`, `member`, `claim`, `relationship` and `patch` accept `--json`; `graph` selects JSON or DOT
   with `--format`; `impact` always emits JSON. Errors use the shared `rungraph-error`

@@ -423,7 +423,38 @@ How it reads the folder:
 
 Without a media or tensor flag the adapter emits `Manifest05`; the flags select
 0.6 (strings), 0.7 (histograms), 0.8 (media) or 0.9 (tensors), and
-`runevidence validate` verifies the resulting locators. See the
-[complete TensorBoard guide](tensorboard-guide.md) for the flag table, caps and
+`runevidence validate` verifies the resulting locators.
+
+#### Scalar tag inventory (`adapter-tags`)
+
+`runevidence adapter-tags PATH --adapter tensorboard` lists the distinct
+supported scalar tags in one folder, the number of scalar entries for each, and
+a literal `init --tags` pattern for each. It is read-only: it reads event files
+and prints one listing, and it writes nothing.
+
+- **No manifest, no schema:** the route reads no `runevidence.json`, writes
+  none, and produces no schema, result, locator, or value. It reports scalar
+  tags only, and it does not assess claim validity or promise that replaying the
+  patterns selects the same entries within one `init` budget.
+- **Text mode:** one row per line, the JSON-escaped tag and the count, for
+  example `"eval/acc" 3`. A folder with no supported scalar tags prints
+  `no scalar tags were found` and exits `0`.
+- **Envelope mode (`--json`):** one `runevidence-adapter-tags-v1` document with
+  `rows` (`tag`, `kind`, `count`, `pattern`), `totals` (`tags`, `entries`,
+  `tag_bytes`, `event_files`) and `exit_code`. A refusal is one document on
+  stdout with `ok: false`, its `code` and fixed `error`; a text refusal writes
+  one `ERROR: ...` line to stderr and leaves stdout empty. Every refusal exits
+  `2`; success exits `0`.
+- **Caps:** the walk is bounded at 1,000,000 entries, depth 64 and 10,000
+  folders; at most 1,024 event paths and 16 MiB of event-path bytes are seen;
+  each event file is at most 128 MiB and the total read at most 512 MiB; the
+  scan admits 2,000,000 entries and 64 MiB of tag bytes; the inventory keeps at
+  most 10,000 distinct tags and 16 MiB of distinct tag bytes. Any cap refuses
+  the whole listing with one fixed text and no rows.
+- **Patterns:** `\`, `*`, and `?` are escaped and every other code point is
+  literal. A pattern is `null` above 1,024 code points or when the tag contains
+  U+0000.
+
+See the [complete TensorBoard guide](tensorboard-guide.md) for the flag table, caps and
 per-kind behavior. See
 [Schema 0.5 TensorBoard scalar locators](../README.md#schema-05-tensorboard-scalar-locators-slice-d).

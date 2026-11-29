@@ -119,6 +119,10 @@ def test_readme_names_every_public_cli_route():
         assert f"runevidence {route}" in README, f"runevidence {route} is missing from the README"
 
 
+def test_guide_names_the_adapter_tags_route():
+    assert "runevidence adapter-tags" in GUIDE, "the guide does not name adapter-tags"
+
+
 def test_readme_names_every_workspace_route():
     import argparse
 
