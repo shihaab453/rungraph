@@ -4,28 +4,29 @@ Status: DESIGN PROPOSAL. Nothing is implemented.
 
 ## 0. Changes in this version
 
-v7.2 refines v7.1: preflight `lstat`s every recorded path and refuses a symlink, directory, FIFO, socket or other
-non-regular file as `RESCAN_UNSUPPORTED_ARTIFACT`, so an in-root file symlink `init` recorded is refused honestly,
-not as a type change; after discovery, discovered spellings are checked and paths re-`lstat`ed before extraction, so
-a vanished path is `not_found` and one that became non-regular is `changed_type_conflict` (2.3, 3). The error envelope
-names an existing backup, the conflict matrix drops `init --force --accept-loss` for a 0.5 to 0.11 surface, and the
-no-op line counts stale, orphaned and out-of-scope results when nonzero. No schema, locator kind or value changes;
-anchors are verified against `main` at `9ca95e6`, and `tb/adapter.py` is the TensorBoard adapter module.
+v7.3 refines v7.2. The canonical-spelling predicate (3, step 4) now includes "is valid UTF-8 (no lone surrogates)", so
+one rule covers recorded and discovered names and a non-UTF-8 discovered name refuses `RESCAN_NONCANONICAL_PATH` before
+the adapter's surrogate guard. Preflight `lstat` is refuse-only: it rejects a recorded non-regular file as
+`RESCAN_UNSUPPORTED_ARTIFACT` and maps an error to `RESCAN_EXTRACT_FAILED`, while existence and type for classification
+come from the post-discovery re-`lstat` of every recorded path, which closes the reappear-before-discovery and
+delete-after-preflight races. An unrecorded discovered non-regular file is removed from the extraction set and reported
+in `skipped`, not added and not a type conflict. The pipeline order is discovery, own-file exclusion, spelling check,
+re-`lstat` and classify, then extraction, and directory links make identity spelling-level, not inode-level. Reporting,
+pins and the anchors below are corrected. No schema, locator kind or value changes; anchors are verified against `main`
+at `9ca95e6`, and `tb/adapter.py` is the TensorBoard adapter module.
 
 ## 1. Problem and scope
 
 A resumed TensorBoard run adds observations to a folder that already has an authored manifest, and no delivered
-command can absorb them:
+command can absorb them. `init --force` regenerates from adapter output (`src/runevidence/cli.py:1464-1489`), backs the
+old file up (`cli.py:2775-2813`) and reports the loss afterwards (`cli.py:2895-2927`). `rehash` re-records bytes only;
+it refuses an artifact read through a structured locator (`edit.py:250-261`), and `--refresh-locators` refuses a
+changed value (`edit.py:462-463`, `545-555`). `add` tracks new files without reading them and refuses a tracked file
+(`edit.py:657-753`).
 
-- `init --force` regenerates from adapter output (`src/runevidence/cli.py:1464-1489`), backs the old file up
-  (`cli.py:2775-2813`) and reports the loss afterwards (`cli.py:2895-2927`).
-- `rehash` re-records bytes only; it refuses an artifact read through a structured locator (`edit.py:250-261`), and
-  `--refresh-locators` refuses a changed value (`edit.py:462-463`, `545-555`). `add` tracks new files without reading
-  them and refuses a tracked file (`edit.py:657-753`).
-
-The route that adds observations destroys authored work; the route that preserves it cannot add observations. In
-scope: one bounded merge over a manifest whose recorded artifacts are canonical relative file paths with no volatile
-flag; TensorBoard first; existing schemas; all-or-nothing writes. Out of scope: renamed files, directory and volatile
+The route that adds observations destroys authored work; the route that preserves it cannot add observations. In scope:
+one bounded merge over a manifest whose recorded artifacts are canonical relative file paths with no volatile flag;
+TensorBoard first; existing schemas; all-or-nothing writes. Out of scope: renamed files, directory and volatile
 artifacts, invalid manifests, migration, workspaces and other adapters.
 
 ## 2. Merge model and value matrix
@@ -38,23 +39,24 @@ only observed fields, adds entries only for observations with no key, and preser
 ### 2.1 The default write set
 
 1. Append runs, artifacts and results the extraction produces and the manifest does not already key.
-2. Replace `sha256` and `size_bytes` on a rediscovered same-type **file** artifact when the observed digest or size differs, but only
-   when every result whose `artifact_id` names it was examined: its artifact is a parsed event file, its locator kind is enabled
-   and its tag is selected. A matched, differing or stale result was examined; an `out_of_scope`, `authored_preserved` or
-   `orphaned` result was not. Otherwise the plan refuses `changed_digest_conflict`: nothing written, exit 2, and `--accept-digest`
-   accepts the unverified bytes. With no results, the digest may be updated. `rehash` will not refresh such bytes without
-   re-verifying each value (`edit.py:250-261`, `545-555`), and `validate` reports `hash-mismatch` (`checks/files.py:1298-1330`).
+2. Replace `sha256` and `size_bytes` on a rediscovered same-type **file** artifact when the observed digest or size
+   differs, but only when every result whose `artifact_id` names it was examined: its artifact is a parsed event file,
+   its locator kind is enabled and its tag is selected. A matched, differing or stale result was examined; an
+   `out_of_scope`, `authored_preserved` or `orphaned` result was not. Otherwise the plan refuses
+   `changed_digest_conflict`: nothing written, exit 2, and `--accept-digest` accepts the unverified bytes. With no
+   results, the digest may be updated. `rehash` will not refresh such bytes without re-verifying each value
+   (`edit.py:250-261`, `545-555`), and `validate` reports `hash-mismatch` (`checks/files.py:1298-1330`).
 3. Change nothing else, and keep the existing entries and their field order.
 
 `--accept-values` adds a fourth write: replace `value` on an examined result whose key matched and whose recorded value
-differs. `--prune-stale` adds a fifth: remove an uncited stale result. `--accept-digest` resolves a
-`changed_digest_conflict` by writing the observed `sha256` and `size_bytes`.
+differs. `--prune-stale` adds a fifth: remove an uncited stale result. `--accept-digest` accepts the unverified bytes of
+a `changed_digest_conflict` by writing the observed `sha256` and `size_bytes`.
 
-Reading completes first: the preflight recorded-path `lstat`, discovery, the discovered-spelling check, the
-post-discovery re-`lstat` and extraction (3). The document is then built at the JSON level: `load_raw` re-parses the
-snapshot (`manifest.py:539-542`), new entries are appended in writer shape (`artifact_to_dict`,
-`manifest.py:468-492`; `models.py:487-518`). From there exactly one sequence runs, and 7.2 lists the codes in this
-same order:
+Reading completes first: discovery, own-file exclusion, the discovered-spelling check, the post-discovery `lstat` and
+classification of every recorded path, and extraction (3). The document is then built at the JSON level: `load_raw`
+re-parses the snapshot (`manifest.py:539-542`), new entries are appended in writer shape (`artifact_to_dict`,
+`manifest.py:468-492`, honoring the presence rules of `model_dump`, `models.py:497-521`). From there exactly one
+sequence runs, in the order 7.2 lists the codes:
 
 1. build the document: classify every artifact and result (2.3), attach digests, apply `--accept-values` and
    `--prune-stale`, and compute the report;
@@ -68,9 +70,11 @@ same order:
 8. replace the file (`RESCAN_WRITE_FAILED`).
 
 A refused plan and a dry run create no backup: the backup is written only after the document validates and its text
-fits, immediately before the write, with the generation rule of `_backup_existing` (`cli.py:2775-2847`), reusing a
-newest `.bak.N` that holds the current bytes as a regular non-alias file. A stale-bytes refusal at step 7 happens after
-the backup exists, so it may leave the backup in place; steps 1 to 5 never do.
+fits, immediately before the write, with the generation rule of `_backup_existing` (`cli.py:2775-2813`): the first
+backup is `runevidence.json.bak` (generation 1), then `.bak.2`, `.bak.3`, and so on (`models.py:99-109`), reusing the
+newest generation only when it holds the current bytes as a regular non-alias file. The report's `backup` names the
+generation this invocation created or reused and is `null` when none was made. A stale-bytes refusal at step 7 happens
+after the backup exists, so it may leave the backup in place; steps 1 to 5 never do.
 
 ### 2.2 Value matrix
 
@@ -78,7 +82,7 @@ the backup exists, so it may leave the backup in place; steps 1 to 5 never do.
 | --- | --- | --- | --- |
 | `project.id/name`, `run.id`, `artifact.id`, `result.id` | established | manifest | never merged |
 | `project.description/tags/metadata`, `run.name/started_at/params/metadata/conditions` | authored | manifest | preserved |
-| `artifact.path` | established | manifest | match key, never rewritten; canonical spelling is enforced at preflight (3) |
+| `artifact.path` | established | manifest | match key, never rewritten; one canonical spelling is enforced on recorded paths at preflight and on every discovered path after discovery (3) |
 | `artifact.sha256`, `size_bytes` | observed | folder, for a recorded file, when every result was examined | `metrics.bytes_updated`, else `changed_digest_conflict` |
 | `artifact.kind/dataset_id/metadata/run_id` | authored | manifest | preserved |
 | `result.name` | authored | manifest | preserved; not identity |
@@ -88,7 +92,6 @@ the backup exists, so it may leave the backup in place; steps 1 to 5 never do.
 
 A matched result keeps its recorded `name` (`tb/tests/test_tensorboard_adapter.py:1207-1224`), and a matched artifact
 keeps its manifest `id`: `add` derives a slug id (`edit.py:730`), the adapter hashes the path (`tb/adapter.py:760-761`).
-
 Equality at a matched key uses the exact decoded JSON kind and value, so `5` (int) and `5.0` (float) differ. The only
 rule borrowed from `values_match` is its NaN branch, where NaN equals NaN (`checks/results.py:138-144`); its `isclose`
 tolerance is never used. Only `results[*].value` may hold the legacy token (`manifest.py:254-283`).
@@ -96,22 +99,29 @@ tolerance is never used. Only `results[*].value` may hold the legacy token (`man
 ### 2.3 One decision tree, ten classes
 
 No `stale` field and no schema change. This tree is the only precedence: every artifact and result gets exactly one
-class, computed and reported, never stored. A result is **examined** only when its artifact is an event file the
-adapter parsed (`_tensorboard_path_matches` is true and the path is in the extraction event set), its locator kind is
-enabled, and its tag is selected by `--tags`. Every other result is unexamined.
+class, computed and reported, never stored. A result is **examined** only when its artifact is an event file the adapter
+parsed (`_tensorboard_path_matches` and the extraction event set), its locator kind is enabled, and its tag is selected
+by `--tags`. Every other result is unexamined.
 
-Artifact class, first match wins. Preflight `lstat`s every recorded path before discovery (3, step 4), so a
-non-regular recorded path is refused there; after discovery every discovered path is re-`lstat`ed before extraction.
-Over the union of recorded artifacts and the surviving discovered files:
+Artifact class, first match wins. Preflight `lstat` is refuse-only (3, step 4): it refuses a recorded non-regular file
+and maps an `lstat` error to `RESCAN_EXTRACT_FAILED`, but it never decides existence or type. Immediately after
+discovery, every recorded path and every discovered path is `lstat`ed again, and that state is authoritative. Over the
+union of recorded artifacts and discovered files:
 
-(a) a recorded path `lstat`ed `ENOENT` at preflight, or a discovered path vanished at the re-check: `not_found`
-    (a case variant, 4.1); a vanished path is dropped from the extraction set.
-(b) a discovered path became a directory, symlink, FIFO, socket or other non-regular file at the re-check:
-    `changed_type_conflict`, no claim about a symlink or junction target, never read; an unrecorded one is not added.
-(c) a regular file discovery did not yield (an ignored directory): `authored_preserved` (`excluded-path`), never
-    stale, never pruned, no digest comparison.
+(a) a recorded path `lstat`s `ENOENT` at the post-discovery check, a file that vanished after preflight or a case
+    variant absent on a case-sensitive filesystem: `not_found` (4.1); a discovered path that vanishes is dropped from
+    the extraction set.
+(b) a recorded path is non-regular at the post-discovery check, whatever preflight saw: `changed_type_conflict`, no
+    claim about a symlink or junction target, never read, dropped from the extraction set. An unrecorded discovered
+    path that is non-regular is neither a conflict nor an addition: it leaves the extraction set and is reported in
+    `skipped` with reason `not-a-regular-file`, outside the ten classes (3).
+(c) a regular recorded file discovery did not yield because it sits under an ignored directory component, resolves
+    outside the root through a pruned link, or is a spelling the walker cannot list separately (a case variant on a
+    case-insensitive filesystem, or a second spelling through a directory link already visited):
+    `authored_preserved` (`excluded-path`), never stale, never pruned, no digest comparison. A recorded regular file
+    that discovery did not yield for no such reason appeared during the walk, so it refuses `RESCAN_EXTRACT_FAILED`.
 (d) rediscovered with a different digest or size and any result on it not examined: `changed_digest_conflict`.
-(e) a discovered path with no recorded artifact: `added`.
+(e) a discovered regular path with no recorded artifact: `added`.
 (f) otherwise: `unchanged`, counted in `metrics.bytes_updated` when a digest or size is written.
 
 An `lstat` raising `OSError` or `UnicodeError` other than `ENOENT` refuses `RESCAN_EXTRACT_FAILED` at both points.
@@ -121,30 +131,34 @@ Result class, first match wins, after the artifact class:
 (a) artifact `not_found`: `orphaned`.
 (b) artifact `changed_type_conflict` or `authored_preserved`: `authored_preserved`, with the artifact's reason
     (`type-conflict` or `excluded-path`), never pruned.
-(c) locator null, a locator string, a foreign locator kind, or an `artifact_id` the manifest does not hold:
-    `authored_preserved`.
-(d) the artifact is not an event file the adapter parsed: `authored_preserved` (reason `not-event-file`), never stale
-    and never pruned.
+(c) locator null, a locator string, a foreign locator kind, or an `artifact_id` the manifest does not hold: `authored_preserved`.
+(d) the artifact is not an event file the adapter parsed: `authored_preserved` (reason `not-event-file`), never stale, never pruned.
 (e) kind not enabled or tag not selected: `out_of_scope`.
 (f) key matched and equal: `unchanged`. (g) key matched and different: `changed_conflict`.
 (h) key absent and examined: `stale`; kept, or removed when `--prune-stale` is set and it is uncited, and cited when a
     claim or relationship names it.
 
-An appended run is `added`, and so is a produced observation with no recorded result key. The ten primary classes are `added`,
-`unchanged`, `changed_digest_conflict`, `changed_type_conflict`, `changed_conflict`, `not_found`, `orphaned`, `out_of_scope`,
-`authored_preserved` and `stale`. `refused_cited` is the cited subset of `stale`; `pruned` is its removed subset, disjoint from
-the kept results. Neither is a class, neither enters `counts`, and the `stale` array lists every stale result once with
-`"pruned": true` when removed. A refused plan stops at its first code (7.2) and prints only the error document.
+An appended run is `added`, and so is a produced observation with no recorded result key. The ten primary classes are
+`added`, `unchanged`, `changed_digest_conflict`, `changed_type_conflict`, `changed_conflict`, `not_found`, `orphaned`,
+`out_of_scope`, `authored_preserved` and `stale`. `skipped` is a report list and count, not a class: it holds unrecorded
+non-regular discoveries removed from the extraction set. `refused_cited` is the cited subset of `stale`; `pruned` is its
+removed subset, disjoint from the kept results. Neither is a class, neither enters `counts`, and the `stale` array lists
+every stale result once with `"pruned": true` when removed. A refused plan stops at its first code (7.2) and prints only
+the error document.
 
 ## 3. Reader and re-extract profile
 
 `rescan` uses the delivered reading surface (`cli.py:1464`, `cli.py:1482-1488`):
 
 ```text
-lstat every recorded path (preflight),  then  adapter.discover(root),
-    then  check every discovered spelling, then re-lstat every discovered path and drop the vanished and non-regular,
+adapter.discover(root),  then  drop own files: the loaded manifest and backup generations, by resolved path,
+    then  check every remaining discovered spelling,  then  re-lstat every recorded path and every discovered path,
     then  adapter.extract(root, discovery, project_id=..., project_name=..., tag_filter=..., include_*=...)
 ```
+
+Own-file exclusion precedes the spelling check, so a custom-named manifest or one of its backup generations is dropped
+before it could be refused as a non-canonical name. `extract` is never called on an empty extraction set: the delivered
+`extract` raises `AdapterError` when the discovery holds no paths (`tb/adapter.py:229-234`).
 
 The include flags are the init flags with the same names and capability checks (`cli.py:1347-1462`,
 `cli.py:3258-3340`). The manifest's project id and name are passed so the project identity and collision set are
@@ -162,37 +176,37 @@ Preflight, before discovery or extraction:
    (a recorded directory is refused here first), has `volatile` true, resolves to the loaded manifest path or a backup
    generation (`backup_generation`, `models.py:103-109`), or satisfies `is_own_file` (`models.py:111-115`), which covers
    the default `runevidence.json` name and every backup name at the root. Refuse `RESCAN_NONCANONICAL_PATH` unless every
-   recorded `artifact.path` is relative, `/`-separated, has no backslash, has no U+0000, has no empty component (`a//b`),
-   has no trailing `/`, is not absolute or drive-qualified, has no leading `./`, has no `.` or `..` component, and
-   satisfies `_rescan_key(path) == path`; that is the only accepted spelling, and nothing is rewritten for the caller.
-   Then `lstat` every recorded path: a symlink, directory, FIFO, socket or other non-regular file refuses
-   `RESCAN_UNSUPPORTED_ARTIFACT` (an `init`-recorded file symlink must not become a false type change); `ENOENT`
-   proceeds to `not_found`; any other `OSError` or `UnicodeError` refuses `RESCAN_EXTRACT_FAILED`.
+   recorded `artifact.path` is a canonical relative path: `/`-separated, without backslash or U+0000, with no empty
+   component (`a//b`), trailing `/`, leading `./`, `.`/`..` component, or drive or absolute prefix, valid UTF-8 (no lone
+   surrogates), and satisfying `_rescan_key(path) == path`; nothing is rewritten for the caller. Then `lstat` every
+   recorded path, for refusal only: a symlink, directory, FIFO, socket or other non-regular file refuses
+   `RESCAN_UNSUPPORTED_ARTIFACT` (an `init`-recorded file symlink must not become a false type change), and any
+   `OSError` or `UnicodeError` refuses `RESCAN_EXTRACT_FAILED`; `ENOENT` is not a refusal and decides nothing (2.3).
 5. **Tags**: compile every `--tags` pattern with `TagFilter`; an `InvalidTagPattern` refuses `RESCAN_INVALID_TAGS`
    before discovery (`cli.py:1458-1462`).
 6. **Existing caps**: refuse if the manifest already exceeds a cap in 7.3.
 
-Reading inherits every delivered bound (7.3). Discovery is the delivered `adapter.discover`, which materializes a
-sorted list, so memory is O(files); extraction reads event files through the delivered protected snapshot. A non-event
-file's digest and size come from separate stats, so a mid-scan change can mix moments.
+Reading inherits every delivered bound (7.3). `discover` materializes a sorted list, so memory is O(files); extraction
+reads event files through the delivered protected snapshot. A non-event file's digest and size come from separate stats,
+so a mid-scan change can mix moments.
 
-**Recorded paths before discovery.** Step 4 `lstat`s every recorded path, so a symlink, directory, FIFO or socket
-already there is `RESCAN_UNSUPPORTED_ARTIFACT` before `discover`; `ENOENT` leaves `not_found`, and another error
-refuses `RESCAN_EXTRACT_FAILED`, so an `init`-recorded file symlink is never called a type change.
+**Preflight `lstat` is refuse-only.** It refuses a recorded non-regular file and maps an `lstat` error, but never decides
+existence or type: a path missing there is classified from its post-discovery state, including one that reappears.
 
-**Discovered paths after discovery.** Immediately after `discover`, check every discovered spelling with the step-4
-rule; a non-canonical name, including a POSIX backslash or one not valid UTF-8, refuses `RESCAN_NONCANONICAL_PATH`
-before `extract` and before the adapter's `_refuse_paths` guard (`tb/adapter.py:729-737`) can make it
-`RESCAN_EXTRACT_FAILED`. Then re-`lstat` each path: `ENOENT` removes it and its recorded artifact is `not_found`; a
-non-regular result is removed and a recorded one is `changed_type_conflict`; another error refuses
-`RESCAN_EXTRACT_FAILED`; the rest are read. An empty set skips `extract` (`tb/adapter.py:230-234`), but classification
-still runs: an absent file is `not_found`, a regular file discovery did not yield is `authored_preserved`
-(`excluded-path`), so an empty pass writes nothing but is never a silent no-op.
+**Discovery and own files.** `discover` yields the sorted in-root regular-file list. Before any further check, remove
+the loaded manifest path, every backup generation name (`models.py:103-109`), and any path whose resolved form equals
+the resolved loaded manifest. `discover` excludes only the default `runevidence.json` names (`models.py:111-115`), so a
+manifest loaded from another name would otherwise be checked and read as content; excluding it first means a custom name
+or a backup generation is never refused as non-canonical and never added.
 
-**Own files.** Remove the loaded manifest path, every backup generation name (`models.py:103-109`) and any path whose
-resolved form equals the resolved loaded manifest. `discover` excludes only the default `runevidence.json` names
-(`models.py:111-115`), so a manifest loaded from another name would otherwise be read as content; preflight already
-refuses a recorded artifact there, so this only stops an untracked own file from being added.
+**Spelling, then state.** Check every remaining discovered spelling with the step-4 rule; a non-canonical name,
+including a POSIX backslash or one not valid UTF-8, refuses `RESCAN_NONCANONICAL_PATH` before `extract` and before the
+adapter's `_refuse_paths` guard (`tb/adapter.py:730-741`) can turn the same name into `RESCAN_EXTRACT_FAILED`. Then
+`lstat` every recorded path and every discovered path, and classify from that state (2.3): `ENOENT` drops a path and its
+recorded artifact is `not_found`; a non-regular path is dropped, a recorded one becomes `changed_type_conflict` and an
+unrecorded one is `skipped`; another error refuses `RESCAN_EXTRACT_FAILED`; regular recorded paths classify normally,
+including one that was `ENOENT` at preflight; the remaining regular discovered paths are read. An empty extraction set
+still classifies, so it writes nothing but is never a silent no-op.
 
 `--tags` selects what extraction produces, so it must not mean "everything else was removed": a result whose tag or
 kind the flags do not select is `out_of_scope`, preserved and counted, not `stale`. A 0.8 image manifest rescanned
@@ -202,23 +216,26 @@ with `--include-images` alone keeps its schema and reports its audio results as 
 
 ### 4.1 The path key
 
-Every recorded `artifact.path` is canonical before the merge starts (3, step 4), so one spelling names one file. Both
-sides of a match go through `_rescan_key(path)`, a new helper in `rescan.py`: it strips a leading `./`, folds `\` to
-`/` on Windows alone, and never folds case. On POSIX a backslash is an ordinary name byte. It is not
+Every recorded `artifact.path` is canonical before the merge starts (3, step 4), so one spelling names one file entry.
+Both sides of a match go through `_rescan_key(path)`, a new helper in `rescan.py`: it strips a leading `./`, folds `\`
+to `/` on Windows alone, and never folds case (on POSIX a backslash is an ordinary name byte). It is not
 `_key(_on_disk(root, artifact))`: `_on_disk` runs `_norm`, which folds backslashes on every platform
-(`edit.py:132-141`), and `_key` case-folds through `normcase` (`edit.py:144-147`), which would match a case variant.
+(`edit.py:132-141`), and `_key` case-folds through `normcase` (`edit.py:144-147`).
 
-Recorded and extracted paths key through `_rescan_key`, so a matched artifact's results align on one spelling, and with
-canonical recorded paths and a key that never folds case, key equality is exact identity: digest attachment needs no
-second rule. On POSIX, when only a case variant exists on disk, the recorded spelling does not `lstat` and is
-`not_found` with `orphaned` results; on a case-insensitive filesystem it `lstat`s as a regular file discovery did not
-yield, so it is `authored_preserved` (`excluded-path`). Either way the disk spelling is added with its own id, no digest
-crosses the pair, the report names the variant, and a later rescan keeps the old spelling out of the match.
+Recorded and extracted paths key through `_rescan_key`, so a matched artifact's results align on one spelling, and key
+equality is exact spelling identity: digest attachment needs no second rule, and no inode is consulted. The delivered
+walker follows an in-root directory link (`checks/files.py:115-117`, `222-232`), so two spellings can name one inode and
+one file can be discovered under two spellings, each recorded with its own artifact id and results; rescan does not
+deduplicate by inode, which is inherited `init` behavior. On POSIX, when only a case variant exists on disk, the recorded
+spelling is `not_found` with `orphaned` results; on a case-insensitive filesystem it `lstat`s as a regular file discovery
+did not yield, so it is `authored_preserved` (`excluded-path`). Either way the disk spelling is added with its own id, no
+digest crosses the pair, and a later rescan keeps the old spelling out of the match.
 
-The same spelling rule covers every discovered path before identity is computed: a non-canonical spelling cannot equal
-a canonical recorded path, so it could only be added, and it refuses `RESCAN_NONCANONICAL_PATH` immediately after
-discovery and before extraction, before any key comparison and any write, so a run never writes a manifest its next
-run refuses. On POSIX a backslash name is the reachable case, and the check precedes the adapter's own guard.
+The same rule covers every discovered path after own files are dropped (3) and before identity is computed: a
+non-canonical spelling cannot equal a canonical recorded path, so it could only be added, and it refuses
+`RESCAN_NONCANONICAL_PATH` before extraction and any write, so a run never writes a manifest its next run refuses. A
+POSIX backslash name and a name that is not valid UTF-8 are the reachable cases, and either check precedes the
+adapter's own guard.
 
 Two recorded artifacts with one key refuse `RESCAN_DUPLICATE_PATH`; two results with one observation key refuse
 `RESCAN_DUPLICATE_KEY`. The recorded `artifact.path` is never rewritten. The observation key is
@@ -240,50 +257,47 @@ so a result whose artifact is `not_found` is `orphaned` whatever its locator kin
 | Same event file grew (new tags or steps) | every result examined, digest differs | added + `bytes_updated` | none | 0 |
 | Bytes changed under an unexamined result | digest cannot be rewritten safely | `changed_digest_conflict`, no write | `--accept-digest` | 2, then 0 |
 | Value changed at an existing key | key matches, value differs | `changed_conflict`, no write | `--accept-values` | 2, then 0 |
-| Event inserted or deleted before an occurrence | key names another record or vanishes | `changed_conflict` or `stale` | `--accept-values` or `--prune-stale` | 2 or 0 |
+| Event inserted or deleted before an occurrence | key names another record or vanishes; locators are positional (`edit.py:570-574`) | `changed_conflict` or `stale` | `--accept-values` or `--prune-stale` | 2 or 0 |
 | A tag or step disappeared | key absent, result examined | `stale`, kept, reported | `--prune-stale` | 0, or 2 if cited |
 | A removed result is cited | key absent, cited | `stale`, listed in `refused_cited`, kept | none; prune refuses | 2 with `--prune-stale` |
 | A recorded result sits on a non-event file, or its tag or kind is not selected | not compared | `authored_preserved` or `out_of_scope`, kept | none | 0 |
 | File renamed or moved | old path not rediscovered | old artifact `not_found`, results `orphaned`, new added (new run on move) | none | 0 |
 | `logs/X` is recorded and only `logs/x` is on disk | case variant, never a match | `logs/X` `not_found` (POSIX) or `authored_preserved` (case-insensitive disk), its results `orphaned` or preserved, `logs/x` added, no digest carried over | none | 0 |
-| A directory, symlink, FIFO or socket sits at a recorded file's path | non-regular at preflight, or at the post-discovery re-check | `RESCAN_UNSUPPORTED_ARTIFACT` before discovery; `changed_type_conflict` if it appears after discovery | none | 2 |
-| A discovered file vanishes before the re-check | `lstat` `ENOENT` after discovery | dropped from extraction, its recorded artifact `not_found` | none | 0 |
-| A recorded regular file exists but discovery did not yield it | ignored directory | `authored_preserved` (`excluded-path`), kept | none | 0 |
-| A recorded artifact is the loaded manifest, an own-file name, a backup generation, a directory or a volatile file, or its path is not canonical | refused surface | refuse before discovery | none; authored `artifact remove`, or `rehash` | 2 |
+| A directory, symlink, FIFO or socket sits at a recorded file's path | recorded non-regular at preflight; the path changed after preflight | `RESCAN_UNSUPPORTED_ARTIFACT` before discovery; `changed_type_conflict` if it appears after preflight | none on disk; `artifact remove --with-results` when no claim cites its results | 2 |
+| A discovered file vanishes before the re-check | `lstat` `ENOENT` after discovery | dropped from extraction; its recorded artifact, if any, `not_found` | none | 0 |
+| An unrecorded in-root symlink or other non-regular entry is discovered | not a recorded artifact | dropped from extraction, reported in `skipped` (`not-a-regular-file`), nothing added | none | 0 |
+| A recorded regular file exists but discovery did not yield it | ignored directory, pruned out-of-root link, or a spelling the walker cannot list | `authored_preserved` (`excluded-path`), kept | none | 0; `RESCAN_EXTRACT_FAILED` when no such reason exists |
+| A recorded artifact is the loaded manifest, an own-file name, a backup generation, a directory or a volatile file, or its path is not canonical | refused surface | refuse before discovery | none; `artifact remove --with-results` when results reference it and nothing cites them; `rehash` only for bytes | 2 |
 
-"Event inserted before an occurrence" is the positional hazard `rehash` warns about: locators are positional, so an
-insertion or deletion can retarget an occurrence even when its value is unchanged (`edit.py:570-574`).
-
-`init --force --accept-loss` is not a route here: `init` still refuses a 0.5 to 0.11 manifest (7.1); remove the artifact with an authored edit or use `rehash`.
+`init --force --accept-loss` is not a route here: `init` still refuses a 0.5 to 0.11 manifest (7.1). The escape hatch is
+an authored `artifact remove`, which needs `--with-results` when results reference the artifact and still refuses while
+a claim or relationship cites one, or `rehash` and `--refresh-locators` for changed bytes or locators. Neither remedies
+a directory, volatile, own-file or non-canonical artifact.
 
 ### 4.3 Ordering
 
 New entries are appended deterministically: runs by id, artifacts by `_rescan_key(path)`, results by
 `(_rescan_key(artifact path), locator.kind, tag, step, occurrence, element)`; discovery order cannot affect output, as
 the adapter already guarantees (`tb/tests/test_tensorboard_adapter.py:1191-1204`), and existing entries stay in place.
-An appended run is one `added` entry with kind `run`, ordered before the artifacts of its folder.
+Runs are listed before artifacts, and artifacts before results, in `added` and in the text detail lines; an appended run
+is one `added` entry with kind `run`.
 
 ## 5. Checker and consumers
 
 No checker change is proposed: `validate` keeps its meaning, reporting stale results as the existing `locator-mismatch`
 and `result-value-mismatch` (`checks/results.py:525-575`), a kept digest as `hash-mismatch`
 (`checks/files.py:1298-1330`), and missing artifacts as missing files. `check_graph` is reused as `rehash` uses it
-(`checks/graph.py:133-145`, `407-446`; `edit.py:412-416`); `inspect`, `report`, `db_export`, the workspace reader,
-`add`, `rehash` and `--refresh-locators` are unchanged. The gate is structural: `validate_manifest` must accept the
-merged document, not that every kept value still matches the folder; `validate` is that authority.
+(`checks/graph.py:133-145`, `407-446`; `edit.py:412-416`); `inspect`, `report`, `db_export`, the workspace reader, `add`,
+`rehash` and `--refresh-locators` are unchanged. The gate is structural: `validate_manifest` accepts the merged document,
+not that every kept value still matches the folder; `validate` is that authority.
 
 ## 6. Adapter and CLI
 
 ### 6.1 Capability
 
-`Adapter` gains two optional protocol members with defaults, beside the `ClassVar` precedent
-(`src/runevidence/adapters/base.py:68-69`) and the optional summary protocol (`base.py:79-93`):
-```python
-supports_rescan_merge: ClassVar[bool] = False
-
-def schema_for_flags(self, **flags) -> Optional[str]:
-    return None
-```
+`Adapter` gains two optional protocol members with defaults, `supports_rescan_merge: ClassVar[bool] = False` and
+`schema_for_flags(self, **flags) -> Optional[str]` returning `None`, beside the `ClassVar` precedent
+(`src/runevidence/adapters/base.py:68-69`) and the optional summary protocol (`base.py:79-93`).
 
 The gate is an AND: the flag is true **and** `schema_for_flags(**flags)` returns a non-None version. A class with the
 flag but an inherited `None`, or a method returning a version with the flag false, is not merge-capable and refuses
@@ -312,7 +326,7 @@ report. There is no `--name`, `--id`, `--force`, `--all` or `--volatile`. `--ada
 ```text
 Rescanned /lab/runs with tensorboard (schema 0.5)
   3 added, 4 unchanged, 1 changed, 1 digest conflict, 0 type conflicts, 1 stale (0 pruned, 1 cited),
-  1 out of scope, 1 orphaned, 1 authored-preserved, 1 not found
+  1 out of scope, 1 orphaned, 1 authored-preserved, 1 not found, 1 skipped
   artifact logs/events.out.tfevents.2: sha256 1a2b -> 3c4d, 4096 -> 8192 bytes
     (digest accepted; 1 result was not compared)
   + run tb-run-7c1d2e3f (logs-2)
@@ -324,28 +338,32 @@ Rescanned /lab/runs with tensorboard (schema 0.5)
   ~ tb-res-77889900 acc @ 1: no longer observed (cited by claim-baseline)
   o tb-res-3c4d5e6f loss @ 1: artifact no longer in the folder (kept)
   ? tb-art-6f7a8b9c logs/events.out.tfevents.1: no longer in the folder (kept)
+  - logs/linked-events: not a regular file (skipped)
 Re-read these claims; they rest on what changed: claim-baseline
 Wrote /lab/runs/runevidence.json
 Next: runevidence validate /lab/runs
 ```
 
-Detail lines may name ids, paths and recorded and observed values. Guidance, meaning any advice about what to do next,
-appears only on the `Next:` line and in the user guide (`cli.py:1976`). A dry run prints the same report and then the
-delivered `Dry run: nothing was written.` line (`cli.py:1969`), in place of `Wrote` and `Next:`.
+Detail lines may name ids, paths and recorded and observed values. Guidance, meaning advice about what to do next,
+appears only on the `Next:` line and in the user guide (`cli.py:1976`). A dry run prints the same report, then the
+delivered `Dry run: nothing was written.` line (`cli.py:1969`) in place of `Wrote` and `Next:`.
 
-`--json` prints one document and no prose. Every class carries a count and an array, and every count in `counts` equals its
-array length. Every class and metric array element carries `kind` and `id`; `metrics.bytes_updated` is every digest write,
-including an accepted `changed_digest_conflict`, and `metrics.accepted_values` is every replaced value; both are metrics with
-their own arrays, so summing the classes never double-counts a write. `refused_cited` and `pruned` repeat stale ids as subset
-views and are not counts. `cited_by` uses bare ids, with a relationship citation written `relationship:<index>`. Non-finite
-numbers (`NaN`, `Infinity`, `-Infinity`) are encoded as strings and dumped with `allow_nan=False`:
+`--json` prints one document and no prose. Each of the ten classes carries a count and an array, and `skipped` carries a
+count and a list outside the ten classes; every count in `counts` equals its array length. Every class and metric array
+element carries `kind` and `id`, and a `skipped` element carries `path` and `reason`. `metrics.bytes_updated` is every
+digest write, including an accepted `changed_digest_conflict`, and `metrics.accepted_values` is every replaced value;
+both are metrics with their own arrays, so summing the classes never double-counts a write. `refused_cited` and `pruned`
+repeat stale ids as subset views and are not counts. `cited_by` uses bare ids, with a relationship citation written
+`relationship:<index>`. Non-finite numbers (`NaN`, `Infinity`, `-Infinity`) are encoded as strings and dumped with
+`allow_nan=False`:
 
 ```json
-{"format": "runevidence-rescan-v1", "version": "0.1", "ok": true, "exit_code": 0,
- "manifest": "runevidence.json", "adapter": "tensorboard", "schema_version": "0.5",
- "dry_run": false, "wrote": true, "backup": "runevidence.json.bak.3",
+{"format": "runevidence-rescan-v1", "version": "0.1", "ok": true, "exit_code": 0, "dry_run": false,
+ "manifest": "runevidence.json", "adapter": "tensorboard", "schema_version": "0.5", "wrote": true,
+ "backup": "runevidence.json.bak.3",
  "counts": {"added": 3, "unchanged": 4, "changed_conflict": 1, "changed_digest_conflict": 1,
-            "changed_type_conflict": 0, "stale": 1, "out_of_scope": 1, "orphaned": 1, "authored_preserved": 1, "not_found": 1},
+            "changed_type_conflict": 0, "stale": 1, "out_of_scope": 1, "orphaned": 1, "authored_preserved": 1,
+            "not_found": 1, "skipped": 1},
  "added": [{"kind": "run", "id": "tb-run-7c1d2e3f", "name": "logs-2"},
            {"kind": "artifact", "id": "tb-art-9f8e7d6c", "path": "logs-2/events.out.tfevents.1"},
            {"kind": "result", "id": "tb-res-0a1b2c3d", "name": "loss @ 5"}],
@@ -353,37 +371,40 @@ numbers (`NaN`, `Infinity`, `-Infinity`) are encoded as strings and dumped with 
                {"kind": "artifact", "id": "tb-art-3c4d5e6f"}, {"kind": "artifact", "id": "tb-art-5e6f7a8b"}],
  "changed_conflict": [{"kind": "result", "id": "tb-res-4d5e6f70", "recorded": 0.5, "observed": 0.42, "accepted": true}],
  "changed_digest_conflict": [{"kind": "artifact", "id": "tb-art-1a2b", "outside": ["tb-res-33333333"], "accepted": true}],
- "changed_type_conflict": [], "pruned": [],
- "stale": [{"kind": "result", "id": "tb-res-77889900", "cited_by": ["claim-baseline"], "pruned": false}],
+ "changed_type_conflict": [], "pruned": [], "stale": [{"kind": "result", "id": "tb-res-77889900",
+   "cited_by": ["claim-baseline"], "pruned": false}],
  "refused_cited": [{"kind": "result", "id": "tb-res-77889900", "cited_by": ["claim-baseline"]}],
  "out_of_scope": [{"kind": "result", "id": "tb-res-33333333", "reason": "tag-not-selected"}],
- "orphaned": [{"kind": "result", "id": "tb-res-3c4d5e6f"}],
+ "orphaned": [{"kind": "result", "id": "tb-res-3c4d5e6f"}], "not_found": [{"kind": "artifact", "id": "tb-art-6f7a8b9c"}],
  "authored_preserved": [{"kind": "result", "id": "tb-res-55555555", "reason": "not-event-file"}],
- "not_found": [{"kind": "artifact", "id": "tb-art-6f7a8b9c"}],
+ "skipped": [{"path": "logs/linked-events", "reason": "not-a-regular-file"}],
  "metrics": {"bytes_updated": [{"kind": "artifact", "id": "tb-art-1a2b", "sha256": ["1a2b", "3c4d"], "size_bytes": [4096, 8192]}],
              "accepted_values": [{"kind": "result", "id": "tb-res-4d5e6f70", "recorded": 0.5, "observed": 0.42}]},
  "claims_at_risk": ["claim-baseline"], "notes": []}
 ```
 
-The error document is the same envelope with `ok: false`, `wrote: false`, `backup` naming the generation whenever one
-exists, including a step-7 stale-bytes refusal after the backup was created, and `null` otherwise, `code` set to the
-7.2 key, the I/O code, or `null` for the delivered stale-bytes refusal, `error` to that text without `ERROR: `, and
-arrays computed so far. A type conflict under `--dry-run` is reported this way: `ok: false`, `code`
-`RESCAN_TYPE_CONFLICT`, the computed `changed_type_conflict` array, exit 2.
+The error document is the same envelope with `ok: false`, `wrote: false`, `backup` naming the generation this
+invocation created or reused, including a step-7 stale-bytes refusal after the backup was created, and `null` when no
+backup was made, `code` set to the 7.2 `RESCAN_*` key, to `BUSY` or `LOCK_UNAVAILABLE` for an admission refusal, or to
+`null` for the delivered stale-bytes refusal, `error` to that text without `ERROR: `, and arrays computed so far. A type
+conflict under `--dry-run` is reported this way: `ok: false`, `code` `RESCAN_TYPE_CONFLICT`, the computed
+`changed_type_conflict` array, exit 2.
 
 Exit codes reuse the delivered constants (`src/runevidence/checks/__init__.py:46-48`): `0` when the merge wrote, when a
 dry run validated, or when nothing needed writing; `2` for a refusal, an unaccepted value or digest conflict, a type
 conflict, or an I/O or validation error. A real run with stale or orphaned results but no conflict exits `0`. A no-op
-prints the text below, exits 0, creates no backup and never calls `save_raw`:
+prints the text below, exits 0, reports `backup: null`, creates no backup and never calls `save_raw`:
 
 ```text
 Rescanned /lab/runs with tensorboard (schema 0.5)
-  Nothing to merge: 0 added, 337 unchanged, 0 changed, 1 stale, 1 orphaned, 1 out of scope
+  Nothing to merge: 0 added, 337 unchanged, 0 changed, 1 stale, 1 orphaned, 1 out of scope, 1 authored-preserved, 1 not found, 1 skipped
 The manifest is unchanged and no backup was made
 Next: runevidence validate /lab/runs
 ```
 
-The `stale`, `orphaned` and `out_of_scope` counts are appended only when nonzero; added, unchanged and changed always appear.
+The `stale`, `orphaned`, `out_of_scope`, `authored_preserved`, `not_found` and `skipped` counts are appended only when
+nonzero; added, unchanged and changed always appear. `skipped` names unrecorded non-regular discoveries removed from
+the extraction set, so it can appear on a no-op that still exits `0` and writes nothing new.
 
 ## 7. Migration, refusals and fixed texts
 
@@ -410,30 +431,30 @@ The acknowledgement must be bound to the snapshot it describes, so `init --force
 snapshot, backs up, and passes those bytes as `expected_bytes`, which `save_raw` re-checks before `os.replace`
 (`manifest.py:544-583`); the check narrows but does not eliminate the race with an uncooperative writer. The payload is
 serialized exactly as `dump_manifest` does (`manifest.py:494-501`): `model_dump(mode="json", exclude_defaults=False)`
-(which carries `schema_version`) with `artifact_to_dict` per artifact, which `save_raw` then dumps with `dump_raw`, so
-the output bytes do not change and only the expected-bytes comparison is added. For a file that does not load,
-`expected_bytes` is the bytes hashed for the report; a new file keeps `save_manifest`'s create path.
+(which carries `schema_version`) with `artifact_to_dict` per artifact, then `dump_raw`, so the output bytes do not
+change and only the expected-bytes comparison is added. For a file that does not load, `expected_bytes` is the bytes
+hashed for the report; a new file keeps `save_manifest`'s create path.
 
 Fallout in delivered tests and docs: every `init --force` over a non-empty fixture needs `--accept-loss` or an emptied
-fixture, in `tests/test_init_backups.py`, `tests/test_edit.py:127`, `tests/test_dogfood_mlp_regressions.py:144/154/164`,
-`tests/test_dogfood_regressions.py:90`, and `tests/test_cli_writer_admission.py`'s `make_exp` fixtures.
-`tests/test_edit.py:104` (`test_manifests_without_the_field_still_load_and_are_written_without_it`) ignores its exit
-code, so it must pass `--accept-loss` and assert the acknowledged write; `tests/test_edit.py:133`
-(`test_init_force_warns_when_regeneration_drops_volatile_flags`) is a separate test and needs the same flag. Line 189 of
-`tests/test_cli.py` has an empty loss report and passes; line 206 fails at extraction. `WRITERS`, `writer_argv` and
-`writer_exp` gain `rescan` and need a 0.5 TensorBoard fixture that forces a write; the unparseable-file test and
-exact-text loss assertions change with the flag, and `test_init_force_holds_the_lock_across_backup_and_save`
-(`tests/test_cli_writer_admission.py:1287-1309`) must patch `cli.save_raw`, not `cli.save_manifest`. Both historical
-projections in `tests/test_experimental_cli_parser_contract.py:292` and `294` need `rescan` and compare ordered lists.
-The README "Backups from `init --force`" prose and a new section in `docs/adapters.md` must name `--accept-loss`. On the
-delivered parser, `--a` is ambiguous between `--adapter` and `--accept-loss`; `--ac` and `--ad` resolve uniquely.
+fixture (`tests/test_init_backups.py`, `tests/test_edit.py:127`, `tests/test_dogfood_mlp_regressions.py:144/154/164`,
+`tests/test_dogfood_regressions.py:90`, and the `make_exp` fixtures in `tests/test_cli_writer_admission.py`).
+`tests/test_edit.py:104` ignores its exit code, so it must pass the flag and assert the acknowledged write, and `:133`
+needs it separately. Line 189 of `tests/test_cli.py` has an empty loss report and passes; line 206 fails at extraction.
+`WRITERS`, `writer_argv` and `writer_exp` gain `rescan` over a 0.5 TensorBoard fixture that forces a write, and the
+unparseable-file and exact-text loss assertions change; `test_init_force_holds_the_lock_across_backup_and_save`
+(`tests/test_cli_writer_admission.py:1287-1309`) patches `cli.save_raw`. Both historical projections in
+`tests/test_experimental_cli_parser_contract.py:292` and `:294` need `rescan`. The README "Backups from `init --force`"
+prose and `docs/adapters.md` must name `--accept-loss`. The delivered parser has no `--accept-loss`, so this slice
+introduces the collision: on `init`, `--a` is ambiguous between `--adapter` and `--accept-loss`, while `--ac` and `--ad`
+resolve uniquely; on `rescan`, `--accept-values` and `--accept-digest` make `--a` and `--ac` ambiguous too.
 
 ### 7.2 Fixed texts, streams and precedence
 
-Every rescan-specific refusal is one fixed, value-free line ending `; nothing was written`
-(`tb/adapter.py:140-154`). All rescan text goes to stdout; stderr stays empty, and `--json` prints
-only the document. The include-capability refusal maps here too, so no adapter name, path or adapter text is echoed.
-The table groups texts for reading; it is not precedence, which the numbered order below fixes.
+Every rescan-specific refusal is one fixed, value-free line in rescan's own style, each ending `; nothing was written`,
+the same shape as the adapter's fixed messages (`tb/adapter.py:139-151`); rescan never echoes adapter text. All rescan
+text goes to stdout; stderr stays empty, and `--json` prints only the document. The include-capability refusal maps
+here too, so no adapter name, path or adapter text is echoed. The table groups texts for reading; it is not precedence,
+which the numbered order below fixes.
 ```text
 RESCAN_MISSING_MANIFEST: ERROR: no manifest was found to rescan; nothing was written
 RESCAN_SIZE: ERROR: the manifest exceeds the size limit; nothing was written
@@ -459,26 +480,32 @@ RESCAN_MERGED_INVALID: ERROR: the merged manifest is not valid; nothing was writ
 RESCAN_CAP: ERROR: the merged manifest would exceed the result or tag limit; nothing was written
 RESCAN_STAGED_SIZE: ERROR: the merged manifest text would exceed the size limit; nothing was written
 RESCAN_BACKUP_FAILED: ERROR: could not back up the existing manifest; nothing was written
+RESCAN_WRITE_FAILED (two lines, the only exception):
+    ERROR: could not write <manifest>: <reason>
+    <manifest> was not replaced. Its previous contents are also saved in <backup>.
 ```
 
-Discovery can raise `ScanLimitError` (`checks/files.py:35`) directly, which maps to `RESCAN_SCAN_LIMIT`. Every other
-failure of discovery, of the preflight or post-discovery checks or of extraction maps to `RESCAN_EXTRACT_FAILED`,
-including an `lstat` error other than `ENOENT` (`OSError` or `UnicodeError`), the `AdapterError` the TensorBoard adapter
-raises after converting its own scan-limit failure (`tb/adapter.py:204-210`), and an include-capability refusal; rescan
-does not parse adapter text. `InvalidTagPattern` maps to `RESCAN_INVALID_TAGS`, compiled before discovery. A tag budget
-that surfaces alone arrives as the bare `TagPatternTooExpensive` (`tag_filter.py:39`) re-raised by `_State.raise_first`
-(`tb/adapter.py:697-721`), not `AdapterError`, so `cmd_rescan` catches it separately and maps it to
+Discovery can raise `ScanLimitError` (`checks/files.py:35`) directly, which maps to `RESCAN_SCAN_LIMIT`. The delivered
+TensorBoard adapter instead catches it inside `discover` and raises `AdapterError` (`tb/adapter.py:204-210`), so
+`RESCAN_SCAN_LIMIT` is unreachable for that adapter and its scan-limit failure maps to `RESCAN_EXTRACT_FAILED`; the key
+stays for adapters that let `ScanLimitError` escape. Every other failure of discovery, own-file exclusion, the preflight
+or post-discovery checks or extraction maps to `RESCAN_EXTRACT_FAILED`, including an `lstat` error other than `ENOENT`
+(`OSError` or `UnicodeError`), an unexplained non-yield of a recorded regular file, and an include-capability refusal;
+rescan does not parse adapter text. `InvalidTagPattern` maps to `RESCAN_INVALID_TAGS`, compiled before discovery. A tag
+budget that surfaces alone arrives as the bare `TagPatternTooExpensive` (`tag_filter.py:39`) re-raised by
+`_State.raise_first` (`tb/adapter.py:697-721`), not `AdapterError`, so `cmd_rescan` catches it separately and maps it to
 `RESCAN_EXTRACT_FAILED`; when extraction also records a profile failure, the profile text wins, because the adapter ranks
 `_PROFILE` above `_EXPENSIVE` (`tb/adapter.py:182-187`). A `ValidationError` maps to `RESCAN_MERGED_INVALID`; one code
 wins, the first condition below is the only line printed, matching 2.1:
 
-1. admission: `BUSY` or `LOCK_UNAVAILABLE`, before load;
+1. admission: `BUSY` or `LOCK_UNAVAILABLE` (the two literal `code` keys), before load;
 2. `MISSING_MANIFEST`, then the pre-load `SIZE`, then `LOAD_FAILED`;
 3. adapter: `ADAPTER_UNKNOWN`, `ADAPTER_INFERENCE`, `NOT_MERGEABLE`;
-4. `SCHEMA_MISMATCH`, `UNSUPPORTED_ARTIFACT` (recorded fields), `NONCANONICAL_PATH`, `UNSUPPORTED_ARTIFACT` (recorded
-   path), `EXTRACT_FAILED` (recorded-path `lstat` error), `INVALID_TAGS`, `ALREADY_CAPPED`;
-5. discovery, the discovered-spelling check, the post-discovery re-`lstat`, or extraction: `SCAN_LIMIT`,
-   `NONCANONICAL_PATH`, `EXTRACT_FAILED`;
+4. `SCHEMA_MISMATCH`, `UNSUPPORTED_ARTIFACT` (recorded fields), `NONCANONICAL_PATH` (recorded spelling),
+   `UNSUPPORTED_ARTIFACT` (recorded non-regular path), `EXTRACT_FAILED` (recorded-path `lstat` error), `INVALID_TAGS`,
+   `ALREADY_CAPPED`;
+5. discovery and own-file exclusion, then the discovered-spelling check, then the post-discovery `lstat` and
+   classification, then extraction: `SCAN_LIMIT`, `NONCANONICAL_PATH`, `EXTRACT_FAILED`;
 6. document build: `TYPE_CONFLICT`, `DUPLICATE_PATH`, `DUPLICATE_KEY`, `ID_COLLISION`, `CHANGED_DIGEST`, `CONFLICT`,
    `CITED_PRUNE`;
 7. `MERGED_INVALID`;
@@ -490,9 +517,9 @@ Within an item, listed order is precedence. `ALREADY_CAPPED` needs only the load
 the post-prune `CAP` follows `CITED_PRUNE` because the merged count depends on which results are pruned. The
 stale-bytes sentence is the delivered `Manifest changed since it was loaded. Review the current manifest and retry.`
 (`manifest.py:567`) followed by `Nothing was written.` as `_edit_error` prints it; `BUSY_TEXT` and
-`LOCK_UNAVAILABLE_TEXT` keep their delivered bytes (`cli.py:154-165`). The one exception to the one-line rule is
-`RESCAN_WRITE_FAILED`, which runs after the backup exists and names both paths in the delivered two-line form
-(`cli.py:1522-1524`); `RESCAN_BACKUP_FAILED` stays one line.
+`LOCK_UNAVAILABLE_TEXT` keep their delivered bytes (`cli.py:154-165`). `RESCAN_WRITE_FAILED` is the one exception to
+the one-line rule: it is not a refusal, it runs after the backup exists, and it names both paths in the delivered
+two-line form (`cli.py:1522-1524`, table above); `RESCAN_BACKUP_FAILED` stays one line.
 
 ### 7.3 Caps
 
@@ -513,8 +540,8 @@ The citation index in 8 is a complexity bound, not a cap: it bounds work, not ac
 
 | Module | Change | Reason |
 | --- | --- | --- |
-| `src/runevidence/rescan.py` (new) | `_rescan_key`, the surface checks, the decision tree, classify/compare, plan build, report and JSON | one testable core, no I/O |
-| `src/runevidence/cli.py` | `cmd_rescan` and parser, `rescan` appended last in the subparser block; reuse `_writer_lock`, `_edit_error`, `save_raw` and the backup generation factored out of `_backup_existing`; filter the loaded manifest path and backup generations from discovery; load through rescan's own one-line refusals, not `_load_or_report`; `init` gains `--accept-loss` only | no duplicate lock, backup or write path; value-free load refusal |
+| `src/runevidence/rescan.py` (new) | `_rescan_key`, the surface checks, own-file exclusion, the post-discovery decision tree, classify/compare, plan build, report, `skipped` and JSON | one testable core, no I/O |
+| `src/runevidence/cli.py` | `cmd_rescan` and parser, `rescan` appended last in the subparser block; reuse `_writer_lock`, `_edit_error`, `save_raw` and the backup generation factored out of `_backup_existing`; filter the loaded manifest path and backup generations from discovery by resolved path, before the spelling check; load through rescan's own one-line refusals, not `_load_or_report`; `init` gains `--accept-loss` only | no duplicate lock, backup or write path; value-free load refusal |
 | `src/runevidence/cli.py` (`init --force` write) | replace the `save_manifest` call at `cli.py:1510-1524` with one `save_raw` call carrying the exact bytes the loss report described; `test_init_force_holds_the_lock_across_backup_and_save` (`tests/test_cli_writer_admission.py:1287-1309`) patches `cli.save_raw`, not `cli.save_manifest` | the acknowledgement is bound to the snapshot it names; `save_manifest` never compares, and the lock must be held across the new call |
 | `src/runevidence/adapters/base.py` | `supports_rescan_merge = False`; `schema_for_flags` returning `None` | explicit, defaulted capability |
 | TensorBoard adapter | both members; one `schema_for_flags` shared with `extract` | first merge-capable adapter; one version rule, not two |
@@ -524,13 +551,16 @@ The citation index in 8 is a complexity bound, not a cap: it bounds work, not ac
 
 `ROUTES` pins registration order: `rescan` appends last and the tuple and count move from 39 to 40. Every live pin
 moves: `tests/test_experimental_cli_parser_contract.py` (`ROUTES`, its count, both historical projections, the
-recomputed CLI LF/CRLF pair with the previous 39-route pair in a new `HISTORICAL_39_ROUTE_CLI_HASH`, and `READER_HASH`),
-whose `source()` historical union (`:251-255`) gains `HISTORICAL_39_ROUTE_CLI_HASH` so the superseded pair is never accepted
-as current; `tests/test_experimental_staged_reader.py:495-501` (`current_public` and its 39 count), the file hashed by `READER_HASH` as the parser contract defines it (`:225`);
-`tests/test_experimental_versioned_manifest.py:354-360`'s `current_public` set and count,
-`tests/test_cli_writer_admission.py`'s `len(sub.choices)`, `WRITERS` and writer classification, and
-`tests/test_cli_adapter_tags.py`'s four changing assertions (`871-881`): `rescan` is last, `adapter-tags` second last,
-both counts 40. Its `ROUTES.count("adapter-tags") == 1` and set-equality assertions do not change.
+recomputed CLI LF/CRLF pair with the previous 39-route pair in a new `HISTORICAL_39_ROUTE_CLI_HASH`). Both historical
+digest unions gain that set: the one inside `source()` (`:251-256`), so a superseded pair is never accepted as current,
+and the constant test's second `CLI_HASH.isdisjoint` union (`:300-304`), which today stops at the 38-route set.
+`READER_HASH` (`:225`) pins `tests/test_experimental_staged_reader.py`, whose `current_public` set and count (`:495-501`)
+move to 40; the superseded 39-route reader digest is appended to `HISTORICAL_READER_HASHES` (`:180-206`) and
+`PREVIOUS_READER_PIN` moves with it (`tests/test_cli_adapter_tags.py:41`). `tests/test_experimental_versioned_manifest.py`
+`:354-360`'s `current_public` set and count, `tests/test_cli_writer_admission.py`'s `len(sub.choices)` (`:1526`),
+`WRITERS` and writer classification, and `tests/test_cli_adapter_tags.py`'s four changing assertions (`871-881`) follow:
+`rescan` is last, `adapter-tags` second last, both counts 40. Its `CLI_HASH.isdisjoint(HISTORICAL_38_ROUTE_CLI_HASH)`
+(`:897`) becomes the 39-route set, and its `ROUTES.count("adapter-tags") == 1` and set-equality assertions do not change.
 
 A real `rescan` is a writer: it joins `WRITERS` with `writer_argv`/`writer_exp` over a 0.5 TensorBoard fixture that forces a
 write. `--dry-run` is pinned by `dry_run_argv` (`:1231-1239`) and both parametrized tests,
@@ -553,9 +583,10 @@ recomputes `CLI_HASH` and the flag surface, and `init` gains no `--json`. The `c
    Two files sharing a tag and step: both results present, the bare name preserved.
 5. Schema mismatch, and a manifest mixing csv-cell with tensorboard runs: the first refuses, exit 2, discovery never
    called (patch `discover` to fail), no backup; the second keeps csv-cell `authored_preserved`.
-6. Narrow `--tags`: out-of-scope preserved, `stale` empty, exit 0; a 0.8 manifest with `--include-images` alone keeps its schema and
-   reports audio as `out_of_scope`. An over-expensive pattern alone refuses `RESCAN_EXTRACT_FAILED`; when extraction also hits a
-   profile failure, the adapter's profile text wins. An invalid pattern refuses `RESCAN_INVALID_TAGS` before discovery.
+6. Narrow `--tags`: out-of-scope preserved, `stale` empty, exit 0; a 0.8 manifest with `--include-images` alone keeps
+   its schema and reports audio as `out_of_scope`. An over-expensive pattern alone refuses `RESCAN_EXTRACT_FAILED`, the
+   adapter's profile text wins when extraction also fails on the profile, and an invalid pattern refuses
+   `RESCAN_INVALID_TAGS` before discovery.
 7. `--dry-run`: full report, the delivered `Dry run: nothing was written.` line, no write, no backup, no lock.
 8. Stale bytes: mutate between load and save, exit 2, old bytes intact; a mutation after the pre-check leaves the
    backup in place and the manifest unchanged. Busy and unavailable locks: delivered texts, exit 2, on stdout.
@@ -566,47 +597,54 @@ recomputes `CLI_HASH` and the flag surface, and `init` gains no `--json`. The `c
     no-op text and leaves the file byte-identical.
 11. `init --force`: a non-empty 0.1 manifest refuses without `--accept-loss` and creates no backup, and writes with it,
     reporting removed artifacts; an empty 0.1 proceeds; an unparseable file needs the flag. A byte change before the
-    `save_raw` save exits 2; `tests/test_edit.py:104` gains the flag, and `:133` in
-    `test_init_force_warns_when_regeneration_drops_volatile_flags` gains it separately.
+    `save_raw` save exits 2; `tests/test_edit.py:104` and `:133` gain the flag separately.
 12. Digest conflict: change bytes a string-pointer or out-of-scope result names; `RESCAN_CHANGED_DIGEST`, exit 2,
     `validate` reports `hash-mismatch`. With `--accept-digest`: digest updated, exit 0, the result in `outside`.
 13. Recorded path type: a directory, symlink, FIFO or socket already at `logs/events.out.tfevents.1` refuses
     `RESCAN_UNSUPPORTED_ARTIFACT` at preflight, with `discover` patched to fail and no backup, and never reports a type
-    change. When it appears only after discovery, the re-`lstat` removes it, a dry run reports `changed_type_conflict`,
-    exit 2, no write, no claim about a target, and extraction never opens it (patch the adapter read to fail). With an
-    empty discovery an absent recorded file stays `not_found`, a recorded regular file in an ignored directory is
-    `authored_preserved` (`excluded-path`), and an `lstat` raising `EACCES` or `UnicodeError` refuses `RESCAN_EXTRACT_FAILED`.
-14. Refused surface: a manifest recording a directory artifact, a `volatile` artifact, an artifact at the loaded manifest path, an
-    artifact at `runevidence.json`, or an artifact at `runevidence.json.bak.2` refuses `RESCAN_UNSUPPORTED_ARTIFACT`, exit 2,
-    with `discover` patched to fail, and no backup. A manifest loaded from `evidence.json` that records `runevidence.json` is
+    change. Appearing after preflight, it is dropped by the post-discovery re-`lstat`; a dry run reports
+    `changed_type_conflict`, exit 2, no write, no claim about a target, and extraction never opens it (patch the read).
+    A recorded path `ENOENT` at preflight is classified only after discovery: reappearing and discovered, it classifies
+    normally; absent then, or deleted after preflight, it is `not_found`. With an empty discovery an absent recorded file
+    is `not_found`, an ignored-directory file is `authored_preserved` (`excluded-path`), an `lstat` raising `EACCES` or
+    `UnicodeError` refuses `RESCAN_EXTRACT_FAILED`, and a recorded regular file discovery missed for no structural
+    reason refuses `RESCAN_EXTRACT_FAILED`.
+14. Refused surface: a manifest recording a directory artifact, a `volatile` artifact, an artifact at the loaded
+    manifest path, `runevidence.json`, or `runevidence.json.bak.2` refuses `RESCAN_UNSUPPORTED_ARTIFACT`, exit 2, with
+    `discover` patched to fail and no backup. A manifest loaded from `evidence.json` that records `runevidence.json` is
     refused by `is_own_file`; one recording `evidence.json` itself is refused as the loaded path. A manifest `init` wrote
-    from an in-root file symlink is refused `RESCAN_UNSUPPORTED_ARTIFACT` at preflight, never `RESCAN_TYPE_CONFLICT` or
-    silently dropped.
-15. Refused spelling: a path that is absolute, starts `./`, holds `a/./b` or `a/../b`, contains a backslash, holds an
-    empty component (`a//b`), ends with `/`, contains U+0000, or fails the `_rescan_key` round trip refuses
-    `RESCAN_NONCANONICAL_PATH`, exit 2, before discovery; the canonical spelling loads and merges. The round-trip case is
-    a unit test of `_rescan_key`, not a manifest fixture: no ordinary filename reaches it alone.
+    from an in-root file symlink is refused at preflight, never `RESCAN_TYPE_CONFLICT` or silently dropped.
+15. Refused spelling: an absolute, drive-qualified, `./`-leading, backslash, U+0000, `a//b`, trailing-`/`, `.`/`..`,
+    non-UTF-8 (no lone surrogates) or `_rescan_key` round-trip-failing path refuses `RESCAN_NONCANONICAL_PATH`, exit 2,
+    before discovery; the canonical spelling loads and merges. The round-trip and surrogate cases are `_rescan_key` unit
+    tests, not manifest fixtures.
 16. Path key: `./logs/x` and `logs/x` match, separators normalize on Windows alone, and `logs/X` stays a different file
     on POSIX. Record `logs/X`, leave only `logs/x`: `logs/X` is `not_found`, its results `orphaned`, `logs/x` added, no
     digest across the pair; two artifacts with one key refuse `RESCAN_DUPLICATE_PATH`.
-17. JSON: one document, no prose, `allow_nan=False`, NaN/Infinity as strings, every array element with `kind` and `id`,
-    every count equal to its array length, `metrics.bytes_updated` and `metrics.accepted_values` outside `counts`,
-    subset arrays naming stale ids.
+17. JSON: one document, no prose, `allow_nan=False`, NaN/Infinity as strings, every class array element with `kind` and
+    `id`, every count equal to its array length, `counts.skipped` equal to the `skipped` list length, `skipped` outside
+    the ten classes, the `metrics` arrays outside `counts`, subset arrays naming stale ids.
 18. Own files and excluded paths: load `evidence.json` beside an event file; discovery drops the loaded manifest and
-    `runevidence.json.bak.2`, so neither becomes a new artifact. A recorded artifact in an ignored directory is
-    `authored_preserved` (`excluded-path`), its results preserved, never `not_found` and never pruned, exit 0.
+    `runevidence.json.bak.2`, so neither becomes a new artifact. On POSIX, a manifest named `evidence\v1.json` tests the
+    order: own-file exclusion runs before the spelling check, so it is dropped and the run exits 0 instead of refusing
+    `RESCAN_NONCANONICAL_PATH`. A recorded artifact in an ignored directory is `authored_preserved` (`excluded-path`),
+    kept with its results, never `not_found` and never pruned, exit 0.
 19. Capability: a class with `supports_rescan_merge = True` and an inherited `schema_for_flags` returning `None`, and a
     class with a real `schema_for_flags` and the flag false, each refuse `RESCAN_NOT_MERGEABLE` separately.
-20. Discovered spelling: immediately after discovery and before extraction (patch `extract` to fail), a POSIX
-    `logs/notes\v1.txt` and an event file whose name holds a backslash or is not valid UTF-8 refuse
-    `RESCAN_NONCANONICAL_PATH`, not `RESCAN_EXTRACT_FAILED`, exit 2, no write, no backup, before any key comparison, id or guard.
+20. Discovered spelling: after own-file exclusion and before extraction (patch `extract` to fail), a POSIX
+    `logs/notes\v1.txt` and an event file whose name holds a backslash refuse `RESCAN_NONCANONICAL_PATH`; a name that is
+    not valid UTF-8, created as `os.fsdecode(b"logs/\xff.txt")`, refuses the same code by the spelling predicate, before
+    the adapter's surrogate guard. Exit 2, no write, no backup, before any key comparison or id.
 21. Vanishing path: discovery lists `logs/events.out.tfevents.2`, removed before the re-`lstat`: the path is dropped from
     extraction, its recorded artifact is `not_found`, its results `orphaned`, exit 0, never `RESCAN_EXTRACT_FAILED`.
+22. Unrecorded non-regular discovery: an in-root symlink `logs/alias` to a regular event file, unrecorded, is dropped
+    from the extraction set, never added and never a type conflict: exit 0, no new artifact, the text names it as
+    skipped, and `--json` reports `counts.skipped: 1` with one `skipped` entry, reason `not-a-regular-file`.
 
 ## 10. Decisions requested
 
 1. **Targeted value acceptance.** Recommended: global `--accept-values` for v1, with every replaced id reported;
-   alternative `--accept-value ID`, safer but a second surface.
+   `--accept-value ID` is safer but a second surface.
 2. **Exit code for kept stale results.** Recommended: `0`, with `validate` as the checker; `1` would make a designed
    outcome look like a failed merge and collide with findings.
 3. **Manifest size cap.** Recommended: 64 MiB, by `stat` before load and again on the staged text.
@@ -618,12 +656,13 @@ recomputes `CLI_HASH` and the flag surface, and `init` gains no `--json`. The `c
 ## 11. Non-goals
 
 - No new schema version, locator kind, value kind or finding code; no migration and no repair of an invalid manifest.
-- No adoption of renamed or moved files, and no rewrite of artifact paths, not even to canonicalize one.
-- No removal of a run or artifact; only an uncited stale result can be pruned, and an orphaned result never is.
-- No support for directory or volatile artifacts and no self-tracking: preflight refuses a directory, volatile,
-  own-file (the default manifest name and every backup name) or non-canonical artifact, and refuses the loaded manifest
-  path wherever it is named; discovery additionally drops it. A recorded regular file that discovery does not yield is
-  preserved as `authored_preserved` (`excluded-path`), never dropped.
+- No adoption of renamed or moved files, and no rewrite of artifact paths, not even to canonicalize one. No removal of a
+  run or artifact; only an uncited stale result can be pruned, and an orphaned result never is.
+- No directory or volatile artifacts and no self-tracking: preflight refuses a directory, volatile, own-file or
+  non-canonical artifact, and the loaded manifest path wherever it is named; discovery drops it too. A recorded regular
+  file discovery legitimately does not yield (ignored directory, pruned out-of-root link, alias spelling) is
+  `authored_preserved` (`excluded-path`); one that vanishes mid-walk is `not_found`, and one that appears mid-walk
+  refuses rather than being merged unobserved.
 - No merge unless both capability members are present and `schema_for_flags` returns a version; no new reader, second
   parse or extra verification; no change to `init` without `--force`, `rehash`, `add` or a checker; no `init --json`.
 - No kind-coverage preflight, no workspace-wide merge, and no `--volatile`, `--all`, `--name` or `--id` on `rescan`;
