@@ -19,7 +19,18 @@ from ..findings import Code, Finding, Severity
 from ..hashing import sha256_file
 from ..locator_profiles import MAX_FILE_BYTES
 from ..manifest import LoadedManifest
-from ..models import SCHEMA_VERSION_0_5, Artifact, TensorboardLocator, is_own_file
+from ..models import (
+    SCHEMA_VERSION_0_5,
+    SCHEMA_VERSION_0_6,
+    SCHEMA_VERSION_0_7,
+    SCHEMA_VERSION_0_8,
+    SCHEMA_VERSION_0_9,
+    SCHEMA_VERSION_0_10,
+    SCHEMA_VERSION_0_11,
+    Artifact,
+    TensorboardLocator,
+    is_own_file,
+)
 
 # Folders never treated as experiment content when scanning for hints or
 # untracked files.
@@ -1797,7 +1808,15 @@ def check_files(
         if result.locator is not None and type(result.locator) is not str
     }
     refreshable_ids: set[str] = set()
-    if loaded.manifest.schema_version == SCHEMA_VERSION_0_5:
+    if loaded.manifest.schema_version in (
+        SCHEMA_VERSION_0_5,
+        SCHEMA_VERSION_0_6,
+        SCHEMA_VERSION_0_7,
+        SCHEMA_VERSION_0_8,
+        SCHEMA_VERSION_0_9,
+        SCHEMA_VERSION_0_10,
+        SCHEMA_VERSION_0_11,
+    ):
         by_artifact: dict[str, list] = {}
         for result in loaded.manifest.results:
             by_artifact.setdefault(result.artifact_id, []).append(result)

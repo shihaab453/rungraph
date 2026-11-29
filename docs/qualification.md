@@ -39,16 +39,18 @@ platform bounds, F3 and B6, listed under Limitations.
 
 ## Verification evidence
 
-- **Full suite**: 6,444 passed, 138 skipped on Python 3.12; 6,441 passed, 141 skipped on
+- **Full suite**: 6,610 passed, 138 skipped on Python 3.12; 6,441 passed, 141 skipped on
   Python 3.10 with pydantic 2.6.4.
 - **Monorepo CI**: Ubuntu and Windows × Python 3.10 and 3.14, plus minimum dependencies on
   3.10; the packaging advisory and the install-and-run wheel smoke run on every pull request.
 - **Wheel smoke**: all eight wheels build, install into a clean venv, and run
   `runevidence init/validate` and `rungraph discover/init/validate`.
 - **TensorBoard scalar byte refresh**: `rehash --refresh-locators` verifies every
-  recorded schema-0.5 scalar locator from one protected snapshot, updates only
-  artifact digest/size, requires values to match, and refuses unsupported
-  targets before reading. Covered by `tests/test_refresh_locators.py`.
+  recorded schema-0.5 to 0.11 scalar locator from one protected snapshot with the
+  schema-keyed scanner `validate` uses, updates only artifact digest/size,
+  requires values to match, and refuses unsupported targets, including other
+  TensorBoard kinds and jsonl/csv-cell/pointer/locator-less results, before
+  reading. Covered by `tests/test_refresh_locators.py`.
 - **Schema 0.11 (P3)**: structured TF2 `[k,3]` histograms, covered by
   `tests/test_schema_0_11.py`, `test_schema_0_11_migration.py`, `test_cli_tf2_histograms.py`
   and `test_tensorboard_tf2_histograms.py`.

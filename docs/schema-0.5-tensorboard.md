@@ -311,11 +311,14 @@ The optional package `packages/runevidence-tensorboard` registers the
   `comparability` refuses 0.5; `fingerprint` keeps v1's 0.1-only guard;
   `rehash` refuses an artifact read through a `tensorboard` locator
   (`LOCATOR_REFRESH_UNSUPPORTED`) unless `--refresh-locators` is used with
-  explicit exact IDs. That opt-in verifies every recorded scalar locator and
-  updates only the artifact digest/size; a value must be recorded with
-  `result edit` first. It refuses `--all`, volatile, directory, mixed-locator
-  and schema 0.6+ targets. Unrelated artifacts are accepted; `add` accepts a
-  0.5 manifest.
+  explicit exact IDs. That opt-in accepts schema 0.5 through 0.11, verifies
+  every recorded scalar locator with the scanner `validate` uses for the
+  schema, and updates only the artifact digest/size; a value must be recorded
+  with `result edit` first. It refuses `--all`, volatile and directory targets.
+  It also refuses a target that reads a non-scalar TensorBoard kind or a
+  `jsonl`, `csv-cell`, JSON-pointer or locator-less result, with the fixed
+  sentence `the artifact reads a <kind> result, which this command does not
+  refresh`. Unrelated artifacts are accepted; `add` accepts a 0.5 manifest.
 - `validate`, `inspect`, `validate-batch` and the other manifest-reading routes
   load 0.5 through the one dispatcher. The `schema` CLI route is unchanged (it
   prints 0.1); the 0.5 schema is available as a file and through

@@ -60,8 +60,9 @@ claim/lineage keep their existing 256-character rule. `--json` is exact.
 `migrate --to 0.6` is the identity on 0.5. There is no downgrade. `init --force`
 refuses an existing 0.6 manifest with `INIT_0_6_REFUSAL`; move it aside and run
 `init --include-strings` instead. `comparability`, `fingerprint` and
-`conditions` refuse 0.6. `add` accepts 0.6; `rehash` keeps the delivered
-object-locator rule, so a string-only (JSON-pointer) 0.6 manifest is rehashable
-and a text locator is not.
+`conditions` refuse 0.6. `add` accepts 0.6; `rehash --refresh-locators` can
+refresh a scalar locator on a 0.6 manifest, but a `tensorboard-string` locator
+and every other non-scalar kind still refuse, so a string-only (JSON-pointer)
+0.6 manifest is rehashable and a target that reads a text locator is not.
 
 See [the design RFC](tensorboard-string-rfc.md) for the full contract.

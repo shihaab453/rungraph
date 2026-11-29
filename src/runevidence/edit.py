@@ -35,8 +35,9 @@ from .checks.graph import check_graph
 from .checks.results import (
     _MISSING,
     MAX_JSON_BYTES,
-    TENSORBOARD_CAP_MESSAGE,
+    TENSORBOARD_CAP_MESSAGE_11,
     TENSORBOARD_PROFILE_HINT,
+    _locator_kind,
     _tensorboard_path_matches,
     resolve_pointer,
     values_match,
@@ -47,6 +48,12 @@ from .locator_profiles import compare_tensorboard, display_locator
 from .manifest import LoadedManifest, artifact_to_dict, validate_manifest
 from .models import (
     SCHEMA_VERSION_0_5,
+    SCHEMA_VERSION_0_6,
+    SCHEMA_VERSION_0_7,
+    SCHEMA_VERSION_0_8,
+    SCHEMA_VERSION_0_9,
+    SCHEMA_VERSION_0_10,
+    SCHEMA_VERSION_0_11,
     Artifact,
     Manifest,
     TensorboardLocator,
@@ -56,6 +63,12 @@ from .tensorboard_events import (
     EventFileError,
     ScalarOutcome,
     scan_scalars,
+    scan_tensorboard_06,
+    scan_tensorboard_07,
+    scan_tensorboard_08,
+    scan_tensorboard_09,
+    scan_tensorboard_10,
+    scan_tf2_histograms,
 )
 from .summaries import (
     SUMMARY_SCHEMAS,
@@ -113,6 +126,7 @@ class RehashPlan:
     values: list[ValueChange] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)  # results that could not be re-read
     claims: list[str] = field(default_factory=list)  # claims resting on what changed
+    kinds: dict[str, int] = field(default_factory=dict)  # verified results per locator kind
 
     @property
     def changed_files(self) -> list[FileChange]:
@@ -435,6 +449,59 @@ _REFRESH_OUTCOMES = {
     ScalarOutcome.unsupported_value: "selects an unsupported value",
 }
 
+# Schemas this command accepts. The scanner is selected by the manifest's
+# schema on the validator's ladder, so reader strictness matches ``validate``.
+_REFRESH_SCHEMAS = (
+    SCHEMA_VERSION_0_5,
+    SCHEMA_VERSION_0_6,
+    SCHEMA_VERSION_0_7,
+    SCHEMA_VERSION_0_8,
+    SCHEMA_VERSION_0_9,
+    SCHEMA_VERSION_0_10,
+    SCHEMA_VERSION_0_11,
+)
+
+
+def _refresh_unhandled_label(locator: Any) -> str:
+    """Name the result kind this command cannot verify.
+
+    The validator's kind string is reused for every object locator. A string
+    locator is a JSON pointer and a missing locator is locator-less. Phase 1
+    refreshes scalars only, so every other kind is unhandled.
+    """
+    if locator is None:
+        return "locator-less"
+    if isinstance(locator, str):
+        return "JSON-pointer"
+    return _locator_kind(locator)
+
+
+def _refresh_scalar_selections(
+    manifest: Manifest, data: bytes | bytearray, requests: list
+) -> dict:
+    """Select scalar requests with the scanner the validator uses for the schema.
+
+    Phase 1 refreshes scalars only, so every non-scalar request list is empty,
+    exactly as the validator's ladder supplies them. A 0.11 manifest still runs
+    the TF2 histogram scanner, with an empty request list, so the dispatch
+    shape is the validator's at every schema.
+    """
+    version = manifest.schema_version
+    if version == SCHEMA_VERSION_0_5:
+        return scan_scalars(data, requests)
+    if version == SCHEMA_VERSION_0_6:
+        return scan_tensorboard_06(data, requests, [])[0]
+    if version == SCHEMA_VERSION_0_7:
+        return scan_tensorboard_07(data, requests, [], [])[0]
+    if version == SCHEMA_VERSION_0_8:
+        return scan_tensorboard_08(data, requests, [], [], [], [])[0]
+    if version == SCHEMA_VERSION_0_9:
+        return scan_tensorboard_09(data, requests, [], [], [], [], [])[0]
+    selections = scan_tensorboard_10(data, requests, [], [], [], [], [], [], [])[0]
+    if version == SCHEMA_VERSION_0_11:
+        scan_tf2_histograms(data, [])
+    return selections
+
 
 def _refresh_error(artifact_id: str, message: str) -> EditError:
     return EditError(f"rehash cannot refresh {artifact_id!r}: {message}")
@@ -452,15 +519,17 @@ def _refresh_state_error(artifact_id: str, state: str) -> EditError:
 
 
 def plan_refresh(loaded: LoadedManifest, raw: dict, targets: list[str]) -> RehashPlan:
-    """Verify schema-0.5 TensorBoard scalar locators and record only bytes.
+    """Verify schema-0.5 to 0.11 TensorBoard scalar locators; record only bytes.
 
     Every value is read from the same protected snapshot as the digest. The
     command never rewrites a result value; a changed value is refused and must
     be recorded with ``result edit`` first.
     """
     manifest, root = loaded.manifest, loaded.root
-    if manifest.schema_version != SCHEMA_VERSION_0_5:
-        raise EditError("rehash cannot refresh: the manifest is not schema 0.5")
+    if manifest.schema_version not in _REFRESH_SCHEMAS:
+        raise EditError(
+            "rehash cannot refresh: the manifest schema is not 0.5 through 0.11"
+        )
 
     known = {artifact.id: artifact for artifact in manifest.artifacts}
     selected: list[Artifact] = []
@@ -491,17 +560,30 @@ def plan_refresh(loaded: LoadedManifest, raw: dict, targets: list[str]) -> Rehas
         if not _tensorboard_path_matches(artifact.path):
             raise _refresh_error(artifact.id, "the path is not a TensorBoard event file")
         results = by_artifact.get(artifact.id, [])
-        if any(not isinstance(result.locator, TensorboardLocator) for result in results):
-            raise _refresh_error(artifact.id, "the artifact mixes locator styles")
+        unhandled = next(
+            (
+                result
+                for result in results
+                if not isinstance(result.locator, TensorboardLocator)
+            ),
+            None,
+        )
+        if unhandled is not None:
+            raise _refresh_error(
+                artifact.id,
+                f"the artifact reads a {_refresh_unhandled_label(unhandled.locator)} "
+                "result, which this command does not refresh",
+            )
         if not results:
             raise _refresh_error(artifact.id, "the artifact has no TensorBoard scalar locators")
 
     capped, _ = _tensorboard_cap(manifest)
     if capped:
-        raise EditError(TENSORBOARD_CAP_MESSAGE)
+        raise EditError(TENSORBOARD_CAP_MESSAGE_11)
 
     files: list[FileChange] = []
     notes: list[str] = []
+    kinds: dict[str, int] = {}
     digest_changed: set[str] = set()
     for artifact in selected:
         parts, path_state = _targeted_parts(root, artifact.path)
@@ -525,7 +607,7 @@ def plan_refresh(loaded: LoadedManifest, raw: dict, targets: list[str]) -> Rehas
         except UnicodeEncodeError:
             raise _refresh_error(artifact.id, "a locator tag is not valid UTF-8") from None
         try:
-            selections = scan_scalars(snapshot.data, requests)
+            selections = _refresh_scalar_selections(manifest, snapshot.data, requests)
         except EventFileError:
             raise _refresh_bytes_error(artifact.id, TENSORBOARD_PROFILE_HINT) from None
         for result, request in zip(results, requests):
@@ -539,20 +621,21 @@ def plan_refresh(loaded: LoadedManifest, raw: dict, targets: list[str]) -> Rehas
                     f"Cannot refresh result {result.id!r}: locator "
                     f"{display_locator(result.locator)} {word} in {artifact.path!r}."
                 )
-            compared = compare_tensorboard(
-                result.value, selection.value, float32=selection.float32
-            )
-            if compared is None:
+            recorded = result.value
+            if isinstance(recorded, bool) or not isinstance(recorded, (int, float)):
                 raise EditError(
                     f"Cannot refresh result {result.id!r}: the recorded value is not a "
                     "TensorBoard scalar. Fix it with 'runevidence result edit' first."
                 )
-            if not compared:
+            if not compare_tensorboard(
+                recorded, selection.value, float32=selection.float32
+            ):
                 raise EditError(
                     f"Cannot refresh result {result.id!r}: recorded value does not match the "
                     "current locator. Record the intended value with 'runevidence result edit' "
                     "first."
                 )
+        kinds["tensorboard"] = kinds.get("tensorboard", 0) + len(results)
         files.append(
             FileChange(
                 artifact.id,
@@ -596,7 +679,7 @@ def plan_refresh(loaded: LoadedManifest, raw: dict, targets: list[str]) -> Rehas
         )
     if any(change.changed for change in files):
         validate_manifest(raw)
-    return RehashPlan(files=files, notes=notes, claims=claims)
+    return RehashPlan(files=files, notes=notes, claims=claims, kinds=kinds)
 
 
 def _set_volatile(entry: dict) -> dict:

@@ -46,6 +46,8 @@ file; outer framing/wire failures remain structural. Human output shows
 `migrate --to 0.7` is identity from 0.3–0.6; 0.1/0.2 run the locator precheck.
 There is no downgrade. `init --force` refuses an existing 0.7 manifest with
 `INIT_0_7_REFUSAL`. `comparability`, `fingerprint` and `conditions` refuse 0.7;
-`add` accepts; `rehash` keeps the object-locator rule.
+`add` accepts; `rehash --refresh-locators` can refresh a scalar locator on a
+0.7 manifest, but a `tensorboard-histogram` locator and every other non-scalar
+kind still refuse.
 
 See [the design RFC](tensorboard-histogram-rfc.md).
