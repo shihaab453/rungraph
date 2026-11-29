@@ -216,6 +216,9 @@ HISTORICAL_READER_HASHES = (
     "a7364fbdf4470c4f04a218b50e57961221a141f2baa5115c00069cf8c44e7285",
     # The 39-route reader assertion, superseded by the rescan addition.
     "ee55e8524c11f50089148f419c0938ba7e363925b2637019f04acbf94151ad5a",
+    # The 40-route reader assertion, superseded by the corrected public
+    # surface boundary test.
+    "0e5938bdd7559e81cc98c34618c20d52ee57d7941df4e50074f9171ee07c093f",
 )
 HISTORICAL_READER_DIGEST_23 = (
     "cb614ec86203f3845fb54e0c1f92f5f2af0d0e3ea1b294d77392b49284e0dde3"
@@ -228,14 +231,15 @@ HISTORICAL_READER_DIGEST_23 = (
 # pin is an exact byte SHA-256. Nothing is normalized during checking. Static
 # != plugin safety.
 CLI_HASH = frozenset({
-    # rescan route and full-kind refresh help text (2026-11-29): 40-route surface.
-    "c306edbda5bf08acf252d7ea5eb9d35d851b1d998761157300943a0c689a53c8",  # LF
-    "0893eceb7bbe5ceff677856cb2ddfa35515cc9a4a74b20a23e29faa54f025522",  # CRLF
+    # bounded database import authority and export target guard (2026-11-29):
+    # 40-route surface.
+    "9d4df7e4f5a5d05b577cfebab18dc55fc5d9d4631c9c9cfab9e98e1b3ae46520",  # LF
+    "fc685be18128a8e32dbacba16ce50385d5c1ded68a072c8e42b95da9e8833de0",  # CRLF
 })
 # PC3R2 corrected loader plus the PC4, Stage 2b, Stage 3d-2c1 and Stage 3d-3
 # route-set reconciliations.
 # Exactly one LF digest string: never a collection, no CRLF or historical alternative.
-READER_HASH = "0e5938bdd7559e81cc98c34618c20d52ee57d7941df4e50074f9171ee07c093f"
+READER_HASH = "7e513295a60cad41ab756d8708cdbadb5e2406c2f75753347d390954a655a64e"
 # Exact registration order. Any missing, extra, duplicated or reordered route fails.
 ROUTES = ("validate", "validate-batch", "inspect", "compare", "comparability", "assess", "leaderboard", "stats", "matrix", "run", "db-export", "db-check", "db-query", "db-import", "runs", "claim",
           "lineage", "impact", "coverage", "coverage-gate", "fingerprint", "fingerprint-compare",
@@ -269,6 +273,13 @@ HISTORICAL_40_ROUTE_CLI_HASH = frozenset({
     "2b4e656bd4fd4be89b58328d38554a0da56a6e26981e015f2f5be0b5a0c581e3",  # LF
     "10f18cd48639cf48d00e1008042d82008e0793a47583a934891a8308095d5404",  # CRLF
 })
+# Exact reviewed 40-route CLI bytes before the database import and export
+# guards: the rescan route with the current help text. HISTORICAL RECORD for
+# that snapshot only; never accepted as the current pin.
+HISTORICAL_40_ROUTE_PRE_DB_GUARD_CLI_HASH = frozenset({
+    "c306edbda5bf08acf252d7ea5eb9d35d851b1d998761157300943a0c689a53c8",  # LF
+    "0893eceb7bbe5ceff677856cb2ddfa35515cc9a4a74b20a23e29faa54f025522",  # CRLF
+})
 PRIVATE_ROUTE_MARKERS = ("experimental", "sqlite", "stage", "shadow", "witness")
 
 
@@ -292,6 +303,7 @@ def source(path, *, source_kind):
                   | HISTORICAL_23_ROUTE_CLI_HASH | HISTORICAL_22_ROUTE_CLI_HASH
                   | HISTORICAL_38_ROUTE_CLI_HASH | HISTORICAL_39_ROUTE_CLI_HASH
                   | HISTORICAL_40_ROUTE_CLI_HASH
+                  | HISTORICAL_40_ROUTE_PRE_DB_GUARD_CLI_HASH
                   | {HISTORICAL_SEVEN_ROUTE_CLI_HASH, *HISTORICAL_READER_HASHES})
     assert accepted.isdisjoint(historical), "historical digest offered as a current pin"
     data = (ROOT / path).read_bytes()
@@ -342,6 +354,7 @@ def test_current_contract_preserves_historical_baselines():
                                | HISTORICAL_23_ROUTE_CLI_HASH | HISTORICAL_22_ROUTE_CLI_HASH
                                | HISTORICAL_38_ROUTE_CLI_HASH | HISTORICAL_39_ROUTE_CLI_HASH
                                | HISTORICAL_40_ROUTE_CLI_HASH
+                               | HISTORICAL_40_ROUTE_PRE_DB_GUARD_CLI_HASH
                                | {HISTORICAL_SEVEN_ROUTE_CLI_HASH})
     assert type(READER_HASH) is str
     assert HISTORICAL_READER_DIGEST_23 in HISTORICAL_READER_HASHES

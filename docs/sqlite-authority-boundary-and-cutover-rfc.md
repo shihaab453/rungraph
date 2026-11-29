@@ -98,3 +98,83 @@ The earlier CLI pin `e45b9d696d1fa63730b223bb6c7d43d5093f9aee42fb84cb498dad41120
 - Reader test pin: `READER_HASH` is `582a27bca1dfe64e1d7aaf2c18376044511431b2c08cc270bbb6581cea604ecc`; the superseded 23-route reader digest `cb614ec86203f3845fb54e0c1f92f5f2af0d0e3ea1b294d77392b49284e0dde3` is preserved in the historical tuple.
 - `README.md` SHA-256 is `164e01cb976ca3770cd90521542e03dfb947c0fe2067288011f0d814bb606a06`. The controlled refresh and its proof packet are documented in `docs/comparability-stage2b-pin-refresh.md`.
 - Append-only note. No SQLite activation, B4 qualification, plugin/runtime qualification or cutover is implied; JSON remains production authority and P7 HOLD remains.
+
+## Dated note - 2026-11-29: bounded public SQLite surface
+
+This append-only note records the bounded `db-import` rule and the read and write protections
+for the seven public `db-*` routes. It adds no authority, changes no schema or cache format,
+and supersedes no earlier clause, table or non-atomic boundary above.
+
+**Routes and classification.** Four `runevidence` routes and three `rungraph` routes expose
+SQLite. The `runevidence` routes are `db-export`, `db-check`, `db-query` and `db-import`,
+registered in `src/runevidence/cli.py` with handlers in `export_sqlite`, `check_sqlite`,
+`query_sqlite` (`src/runevidence/db_export.py`) and `import_sqlite`
+(`src/runevidence/db_import.py`). The `rungraph` routes are `db-export`, `db-check` and
+`db-import`, registered in `src/runevidence/rungraph_cli.py` with handlers in
+`export_workspace`, `check_workspace` and `import_workspace`
+(`src/runevidence/workspace_db.py`).
+
+| Route | Class | Establishes authority | Writes an authoritative document |
+| --- | --- | --- | --- |
+| `runevidence db-export` | Derived cache builder | No | No. It refuses an output that resolves to the loaded manifest and an output whose final component is a symlink. |
+| `runevidence db-check` | Derived comparator | No. A pass reports cache agreement only. | No |
+| `runevidence db-query` | Derived query | No. It never reads JSON. | No |
+| `runevidence db-import` | Bounded SQLite-to-JSON writer | No | Yes, bounded by the rule below. An existing destination can only be re-canonicalized. |
+| `rungraph db-export` | Derived cache builder | No | No. It refuses an output that resolves to the workspace document or to any loaded member manifest, and an output whose final component is a symlink. |
+| `rungraph db-check` | Derived comparator | No | No |
+| `rungraph db-import` | Bounded SQLite-to-workspace-document writer | No | Yes, bounded by the rule below. |
+
+**Authority.** The JSON manifest or the workspace document remains the sole authority. Every
+derived route is a disposable cache over that document. No derived route is an authority
+input: validation never reads a cache, and a `db-check` pass never establishes that a manifest
+or workspace document is valid. A cache that happens to match a corrupt document is not
+evidence that the document is correct.
+
+**Bounded `db-import`.** A new destination path is authored from the cache, as before, with
+no comparison and no backup. An existing destination is replaced only when both checks pass:
+the destination bytes are the document the cache was exported from, and the document rebuilt
+from the cache is content-equal to the destination. The first check hashes the destination
+bytes and compares them with the source hash recorded in the cache `meta` table. The second
+compares the validated rebuilt document with the strictly loaded destination under one
+import normalization and a recursive type-tagged comparison, so `true` and `1`, `1` and `1.0`,
+`-0.0` and `0.0`, and an infinity and a null never compare equal and key order never matters.
+On a matching destination the serialized output is strictly reloaded and must compare equal
+to the rebuilt document before it is published. Any difference refuses with a fixed message
+and writes nothing. `--force` only permits the replacement path to be considered; it no
+longer authorizes replacement on its own.
+
+The recorded hash is a stale and accidental-target check. It is not a forgery defense, it is
+not a restore proof, and it does not make the cache an authority. A person who can write the
+cache can author content through a new-path import, and the hash alone cannot stop edits in a
+cache whose `meta` row is rewritten. The content comparison is what keeps edited rows from
+changing an existing destination.
+
+A replaced destination is copied to a new `.bak` generation first. The backup is created
+exclusively, read back, and required to be byte-equal to the destination bytes that the final
+re-read permits replacing, so the `.bak` and the replaced bytes have the same content, not
+merely the same path. On any refusal or failed publish after the backup is created, that
+attempt's `.bak` is removed because no replacement happened. The backup is not directory
+durable and preserves no ACL, owner or hardlink identity; restoration is manual and unproven.
+
+**Export and read protections.** Both exporters refuse an output that resolves to an input:
+the loaded manifest for `runevidence`, and the workspace document or any member manifest the
+workspace load resolved for `rungraph`. The comparison uses `os.path.realpath` plus
+`os.path.samefile` where the output exists, so a hard link to an input is refused as well as
+the same path. An output whose final component is a symbolic link, including a link to a
+missing path or to itself, is refused before any existence decision or staging, and existence
+is tested with `os.path.lexists` so a dangling link is never read as an absent path. Every
+read-only cache open uses the percent-encoded file URI `Path.absolute().as_uri()` plus
+`?mode=ro`, so a character such as `#`, `?`, `%`, `&` or a space in the cache name can no
+longer truncate the path or move it into a fragment or query string. These checks prevent
+reading or writing the wrong file. They do not resolve symlinks or aliases in general, do not
+close the window between the final destination read and the replace, and do not add a writer
+lock to either export route.
+
+**Hold.** The S3P3P7 PERSISTENCE SAFETY HOLD remains in force. This note is not a replacement
+hold and it supersedes no evidence-preservation clause; the status line, the decision and
+evidence boundary, the inventories and the non-atomic boundaries above still apply.
+
+**Not authorized.** Nothing in this note authorizes a migration, a cutover, dual-write, a
+shadow promotion, public activation of any private `_experimental_*` module or a new writer.
+The two `db-import` routes remain the only SQLite-to-authority writers, both bounded by the
+rule above.

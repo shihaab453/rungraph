@@ -83,8 +83,16 @@ from .run_compare import ComparisonError, compare_runs, format_comparison
 from .run_leaderboard import LeaderboardError, rank_runs, format_leaderboard
 from .run_matrix import MatrixError, metric_matrix, format_metric_matrix
 from .run_stats import format_stats, stats_manifest
-from .db_export import check_sqlite, export_sqlite, query_sqlite
-from .db_import import import_sqlite
+from .db_export import EXPORT_WRITE_FAILED, check_sqlite, export_sqlite, query_sqlite
+from .db_import import (
+    CACHE_UNREADABLE,
+    COMPARE_FAILED,
+    MISSING_DATA,
+    CacheReadError,
+    DocumentComparisonError,
+    InvalidDestinationError,
+    import_sqlite,
+)
 from .run_inventory import format_runs, runs_manifest
 from .run_details import RunDetailsError, run_details, format_run_details
 from .run_claim import ClaimDetailsError, claim_details, format_claim_details
@@ -581,18 +589,26 @@ def cmd_db_export(args: argparse.Namespace) -> int:
         return EXIT_INVALID
     try:
         data = export_sqlite(loaded, args.output, force=args.force)
-    except (OSError, ValueError, sqlite3.Error) as exc:
-        if args.json:
-            print(json.dumps({"ok": False, "exit_code": EXIT_INVALID, "error": str(exc)}, indent=2))
-        else:
-            print(f"ERROR: {exc}\nNothing was written.")
-        return EXIT_INVALID
+    except UnicodeError:
+        return _db_export_failure(args, EXPORT_WRITE_FAILED)
+    except ValueError as exc:
+        return _db_export_failure(args, str(exc))
+    except (OSError, sqlite3.Error):
+        return _db_export_failure(args, EXPORT_WRITE_FAILED)
     if args.json:
         print(json.dumps(data, indent=2))
     else:
         print(f"Wrote {data['path']} ({data['counts']['runs']} runs, {data['counts']['results']} results).")
         print("JSON remains the authority; this database is a derived query cache.")
     return EXIT_OK
+
+
+def _db_export_failure(args: argparse.Namespace, message: str) -> int:
+    if args.json:
+        print(json.dumps({"ok": False, "exit_code": EXIT_INVALID, "error": message}, indent=2))
+    else:
+        print(f"ERROR: {message}\nNothing was written.")
+    return EXIT_INVALID
 
 
 def cmd_db_check(args: argparse.Namespace) -> int:
@@ -628,18 +644,30 @@ def cmd_db_import(args: argparse.Namespace) -> int:
         return _busy_failure()
     except _WriterLockUnavailable:
         return _lock_unavailable_failure()
+    except (CacheReadError, ManifestLoadError):
+        message = CACHE_UNREADABLE
+    except InvalidDestinationError as exc:
+        message = str(exc)
+    except DocumentComparisonError:
+        message = COMPARE_FAILED
     except (OSError, ValueError, sqlite3.Error, KeyError) as exc:
-        message = f"database is missing required data: {exc}" if isinstance(exc, KeyError) else str(exc)
-        if args.json:
-            print(json.dumps({"format": "runevidence-db-import-v1", "ok": False, "error": message, "exit_code": EXIT_INVALID}, indent=2))
+        if isinstance(exc, KeyError):
+            message = MISSING_DATA
+        elif isinstance(exc, (OSError, sqlite3.Error)):
+            message = CACHE_UNREADABLE
         else:
-            print(f"ERROR: {message}\nNothing was written.")
-        return EXIT_INVALID
-    if args.json:
-        print(json.dumps(data, indent=2))
+            message = str(exc)
     else:
-        print(f"Wrote {data['path']} ({data['counts']['runs']} runs).")
-    return EXIT_OK
+        if args.json:
+            print(json.dumps(data, indent=2))
+        else:
+            print(f"Wrote {data['path']} ({data['counts']['runs']} runs).")
+        return EXIT_OK
+    if args.json:
+        print(json.dumps({"format": "runevidence-db-import-v1", "ok": False, "error": message, "exit_code": EXIT_INVALID}, indent=2))
+    else:
+        print(f"ERROR: {message}\nNothing was written.")
+    return EXIT_INVALID
 
 
 def cmd_runs(args: argparse.Namespace) -> int:

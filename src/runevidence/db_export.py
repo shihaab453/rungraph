@@ -17,6 +17,11 @@ from typing import Any
 from .manifest import LoadedManifest
 
 FORMAT = "runevidence-db-export-v1"
+
+EXPORT_SYMLINK = "db-export: refusing to write the cache to a symlink."
+EXPORT_MANIFEST = "db-export: refusing to write the cache over the input manifest."
+EXPORT_WRITE_FAILED = "db-export: the cache could not be written."
+
 SCHEMA = """
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE project (id TEXT PRIMARY KEY, name TEXT NOT NULL, description TEXT, tags TEXT NOT NULL, metadata TEXT NOT NULL);
@@ -33,9 +38,22 @@ def _json(value: Any) -> str:
     return json.dumps(value, ensure_ascii=True, allow_nan=True, sort_keys=True)
 
 
+def _same_path(output: Path, source: Path) -> bool:
+    try:
+        if os.path.realpath(output) == os.path.realpath(source):
+            return True
+        return os.path.samefile(output, source)
+    except OSError:
+        return False
+
+
 def export_sqlite(loaded: LoadedManifest, output: Path, *, force: bool = False) -> dict[str, Any]:
     output = Path(output)
-    if output.exists() and not force:
+    if os.path.islink(output):
+        raise ValueError(EXPORT_SYMLINK)
+    if _same_path(output, loaded.path):
+        raise ValueError(EXPORT_MANIFEST)
+    if os.path.lexists(output) and not force:
         raise ValueError(f"{output} already exists; use --force to replace it")
     output.parent.mkdir(parents=True, exist_ok=True)
     staging = output.with_name(f".{output.name}.tmp-{os.getpid()}")
@@ -147,6 +165,11 @@ def export_sqlite(loaded: LoadedManifest, output: Path, *, force: bool = False) 
     }
 
 
+def _unreadable_check() -> dict[str, Any]:
+    return {"format": "runevidence-db-check-v1", "ok": False,
+            "error": "database-unreadable", "exit_code": 2}
+
+
 def check_sqlite(loaded: LoadedManifest, database: Path) -> dict[str, Any]:
     """Compare a derived SQLite cache with the current manifest snapshot."""
     database = Path(database)
@@ -154,12 +177,12 @@ def check_sqlite(loaded: LoadedManifest, database: Path) -> dict[str, Any]:
         return {"format": "runevidence-db-check-v1", "ok": False,
                 "error": "database-not-found", "exit_code": 2}
     try:
-        connection = sqlite3.connect(f"file:{database}?mode=ro", uri=True)
-    except sqlite3.Error:
-        return {"format": "runevidence-db-check-v1", "ok": False,
-                "error": "database-unreadable", "exit_code": 2}
+        connection = sqlite3.connect(database.absolute().as_uri() + "?mode=ro", uri=True)
+    except (sqlite3.Error, OSError):
+        return _unreadable_check()
     manifest = loaded.manifest
     digest = hashlib.sha256(loaded.source_bytes).hexdigest()
+    database_digest = None
     expected = {
         "runs": {run.id for run in manifest.runs},
         "artifacts": {artifact.id for artifact in manifest.artifacts},
@@ -168,16 +191,19 @@ def check_sqlite(loaded: LoadedManifest, database: Path) -> dict[str, Any]:
     }
     mismatches: list[dict[str, Any]] = []
     try:
-        row = connection.execute(
-            "select value from meta where key='manifest_sha256'"
-        ).fetchone()
-        database_digest = row[0] if row else None
-        if database_digest != digest:
+        try:
+            row = connection.execute(
+                "select value from meta where key='manifest_sha256'"
+            ).fetchone()
+            database_digest = row[0] if row else None
+            if database_digest != digest:
+                mismatches.append({"table": "meta", "reason": "manifest-changed"})
+        except (sqlite3.Error, OSError):
             mismatches.append({"table": "meta", "reason": "manifest-changed"})
         for table, ids in expected.items():
             try:
                 actual = {item[0] for item in connection.execute(f"select id from {table}")}
-            except sqlite3.Error:
+            except (sqlite3.Error, OSError):
                 mismatches.append({"table": table, "reason": "table-missing"})
                 continue
             if actual != ids:
@@ -247,7 +273,7 @@ def check_sqlite(loaded: LoadedManifest, database: Path) -> dict[str, Any]:
                 actual_rows = {
                     tuple(row) for row in connection.execute(queries[table])
                 }
-            except sqlite3.Error:
+            except (sqlite3.Error, OSError):
                 mismatches.append({"table": table, "reason": "table-missing"})
                 continue
             if actual_rows != expected_table_rows:
@@ -256,8 +282,13 @@ def check_sqlite(loaded: LoadedManifest, database: Path) -> dict[str, Any]:
                     "missing": sorted(expected_table_rows - actual_rows),
                     "extra": sorted(actual_rows - expected_table_rows),
                 })
+    except (sqlite3.Error, OSError):
+        return _unreadable_check()
     finally:
-        connection.close()
+        try:
+            connection.close()
+        except sqlite3.Error:
+            pass
     return {
         "format": "runevidence-db-check-v1",
         "ok": not mismatches,
@@ -280,16 +311,19 @@ def query_sqlite(database: Path, sql: str, *, limit: int = 1000) -> dict[str, An
         return {"format": "runevidence-db-query-v1", "ok": False,
                 "error": "database-not-found", "exit_code": 2}
     try:
-        connection = sqlite3.connect(f"file:{database}?mode=ro", uri=True)
+        connection = sqlite3.connect(database.absolute().as_uri() + "?mode=ro", uri=True)
         try:
             cursor = connection.execute(statement)
             columns = [item[0] for item in cursor.description or ()]
             rows = cursor.fetchmany(limit + 1)
         finally:
-            connection.close()
-    except sqlite3.Error as exc:
+            try:
+                connection.close()
+            except sqlite3.Error:
+                pass
+    except (sqlite3.Error, OSError, UnicodeError):
         return {"format": "runevidence-db-query-v1", "ok": False,
-                "error": str(exc), "exit_code": 2}
+                "error": "database-unreadable", "exit_code": 2}
     truncated = len(rows) > limit
     return {
         "format": "runevidence-db-query-v1",
