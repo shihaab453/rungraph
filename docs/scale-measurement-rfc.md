@@ -1,4 +1,4 @@
-# Scale and memory measurement at the 10,000-result, 128 MiB and workspace limits (design RFC v0.6)
+# Scale and memory measurement at the 10,000-result, 128 MiB and workspace limits (design RFC v0.7)
 
 Status: **DESIGN PROPOSAL. TESTS, CI AND DOCS ONLY. NOTHING IMPLEMENTED BY THIS DOCUMENT.**
 
@@ -15,9 +15,12 @@ self-test primary, moved both env vars to `RUNEVIDENCE_` and marked every wall a
 the digest-proof reader, the self-test floor and fresh child, the fixture and mutation wording, the
 V4 bytes-tag assertion and the anchors; v0.5 anchored the deadline at the parent build start, paid
 session fixtures once, bounded start by the child deadline and fixed the mutation attribution, F-S2
-peak, `_targeted_parts` and §10; v0.6 adds the post-`prepare` recheck, a launch-relative timeout, an
-`argv` deadline, an `mmap` proof buffer, and corrects the hung-build, sole-detector, tightened-cap
-and job-sum claims (§2.2-§2.4, §3.2-§3.3, §5.2, §6.2, §9).
+peak, `_targeted_parts` and §10; v0.6 added the post-`prepare` recheck, a launch-relative timeout, an
+`argv` deadline and an `mmap` proof buffer, and corrected the hung-build, sole-detector,
+tightened-cap and job-sum claims; v0.7 lowers the self-test rise floor to 60 MiB with the reason,
+replaces the double-counted 5,690 s residual with the 3,770 s in-budget worst case, and records the
+combined session budget, the `SIGALRM` handler, the disarm-before-recheck order, the setup share of
+the job timeout and the formatted cap text.
 
 ## 1. Problem and scope
 
@@ -59,8 +62,9 @@ marks uncovered, pytest's RSS, virtual memory, CPU time, other filesystems and p
 - Neither writes `/proc/self/clear_refs`; `5` there sets the peak counter to the current `VmRSS`.
 
 This is a **conformance gap**, not only an incomparable pair: both delivered design documents
-prescribe `clear_refs` with a `VmRSS` baseline, and the delivered tests follow neither. No
-delivered threshold changes here; §5.5 records it.
+prescribe `clear_refs` with a `VmRSS` baseline. `test_tensorboard_events.py` keeps a `VmRSS` baseline
+and omits only `clear_refs`; `test_tensorboard_tensors.py` reads `VmHWM` on both sides. Neither
+writes `clear_refs`, and no delivered threshold changes here (§5.5).
 
 ### 2.2 The harness contract
 
@@ -72,18 +76,16 @@ vectors in `tests/test_scale_memory.py`:
 2. **Fixture first.** The parent writes each fixture byte, manifest and `spec.json` before the child
    starts; `spec.json` sits beside, not inside, the artifact root; V1-adapter discovery never sees
    it. Nothing is created after the reset. A fixture the vector builds itself is charged to its one
-   preparation budget, and the child receives that budget's absolute deadline (§2.4). The session
-   fixtures are not charged to it (§2.2 step 9).
+   preparation budget, and the child receives that budget's absolute deadline (§2.4).
 3. **Prepare, then reset.** The child calls `prepare(spec)`, which performs every non-measured load
    (`load_manifest`, or `load_workspace` for V3-members and V3-claims) and returns a zero-argument
    callable. Fixtures stay referenced until after the peak read. Before the reset it runs
    `gc.collect()` and, where available, `malloc_trim(0)`.
 4. **Reset and proof.** It writes `b"5\n"` to `/proc/self/clear_refs`, then reads `VmRSS` and
-   `VmHWM`. `baseline_kb` is that post-reset `VmHWM`; pre-reset values are discarded. If
-   `abs(VmHWM - VmRSS) > 512` KiB the kernel did not reset: exit 77 with
-   `clear_refs did not reset VmHWM`. This per-vector gap is **secondary** to the self-test (§2.3):
-   it refuses only a stale peak still above tolerance, so a light-prepare vector on a kernel that
-   ignored `clear_refs` could pass it.
+   `VmHWM`. `baseline_kb` is that post-reset `VmHWM`; pre-reset values are discarded. If `abs(VmHWM
+   - VmRSS) > 512` KiB the kernel did not reset: exit 77 with `clear_refs did not reset VmHWM`. This
+   per-vector gap is **secondary** to the self-test (§2.3): it refuses only a stale peak still above
+   tolerance, so a light-prepare vector on a kernel that ignored `clear_refs` could pass it.
 5. **One operation.** The prepared callable runs exactly once, only after step 4 passes, with no
    fixture construction, assertion or formatting inside the window.
 6. **Peak, report and units.** The child reads `VmHWM` again and writes one JSON object:
@@ -97,26 +99,31 @@ vectors in `tests/test_scale_memory.py`:
    Linux split-RSS counting can move `VmHWM` by a few hundred KiB without a reset. Exit 77 is a
    skip locally and a failure under `RUNEVIDENCE_SCALE_REQUIRED=1`; other exits fail with stderr.
 9. **Session fixtures are paid once, outside the vectors.** The 128 MiB event file, the V3 member
-   folders and the 16 MiB claim document are built once per session against one
-   `session_build_budget_s` of 300 s, their measured build is recorded in the run report (the
-   event file takes 30.5 s), and each build is post-checked on return with no live kill: a breach
-   raises `session-build-deadline`, so every dependent vector errors rather than skips. No vector
-   absorbs that cost: V1-check, V1-adapter, V2-tb-accept, V2-tb-refuse (one byte appended to a copy)
-   and V4 all find the file present, so a vector's one budget covers only its own work.
+   folders and the 16 MiB claim document are built once per session against **one**
+   `session_build_budget_s` of 300 s: a single cumulative allowance for all session builds, not one
+   300 s budget each, which is the assumption §6.2's accounting uses. Their measured build is recorded
+   in the run report (the event file takes 30.5 s), and each build is post-checked on return with no
+   live kill: a breach raises `session-build-deadline`, so every dependent vector errors rather than
+   skips. No vector absorbs that cost: V1-check, V1-adapter, V2-tb-accept, V2-tb-refuse (one byte
+   appended to a copy) and V4 all find the file present, so a vector's one budget covers only its
+   own work.
 
 ### 2.3 The reset-proof self-test
 
 `test_reset_proof` runs in its own fresh child through the same runner, with a fixed 120 s child
-deadline, never in the pytest parent after the 128 MiB build, whose peak could fail the pre-reset
-assertion for the wrong reason. It calls the **same reset helper the vectors use** (it writes
-`b"5\n"` to `/proc/self/clear_refs`), never an inline write. In the child: read `VmHWM`, map
-`mmap.mmap(-1, 64 * 1024 * 1024)` anonymous, touch one byte per 4 KiB page, assert `VmHWM` rose by
-at least 64 MiB, `close()` it and assert `VmRSS` fell by at least 32 MiB. The floor is deterministic
-because `munmap` returns the pages at once, whereas a freed `bytearray` can be retained by the
-allocator. Read `pre_reset_VmRSS` and `VmHWM` and **assert `VmHWM - pre_reset_VmRSS >= 32` MiB**
-(the reference host measures about 60 MiB), call the helper, re-read both, and assert `abs(VmHWM -
-VmRSS) <= 512` KiB; without the reset the gap is the stale peak. The self-test is the **primary**
-evidence: the buffer is two orders of magnitude above tolerance.
+deadline, the one child the §2.4 formula does not size, and never in the pytest parent after the 128
+MiB build, whose peak could fail the pre-reset assertion for the wrong reason. It calls the **same
+reset helper the vectors use** (it writes `b"5\n"` to `/proc/self/clear_refs`), never an inline
+write. In the child: read `VmHWM`, map `mmap.mmap(-1, 64 * 1024 * 1024)` anonymous, touch one byte
+per 4 KiB page, assert `VmHWM` rose by at least 60 MiB, `close()` it and assert `VmRSS` fell by at
+least 32 MiB. The floor sits below the 64 MiB touch because the rise starts from a `VmHWM` read
+after interpreter startup, which can already be above `VmRSS` by a startup gap, so a correct kernel
+can show slightly less than the full touch; 60 MiB keeps a 4 MiB margin there, and the post-reset
+512 KiB agreement carries the precision. The `munmap` fall is deterministic, unlike a freed
+`bytearray` the allocator may retain. Read `pre_reset_VmRSS` and `VmHWM` and **assert `VmHWM -
+pre_reset_VmRSS >= 32` MiB** (the reference host measures roughly 64 MiB), call the helper, re-read
+both, and assert `abs(VmHWM - VmRSS) <= 512` KiB; without the reset the gap is the stale peak. The
+self-test is the **primary** evidence: the buffer is two orders of magnitude above tolerance.
 
 **Mutation killed:** deleting the helper's `clear_refs` write fails the post-reset agreement
 `abs(VmHWM - VmRSS) <= 512` KiB, not the `>= 32` MiB pre-reset floor, which measures the `munmap`.
@@ -133,43 +140,43 @@ of its own fixture and the child's `prepare`; session fixtures are outside it (�
   `CLOCK_MONOTONIC` is system-wide, so both processes read one clock.
 - **Builds have no live kill.** The build runs to completion; the parent records `build_seconds` and
   fails with `prepare-deadline`, launching nothing, if the clock is past when it returns. A hung
-  build, vector or session, is therefore bounded only by the job timeout and names no vector (§6.2).
-- **Minimal startup.** The child imports only `sys`, `time` and `signal`, reads
-  `--prepare-deadline` from `argv`, computes `remaining_prepare_s = prepare_deadline -
-  time.monotonic()` and arms `signal.setitimer(ITIMER_REAL, remaining_prepare_s)`; then `json`, the
-  rest of `spec.json`, the harness and project imports, and `prepare`, all inside the timer. The
-  sample is as early as the runtime allows, after the interpreter start and those three imports. A
+  build is therefore bounded only by the job timeout (§6.2).
+- **Minimal startup.** The child imports only `sys`, `time` and `signal`, reads `--prepare-deadline`
+  from `argv`, computes `remaining_prepare_s = prepare_deadline - time.monotonic()` and arms
+  `signal.setitimer(ITIMER_REAL, remaining_prepare_s)`; then `json`, the rest of `spec.json`, the
+  harness and project imports, and `prepare`, all inside the timer. A `SIGALRM` handler raises the
+  harness's `prepare-deadline` failure, so an expiry reports that outcome, not a raw signal. The
+  sample is as early as the runtime allows, after the interpreter start and those three imports; a
   non-positive remainder fails at once, and `remaining_prepare_s` is the only name for what is left.
-- **Recheck after prepare.** A child descheduled between the clock sample and the arm arms a stale
-  timer, so `prepare` can finish past `prepare_deadline` with the timer unfired. After `prepare`
-  returns and before accepting it, the child re-reads `time.monotonic()` and fails with
-  `prepare-deadline` if past; only on a pass does it disarm, record `prepare_seconds` and reset.
-- **The start is outside the timer.** Interpreter start, those imports, the argv read and the
-  handoff gap are bounded by the outer timeout, whose 30 s margin is sized for them, and spent from
-  the absolute deadline, so a slow start shortens `remaining_prepare_s`, not the allowance.
-- **Reset and operation.** On a pass the child disarms; the reset and its proof get a fixed
+  Interpreter start, those imports, the argv read and the handoff gap sit outside the timer: the
+  outer timeout's 30 s margin is sized for them, and they spend it from the absolute deadline, so a
+  slow start shortens `remaining_prepare_s`, not the allowance.
+- **Disarm, then recheck after prepare.** A child descheduled between the clock sample and the arm
+  arms a stale timer, so `prepare` can finish past `prepare_deadline` with the timer unfired. The
+  child therefore disarms as soon as `prepare` returns, then re-reads `time.monotonic()` and fails
+  with `prepare-deadline` if past; disarming first means a child descheduled between the two is not
+  killed for a timely `prepare`. Only on a pass does it record `prepare_seconds` and reset.
+- **Reset and operation.** After the recheck passes, the reset and its proof get a fixed
   `reset_deadline_s` of 10 s, and `operation_deadline_s` covers exactly the one callable, raising
   `operation-deadline` if it fires.
 - **Outer timeout, computed at launch.** Immediately before `subprocess.run` the parent sets
   `child_timeout_s = (prepare_deadline - time.monotonic()) + reset_deadline_s +
   operation_deadline_s + 30`; `prepare_deadline - t0` would always equal `prepare_budget_s` and
   overshoot by `build_seconds`, and a contract test asserts a launch delay shrinks it.
-- **Values.** V3-load: 240/240/520 s preparation, operation and child; V3-members: 300/60/400;
-  V3-load-cap: 600/2,700/3,340, whose 2,700 s operation covers the §5.5 extrapolation, not a wall.
 
 One deadline, not one remainder per phase. A 245 s build fails the parent check with no child
 started. A 200 s build leaves 40 s, so a 39 s `prepare` has 1 s for start, imports and arm: on a
-cold CI start the timer kills it part-way, a stale-timer finish fails the recheck, and a 60 s wall
-bound cannot kill a 79 s prepare.
+cold CI start the timer kills it part-way, a stale-timer finish fails the recheck, and the 60 s
+file-vector wall bound cannot guard V3-load's 78.3 s `load_workspace`, which carries 240 s (§5.3).
 
 ### 2.5 The delta is a lower bound, and why the reset removes the flaw
 
 `prepare` parses the fixture through the same readers and then drops its references. Much of that
 memory can stay resident in the allocator and be reused by the operation without raising `VmHWM`,
 so the delta is a **lower bound** on the working set, not an allocation total; `gc.collect()` and
-`malloc_trim(0)` reduce retained free pages but cannot eliminate them. A breach is real, a pass
-means "no new resident peak above the proven baseline". Both numbers come from one counter the
-kernel reset; only the operation can raise it, and the equality check proves the reset.
+`malloc_trim(0)` reduce retained free pages but cannot eliminate them. A breach is real; a pass means
+"no new resident peak above the proven baseline". Both numbers come from one counter the kernel
+reset, and the equality check proves it.
 
 ### 2.6 Unavailable measurements
 
@@ -233,9 +240,11 @@ the manifest and reader. A reader that stops at 128 MiB hashes 134,217,728 bytes
 proof and vector share one read path, so any other reader invalidates it. The proof is also the
 **sole** detector of one truncation shape: a reader that omits bytes while keeping the over-cap
 state, where `hash-mismatch` fires whatever was hashed (`"0" * 64`) and the vector's own assertion
-cannot see the missing bytes. A read that stops at exactly 128 MiB is another shape: it moves the
-state to at-cap and can fail that assertion instead. Both truncations are refused; only the first
-needs the proof. The 50 MiB + 1 child updates size and digest, so it asserts one
+cannot see the missing bytes. A read that stops at exactly 128 MiB is another shape, and no `at-cap`
+state exists: the raised reader returns `changed`, the shrink-race branch
+(`src/runevidence/checks/files.py:1606-1608`), while the generic loop returns `ok`
+(`:1545`), so the vector's over-cap assertion fails there instead. Both truncations are refused;
+only the first needs the proof. The 50 MiB + 1 child updates size and digest, so it asserts one
 `locator-unreadable` and no `hash-mismatch`.
 
 ### 3.3 V3: workspace scale
@@ -254,34 +263,32 @@ claim cap (`:31`) are at their limit. Operations: `load_workspace`, `run_member_
 (`src/runevidence/workspace_graph.py:597`), `load_workspace` over the document, and `build_graph`
 (`src/runevidence/workspace_graph.py:117`) plus `run_member_checks` plus `claim_states` (`:405`).
 
-**Prepare split.** V3-load and V3-doc-load `prepare` only resolve the root; their measured
-`load_workspace` does the load or parse inside the window. V3-members' `prepare` calls
-`load_workspace`, so its allowance admits that load. The 2,000 folders and the claim document are
-session fixtures, not charged to this allowance (§2.2 step 9).
+**Prepare split.** V3-load and V3-doc-load resolve only the root in `prepare`, V3-members' `prepare`
+calls `load_workspace`, and the folders and document are session fixtures (§2.2 step 9).
 
 **Assertions.** No `WorkspaceError`; expected counts; §5 budgets; and for V3-load and V3-members at
 2,000, plus V3-load-cap when opted in: `len(loaded.members) == expected`; no `item.error`; every
 expected member id present with `manifest.runs[0].id == run-<member id>`. V3-members returns 2,000
 reports; V3-claims returns 10,000 states. Without this a member whose manifest fails to parse stores
-`item.error` (`src/runevidence/workspace.py:445-447`) and the load still succeeds. Load at
-500/1,000/2,000 took 4.9/19.4/78.3 s and 2.4/4.6/9.1 MiB.
+`item.error` (`src/runevidence/workspace.py:445-447`) and the load still succeeds.
 
 **Why V3-members is small.** The 0.4 MiB is real, not a missing report: each `Report` holds a
 manifest path and a findings list (`src/runevidence/checks/__init__.py:251-254`), and the minimal
-member has no artifacts, so the lists are empty and the two 2,000-entry dictionaries hold about
-0.2 KiB per member. The manifests were parsed in `prepare` and stay
-referenced, so re-reading them adds only transient parse objects served from freed heap, the §2.5
-lower bound. Repeats measured 0.39 to 0.40 MiB at 0.07 s, with 2.09 MiB RSS delta under
-`tracemalloc`. A member with artifacts or findings would be larger; this vector asserts the
-workspace path, not a per-member budget.
+member has no artifacts, so the lists are empty and the two 2,000-entry dictionaries hold about 0.2
+KiB per member. The manifests were parsed in `prepare` and stay referenced, so re-reading them adds
+only transient parse objects served from freed heap, the §2.5 lower bound. Repeats measured 0.39 to
+0.40 MiB at 0.07 s, with 2.09 MiB RSS delta under `tracemalloc`. A member with artifacts or findings
+would be larger; this vector asserts the workspace path, not a per-member budget.
 
 **The 10,000-member cap is not exercised in CI.** V3-members loads 2,000 members, so the cap check
 (`src/runevidence/workspace.py:246-250`) never fires. The refusal logic is covered cheaply in the
 default suite: with `MAX_MEMBERS` monkeypatched to 2 (`src/runevidence/workspace.py:30`), a
-two-member document passes validation and a three-member one is refused at validation with the fixed
-message `at most 2 members are allowed`, so no member loads and the branch and message are still
-exercised. V3-load-cap, when opted in, exercises the at-cap accept with 10,000 members, not 10,001,
-and is not in CI; no CI vector claims the real cap is validated.
+two-member document passes validation and a three-member one is refused at validation, so no member
+loads and the branch is still exercised. The message is formatted from the limit (`:246-250`), so
+`at most 2 members are allowed` is this fixture's rendered text, the monkeypatched value substituted
+for the real cap, and the test asserts that string for `2` only, never a hard-coded cap.
+V3-load-cap, when opted in, exercises the accept at 10,000 members, not 10,001, and is not in CI; no
+CI vector claims the real cap is validated.
 
 ### 3.4 V4: tag inventory over 10,000 rows and 128 MiB
 
@@ -291,13 +298,12 @@ operation is `TensorboardAdapter()._tag_inventory(root)`.
 
 **Assertion and result.** `status == "ok"`, `event_files == 1`, exactly 10,000 rows (keyed by tag,
 so duplicates are not a separate claim), rows equal all `[f"m{i:05d}".encode("ascii"), 1]` pairs for
-`i` in `0..9999` (the adapter returns `bytes` tags, never `str`), plus the budget. The scan is a
-single-pass read with a two-copy allocation: a `bytearray` converted to `bytes`
-(`src/runevidence/checks/files.py:1676-1705`), so the peak is about twice the file. Measured
-256.0 MiB, 6.2 s, 2.00x, 44 MiB under the 300 MiB budget. `_tag_inventory` returns a raw dict and
-never calls `adapter_tags.validate_envelope`/`inventory`, so the core
-`runevidence-adapter-tags-v1` envelope (`src/runevidence/adapter_tags.py:33-38`) is **not measured
-here** and §4 marks it; the vector does not claim it.
+`i` in `0..9999` (the adapter returns `bytes` tags, never `str`). The scan is a single-pass read
+with a two-copy allocation: a `bytearray` converted to `bytes`
+(`src/runevidence/checks/files.py:1676-1705`), so the peak is about twice the file. Measured 256.0
+MiB, 6.2 s, 2.00x. `_tag_inventory` returns a raw dict and never calls
+`adapter_tags.validate_envelope`/`inventory`, so the core `runevidence-adapter-tags-v1` envelope
+(`src/runevidence/adapter_tags.py:33-38`) is **not measured here** and §4 marks it.
 
 ### 3.5 `db-query --limit` truncation
 
@@ -325,10 +331,9 @@ and queries `select id from runs order by id` at limits 2 and 1, asserting
 | V4 | 128 MiB, 10,000 tags | `_tag_inventory` | 256.0 | 6.2 | 180 | 90 | 300 MiB, 2.5x | 60 s |
 | V3-load-cap (opt-in) | 10,000 real members | `load_workspace` | not measured | not measured | 600 | 2,700 | 300 MiB | none |
 
-Child deadlines (§2.4): 520 s for V3-load, 400 s for V3-members, 3,340 s for V3-load-cap, which
-asserts no wall (§6.3). `Prep (s)` covers the vector's own build and `prepare`; session fixtures
-are outside it (§2.2 step 9). `not measured` for V3-load-cap means no recorded number, not no
-assertion: it checks the peak.
+§2.4 values are prep/op/child seconds: V3-load 240/240/520, V3-members 300/60/400, V3-load-cap
+600/2,700/3,340, whose 2,700 s operation backs the §5.5 extrapolation and asserts no wall (§6.3).
+`not measured` for V3-load-cap means no recorded number, not no assertion: it checks the peak.
 
 ## 4. Limit-to-vector coverage matrix
 
@@ -356,7 +361,6 @@ assertion: it checks the peak.
 | Directory file, total, members (256 MiB, 1 GiB, 10,000) | `src/runevidence/directory_hashing.py:66-75` | none | not measured |
 
 `.../runevidence_tensorboard/adapter.py` abbreviates the adapter package's `src/.../adapter.py`.
-Uncovered limits are a later slice; this document does not widen to them.
 
 ## 5. Budgets
 
@@ -372,10 +376,10 @@ why F-S2 is recorded, not relied on.
 
 Where input dominates, each vector asserts `delta_mb <= 2.5 * input_mb`; the five ratios are 1.04
 (V1-check), 1.00 (V1-adapter), 1.02 (V2-tb-accept), 2.00 (V2-csv-accept, 100.2/50) and 2.00 (V4,
-256.0/128). The 256 MiB at-cap case is V4 only. At 128 MiB the bound is 320 MiB, so it never binds
-under 300 MiB; it only bites for V2-csv, where 2.5x of 50 MiB is 125 MiB. V2-csv-refuse buffers to
-the cap, about 52 MiB; V2-tb-refuse streams at 1.8 MiB. Both refusal vectors assert only the 300 MiB
-bound, not a ratio: the cap sets their peak.
+256.0/128). At 128 MiB the bound is 320 MiB, so it never binds under 300 MiB; it only bites for
+V2-csv, where 2.5x of 50 MiB is 125 MiB. V2-csv-refuse buffers to the cap, about 52 MiB;
+V2-tb-refuse streams at 1.8 MiB. Both refusal vectors assert only the 300 MiB bound, not a ratio:
+the cap sets their peak.
 
 ### 5.3 Wall time
 
@@ -410,10 +414,8 @@ F-S1's 78.3 s depends on the filesystem and is dominated by `resolve()` syscalls
 - **F-S3, CSV snapshot copy.** `check_targeted_results` copies a non-`bytes` snapshot before the
   CSV profile (`src/runevidence/checks/results.py:1262`); V2-csv passes `bytes`, so it does not
   fire, and a type change would add a third copy the ratio would catch.
-- **F-S4, conformance gap.** Both delivered design documents prescribe `clear_refs` with a `VmRSS`
-  baseline; the delivered tests do neither, and `test_tensorboard_events.py` reads its 16 MiB input
-  after the baseline (§2.1). Their numbers are not comparable to each other or this harness. The
-  gap is recorded, not fixed; no delivered threshold changes.
+- **F-S4, conformance gap.** Recorded in §2.1: the delivered numbers are not comparable to each
+  other or this harness, and no delivered threshold changes.
 
 ## 6. CI placement and developer workflow
 
@@ -424,16 +426,17 @@ measured nodes, V3-load-cap, the reset-proof self-test and the contract checks, 
 `/proc`. The `db-query` truncation test and the tightened-limit member cap case are deliberately
 unmarked and stay in the default suite. `pyproject.toml` registers the marker and adds
 `-m "not scale"` to `addopts` (`pyproject.toml:55-59`), so the default run collects the unmarked
-cases and never the measurement nodes. The `addopts` edit changes default selection for every run,
-so §10 adopts it, while the new job stays advisory. No existing test is removed, reclassified or
-marked, including the delivered 300 MB tests (`tests/test_tensorboard_events.py:1223-1244`,
-`tests/test_tensorboard_tensors.py:274-300`), and `--collect-only` checks both directions.
+cases and never the measurement nodes, and the new job stays advisory. No existing test is removed,
+reclassified or marked, including the delivered 300 MB tests
+(`tests/test_tensorboard_events.py:1223-1244`, `tests/test_tensorboard_tensors.py:274-300`), and
+`--collect-only` checks both directions.
 
 ### 6.2 The dedicated job
 
 One job in `.github/workflows/ci.yml`, beside the advisory jobs (`:93-97`, `:429-435`): `scale
 memory (advisory)`, `ubuntu-latest`, `timeout-minutes: 80`, Python 3.12, the test job's install
-(`:67-77`, core then the adapter packages), `RUNEVIDENCE_SCALE_REQUIRED: "1"` and one step
+(`:67-75`, core then the adapter packages; `:77` is the `Show dependency versions` step),
+`RUNEVIDENCE_SCALE_REQUIRED: "1"` and one step
 `python -m pytest -m scale -q`, named like `packaging (advisory)`. It runs no existing test and is
 not added to the `test` matrix (`:28-91`). The `ubuntu-latest` pin is what guarantees `/proc`; on a
 non-Linux image the guard would skip every vector before the exit-77 path, so the pin, not
@@ -441,13 +444,14 @@ non-Linux image the guard would skip every vector before the exit-77 path, so th
 keeps a green job meaningful. `test_v3_load_cap` self-skips unless
 `RUNEVIDENCE_SCALE_WORKSPACE_FULL=1`, and that skip is not the exit-77 `/proc` path.
 
-The job timeout is a backstop above the sum of the child deadlines, not above the worst case. The
-eleven CI child deadlines sum to 3,350 s; the reset-proof child adds 120 s and the session build
-300 s, so 3,770 s of the 4,800 s timeout is accounted and 1,030 s is spare; sixty minutes would not
-do. Builds have no live kill (§2.4), so a hung build is bounded only by the job timeout and names no
-vector; spending every build budget too would need 1,920 + 3,770 = 5,690 s, a residual only an
-uninterruptible child reaches. The measured total is about 105 s of operation plus the session
-build, so the ceiling is a bound, not an expectation.
+The job timeout is a backstop above the in-budget worst case. The eleven CI child deadlines sum to
+3,350 s; the reset-proof child adds 120 s and the combined session build 300 s, so the in-budget
+worst case is 3,770 s of the 4,800 s timeout. Checkout and both install steps share those 80
+minutes, so the spare is 1,030 s minus setup, and sixty minutes would not do. No build is counted
+twice: the launch timeout shrinks by the build time already spent, and each preparation budget
+already contains its own build (§2.4). Only a build that overruns its budget, or a child that
+survives the kill, is bounded solely by the job timeout; that child names no vector. The measured
+total is about 105 s of operation plus the session build, far below the bound.
 
 ### 6.3 Local reproduction
 
@@ -506,17 +510,16 @@ throughput claim. `docs/platform.md:54-57` gains one sentence pointing at the pa
 ## 9. Verification plan
 
 1. **Reset proof.** The self-test runs in a fresh child under a 120 s deadline, maps 64 MiB
-   anonymously, asserts `VmHWM` rose and `VmRSS` fell on `munmap`, then proves the `>= 32` MiB floor
-   and the `<= 512` KiB post-reset agreement; a simulated stale counter fails, a missing `/proc`
-   exits 77.
+   anonymously, asserts `VmHWM` rose by at least 60 MiB and `VmRSS` fell on `munmap`, then proves the
+   `>= 32` MiB pre-reset floor and the `<= 512` KiB post-reset agreement; a simulated stale counter
+   fails, a missing `/proc` exits 77.
 2. **Harness contract.** JSON keys; `baseline_kb` is post-reset `VmHWM`; `seconds` excludes
-   `prepare`; the child takes `--prepare-deadline` from `argv` and arms its timer after only `sys`,
-   `time` and `signal`, before `json` and the project imports, fails at once on a non-positive
-   remainder, re-checks `time.monotonic() <= prepare_deadline` after `prepare` returns and fails
-   with `prepare-deadline` before disarming if past, and a build past `prepare_deadline` launches
-   nothing; each deadline fires on its own phase; `child_timeout_s` comes from `prepare_deadline -
-   time.monotonic()` at launch and shrinks when launch is delayed; the session build is post-checked
-   against `session_build_budget_s`, not a vector budget.
+   `prepare`; the child arms its timer from `argv` after only `sys`, `time` and `signal`, fails at
+   once on a non-positive remainder, and a `SIGALRM` expiry reports `prepare-deadline`, not a raw
+   signal; it disarms as soon as `prepare` returns and then re-checks the deadline before recording
+   or resetting, and a build past the deadline launches nothing; each deadline fires on its own
+   phase; `child_timeout_s` shrinks when launch is delayed; the session build is post-checked against
+   the combined `session_build_budget_s`.
 3. **Fixture exactness.** Event file exactly 134,217,728 bytes and the +1 exactly 134,217,729; CSV
    exactly 52,428,800 and 52,428,801 bytes; CRCs valid; 10,000 scalars; padding at most 16 MiB; the
    event file is built once per session.
