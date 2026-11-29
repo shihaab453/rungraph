@@ -78,6 +78,13 @@ locator precheck. `migrate --to 0.7` or lower from a 0.8 manifest is
 `DOWNGRADE_UNSUPPORTED`, comparability refuses 0.8 by version, and `init
 --force` refuses to regenerate a declared 0.8 manifest.
 
+`rehash --refresh-locators` handles scalar, string, histogram and the 0.8
+`tensorboard-image` and `tensorboard-audio` kinds under the shared 0.5-0.11
+rule on [the 0.5 page](schema-0.5-tensorboard.md#byte-refresh). An image is
+compared on its exact digest reference, media type, size and dimensions; audio
+on its exact digest reference, media type and size. A target that also reads a
+`jsonl`, `csv-cell`, JSON-pointer or locator-less result still refuses.
+
 ## Limits
 
 - PNG and RIFF/WAVE only; TF2 `tf.summary.image`/`tf.summary.audio` string

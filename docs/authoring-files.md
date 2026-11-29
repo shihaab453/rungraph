@@ -140,17 +140,41 @@ The result IDs, names and values are not rewritten, and results on other artifac
 preserved in order.
 
 
-## TensorBoard scalar byte refresh (`runevidence rehash PATH ID --refresh-locators`)
+## TensorBoard locator byte refresh (`runevidence rehash PATH ID --refresh-locators`)
 
 On a schema 0.5 through 0.11 manifest, this verifies every recorded TensorBoard
-scalar locator from one protected read, using the scanner `validate` uses for
-that schema, and updates only the artifact `sha256` and `size_bytes`. Result
-values must already match; record an intentional change with `result edit`
-first. Only explicit exact IDs are accepted, and `--all`, volatile and directory
-targets are refused. A target that also reads a non-scalar TensorBoard kind or a
-`jsonl`, `csv-cell`, JSON-pointer or locator-less result is refused with the
-fixed sentence `the artifact reads a <kind> result, which this command does not
-refresh`; unrelated artifacts are accepted.
+locator from one protected read, using the scanner `validate` uses for that
+schema, and updates only the artifact `sha256` and `size_bytes`. It handles all
+nine kinds: scalar, string, histogram, image, audio, tensor, TF2 image, TF2
+audio and TF2 histogram. Each is identified by `(tag, step, occurrence)`, plus
+a zero-based `element` in `0..63` for TF2 image and audio, and occurrence counts
+per artifact, per counting family and per exact `(tag, step)` in wire order.
+Scalars keep the delivered tolerance comparison; the other eight kinds are
+compared exactly, as `validate` compares them. Result values must already match;
+record an intentional change with `result edit` first. Only explicit exact IDs
+are accepted, and `--all`, volatile and directory targets are refused. A target
+that also reads a `jsonl`, `csv-cell`, JSON-pointer or locator-less result is
+refused with the fixed sentence `the artifact reads a <kind> result, which this
+command does not refresh`; unrelated artifacts are accepted.
+
+The manifest-wide cap is 10,000 eligible results, 16 MiB of tag UTF-8 bytes and
+16 MiB of selected histogram JSON, checked before any event-file read. The
+reader keeps its per-value limits, including 64 KiB of string text, 1,024
+histogram buckets, 16 MiB per media payload, 1,000,000 tensor elements and 64
+TF2 media elements. A digest change prints:
+
+```text
+<id>: accepted new event bytes; recorded TensorBoard locators are positional within their counting family, so a duplicate insertion or deletion can retarget an occurrence or a TF2 media element even when its value is unchanged
+```
+
+After the per-file lines, notes and claims, the command prints one per-kind
+tally in a fixed order:
+
+```text
+  Checked 4 results: 3 tensorboard, 1 tensorboard-string
+```
+
+A dry run prints `Would check` instead, and only nonzero kinds appear.
 
 ## Run (`runevidence run PATH --add|--edit --file RUN.json`)
 

@@ -65,6 +65,15 @@ their 0.5–0.9 ladders unchanged.
 locator precheck. Downgrades are `DOWNGRADE_UNSUPPORTED`, comparability refuses
 0.10, and `init --force` refuses a declared 0.10 manifest.
 
+`rehash --refresh-locators` handles scalar, string, histogram, image, audio,
+tensor and the 0.10 `tensorboard-tf2-image` and `tensorboard-tf2-audio` kinds
+under the shared 0.5-0.11 rule on
+[the 0.5 page](schema-0.5-tensorboard.md#byte-refresh). Those two add a
+zero-based `element` in `0..63` to the `(tag, step, occurrence)` position and
+compare the exact `ImageValue` or `AudioValue` of the selected element. A target
+that also reads a `jsonl`, `csv-cell`, JSON-pointer or locator-less result still
+refuses.
+
 ## Limits
 
 - PNG and RIFF/WAVE only; rank-0 and `[1]` single-payload tensors are out of

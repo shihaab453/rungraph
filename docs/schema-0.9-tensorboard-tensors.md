@@ -63,6 +63,12 @@ locator precheck. `migrate --to 0.8` or lower from a 0.9 manifest is
 `DOWNGRADE_UNSUPPORTED`, comparability refuses 0.9 by version, and `init
 --force` refuses to regenerate a declared 0.9 manifest.
 
+`rehash --refresh-locators` handles scalar, string, histogram, image, audio and
+the 0.9 `tensorboard-tensor` kind under the shared 0.5-0.11 rule on
+[the 0.5 page](schema-0.5-tensorboard.md#byte-refresh), comparing the recorded
+`dtype`, `shape`, `element_count` and `sha256` exactly. A target that also reads
+a `jsonl`, `csv-cell`, JSON-pointer or locator-less result still refuses.
+
 ## Limits
 
 - Digest-only: no arrays are inlined and nothing is extracted.

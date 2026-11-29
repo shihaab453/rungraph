@@ -70,6 +70,14 @@ output is exact. `leaderboard` treats the value as non-numeric.
 precheck. Downgrades are `DOWNGRADE_UNSUPPORTED`. `init --force` refuses a declared 0.11
 manifest. `conditions` and comparability cover 0.11 through the same first-class fields.
 
+`rehash --refresh-locators` handles every TensorBoard locator kind on 0.11,
+including the `tensorboard-tf2-histogram` kind this page introduces, under the
+shared 0.5-0.11 rule on
+[the 0.5 page](schema-0.5-tensorboard.md#byte-refresh). A TF2 histogram is
+identified by `(tag, step, occurrence)` and compared on its exact `kind` and
+bucket list `{left, right, count}`. A target that also reads a `jsonl`,
+`csv-cell`, JSON-pointer or locator-less result still refuses.
+
 ## Limits
 
 - `DT_DOUBLE` only; no float32 histogram values, rank-1 `[3k]` encoding or broadcast forms.
