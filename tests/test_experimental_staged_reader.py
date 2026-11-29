@@ -496,8 +496,8 @@ def test_reader_is_private_read_only_and_unreferenced():
                       "claim", "lineage", "impact", "coverage", "coverage-gate", "fingerprint",
                       "fingerprint-compare", "coverage-diff", "review-diff", "impact-diff", "review-gate",
                       "result", "evidence", "artifact", "relationship",
-                      "init", "migrate", "conditions", "capture", "rehash", "add", "schema", "adapters", "adapter-tags"}
-    assert historical_seven <= current_public and len(current_public) == 39
+                      "init", "migrate", "conditions", "capture", "rehash", "add", "schema", "adapters", "adapter-tags", "rescan"}
+    assert historical_seven <= current_public and len(current_public) == 40
     assert set(choices) == current_public
     # The protected property: no private, experimental, staging or SQLite route is public.
     assert not [c for c in choices if c.startswith("_")

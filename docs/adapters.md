@@ -455,6 +455,65 @@ and prints one listing, and it writes nothing.
   literal. A pattern is `null` above 1,024 code points or when the tag contains
   U+0000.
 
+#### Rescan and merge (`rescan`)
+
+`runevidence rescan PATH --adapter tensorboard` folds new observations into an
+existing schema 0.5 to 0.11 manifest instead of writing a fresh one. Existing
+entries keep their ids and their order; the merge only appends new entries,
+refreshes the bytes of changed artifacts and, on request, replaces a recorded
+value or drops an uncited stale result. The declared schema does not change and
+`rescan` never migrates.
+
+- **Identity:** an artifact matches by its canonical relative path, and a
+  result by the tuple of that path, locator kind, tag, step, occurrence and
+  element. A leading `./` is ignored, separators fold only on Windows, and case
+  is significant on a case-sensitive filesystem.
+- **Classes:** every entry falls into one of `added`, `unchanged`, a changed
+  verdict (value, digest or type conflict), `stale`, `out_of_scope`,
+  `orphaned`, `authored_preserved` or `not_found`; an unrecorded non-regular
+  discovery is reported separately as `skipped`. The text report names each
+  entry, and `--json` prints one `runevidence-rescan-v1` document whose counts
+  equal its arrays.
+- **Opt-ins:** the `--include-*` flags select both what is compared and the
+  schema the adapter would write, and that schema must equal the manifest's
+  declared version, so a 0.7 manifest needs `--include-histograms`. A recorded
+  kind that the flags do not select is `out_of_scope` (reason
+  `kind-not-enabled`) and stays in the manifest. `--tags` narrows the
+  comparison further: an unselected tag is `out_of_scope`
+  (`tag-not-selected`) and is never reported stale, so a narrow rescan cannot
+  prune results outside its filter.
+- **Values and digests:** a value that no longer matches refuses the whole merge
+  (`RESCAN_CONFLICT`, exit 2, nothing written) unless `--accept-values` is
+  given. A changed artifact digest is refreshed automatically when every result
+  on that artifact was compared; when some result was not compared the artifact
+  reports a digest conflict and needs `--accept-digest`. A stale result is kept
+  and reported; `--prune-stale` removes only results that no claim, evidence or
+  relationship cites, and refuses when a selected stale result is cited.
+- **No backup on a refusal or a dry run:** a real merge writes the replaced
+  manifest as the next `runevidence.json.bak` generation (`.bak`, `.bak.2`, and
+  so on) before replacing it, after building, validating, capping and staging
+  the document in memory. A refusal is one fixed line on stdout and exits `2`
+  with the manifest byte-identical and no backup. `--dry-run` prints the same
+  report and the delivered `Dry run: nothing was written.` line, takes no lock,
+  makes no backup and calls no write.
+- **Refused surface:** preflight refuses a recorded directory or `volatile`
+  artifact, RunEvidence's own manifest or a backup generation as an artifact,
+  a path spelling that is not a canonical relative path, and a recorded path
+  that is already a directory, symlink, FIFO or socket. These are refused
+  before discovery, so a dry run cannot report them as a type change; a recorded
+  path that changes type after preflight is dropped from extraction and
+  reported as a type conflict, never merged.
+- **Caps:** the same 10,000-result and 16 MiB tag budgets as `init`, plus a
+  64 MiB manifest file and 64 MiB of staged text; the event-file read stays
+  128 MiB. A merged document that would exceed a limit is refused before the
+  backup.
+- **Relation to `init --force`:** `rescan` never replaces the manifest. A forced
+  `init` over a manifest that still holds results, claims or relationships is
+  no longer silent: a schema 0.1 manifest, or a file that does not parse,
+  reports what it would lose and needs `--accept-loss`, while a manifest that
+  declares schema 0.2 to 0.11 keeps its existing refusal. For 0.5 to 0.11
+  `rescan` is the route that adds new observations.
+
 See the [complete TensorBoard guide](tensorboard-guide.md) for the flag table, caps and
 per-kind behavior. See
 [Schema 0.5 TensorBoard scalar locators](../README.md#schema-05-tensorboard-scalar-locators-slice-d).

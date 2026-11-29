@@ -141,7 +141,7 @@ def test_run_derived_from_run_carries_its_inputs(experiment):
 
 
 def test_init_force_reports_every_kind_of_hand_written_data(sweep, capsys):
-    assert main(["init", str(sweep), "--force"]) == 0
+    assert main(["init", str(sweep), "--force", "--accept-loss"]) == 0
     out = capsys.readouterr().out
     assert "6 results, 2 claims, 20 relationships, 5 runs" in out
     assert "run_id/kind/metadata on 32 artifacts" in out
@@ -151,7 +151,7 @@ def test_init_force_reports_every_kind_of_hand_written_data(sweep, capsys):
 def test_init_force_notes_artifacts_whose_id_changes(tmp_path, capsys):
     root = tmp_path / "sk"
     shutil.copytree(REPO / "examples" / "dogfood-sklearn", root)
-    assert main(["init", str(root), "--force"]) == 0
+    assert main(["init", str(root), "--force", "--accept-loss"]) == 0
     assert "'report' is now 'REPORT.md'" in capsys.readouterr().out
 
 
@@ -161,7 +161,7 @@ def test_init_force_reports_edited_params_on_surviving_runs(tmp_path, capsys):
     assert main(["init", str(tmp_path)]) == 0
     edit(tmp_path, lambda doc: doc["runs"][0]["params"].update(lr=0.1))
     capsys.readouterr()
-    assert main(["init", str(tmp_path), "--force"]) == 0
+    assert main(["init", str(tmp_path), "--force", "--accept-loss"]) == 0
     out = capsys.readouterr().out
     assert "name/params/metadata on 1 run" in out
     assert "WARNING" in out

@@ -52,8 +52,8 @@ rungraph report study/               -> explain the workspace
 
 Start with one folder and the built-in `generic` adapter. Add an adapter only when you point
 at a tool's own log layout. Analysis and validation commands are offline and read-only;
-authoring commands write the manifest or workspace document you name (plus the documented
-backup generations). Neither tool trains, launches jobs or phones home.
+authoring and merge commands write the manifest or workspace document you name (plus the
+documented backup generations). Neither tool trains, launches jobs or phones home.
 
 ---
 
@@ -370,7 +370,7 @@ diverged job. Write-up: [docs/dogfood-mlp-sweep-20261025.md](https://github.com/
 | `runevidence inspect PATH` | Summarize the manifest, then run every check, also listing files the manifest does not track (`--markdown` for a shareable report). |
 | `runevidence comparability BASELINE TARGET --baseline-result ID --target-result ID [--json]` | Experimental read-only comparison of five mandatory recorded conditions across two manifests (no artifact checks; exit `0` comparable, `1` different, `2` unavailable). `--preflight` is a text-only read-only readiness listing/pair check (no JSON; exit `0` list/ready, `1` not ready, `2` load/unknown/invalid). See [Comparability (verdict CLI experimental)](#comparability-verdict-cli-experimental). |
 | `runevidence assess BASELINE TARGET --baseline-result ID --target-result ID [--json] [--directory-artifacts]` | Read-only combined verdict: recorded-condition comparability, artifact integrity, and whether each selected result value was actually verified. Exit `0` permitted (all three), `1` not permitted, `2` load failure. |
-| `runevidence init [PATH]` | Scan a folder and write a starter `runevidence.json` (`--adapter`, `--name`, `--id`, `--force`, `--tags PATTERN`, `--include-strings`, `--include-histograms`, `--volatile GLOB`). With `--force`, the old manifest is kept as a backup, because a fresh scan does not carry over hand-written results and claims. See [Backups from `init --force`](#backups-from-init---force). |
+| `runevidence init [PATH]` | Scan a folder and write a starter `runevidence.json` (`--adapter`, `--name`, `--id`, `--force`, `--accept-loss`, `--tags PATTERN`, `--include-strings`, `--include-histograms`, `--volatile GLOB`). With `--force`, the old manifest is kept as a backup, because a fresh scan does not carry over hand-written results and claims; replacing a manifest that holds authored data or does not parse requires `--accept-loss`, which binds the acknowledged snapshot to the write. See [Backups from `init --force`](#backups-from-init---force). |
 | `runevidence migrate PATH --to 0.2\|0.3\|0.4\|0.5\|0.6\|0.7\|0.8\|0.9\|0.10\|0.11 [--dry-run] [--json]` | Declare an existing valid manifest as the chosen schema without changing any recorded value. Exits `0` on success, no-op or dry run; `2` on refusal or failure. There is no inference and no downgrade. See [Migrating a manifest to 0.2](#migrating-a-manifest-to-02), [Schema 0.4 CSV cell locators](#schema-04-csv-cell-locators-slice-c) and [Schema 0.5 TensorBoard scalar locators](#schema-05-tensorboard-scalar-locators-slice-d). |
 | `runevidence conditions PATH --run RUN_ID [--patch FILE\|-] [--clear FIELD]... [--dry-run] [--json]` | Set or clear recorded run conditions on a schema 0.2 or later manifest from a local JSON patch; no condition values on the command line. Exits `0` on success, no-op or dry run; `2` on refusal or failure. See [Authoring run conditions](#authoring-run-conditions). |
 | `runevidence capture PATH --run RUN_ID [--dry-run] [--json]` | Record the run's git `HEAD` as `source_revision` and a small environment snapshot (Python, platform, machine, dirty state). Requires schema 0.2+ and a git repository. |
@@ -387,6 +387,7 @@ diverged job. Write-up: [docs/dogfood-mlp-sweep-20261025.md](https://github.com/
 | `runevidence db-import --db FILE --output FILE` | Rebuild a JSON manifest from a derived cache (`--force`, `--json`); the imported JSON is validated before writing. A replaced output is kept as a new `.bak` generation, and the write takes the normal admission lock where supported. |
 | `runevidence adapters` | List installed adapters (`--json` for names, descriptions and modules). The optional packages are Hydra, MLflow, TensorBoard, Sacred, Keras, Lightning and W&B summary. |
 | `runevidence adapter-tags PATH --adapter NAME [--json]` | Read-only scalar tag inventory for one folder: every distinct supported scalar tag with its entry count and a literal `init --tags` pattern. Prints one listing in text or `--json` in one `runevidence-adapter-tags-v1` document; never reads or writes a manifest, produces no schema or result, and does not assess claim validity. See the [TensorBoard guide](https://github.com/shihaab453/rungraph/blob/main/docs/tensorboard-guide.md). |
+| `runevidence rescan PATH [--adapter NAME] [--tags PATTERN]... [--include-strings] [--include-histograms] [--include-images] [--include-audio] [--include-tensors] [--include-tf2-media] [--include-tf2-histograms] [--accept-values] [--prune-stale] [--accept-digest] [--dry-run] [--json]` | Merge new observations into an existing schema 0.5 to 0.11 manifest without losing authored runs, results, claims or relationships: appended entries, refreshed digests, opt-in value acceptance, and uncited stale-result pruning, all under one writer lock and one atomic replacement. Every run reports ten classes plus `skipped` (`added`, `unchanged`, `changed`, digest and type conflicts, `stale`, `out_of_scope`, `orphaned`, `authored_preserved`, `not_found`); `--json` prints one `runevidence-rescan-v1` document whose counts equal its arrays. A changed artifact digest is refreshed when every result on it was compared; `--accept-digest` also accepts one that leaves a result uncompared. The `--include-*` flags must select the manifest's declared schema, and `--tags` narrows the comparison only: a result outside either selection is kept as out of scope instead of being dropped. A refusal exits `2` with one fixed line, nothing written and no backup; `--dry-run` reports the same plan without a lock, a backup or a write. No schema change and no migration. See [Resumed runs and rescan](https://github.com/shihaab453/rungraph/blob/main/docs/tensorboard-guide.md#resumed-runs-and-rescan). |
 
 ### Analysis and review commands
 
@@ -656,16 +657,16 @@ know whether something passed without reading the text.
 | --- | --- |
 | `0` | No errors. Warnings may exist unless `--strict`. |
 | `1` | The evidence has problems: errors, or warnings under `--strict`. |
-| `2` | The check could not produce a pass/difference decision, either because it could not run or because a completed check returned an unavailable or inconclusive result: manifest missing, not valid JSON, or does not match the schema; bad arguments; `init` refused to overwrite, or could not write its backup or the new manifest (the old manifest is left as it was); `rehash` or `add` could not make the change (nothing was written; the `--directory` forms can exit `2` after a backup or a completed replacement, with a phase-specific line saying so); `migrate` refused the migration or could not write the migrated manifest (this command did not replace the manifest; another writer may have changed it); `conditions` refused the update or could not write the updated manifest (the manifest was not replaced; a completed backup may remain, and another writer may have changed it); on a host with POSIX directory flock, a built-in writer found the folder admission lock held by another RunEvidence writer (`BUSY`), or the mandatory lock could not be taken (`LOCK_UNAVAILABLE`); nothing was written in either case. |
+| `2` | The check could not produce a pass/difference decision, either because it could not run or because a completed check returned an unavailable or inconclusive result: manifest missing, not valid JSON, or does not match the schema; bad arguments; `init` refused to overwrite, or could not write its backup or the new manifest (the old manifest is left as it was); `rehash` or `add` could not make the change (nothing was written; the `--directory` forms can exit `2` after a backup or a completed replacement, with a phase-specific line saying so); `migrate` refused the migration or could not write the migrated manifest (this command did not replace the manifest; another writer may have changed it); `conditions` refused the update or could not write the updated manifest (the manifest was not replaced; a completed backup may remain, and another writer may have changed it); `rescan` refused the merge, or could not write the merged manifest after its backup (the manifest was not replaced; a completed backup may remain, and another writer may have changed it); on a host with POSIX directory flock, a built-in writer found the folder admission lock held by another RunEvidence writer (`BUSY`), or the mandatory lock could not be taken (`LOCK_UNAVAILABLE`); nothing was written in either case. |
 
 For `comparability`, exit `2` includes `INSUFFICIENT_EVIDENCE` after a completed
 evaluation, core-rejected input, manifest load or mapping failures, internal
 errors and invalid arguments. It is not only a failure to check.
 
 `validate`, `inspect` and `adapters` never write anything. `schema -o FILE`
-writes the schema to that file. `init`, `migrate`, `conditions`, `rehash` and
-`add` write the manifest; `init --force`, `migrate` and `conditions` also keep
-the previous manifest as a backup.
+writes the schema to that file. `init`, `migrate`, `conditions`, `rehash`,
+`add` and `rescan` write the manifest; `init --force`, `migrate`, `conditions`
+and a real `rescan` also keep the previous manifest as a backup.
 
 ### Backups from `init --force`
 
@@ -688,7 +689,30 @@ The schema-0.2+ refusal messages say to move the manifest aside before
 re-initializing. Move it **outside** the experiment folder, or rename it to the
 canonical backup names `runevidence.json.bak`, `runevidence.json.bak.2`, and so
 on: a copy with any other name inside the folder is ordinary content and will
-be hashed as an artifact by the next `init`.
+be hashed as an artifact by the next `init`. For a declared 0.5 to 0.11
+manifest, `rescan` is the route that adds new observations without rewriting
+the file, and `migrate` changes only the declared version.
+
+Replacing a manifest that still holds data needs `--accept-loss`. This gate
+applies to a schema 0.1 manifest and to a file that does not parse; a manifest
+that declares schema 0.2 to 0.11 keeps its existing refusal above. `init
+--force` still overwrites, but it first builds a loss report: every old
+result, claim and relationship, each artifact it would drop (by path) or
+rename (by ID), each dropped run, and every edited `name`/`params`/`metadata`,
+`run_id`/`kind`/`metadata`, `volatile` flag and project field. Without
+`--accept-loss` it prints that report and exits `2` before any backup, so a
+refused `--force` leaves the folder byte-identical. A manifest that does not
+parse is reported by its byte count and sha256 and also needs the flag. An
+empty manifest, one with no runs, artifacts, results, evidence or
+relationships and no project description or tags, proceeds as before.
+`--accept-loss` without `--force` is a usage error.
+
+With `--accept-loss`, `init` backs up, replaces the file and prints the same
+loss lines as warnings, so you can copy back anything you still need. The
+acknowledgement is bound to the snapshot it describes: `init` reads the old
+bytes once, computes the report from them, and the replacement re-checks those
+bytes before `os.replace`, so a concurrent change is refused instead of
+replacing bytes you never saw.
 
 The backup is written and read back before the manifest is touched, and the
 new manifest is staged beside the old one before replacing it. If either
@@ -1290,11 +1314,12 @@ Read these before relying on a green `validate` for anything important.
   `runevidence --help` says the same next to the exit codes.
 - **One cooperating writer at a time (POSIX directory flock).** Where
   `fcntl.flock` is available, `init` (including `--force`), `add`, `rehash`,
-  `migrate` and `conditions` take one non-blocking lock on the manifest folder
-  before loading it and hold it through the save; a second RunEvidence CLI
-  writer exits `2` with a fixed `BUSY` line (or `error.code: "BUSY"` in the
-  existing migrate/conditions JSON envelope) and writes nothing. There the lock
-  is mandatory: if it cannot be taken for any other reason, the command exits
+  `migrate`, `conditions` and a real `rescan` take one non-blocking lock on the
+  manifest folder before loading it and hold it through the save; a second
+  RunEvidence CLI writer exits `2` with a fixed `BUSY` line (or `error.code:
+  "BUSY"` in the existing migrate/conditions JSON envelope) and writes
+  nothing. There the lock is mandatory: if it cannot be taken for any other
+  reason, the command exits
   `2` with a fixed `LOCK_UNAVAILABLE` refusal and writes nothing, never an
   unlocked write. Admission resolves the target, locks its folder, and
   re-resolves the target before loading; a retarget in that gap is retried a
@@ -1495,16 +1520,19 @@ Read these before relying on a green `validate` for anything important.
 Two envelope families are stable:
 
 - `runevidence-*`: `validate`/`inspect` reports, the comparability result and error
-  documents, the `assess` document, fingerprints, the review/diff routes and the
-  `adapter-tags` inventory. `--json` is available on every analysis route and on
-  `adapter-tags`; `comparability --preflight` is deliberately text-only.
+  documents, the `assess` document, fingerprints, the review/diff routes, the
+  `adapter-tags` inventory and the `rescan` merge report. `--json` is available on
+  every analysis route, on `adapter-tags` and on `rescan`; `comparability --preflight`
+  is deliberately text-only.
 - `rungraph-*`: `discover`, `init`, `validate`, `report`, `compare`, `matrix`, `leaderboard`,
   `stats`, `member`, `claim`, `relationship` and `patch` accept `--json`; `graph` selects JSON or DOT
   with `--format`; `impact` always emits JSON. Errors use the shared `rungraph-error`
   document.
 
 Write and diagnostic commands (`init`, `rehash`, `add`, `schema`, `adapters`, `capture` unless
-`--json`) print text only and say so in their help.
+`--json`) print text only and say so in their help. `rescan` is the exception among the
+writers: it prints the text report, or one `runevidence-rescan-v1` document with `--json`,
+including on a refusal.
 
 ## Non-goals (V1)
 

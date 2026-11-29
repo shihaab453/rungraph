@@ -39,7 +39,7 @@ platform bounds, F3 and B6, listed under Limitations.
 
 ## Verification evidence
 
-- **Full suite**: 6,658 passed, 138 skipped on Python 3.12; 6,441 passed, 141 skipped on
+- **Full suite**: 6,825 passed, 138 skipped on Python 3.12; 6,778 passed, 146 skipped on
   Python 3.10 with pydantic 2.6.4.
 - **Monorepo CI**: Ubuntu and Windows × Python 3.10 and 3.14, plus minimum dependencies on
   3.10; the packaging advisory and the install-and-run wheel smoke run on every pull request.
@@ -55,6 +55,15 @@ platform bounds, F3 and B6, listed under Limitations.
   each exactly as `validate` does, and leaves only jsonl/csv-cell/pointer/
   locator-less results on a target unhandled. Covered by
   `tests/test_refresh_locators.py`.
+- **Rescan and merge**: `rescan` folds new TensorBoard observations into an existing
+  schema 0.5 to 0.11 manifest without rewriting authored entries, under one folder
+  lock and one atomic replacement, reporting ten classes plus `skipped` in text or in
+  one `runevidence-rescan-v1` document. A refusal, a dry run and every pre-write
+  validation or cap leave the manifest byte-identical and create no backup. Forced
+  `init` over a manifest that still holds data reports the loss and needs
+  `--accept-loss`, bound to the bytes that were reported. Covered by
+  `tests/test_rescan_core.py`, `tests/test_rescan_cli.py` and
+  `tests/test_rescan_init.py`, with 12 mutation probes that each kill a named test.
 - **Schema 0.11 (P3)**: structured TF2 `[k,3]` histograms, covered by
   `tests/test_schema_0_11.py`, `test_schema_0_11_migration.py`, `test_cli_tf2_histograms.py`
   and `test_tensorboard_tf2_histograms.py`.

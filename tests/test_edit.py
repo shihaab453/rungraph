@@ -101,7 +101,7 @@ def test_volatile_metrics_still_check_recorded_result_values(experiment, capsys)
 def test_manifests_without_the_field_still_load_and_are_written_without_it(experiment, tmp_path, capsys):
     assert "volatile" not in json.dumps(read_doc(experiment))
     assert codes(experiment) == []
-    main(["init", str(experiment), "--force"])
+    main(["init", str(experiment), "--force", "--accept-loss"])
     assert '"volatile"' not in (experiment / MANIFEST).read_text(encoding="utf-8")
 
 
@@ -130,7 +130,7 @@ def test_init_force_warns_when_regeneration_drops_volatile_flags(tmp_path, capsy
     before = (tmp_path / MANIFEST).read_bytes()
     capsys.readouterr()
 
-    assert main(["init", str(tmp_path), "--force"]) == 0
+    assert main(["init", str(tmp_path), "--force", "--accept-loss"]) == 0
 
     assert "volatile flag on 1 artifact" in capsys.readouterr().out
     assert (tmp_path / (MANIFEST + ".bak")).read_bytes() == before

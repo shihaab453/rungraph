@@ -87,13 +87,13 @@ def test_identical_file_elsewhere_is_suggested_as_moved(dogfood):
 
 def test_init_force_backs_up_hand_written_annotations(dogfood, capsys):
     before = (dogfood / MANIFEST).read_bytes()
-    assert main(["init", str(dogfood), "--force"]) == 0
+    assert main(["init", str(dogfood), "--force", "--accept-loss"]) == 0
     out = capsys.readouterr().out
     assert (dogfood / "runevidence.json.bak").read_bytes() == before
     assert "4 results, 2 claims, 6 relationships" in out
 
     # The backup is neither tracked by a later init nor reported as untracked.
-    assert main(["init", str(dogfood), "--force"]) == 0
+    assert main(["init", str(dogfood), "--force", "--accept-loss"]) == 0
     paths = [a["path"] for a in json.loads((dogfood / MANIFEST).read_text(encoding="utf-8"))["artifacts"]]
     assert "runevidence.json.bak" not in paths
     report = run_checks(load_manifest(dogfood), include_untracked=True)
