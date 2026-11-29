@@ -94,30 +94,42 @@ def _realpath_lives_in(root: Path, target: Path) -> bool:
     return target_s == root_s or target_s.startswith(root_s + os.sep)
 
 
-def iter_files(root: Path, folder: Optional[Path] = None):
-    """Yield every regular file physically under root as a POSIX relative path.
+def _iter_files_walk(
+    root: Path,
+    folder: Optional[Path],
+    *,
+    sort: bool,
+    max_entries: Optional[int],
+):
+    """Walk ``folder`` (or ``root``) and yield regular files under ``root``.
 
-    A directory link (symbolic link or Windows junction) is followed only when
-    it resolves inside root; anything outside is pruned before traversal, so a
-    scan never reads another folder's bytes. Resolved directories on the
-    current branch are remembered to stop link cycles deterministically. A
-    scan is bounded by ``MAX_SCAN_DEPTH``, ``MAX_SCAN_DIRECTORIES`` and
-    ``MAX_SCAN_FILES``; exceeding one raises ``ScanLimitError`` instead of
-    silently returning a partial list."""
+    ``sort=True`` reproduces the delivered walker: each directory is listed,
+    sorted by name and split into files and subdirectories, files are yielded
+    before subdirectories, and the regular-file count is charged to
+    ``MAX_SCAN_FILES``. ``sort=False`` keeps the ``os.scandir`` iterator open,
+    yields each regular file as it is seen and descends immediately, so no
+    per-directory list exists and memory is O(depth).
+
+    ``max_entries`` counts every entry ``os.scandir`` yields, before it is
+    classified, and replaces the regular-file counter when it is not ``None``;
+    passing the cap raises ``ScanLimitError``. A directory link is followed
+    only when it resolves inside ``root``, an outside link is pruned, and a
+    repeated resolved ancestor stops a cycle. An unreadable directory is
+    skipped."""
     base = folder if folder is not None else root
     base_real = _real(base)
     if base_real is None:
         return
-    state = {"directories": 0, "files": 0}
+    state = {"directories": 0, "files": 0, "entries": 0}
 
-    def walk(current: Path, ancestors: set[str], depth: int):
-        if depth > MAX_SCAN_DEPTH:
-            raise ScanLimitError(f"folder depth exceeds {MAX_SCAN_DEPTH}")
-        state["directories"] += 1
-        if state["directories"] > MAX_SCAN_DIRECTORIES:
-            raise ScanLimitError(
-                f"more than {MAX_SCAN_DIRECTORIES} folders were scanned"
-            )
+    def count_entry() -> None:
+        if max_entries is None:
+            return
+        state["entries"] += 1
+        if state["entries"] > max_entries:
+            raise ScanLimitError(f"more than {max_entries} entries were scanned")
+
+    def walk_sorted(current: Path, ancestors: set[str], depth: int):
         try:
             entries = sorted(os.scandir(current), key=lambda entry: entry.name)
         except OSError:
@@ -125,6 +137,7 @@ def iter_files(root: Path, folder: Optional[Path] = None):
         dirs: list[tuple[Path, str]] = []
         files: list[Path] = []
         for entry in entries:
+            count_entry()
             full = Path(entry.path)
             try:
                 is_dir = entry.is_dir(follow_symlinks=True)
@@ -153,7 +166,85 @@ def iter_files(root: Path, folder: Optional[Path] = None):
         for full, real in dirs:
             yield from walk(full, ancestors | {real}, depth + 1)
 
+    def walk_streamed(current: Path, ancestors: set[str], depth: int):
+        try:
+            entries = os.scandir(current)
+        except OSError:
+            return
+        try:
+            for entry in entries:
+                count_entry()
+                full = Path(entry.path)
+                try:
+                    is_dir = entry.is_dir(follow_symlinks=True)
+                except OSError:
+                    is_dir = False
+                if is_dir:
+                    if entry.name in IGNORED_DIRS or not _within(root, full):
+                        continue
+                    real = _real(full)
+                    if real is None or real in ancestors:
+                        continue
+                    yield from walk(full, ancestors | {real}, depth + 1)
+                    continue
+                try:
+                    if not entry.is_file(follow_symlinks=True):
+                        continue
+                except OSError:
+                    continue
+                if _within(root, full):
+                    yield full.relative_to(root).as_posix()
+        except ScanLimitError:
+            # The cap is a ScanLimitError, which is itself an OSError; it must
+            # never be mistaken for an unreadable directory.
+            raise
+        except OSError:
+            return
+        finally:
+            entries.close()
+
+    def walk(current: Path, ancestors: set[str], depth: int):
+        if depth > MAX_SCAN_DEPTH:
+            raise ScanLimitError(f"folder depth exceeds {MAX_SCAN_DEPTH}")
+        state["directories"] += 1
+        if state["directories"] > MAX_SCAN_DIRECTORIES:
+            raise ScanLimitError(
+                f"more than {MAX_SCAN_DIRECTORIES} folders were scanned"
+            )
+        if sort:
+            yield from walk_sorted(current, ancestors, depth)
+        else:
+            yield from walk_streamed(current, ancestors, depth)
+
     yield from walk(base, {base_real}, 0)
+
+
+def iter_files(root: Path, folder: Optional[Path] = None):
+    """Yield every regular file physically under root as a POSIX relative path.
+
+    A directory link (symbolic link or Windows junction) is followed only when
+    it resolves inside root; anything outside is pruned before traversal, so a
+    scan never reads another folder's bytes. Resolved directories on the
+    current branch are remembered to stop link cycles deterministically. A
+    scan is bounded by ``MAX_SCAN_DEPTH``, ``MAX_SCAN_DIRECTORIES`` and
+    ``MAX_SCAN_FILES``; exceeding one raises ``ScanLimitError`` instead of
+    silently returning a partial list."""
+    yield from _iter_files_walk(root, folder, sort=True, max_entries=None)
+
+
+def iter_scan_files(root: Path, *, max_entries: int):
+    """Yield every regular file physically under root in ``os.scandir`` order.
+
+    Unlike ``iter_files`` this walk never sorts or materialises a directory,
+    so a folder of any size costs O(1) memory and the walk holds at most one
+    open iterator per depth. Every entry ``os.scandir`` yields counts against
+    ``max_entries`` before it is classified: regular files, directories,
+    links including dangling ones, FIFOs, sockets, ignored directory entries
+    and containment rejects all count. ``IGNORED_DIRS`` are not descended
+    into, but the ignored entry itself counts. Exceeding the cap raises
+    ``ScanLimitError``. The delivered symlink, containment, cycle, depth,
+    folder and unreadable-directory rules are unchanged."""
+    yield from _iter_files_walk(root, None, sort=False, max_entries=max_entries)
 
 
 # --- protected path reading -------------------------------------------------
@@ -1497,6 +1588,91 @@ def _read_tensorboard_snapshot(
         "ok",
         Snapshot(data=buffer, digest=digest.hexdigest(), size=total, over_cap=False),
     )
+
+
+def _read_scan_parts(
+    root: Path,
+    parts: Optional[tuple[str, ...]],
+    *,
+    cap: int,
+    total_cap: int,
+    read_so_far: int,
+) -> tuple[str, Optional[bytes], int]:
+    """Read bounded bytes through the protected descriptor walk, without hashing.
+
+    Returns ``(state, data, size)``. ``data`` is the bytes read only for
+    ``ok``; ``size`` is always the number of bytes actually read, so the
+    caller can charge them against an invocation-wide budget. ``parts is None``
+    is a refused spelling; any non-``ok`` walk state is returned under its own
+    name. Containment is the descriptor walk alone, exactly as
+    ``_read_snapshot_parts``.
+
+    Metadata refusals come first and read nothing: a non-regular descriptor or
+    an identity that differs from the pre-open ``lstat`` is ``changed``, then a
+    size above ``cap`` is ``over-cap``, then a size that would exceed
+    ``total_cap`` is ``over-total``. Each read asks for
+    ``min(_READ_CHUNK, cap + 1 - total)`` bytes, so the file is never read past
+    ``cap + 1``; a chunk that crosses the cap is ``over-cap`` and the budget is
+    re-checked before every chunk, so mid-read growth is caught with the bytes
+    actually read. A post-read stat with a different ``(st_dev, st_ino)`` is
+    ``changed``; a missing leaf is ``changed`` and any other ``OSError`` there
+    is ``unreadable``. ``None`` (the path fallback with no parent descriptor)
+    skips the identity comparison and leaves the size comparison to decide.
+    Descriptors close in a ``finally``; nothing is hashed and no value is
+    retained for a refused state."""
+    if parts is None:
+        return "refused-path", None, 0
+    opened = _open_protected(root, parts)
+    if opened.state != "ok":
+        return opened.state, None, 0
+    assert opened.fd is not None and opened.before is not None
+    try:
+        try:
+            current = os.fstat(opened.fd)
+        except OSError:
+            return "unreadable", None, 0
+        if not stat.S_ISREG(current.st_mode):
+            return "changed", None, 0
+        if _identity(current) != _identity(opened.before):
+            return "changed", None, 0
+        if current.st_size > cap:
+            return "over-cap", None, 0
+        if read_so_far + current.st_size > total_cap:
+            return "over-total", None, 0
+
+        # Sized from the descriptor, and only extended by bytes that arrive.
+        buffer = bytearray(current.st_size)
+        total = 0
+        while True:
+            if read_so_far + total > total_cap:
+                return "over-total", None, total
+            try:
+                chunk = os.read(opened.fd, min(_READ_CHUNK, cap + 1 - total))
+            except OSError:
+                if total > cap:
+                    return "over-cap", None, total
+                return "unreadable", None, total
+            if not chunk:
+                break
+            buffer[total : total + len(chunk)] = chunk
+            total += len(chunk)
+            if total > cap:
+                return "over-cap", None, total
+
+        try:
+            after = _post_read_stat(opened)
+        except OSError as exc:
+            if exc.errno in (errno.ENOENT, errno.ENOTDIR):
+                return "changed", None, total
+            return "unreadable", None, total
+        if after is not None and _identity(after) != _identity(opened.before):
+            return "changed", None, total
+        if total != current.st_size:
+            return "changed", None, total
+        del buffer[total:]
+        return "ok", bytes(buffer), total
+    finally:
+        _close_protected(opened)
 
 
 def _read_snapshot(target: Path, root: Path) -> SnapshotRead:
