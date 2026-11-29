@@ -184,6 +184,9 @@ HISTORICAL_39_ROUTE_CLI_HASH = frozenset({
     # adapter-tags read-only route (2026-11-29): 39-route surface.
     "5d05f3c80f3967876438087d213e63bc9d2bfea7d8e45c1a570bc4a7e6d2e835",  # LF
     "f59f4b0575920db2d8e63ec3ba029c363108cf78d42b8451d8fd145c562e0bb5",  # CRLF
+    # schema 0.5-0.11 scalar refresh help text (2026-11-29): 39-route surface.
+    "dca564bbf50d099fcca89e05a0e455a7714713d527b433c83b7ded3c5d7f7351",  # LF
+    "3831f364f6ffcb73a28c900ae975fd16fa9f43ffcebed6fbfb9aa4210031b0b0",  # CRLF
 })
 HISTORICAL_READER_HASHES = (
     # Capture (2026-11-16): the 30-route reader assertion was updated for capture.
@@ -223,9 +226,10 @@ HISTORICAL_READER_DIGEST_23 = (
 # pin is an exact byte SHA-256. Nothing is normalized during checking. Static
 # != plugin safety.
 CLI_HASH = frozenset({
-    # schema 0.5-0.11 scalar refresh help text (2026-11-29): 39-route surface.
-    "dca564bbf50d099fcca89e05a0e455a7714713d527b433c83b7ded3c5d7f7351",  # LF
-    "3831f364f6ffcb73a28c900ae975fd16fa9f43ffcebed6fbfb9aa4210031b0b0",  # CRLF
+    # schema 0.5-0.11 TensorBoard locator refresh help text (2026-11-29):
+    # 39-route surface.
+    "d461ff7a64f8444ff6922714a15bea0526c17e0a9d078c08dc328c54ccdeebdc",  # LF
+    "f96366cc348fad95ef2544a7a4c1def39b3547aae19ddb9ba6d596d8e695147d",  # CRLF
 })
 # PC3R2 corrected loader plus the PC4, Stage 2b, Stage 3d-2c1 and Stage 3d-3
 # route-set reconciliations.
