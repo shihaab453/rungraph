@@ -1,6 +1,9 @@
-# MLflow environment claims: three reported tags (RFC v0.4)
+# MLflow environment claims: three reported tags (RFC v0.5)
 
 Status: **DESIGN PROPOSAL. NOTHING IMPLEMENTED AND NOTHING AUTHORIZED BY THIS DOCUMENT.**
+
+Base: a `main` that contains the delivered rescan merge (`2ee4b86` or later), needed only so the docs anchors
+below resolve. The adapter imports nothing from that feature (section 6).
 
 The MLflow adapter copies up to three machine-validated, MLflow-reported values from a run's tag files into
 schema 0.1 `run.metadata.mlflow.reported`. It does not parse environment declarations, write conditions, or
@@ -8,10 +11,14 @@ feed comparability. Every value is recorded as a reported tag, never as executio
 
 ## 0. Changes in this version
 
+- The canonical-path guard is a frozen predicate in the adapter, not an import from `runevidence.rescan`, so any
+  declared-compatible core 0.1.1 works (section 4).
+- `mlflow_version` requires at least one dot (`[0-9]+(\.[0-9]+)+((rc|post|dev)[0-9]+)?`); a bare `2` is omitted
+  as a numeric id (section 3).
+- A symlinked root omits claims on POSIX with `dir_fd` and can record them through the Windows fallback; the
+  privacy wording says what the alphabets forbid, not that no value can name a person (sections 1 and 4).
 - `git_commit` accepts exactly 40 or 64 lowercase hexadecimal characters (SHA-1 or SHA-256). Shorter, longer,
   uppercase or mixed-case values are omitted, so a short hex-shaped username no longer passes.
-- `mlflow_version` accepts digits and dots with an optional `rcN`, `postN` or `devN` suffix
-  (`[0-9]+(\.[0-9]+)*((rc|post|dev)[0-9]+)?`); `2.22.0rc1` matches, `+local`, `v` prefixes and letters do not.
 - `source_type` uses the six values MLflow 2.22.2 defines (`LOCAL`, `PROJECT`, `NOTEBOOK`, `JOB`, `RECIPE`,
   `UNKNOWN`). The earlier `PIPELINE` value is removed; a value outside the set is omitted.
 - `mlflow.version` is normally absent: stock MLflow does not write it as a run tag (the client version is stored
@@ -24,8 +31,9 @@ feed comparability. Every value is recorded as a reported tag, never as executio
 The delivered exclusions stand: `source_name`, the run's `source_version` field, `user_id`, `artifact_uri`,
 `artifact_location` and arbitrary tags stay out (`adapter.py:34-36`, `packages/runevidence-mlflow/README.md:71-76`,
 `docs/adapters.md:313-315`), and the privacy test (`test_mlflow_adapter.py:520-566`) is unchanged and passes.
-Verified anchors: `DIMENSION_ORDER` `:95-105`, field mapping `:107-117` (`environment` `:116`), `_add_dimension`
-`:410`, environment reads `:827-830` and `:861-864`, and the adapter metadata block `:169-206` (whitelist `:185-199`).
+Verified anchors: `_experimental_comparability_bridge.py` `DIMENSION_ORDER` `:95-105`, `FIELDS` `:107-117`
+(`environment` `:116`), `_add_dimension` `:410`, and environment reads `:827-830` and `:861-864`;
+`adapter.py` metadata block `:185-199`; `summaries.py` `read_bounded` `:219-254`.
 
 ## 1. Problem and scope
 
@@ -37,10 +45,10 @@ access, so they are declarations, not observations. This design copies up to thr
 metadata with a marker that says what they are, and does not answer whether two runs shared an executed
 environment: that needs declarations parsed, a comparison decision, and a separate admission.
 
-The values are bounded by machine patterns rather than free text. The three alphabets forbid separators, spaces,
-URIs and free text, so no field can hold a path or a bare account name. A hostile client can still choose a value
-shaped like a commit or a version, and the marker labels every value a client claim, not verified truth.
-`source_name` and `user_id` stay out, exactly as documented today.
+The values are bounded by machine patterns rather than free text. The alphabets forbid separators, spaces, URIs
+and free text, so no field can hold a path or a URI. A client can still choose a value shaped like a commit
+(including a 40-hex account name), a numeric id, or the literal enum token, and the marker labels every value a
+client claim, not verified truth. `source_name` and `user_id` stay out, exactly as documented today.
 
 ## 2. Recorded shape
 
@@ -89,7 +97,7 @@ disagreeing places cannot produce a chosen value.
 | Reported key | File under `<run>/tags/` | Stored only when the whole value matches | Bound |
 | --- | --- | --- | --- |
 | `git_commit` | `mlflow.source.git.commit` | `[0-9a-f]{40}\|[0-9a-f]{64}` | 1024 bytes |
-| `mlflow_version` | `mlflow.version` | `[0-9]+(\.[0-9]+)*((rc\|post\|dev)[0-9]+)?` | 1024 bytes |
+| `mlflow_version` | `mlflow.version` | `[0-9]+(\.[0-9]+)+((rc\|post\|dev)[0-9]+)?` | 1024 bytes |
 | `source_type` | `mlflow.source.type` | one of `LOCAL`, `PROJECT`, `NOTEBOOK`, `JOB`, `RECIPE`, `UNKNOWN` | 1024 bytes |
 
 - **The tag file is the source, not `meta.yaml`.** A real store writes one plain file per tag value at
@@ -106,10 +114,11 @@ disagreeing places cannot produce a chosen value.
   39, 41, 63 and 65 characters are omitted, as are uppercase and mixed-case values. A short hex string is also a
   plausible username or opaque id, so the strict length removes those values. The commit is never compared with
   `source_version`, never written to `run.metadata.source_revision`, and never read as a revision.
-- **A version is digits and dots plus one optional suffix.** Accepted: `2.22.2`, `2.22.0rc1`, `3.0.0dev0`,
-  `2.22.2post1`, `2`. Rejected: `v2.22.2`, `2.22.2+local`, `2.22.2.post1`, `2.22.2rc`, `2.22.2rc1x`,
-  `2.22.2-RC1`, ` 2.22.2` (section 9 lists the vectors). A dot before the suffix is rejected because the suffix is
-  not a dotted numeric segment, and `+local` needs a `+`, which the alphabet lacks.
+- **A version needs at least one dot.** Accepted: `2.22.2`, `2.22.0rc1`, `3.0.0dev0`, `2.22.2post1`.
+  Rejected: `2`, `v2.22.2`, `2.22.2+local`, `2.22.2.post1`, `2.22.2rc`, `2.22.2rc1x`, `2.22.2-RC1`,
+  ` 2.22.2` (section 9 lists the vectors). The dot requirement drops a bare integer, which is more likely a
+  numeric id than a client version; a dot before the suffix is rejected because the suffix is not a dotted
+  numeric segment, and `+local` needs a `+`, which the alphabet lacks.
 - **`mlflow.version` is normally absent.** The stock client writes no version tag: `mlflow.utils.mlflow_tags`
   defines no version key, and the client version is written into an `MLmodel` file as `mlflow_version`
   (`mlflow/models/model.py:68`). The file exists only when another tool tagged the run, so a normal store yields
@@ -119,9 +128,9 @@ disagreeing places cannot produce a chosen value.
   recipes report `RECIPE`. A value outside the set, including `local`, `LOCAL ` or `CONTAINER`, is omitted; a
   missing tag file is not an error, because the type is written for most runs and the commit only when known.
 - **Privacy is an alphabet rule, not an authenticity rule.** The alphabets forbid separators, spaces, URIs and
-  free text, so no field can hold a path or a bare account name. A hostile client can still choose a value shaped
-  like a commit or a version, and the marker labels every value a client claim, not verified truth;
-  `entry_point`, `git_branch` and `source_version` are gone.
+  free text, so no field can hold a path or a URI. A client can still choose a value shaped like a commit
+  (including a 40-hex account name), a numeric id, or the literal enum token, and the marker labels every value
+  a client claim, not verified truth; `entry_point`, `git_branch` and `source_version` are gone.
 - **Bound.** One kibibyte per file (`MAX_REPORTED_BYTES = 1024`), omitted whole rather than truncated. Three reads
   per run cap the text examined at 3 KiB, and `reported` never reaches the bridge, so its 16 KiB environment bound
   (`_experimental_comparability_bridge.py:143-144`) plays no part here.
@@ -132,26 +141,30 @@ disagreeing places cannot produce a chosen value.
    `root` and the run-relative folder `run_dir` when the info dict is built (`adapter.py:368-377`). Its signature
    is `_read_reported(root, run_dir)`. It reads three fixed paths and never lists `tags/`.
 2. **The constructed path must be canonical before anything is read.** For each key the helper builds
-   `f"{run_dir}/tags/{key}"` and applies `canonical_relative_path` (`rescan.py:170-191`), the same predicate the
-   rescan merge applies to recorded paths. It rejects an empty or non-UTF-8-encodable value, NUL and backslash,
-   an absolute path or drive letter, a trailing slash, an empty, `.` or `..` component, and a leading `./`, and it
-   requires the path to equal its own rescan key. A failure omits all three values for that run; the run, its
-   params, its artifacts and its results are unchanged, and no message is printed.
-3. **Why the guard is required.** `read_bounded` first rewrites `rel_path` with `rel_path.replace("\\", "/")`
-   (`summaries.py:228`) and only then rejects empty, `.` and `..` components (`summaries.py:231`). On POSIX a run
-   directory can literally be named `a\b`; the helper would name `a\b/tags/mlflow.source.type`, and the reader
-   would open `a/b/tags/mlflow.source.type`. The guard makes the path opened identical to the path named, so a
-   claim is never taken from a different file.
-4. Each path is read with `read_bounded` (`summaries.py:219-253`), already imported at `adapter.py:68`. That call
+   `f"{run_dir}/tags/{key}"` and applies `_canonical_reported_path`, a frozen module-private predicate: relative,
+   `/`-separated, no backslash, not absolute or drive-qualified, no leading `./`, no `.`, `..` or empty
+   component, no trailing `/`, no U+0000, valid UTF-8, and equal to its own rescan-style key (fold `\` only on
+   Windows, strip a leading `./`). It mirrors `canonical_relative_path` (`rescan.py:170-191`), but the adapter
+   defines it locally, so no import from `runevidence.rescan` and any declared-compatible core 0.1.1 works;
+   adapter tests pin the vectors in section 9. A failure omits all three values for that run, with no message.
+3. **Why the guard is required.** `read_bounded` rewrites `rel_path` with `rel_path.replace("\\", "/")`
+   (`summaries.py:228`) before rejecting empty, `.` and `..` components (`summaries.py:231`), so on POSIX a run
+   folder named `a\b` would read `a/b/tags/...`, a different file. The guard makes the opened path identical to
+   the named path. On Windows the reader's fold and the filesystem both treat `\` as a separator, so that
+   identity rests on the predicate rejecting every backslash and drive prefix, not on the reader.
+4. Each path is read with `read_bounded` (`summaries.py:219-254`), already imported at `adapter.py:68`. That call
    opens every parent with `O_NOFOLLOW|O_DIRECTORY` (`summaries.py:141-146`) and the leaf with
    `O_NOFOLLOW|O_NONBLOCK`, reads at most `cap + 1` bytes (`summaries.py:150-168`), and returns `over-cap`. A
    symlinked `tags` folder, a FIFO, a directory in place of the file, a missing file and a permissions failure all
    become "no value".
-5. **A symlinked root omits every reported value.** `read_bounded` opens the selected root itself with
-   `O_NOFOLLOW|O_DIRECTORY`, so a root path that is a symlink fails that open and every bounded read returns a
-   non-ok state. No run then yields `reported`, while discovery still follows the linked root because `_within`
-   compares real paths (`adapter.py:697-702`); runs, params and hashed artifacts are recorded as today. This is
-   reader behavior, not a new refusal: no message and no exit-code change.
+5. **A symlinked root is POSIX-specific.** The CLI resolves the input path (`cli.py:1207`), so the root passed to
+   `init` is not a symlink; only a direct adapter call can see one. On POSIX with `dir_fd`, `read_bounded` opens
+   the root with `O_NOFOLLOW|O_DIRECTORY` (`summaries.py:238`), that open fails, and every bounded read is non-ok,
+   so no run yields `reported`. On hosts without `dir_fd` (the Windows fallback, `summaries.py:233-234`),
+   `_read_direct` checks each child with `lstat` but never the root (`summaries.py:181-208`), so a symlinked root
+   can be followed and claims recorded. Discovery follows the linked root on both paths because `_within` compares
+   real paths (`adapter.py:697-702`); runs, params and hashed artifacts are recorded as today. No message and no
+   exit-code change.
 6. Bytes are decoded with strict UTF-8 and no error handler, so an invalid sequence and an encoded surrogate are
    omitted: no `surrogatepass`, no `errors="replace"`. The match is `re.fullmatch` (`re` is imported at
    `adapter.py:52`), and the string is never stripped, folded or sliced.
@@ -163,7 +176,7 @@ disagreeing places cannot produce a chosen value.
 
 ## 5. No-invention matrix and consumers
 
-| Dimension | v0.4 output | Mechanical reason | Residual risk |
+| Dimension | v0.5 output | Mechanical reason | Residual risk |
 | --- | --- | --- | --- |
 | `dataset_identity` | none | no `artifact.metadata.dataset_id` and no artifact kind `dataset`; the new kind is `environment-declaration` | a reader may read a model folder's declarations as a dataset payload |
 | `dataset_version` | none | no reported value becomes a version label; `Artifact.sha256` is a file hash and counts as a dataset version only for `kind: dataset` | the hash of a `conda.yaml` reads like a lockfile hash |
@@ -201,9 +214,9 @@ Consumers, none of which infers truth or comparability:
 
 - Add `MAX_REPORTED_BYTES = 1024` beside the metric caps (`adapter.py:561-563`), constants for the two patterns
   and the closed source-type set, and one helper `_read_reported(root: Path, run_dir: str) -> Optional[dict[str, Any]]`
-  returning the complete `reported` object, or `None` when no value survives. The canonical check imports
-  `runevidence.rescan.canonical_relative_path`; `runevidence` is already a dependency and `summaries` is already
-  imported from it (`adapter.py:68`).
+  returning the complete `reported` object, or `None` when no value survives. The canonical check is the local
+  `_canonical_reported_path` predicate (section 4), so no `runevidence.rescan` import is added; `runevidence`
+  stays a dependency for `summaries`, already imported (`adapter.py:68`).
 - Call the helper from `_read_experiments` while building the run info dict (`adapter.py:368-377`), store the
   result under a new `"reported"` key, and in `extract`, after the `unreadable_reasons` block (`adapter.py:199`),
   append `mlflow["reported"] = info["reported"]` only when it is not `None`.
@@ -235,7 +248,7 @@ starter manifest. `init --force` is unchanged, and `validate`, `rehash`, `condit
 
 | Input | Outcome |
 | --- | --- |
-| tag file absent, or not a regular file (directory, FIFO, symlink, linked `tags` folder, linked root) | omitted by the helper |
+| tag file absent, or not a regular file (directory, FIFO, symlink, linked `tags` folder, or a linked root on POSIX) | omitted by the helper |
 | tag file over 1024 bytes, or bytes that are not valid UTF-8 or encode a surrogate | omitted by the helper; the file is still hashed |
 | tag file unreadable by the artifact hash pass (for example a permission failure) | omitted by the helper; the same file is still hashed as an artifact, so an unreadable tag file can still refuse init as delivered |
 | constructed tag path that is not canonical (backslash, empty, `.` or `..` component, leading `./`) | all three values omitted for that run |
@@ -257,10 +270,10 @@ artifact kind `environment-declaration`.
 
 | File | Change | Why admitted |
 | --- | --- | --- |
-| `packages/runevidence-mlflow/src/runevidence_mlflow/adapter.py` | One clause in the whitelist bullet at `:30-32`; `MAX_REPORTED_BYTES`; the two patterns and the source-type set; `_read_reported(root, run_dir)`; one info-dict key; one append in `extract`; the `_kind` declaration rule. The exclusion sentence at `:34-36` is unchanged | The tag knowledge belongs to the adapter, not core; the delivered exclusion stands |
-| `packages/runevidence-mlflow/tests/test_mlflow_adapter.py` | Tag-file, absence, pattern accept/reject, oversize, encoding, non-canonical path, linked root, legacy-`meta.yaml`, nested-declaration and lifecycle tests; the exact-dict assertion at `:197-204` is unchanged, and none of the example assertions gain a `reported` key | Expected bytes change only where a store carries a valid reported tag; the privacy assertion at `:520-566` is unchanged |
+| `packages/runevidence-mlflow/src/runevidence_mlflow/adapter.py` | One clause in the whitelist bullet at `:30-32`; `MAX_REPORTED_BYTES`; the two patterns, the source-type set and `_canonical_reported_path`; `_read_reported(root, run_dir)`; one info-dict key; one append in `extract`; the `_kind` declaration rule. The exclusion sentence at `:34-36` is unchanged | The tag knowledge belongs to the adapter, not core; the delivered exclusion stands |
+| `packages/runevidence-mlflow/tests/test_mlflow_adapter.py` | Tag-file, absence, pattern accept/reject, oversize, encoding, local-predicate vectors, POSIX-gated linked root, legacy-`meta.yaml`, nested-declaration and lifecycle tests; the exact-dict assertion at `:197-204` is unchanged, and none of the example assertions gain a `reported` key | Expected bytes change only where a store carries a valid reported tag; the privacy assertion at `:520-566` is unchanged |
 | `packages/runevidence-mlflow/README.md` | One `metadata.mlflow.reported` row in the table at `:58-65`, and one sentence naming the three tag files. The exclusion paragraph at `:71-76` keeps `user_id`, `source_name`, source versions and arbitrary tags | The package documents its own output, and the exclusion still holds |
-| `docs/adapters.md` | One reported-tags bullet and one declaration-kind bullet in the `mlflow` section at `:284-301`; the machine-specific metadata note at `:313-315` is unchanged | The adapter page is the user-facing contract |
+| `docs/adapters.md` | One reported-tags bullet and one declaration-kind bullet in the `mlflow` section (`:243-301`); the machine-specific metadata note at `:313-315` is unchanged | The adapter page is the user-facing contract |
 | `README.md` | One clause in the `mlflow` bullet at `:1247-1258` | Names the reported tags and the unparsed declarations |
 
 The docstring clause added at `:30-32` reads: ``metadata.mlflow.reported`` holds up to three machine-validated
@@ -282,10 +295,10 @@ Run `python -m pytest packages/runevidence-mlflow/tests -q` and
    tool-written `mlflow.version` file and gets three keys.
 2. **No tags.** The shipped example and a run with no `tags/`: `"reported"` absent, no `values` and no `basis`.
 3. **Pattern vectors.** Commit: accept 40 and 64 lowercase hex; reject 6, 7, 39, 41, 63, 65, uppercase, mixed
-   case and non-hex. Version: accept `2.22.2`, `2.22.0rc1`, `3.0.0dev0`, `2.22.2post1`, `2`; reject `v2.22.2`,
-   `2.22.2+local`, `2.22.2.post1`, `2.22.2rc`, `2.22.2rc1x`, `2.22.2-RC1`, ` 2.22.2`. Source type: accept all six;
-   reject `local`, `LOCAL `, `PIPELINE`, `CONTAINER`, `4`. Each rejection leaves the key absent, siblings stored,
-   nothing normalised.
+   case and non-hex. Version: accept `2.22.2`, `2.22.0rc1`, `3.0.0dev0`, `2.22.2post1`; reject `2`, `2.`,
+   `v2.22.2`, `2.22.2+local`, `2.22.2.post1`, `2.22.2rc`, `2.22.2rc1x`, `2.22.2-RC1`, ` 2.22.2`. Source type:
+   accept all six; reject `local`, `LOCAL `, `PIPELINE`, `CONTAINER`, `4`. Each rejection leaves the key absent,
+   siblings stored, nothing normalised.
 4. **Oversize and encoding.** A 1025-byte file, invalid UTF-8 and a lone surrogate are omitted, `init` exits 0,
    and the files are hashed with kind `tag`. A file unreadable for hashing is omitted by the helper but refuses
    `init` with the delivered error and exit 2 (use a non-root runner or a permission monkeypatch).
@@ -294,20 +307,22 @@ Run `python -m pytest packages/runevidence-mlflow/tests -q` and
    `:520-566` unchanged.
 6. **Non-canonical path and linked root.** On POSIX, a run folder named `a\b` beside a decoy
    `a/b/tags/mlflow.source.type`: no `reported` object and the decoy value never appears. Exercise
-   `canonical_relative_path` (`rescan.py:170-191`) with backslash, `..`, `./`, absolute and trailing-slash
-   vectors. Extract through a direct root and a symlinked root: the linked root records the run and artifacts but
-   no `reported`, and `init` exits 0.
+   `_canonical_reported_path` with backslash, `..`, `./`, absolute, drive-qualified, trailing-slash, empty-
+   component, NUL and invalid-UTF-8 vectors. On POSIX with `dir_fd` (`summaries.py:147`), extract through a
+   symlinked root: the linked root records the run and artifacts but no `reported`, and `init` exits 0. Skip the
+   linked-root assertion where `dir_fd` is unavailable, because the Windows fallback can follow the root.
 7. **Declarations.** The three basenames at `artifacts/model/` and directly under `artifacts/` get
    `environment-declaration`; `params/conda.yaml`, `tags/requirements.txt`, `metrics/python_env.yaml` and a
    `conda.yaml` outside `artifacts/` keep `param`, `tag`, `metrics` and `None`. One declaration carries invalid
    UTF-8 and `!!python/object`: `init` succeeds, all are hashed, nothing derives from their bytes.
 8. **Example unchanged.** The dict at `:197-204` needs no edit, `reported` is absent on both runs, no example
    artifact has the declaration kind, and `validate --strict` exits 0.
-9. **Lifecycle and consumers.** Copy the example, add tags, `init`, `validate --strict`, migrate to 0.2, author
-   `conditions.environment`; `validate` and `rehash` keep authored bytes, the migrated manifest keeps `reported`,
-   and a fresh `extract` emits no `conditions` or `run.metadata.environment`. `db-export`/`db-check` round-trip it;
-   `runs --json --metadata` shows it, `--summaries` does not, and `runevidence run --id <id> --json` prints none;
-   the fingerprint digest is stable and changes with a tag value; `inspect` shows the kind.
+9. **Lifecycle and consumers.** Copy the example, add tags and a declaration artifact (`artifacts/model/conda.yaml`)
+   to the copy, `init`, `validate --strict`, migrate to 0.2, author `conditions.environment`; `validate` and
+   `rehash` keep authored bytes, the migrated manifest keeps `reported`, and a fresh `extract` emits no
+   `conditions` or `run.metadata.environment`. `db-export`/`db-check` round-trip it; `runs --json --metadata`
+   shows it, `--summaries` does not, and `runevidence run --id <id> --json` prints none; the fingerprint digest is
+   stable and changes with a tag value; `inspect` shows `environment-declaration`.
 10. **Regression.** Full adapter suite plus the two integration files; `git diff --stat` touches only five files.
 
 ## 10. Decisions requested
@@ -334,7 +349,7 @@ exclusion stands, and the privacy test that enforces it is neither edited nor we
 ## 11. Non-goals
 
 - No `source_name`, no `user_id`, no `entry_point`, no `git_branch`, no `source_version`, no absolute source path,
-  no account name, no `artifact_uri`, no `artifact_location` and no free-text value of any kind.
+  no `artifact_uri`, no `artifact_location` and no free-text value of any kind.
 - No dataset identity or version, no `dataset_id`, no artifact kind `dataset`, no split, metric definition, source
   revision or preprocessing condition; `mlflow.datasets` input tags are not read.
 - No parsing, freezing or comparing of environment declarations: the three files are hashed artifacts with a
