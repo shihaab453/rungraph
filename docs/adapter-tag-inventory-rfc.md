@@ -1,4 +1,4 @@
-# `adapter-tags`: a bounded read-only scalar tag inventory (design RFC v3)
+# `adapter-tags`: a bounded read-only scalar tag inventory (design RFC v4)
 
 Status: **DESIGN PROPOSAL. NOTHING IMPLEMENTED AND NOTHING AUTHORIZED BY THIS DOCUMENT.**
 
@@ -7,26 +7,23 @@ literal `init --tags` pattern for each; it reads event files, prints one documen
 
 ## 0. Changes in this version
 
-v0.3 revisions:
+v0.4 revisions:
 
-- Discovery memory is bounded per directory: one private walk generator serves the unchanged `iter_files` and a new
-  `iter_scan_files`, which counts every entry with no per-directory list (3.1, 3.6).
-- Retained event paths gain a 16 MiB byte cap and the code `EVENT_PATH_LIMIT`, so the set grows from 19 to 20 with none
-  removed; one total order with named tie-breaks replaces the precedence list (3.5, 7).
-- The summary is deleted everywhere; the envelope shrinks to `status`, `rows`, `event_files`, or `status` and `code`; core
-  derives every total; the four `selectable_*` and `selected_*` fields are gone (2, 6).
-- Limits are restated honestly: an init-parity column narrowed to the three caps that can refuse an accepted folder, the
-  density arithmetic and 256-pattern replay limit (3.5, 5). A pattern is null above 1,024 code points or on U+0000 (4).
-  An over-cap file refuses from metadata without reading; each returned size is added to the invocation-wide `read_so_far`
-  (3.2). Two assertions are added: core never imports `runevidence_tensorboard`, and `iter_files` is unchanged (9).
+- Discovery is order-independent. Failures carry fixed ranks (`SCAN_LIMIT` 1, `PATH_UNREPRESENTABLE` 2,
+  `TOO_MANY_EVENT_FILES` 3, `EVENT_PATH_LIMIT` 4); the first occurrence of each rank is recorded, the walk continues
+  past ranks 2 to 4 and stops only at rank 1, and the lowest recorded rank is reported (3.1, 3.4, 7).
+- Four caps, not three, can refuse a folder that unfiltered `init` accepts: event files, retained path bytes, total
+  read, and the discovery entry cap (3.5).
+- Retained caps stop the scan immediately and are reported unless a profile or tag failure was already observed, so no
+  cap is deferred to the end of the scan (3.3, 7).
+- The 512 MiB budget is enforced during the read, not only against the pre-read `fstat`; the helper's read states are
+  its own table rather than an exact-parity claim; and its parser transient is three live 16 MiB objects, about 48 MiB,
+  for a peak upper bound of about 211 MiB (3.2, 3.6).
+- The separate 4,096-code-point tag rule is removed: a valid UTF-8 tag never has more code points than bytes, so the
+  byte rule subsumes it (3.3, 6.2).
 
-| Rejection theme | Design element that removes it |
-| --- | --- |
-| Discovery materialised and sorted a whole tree | `iter_scan_files` streams `os.scandir` with no list and no sort, so per-directory memory is O(1); only event paths are retained, at most 1,024 and 16 MiB (`files.py:97-156`). |
-| Unbounded filter cache, per-tag decisions, skipped-tag accounting | No filter input and no skipping. One dict keyed by raw tag bytes, capped at 10,000 rows and 16 MiB; an empty, invalid-UTF-8, or over-long tag refuses. |
-| Old-core packaging claim the metadata does not support | The claim is dropped. The adapter stays at 0.1.1 with `runevidence>=0.1.1,<0.2.0`; the refusal is a defensive guard (6.4). |
-| Summary counts and an incomplete error contract | No summary anywhere; a closed 20-code set, one total order with named tie-breaks, one fixed text per code, defined stdout and stderr (2, 7). |
-| Pattern input transport (`--match`) | Removed. No pattern is parsed from user input; patterns are derived from validated tags. |
+The shape is unchanged from v0.3: one read-only route, one adapter method, no filter, summary, manifest, or write. Each
+correction above is a contract or arithmetic fix inside that shape, and no rejection theme is reopened.
 
 ## 1. Problem and scope
 
@@ -34,7 +31,7 @@ v0.3 revisions:
 each JSON-escaped, documented as "a bounded diagnostic, not a complete inventory of every tag or kind"
 (`docs/tensorboard-guide.md:96-99`; implementation at `adapter.py:937-953`). It appears only after a failure and leaves a
 user to hit the 10,000-result refusal or read binary event files. This route answers that question and bounds every
-stage: one route, one adapter, one kind, one directory, and no partial listing.
+stage: one route, one adapter, one kind, one directory, no partial listing.
 
 ## 2. Output document
 
@@ -43,12 +40,10 @@ runevidence adapter-tags PATH --adapter NAME [--json]
 ```
 
 `PATH` is required and must be a directory. `--adapter` is required and has no default, unlike `init`'s `generic` default
-(`src/runevidence/cli.py:3255`). `runevidence adapters` lists names (`cli.py:2941-2964`).
-
-A row carries `tag` (the exact decoded tag, no normalisation), `kind` (`"scalar"`, the only admitted kind), `count`
-(supported scalar entries, where a repeated step and a duplicate event file each add one), and `pattern` (a literal
-`--tags` pattern with `\`, `*`, and `?` escaped and every other code point literal; null above 1,024 code points or when
-the tag contains U+0000; section 4).
+(`src/runevidence/cli.py:3255`). `runevidence adapters` lists names (`cli.py:2941-2964`). A row carries `tag` (the exact
+decoded tag, no normalisation), `kind` (`"scalar"`, the only admitted kind), `count` (supported scalar entries, where a
+repeated step and a duplicate event file each add one), and `pattern` (a literal `--tags` pattern with `\`, `*`, and `?`
+escaped and every other code point literal; null above 1,024 code points or when the tag contains U+0000; section 4).
 
 Rows sort by exact tag in code-point order. JSON is authoritative:
 
@@ -60,60 +55,68 @@ Rows sort by exact tag in code-point order. JSON is authoritative:
 ```
 
 `tags` is `len(rows)`, `entries` is the sum of `count`, and `tag_bytes` is the sum of distinct tag UTF-8 lengths, all
-derived by core from the adapter's rows (6.2). `event_files` is the number of event files retained by a successful scan;
-the success document has no `ok` field. Text mode writes one row per line to stdout: the JSON-escaped tag and the count
-with one space, for example `"eval/acc" 3`, using `json.dumps(tag, ensure_ascii=True)`; there is no header or pattern
-column. Zero rows prints one fixed line, `no scalar tags were found`, and `"rows": []` in JSON, for no event files and
-for event files with no supported scalars alike; both exit 0. A folder with no non-own files is the separate `NO_FILES`
-refusal. Streams are fixed: JSON success and JSON refusal each write one document to stdout, so a refusal is visible
-there; a text refusal writes one line, `ERROR: <text>`, to stderr and leaves stdout empty. Success documents carry
-`format`, `version`, `adapter`, `rows`, `totals`, `exit_code`; error documents carry the same `format` and `version`,
-`ok: false`, `code`, `error`, and `exit_code`. The value-to-locator matrix does not apply: no value, locator, result, or
-manifest is produced.
+derived by core from the adapter's rows and therefore unable to disagree with them (6.2). `event_files` is the one total
+the adapter supplies, the number of event files retained by a successful scan; core validates it against the rows rather
+than recomputing it. The success document has no `ok` field. Text mode writes one row per line to stdout: the JSON-escaped
+tag and the count with one space, for example `"eval/acc" 3`, using `json.dumps(tag, ensure_ascii=True)`; there is no
+header or pattern column. Zero rows prints one fixed line, `no scalar tags were found`, and `"rows": []` in JSON, for no
+event files and for event files with no supported scalars alike; both exit 0. A folder with no non-own files is the
+separate `NO_FILES` refusal. Streams are fixed: JSON success and JSON refusal each write one document to stdout, so a
+refusal is visible there; a text refusal writes one line, `ERROR: <text>`, to stderr and leaves stdout empty. Success
+documents carry `format`, `version`, `adapter`, `rows`, `totals`, `exit_code`; error documents carry the same `format` and
+`version`, `ok: false`, `code`, `error`, and `exit_code`. No value, locator, result, or manifest is produced.
 
 ## 3. Reader profile
 
 ### 3.1 Discovery
 
 `TensorboardAdapter.discover` builds `sorted(...)` over every non-own file (`adapter.py:196-202`); the route never calls
-it. The delivered walker, `iter_files` (`files.py:97-156`), sorts and materialises one directory before yielding:
-`sorted(os.scandir(current))` plus `dirs` and `files` lists (`files.py:122-126`), measured at about 704 B per regular-file
+it. The delivered walker, `iter_files(root, folder=None)` (`files.py:97-156`), sorts and materialises one directory before
+yielding `sorted(os.scandir(current))` plus `dirs` and `files` lists (`files.py:122-126`), about 704 B per regular-file
 entry, near 671 MiB for 1M files in one directory. It counts only regular files, after the listing, so dangling links,
 FIFOs, ignored directories and a 10M-entry directory are never counted (`files.py:148-151`).
 
 One private generator, `_iter_files_walk(root, folder, *, sort, max_entries)`, serves two callers:
 
-- `iter_files(path, folder=None)` delegates with `sort=True, max_entries=None` and keeps its delivered behaviour exactly:
+- `iter_files(root, folder=None)` delegates with `sort=True, max_entries=None` and keeps its delivered behaviour exactly:
   sorted per directory, regular files only, files before subdirectories (`files.py:148-154`), `MAX_SCAN_FILES` counted
-  after the split, and the three `ScanLimitError` messages unchanged (`files.py:114-120`). Every caller sees identical
-  output: the generic adapter (`generic.py:50`), the file checker (`files.py:624`), and edit planning (`edit.py:703`);
-  `init` passes nothing new.
+  after the split, three `ScanLimitError` messages unchanged (`files.py:114-120` and `:151`). Every caller sees identical
+  output: the generic adapter (`generic.py:50`), the file checker (`files.py:624`), edit planning (`edit.py:703`).
 - `iter_scan_files(root, *, max_entries)` delegates with `sort=False, max_entries=N`. It counts every entry yielded by
   `os.scandir` against `max_entries` before classifying it, raising `ScanLimitError` past the cap: regular files,
   directories, links, FIFOs, sockets, ignored directories, and containment rejects all count, and `IGNORED_DIRS` contents
-  are not descended into but the ignored entry itself counts. `max_entries` replaces the regular-file counter.
+  are not descended into but the ignored entry itself counts. `max_entries` replaces the regular-file counter. An
+  unreadable directory is skipped exactly as `iter_files` skips it (`files.py:121-124`), so nothing under it is counted.
 
 Because `sort=False` keeps the iterator open instead of building and sorting a list, a directory of any size costs O(1)
-memory, and the walk holds O(depth) open iterators, at most 64. The inventory uses
+memory, and the walk holds O(depth) open iterators, at most 65 for depths 0 to 64. The inventory uses
 `iter_scan_files(root, max_entries=files.MAX_SCAN_FILES)` and never `iter_files`.
+
+A discovery failure never decides the outcome by arriving first. Four conditions carry fixed ranks, and the route keeps
+the first occurrence of each: `SCAN_LIMIT` (1, the walk raised `ScanLimitError` at the entry, folder, or depth cap),
+`PATH_UNREPRESENTABLE` (2, `path.encode("utf-8")` raised, `adapter.py:543-554`, text `adapter.py:171`),
+`TOO_MANY_EVENT_FILES` (3, a 1,025th event path would be retained), and `EVENT_PATH_LIMIT` (4, one more path passes 16 MiB).
 
 For each yielded path, in walk order:
 
-1. `encoded = path.encode("utf-8")`. A `UnicodeEncodeError` returns `PATH_UNREPRESENTABLE`, the condition and text of
-   `_refuse_paths` (`adapter.py:543-554`, text at `adapter.py:171`). The encoded bytes are kept.
-2. If `is_own_file(path)` is false, set a non-own-file flag, mirroring the filter in `discover` (`adapter.py:199`);
-   event files set it too, and the manifest entry can never be an event file.
-3. If the basename contains `.tfevents` case-insensitively, using the checker's predicate (`checks/results.py:102-105`,
-   imported at `adapter.py:62`), retain the encoded path and add its length to a running byte total.
-4. On the 1,025th retained event path, return `TOO_MANY_EVENT_FILES`.
-5. If the running path-byte total would exceed 16 MiB, return `EVENT_PATH_LIMIT`; the count is checked before the bytes,
-   so a step that would trip both reports the count.
+1. `encoded = path.encode("utf-8")`. A `UnicodeEncodeError` records rank 2 and the walk continues; bytes are kept only
+   for the paths that encode.
+2. If `is_own_file(path)` is false, set a non-own-file flag, mirroring the filter in `discover` (`adapter.py:199`); event
+   files set it too, and the manifest entry can never be an event file.
+3. If the basename contains `.tfevents` case-insensitively, using the checker's predicate (`checks/results.py:103-105`,
+   imported at `adapter.py:62`), check rank 3 (1,024 retained paths) and rank 4 (`retained_bytes + len(encoded)` over
+   16 MiB) before retaining anything, and retain only if neither would trip. No candidate is briefly held past the byte
+   cap, and nothing is retained once either rank is recorded.
+4. Records do not stop the walk. Ranks 2 to 4 are sticky, so a later entry cannot displace them and the outcome does not
+   depend on `os.scandir` order. Only rank 1 ends the walk, because the generator raises and the route cannot continue;
+   rank 1 outranks the others anyway.
 
-After the walk, a false non-own-file flag returns `NO_FILES`, then a backslash in any retained event path on a non-Windows
-host returns `EVENT_PATH_BACKSLASH`, the delivered POSIX refusal (`adapter.py:543-554`). Both are checked before the first
-open, so no read can mask them. A folder with non-own files but no event files is not `NO_FILES`: `init` writes a
-manifest with artifacts and zero results there, and the route returns zero rows with `event_files: 0`. The retained bytes
-are sorted (UTF-8 byte order is code-point order), decoded, and passed to `_refuse_paths(event_paths, event_paths)`: a
+After the walk the lowest recorded rank is reported. Only when no rank was recorded are the two remaining checks made, in
+order: a false non-own-file flag returns `NO_FILES`, then a backslash in any retained event path on a non-Windows host
+returns `EVENT_PATH_BACKSLASH`, the delivered POSIX refusal (`adapter.py:543-554`). Both are decided before the first
+open, so no read can mask them. A folder with non-own files but no event files is not `NO_FILES`: `init` writes a manifest
+with artifacts and zero results there, and the route returns zero rows with `event_files: 0`. The retained bytes are
+sorted (UTF-8 byte order is code-point order), decoded, and passed to `_refuse_paths(event_paths, event_paths)`: a
 backslash is a literal filename byte, and `_parts_for` normalises it to `/` (`files.py:208-216`, `files.py:274-293`).
 
 ### 3.2 Pre-read and read
@@ -122,45 +125,57 @@ The delivered TensorBoard read always hashes and reads to EOF. `_read_tensorboar
 (`files.py:1443-1446`), hashes while streaming (`files.py:1456`), and for an over-cap file keeps no buffer yet still reads
 to EOF before refusing (`files.py:1447-1466`, `files.py:1475-1498`). Add one non-hashing helper to
 `src/runevidence/checks/files.py`: `_read_scan_parts(root, parts, *, cap, total_cap, read_so_far)`, returning
-`(state, data, size)`. It opens through `_open_protected` (`files.py:484-533`), so containment is the descriptor walk
-alone. Then:
+`(state, data, size)`, opening through `_open_protected` (`files.py:484-534`), so containment is the descriptor walk
+alone. `size` is always the number of bytes the helper actually read.
 
-1. `parts is None` returns `refused-path`; a non-`ok` open state is returned unchanged with its delivered name
-   (`files.py:1375`). Otherwise `os.fstat(fd)` must be regular with the same `(st_dev, st_ino)` as the pre-open `lstat`,
-   else `changed` (`files.py:1379-1385`).
-2. If `st_size > cap`, return `("over-cap", None, st_size)` from descriptor metadata without reading a byte. This is a
-   deliberate divergence from the delivered reader, which stream-hashes the whole file before reporting over-cap
-   (`files.py:1427-1499`), and the route makes no digest claim; a file that shrinks below the cap still reports over-cap.
-3. Otherwise the same fstat size is checked against a 512 MiB budget that spans the invocation, not one file: crossing it
-   returns `over-total` before the read and adds nothing to `read_so_far`. For `ok`, `over-cap`, and `changed` the caller
-   adds the returned size, the bytes read, to `read_so_far`. One buffer is sized from the fstat and extended only as bytes
-   arrive, never above `cap + 1`; reads stop at EOF or at `cap + 1` bytes. `total > cap` is `over-cap`; `total != st_size`
-   is `changed`; otherwise `ok`. This mirrors the delivered state machine for an at-or-below-cap fstat exactly, while
-   never reading past `cap + 1`.
-4. The leaf is re-stat'ed by `_post_read_stat` (`files.py:548-552`) and identities compared (`files.py:1468-1473`); a
-   missing post-stat is `changed`, any other `OSError` is `unreadable`. Descriptors close in a `finally` through
-   `_close_protected` (`files.py:534-540`), including every early return. The helper retains no value and reads at most
-   the cap plus one byte, so only tag bytes and counts survive. On hosts without descriptor support it inherits the
-   delivered weaker guarantee (`files.py:443-448`): a parent swap is not detectable.
+The helper has its own read-state table. It does not promise state-for-state parity with the delivered reader: the
+route's cap, its budget, and its refusal to read past `cap + 1` make the two different by construction.
+
+| Observation, in check order | State | Code | `size` |
+| --- | --- | --- | --- |
+| `parts is None`, or a non-`ok` open state | `refused-path`, or its delivered name | `EVENT_PROFILE` | 0 |
+| `os.fstat` not regular, or identity differs from the pre-open `lstat` (`files.py:1379-1385`) | `changed` | `EVENT_PROFILE` | 0 |
+| `st_size > cap` | `over-cap` | `FILE_OVER_CAP` | 0 |
+| `read_so_far + st_size > total_cap` | `over-total` | `TOTAL_READ_OVER_CAP` | 0 |
+| `os.read` raises before `total > cap` | `unreadable` | `EVENT_PROFILE` | `total` |
+| `total > cap` | `over-cap` | `FILE_OVER_CAP` | `total` |
+| `read_so_far + total > total_cap` before a chunk | `over-total` | `TOTAL_READ_OVER_CAP` | `total` |
+| `total != st_size`, at or below the cap | `changed` | `EVENT_PROFILE` | `total` |
+| post-stat absent, or any other `OSError` (`files.py:548-552`) | `changed` / `unreadable` | `EVENT_PROFILE` | `total` |
+| otherwise | `ok` | none | `total` |
+
+Per file the two metadata refusals come first and in that order, `FILE_OVER_CAP` before `TOTAL_READ_OVER_CAP`, each with
+`size = 0`, zero bytes read. The caller adds the returned size to the invocation-wide `read_so_far` for `ok`, `over-cap`,
+`changed`, and `over-total`; a metadata-only refusal adds 0 by definition. One buffer is sized from the `fstat` and
+extended only as bytes arrive, never above `cap + 1`, and reads stop at EOF or at `cap + 1` bytes. The budget is checked
+before every chunk, so growth mid-read is caught during the read: the helper returns `over-total` with the bytes it
+actually read and the caller adds that true count. A chunk is at most 1 MiB, so the stop can fall up to one chunk past the
+budget, bounding the invocation at 512 MiB plus 1 MiB; the route then reads nothing further.
+
+The helper never reads past `cap + 1`, so a later `EIO` deeper in a grown file is never observed, unlike the delivered
+reader, which hashes to EOF; the route makes no digest, artifact, or full-read claim. Descriptors close in a `finally`
+through `_close_protected` (`files.py:537-541`), including every early return, and the helper retains no value. Without
+descriptor support it inherits the delivered weaker guarantee (`files.py:443-448`): a parent swap is not detectable.
 
 ### 3.3 Scan and retention
 
 The entry point is `iter_supported_scalars(data)` (`tensorboard_events.py:802-821`), a lazy generator over
 `_iter_winning_values` (`tensorboard_events.py:732-737`). It yields every supported scalar in file order with exact tag
 bytes and the step (`ScalarRecord`, `tensorboard_events.py:165-178`), builds no result, and takes no budget. The route
-calls it with the file bytes, so `_Budget` (`adapter.py:440-471`), built in `_State` (`adapter.py:499-540`) and charged
+calls it with the file bytes, so `_Budget` (`adapter.py:439-470`), built in `_State` (`adapter.py:499-540`) and charged
 only inside `_read_event_file` (`adapter.py:772`), is never reached and the 10,000-result budget is not enforced.
 
 For each record, in this order:
 
-1. Validate the tag: 1 to 4,096 bytes, decode as UTF-8, then 1 to 4,096 code points. An empty, invalid-UTF-8, or
-   over-long tag records `TAG_UNREPRESENTABLE` and the scan continues. `_decoded_tag` (`adapter.py:968-1017`) supplies
-   the byte rule; `models.MAX_TENSORBOARD_TAG` supplies the point rule (`models.py:73`, `models.py:832-838`,
-   `models.py:859-875`). Both bind: 4,096 four-byte points are 16,384 bytes.
+1. Validate the tag: 1 to 4,096 bytes, then decode as UTF-8. An empty, invalid-UTF-8, or over-long tag records
+   `TAG_UNREPRESENTABLE` and the scan continues. `_decoded_tag` (`adapter.py:968-1019`) supplies the byte rule. There is
+   no separate point check: a valid UTF-8 tag has at most as many code points as bytes, so the byte rule subsumes the
+   `max_length=MAX_TENSORBOARD_TAG` point rule (`models.py:831-834`, `models.py:871`), which is never binding.
 2. Increment `entries`, including for a tag that step 1 refused.
 3. Add `len(record.tag)` to `scanned_tag_bytes`, the UTF-8 length `init` charges at `adapter.py:772`.
-4. Check `entries > 2,000,000` before `scanned_tag_bytes > 64 MiB`; either stops the scan.
-5. For a new tag, check `len(rows) + 1 > 10,000` before `retained_bytes + len(tag) > 16 MiB`; either stops the scan.
+4. Check `entries > 2,000,000` before `scanned_tag_bytes > 64 MiB`; either stops the scan at once.
+5. For a new tag, check `len(rows) + 1 > 10,000` before `retained_bytes + len(tag) > 16 MiB`; either stops the scan at
+   once. A retained cap is never deferred to the end of the scan.
 6. Increment the dict entry for the raw bytes, or insert it.
 
 Values unpack while classifying (`tensorboard_events.py:750-794`) and are not stored. Duplicate event files, including
@@ -168,12 +183,20 @@ two paths to one inode through an in-root link, count twice, as at `init`.
 
 ### 3.4 Failure policy
 
-Only two content ranks survive (`adapter.py:173-179`): `_PROFILE = 1`, shared by an over-cap file and a profile refusal
-(`adapter.py:619-641`), and `_TAG = 2`; there is no id, name, expensive-pattern, or budget rank. A profile failure ends
-the scan at the end of that file and no later file is read; reads are sorted, so it is the failure `_State.raise_first`
-(`adapter.py:536-540`) would have selected. A tag failure is recorded and the scan continues, so a later profile failure
-outranks it. A scan cap stops the scan immediately, and an observed profile or tag failure is reported instead, since
-both outrank every cap. Rendering starts only after envelope validation, so no header or partial row set escapes.
+Discovery is ranked, not ordered: the ranks of 3.1 are recorded at first occurrence, the walk continues past ranks 2 to 4,
+and the lowest recorded rank is reported. Only rank 1 stops the walk early, and since it is rank 1, stopping cannot hide a
+higher-priority code. Any `os.scandir` order therefore yields the same code.
+
+Two content ranks survive for reads (`adapter.py:173-179`): `_PROFILE = 1`, shared by an over-cap file and a profile
+refusal (`adapter.py:619-641`), and `_TAG = 2`; there is no id, name, expensive-pattern, or budget rank. A profile failure
+ends the scan at the end of that file and no later file is read; reads are sorted, so it is the failure
+`_State.raise_first` (`adapter.py:536-540`) would have selected. A tag failure is recorded and the scan continues, so a
+later profile failure outranks it. A scan cap stops the scan immediately and is reported unless a profile or tag failure
+was already observed. No cap is reported after a completed scan: a cap that does not bind is not a failure.
+
+`ADAPTER_INCOMPATIBLE` sits outside both systems. It is terminal whenever it occurs, and it outranks every code already
+observed, because a helper that breaks its own contract invalidates any conclusion drawn from the content read so far.
+Rendering starts only after envelope validation, so no header or partial row set escapes.
 
 ### 3.5 Caps
 
@@ -191,55 +214,54 @@ Every cap refuses the whole listing; fixed texts are in section 7, and the parit
 | Retained | distinct rows | 10,000 | `ROW_LIMIT` | Same constant, wider scope | Exactly `adapter.MAX_RESULTS`; more distinct tags than one `init` can select. |
 | Retained | distinct tag bytes | 16 MiB | `RETAINED_BYTE_LIMIT` | Same constant, wider scope | Exactly `adapter.MAX_TAG_BYTES`; not `tag_filter.MAX_TAG_BYTES = 4096` (`tag_filter.py:20`), which bounds one tag. |
 
-Only event files, retained path bytes, and total read can refuse a folder unfiltered `init` accepts; the per-file
-128 MiB size check, depth, and folders are `init`'s own. Entries, tag bytes, rows, and retained bytes cannot: `init`
-charges one result and the tag bytes on every entry, so 10,001 distinct rows or 16 MiB plus one byte of distinct tag
-bytes already exceeds its 10,000-result or 16 MiB budget, and 2,000,000 entries or 64 MiB scanned bytes exceeds it sooner.
+Four caps can refuse a folder that unfiltered `init` accepts: event files, retained event-path bytes, total read, and the
+discovery entry cap. The entry cap is route-only for a reason of counting, not value: `iter_scan_files` counts every
+entry, while `iter_files` counts regular files, so a directory holding 1,000,001 links, FIFOs, or ignored entries and one
+regular file passes `init` and refuses here. The per-file 128 MiB size check, depth, and folders are `init`'s own.
+Entries, tag bytes, rows, and retained bytes cannot add to the list: `init` charges one result and the tag bytes on every
+entry, so 10,001 distinct rows or 16 MiB plus one byte of distinct tag bytes already exceeds its budget, and 2,000,000
+entries or 64 MiB scanned bytes exceeds it sooner.
 
 ### 3.6 Memory and work
 
 | Item | Bound |
 | --- | --- |
-| Walker | O(depth) open `os.scandir` iterators, at most 64, and O(1) memory per directory; no list and no sort key array |
+| Walker | O(depth) open `os.scandir` iterators, at most 65 for depths 0 to 64, and O(1) memory per directory; no list and no sort key array |
 | Retained event paths | At most 16 MiB of encoded path bytes by cap, plus about 42 KiB of object and list overhead for 1,024 paths |
-| Retained tags | At most 16 MiB, because keys are raw UTF-8 bytes, not `str` objects |
+| Retained tags | At most 16 MiB, because keys are raw UTF-8 bytes, not `str` objects, which can take four bytes per code point and would multiply the budget by up to four |
 | Per-row Python overhead | 33 B key header + 24 B dict entry + 2 B index + up to 28 B count, about 87 B, 0.83 MiB total |
 | Sort | About 78 KiB for 10,000 pointers, plus Timsort scratch of at most 40 KiB, after the last file buffer is closed |
-| Envelope rows | About 0.8 MB for 10,000 `[tag_bytes, count]` pairs; the tag bytes are the same objects as the keys |
-| One file buffer | At most 128 MiB plus one byte, sized from the fstat and extended only as bytes arrive, one file at a time |
-| Chunk | 1 MiB `_READ_CHUNK` (`files.py:185`) |
-| Parser transient | A tag slice up to `MAX_SUMMARY_BYTES` (16 MiB, `tensorboard_events.py:57`, checked at `:725`) before the 4,096-byte rule, and `_tag_bytes` copies a bytearray slice to `bytes` (`tensorboard_events.py:795-799`): about 32 MiB while the copy exists |
-| Peak | About 195 MiB upper bound: 34 MiB retained + 128 MiB buffer + 1 MiB chunk + 32 MiB parser transient. A single-slice estimate gives about 180 MiB; the copy is counted here, so this is an upper bound, not an exact figure |
+| Envelope rows | About 0.8 MB for 10,000 `[tag_bytes, count]` pairs; the tag bytes are the same objects as the keys. Text and JSON emit one row at a time, so no full document is retained. |
+| One file buffer | At most 128 MiB plus one byte, sized from the fstat and extended only as bytes arrive, one file at a time, in 1 MiB `_READ_CHUNK` reads (`files.py:185`) |
+| Parser transient | Three live tag objects of up to 16 MiB each: the previous record's tag still held while the next record is fetched, the new tag slice up to `MAX_SUMMARY_BYTES` (`tensorboard_events.py:57`, checked at `:725`), and the `_tag_bytes` copy to `bytes` (`tensorboard_events.py:795-799`). About 48 MiB. |
+| Peak | About 211 MiB upper bound: 34 MiB retained + 128 MiB buffer + 1 MiB chunk + 48 MiB parser transient. A probe with two 15 MiB tags held about 45 MiB, consistent with three live copies, so this is an upper bound, not an exact figure. |
 
-The decoded `str` copies for `_refuse_paths` and rendering are not co-resident with the file buffer. Raw bytes keys make
-the 16 MiB tag claim exact: a CPython `str` can take four bytes per code point when widths are mixed, which would
-multiply the budget by up to four. Text and JSON emit one row at a time, so no full document is retained.
-
-The path figure is a byte cap, not a per-path ceiling: 16,639 B is POSIX-only, and on Windows a component is 255 UTF-16
-units, so 1,024 long paths would exceed 16 MiB. The byte cap bounds memory; the file count is a separate bound.
+The path figure is a byte cap, not a per-path ceiling: 16,639 B is 65 x 255 + 64 for depth 64, a component-sum bound and
+not `PATH_MAX`, and on Windows a component is 255 UTF-16 units, so 1,024 long paths would exceed 16 MiB. The byte cap is
+what binds; the file count is a separate bound.
 
 ## 4. Identity and ordering
 
 A tag's identity is its exact byte sequence, which is its exact `str` after UTF-8 decoding, because that decoding is
-injective. There is no normalisation, case folding, trimming, or truncation. `count` counts entries, not steps or results,
-so a repeated step, a repeated occurrence, and a second event file each add one; occurrences are not part of a row.
+injective; there is no normalisation, case folding, trimming, or truncation. `count` counts entries, not steps or results,
+so a repeated step, a repeated occurrence, and a second event file each add one.
 
 Rows sort by exact tag in code-point order; sorting the retained bytes gives that order, and event paths use it for
 precedence. A pattern escapes every `\`, `*`, and `?` and emits every other code point literally. It is null in two
 cases: the tag exceeds 1,024 code points, or it contains U+0000. The first is the parser's budget, one unit per decoded
 code point (`tag_filter.py:75-107`), so no exact literal for a 1,025-point tag compiles (`MAX_PATTERN_POINTS`,
-`tag_filter.py:19`). The second is transport: argv cannot carry a NUL, so a literal pattern containing that tag can
-never reach `init --tags`; the row still appears with its count and a null pattern. A literal-only pattern compiles to
-one segment with no wildcards and matches only equal strings (`tag_filter.py:142-146`), so every non-null row matches. The
+`tag_filter.py:19`). The second is transport: argv cannot carry a NUL, so a literal pattern containing that tag can never
+reach `init --tags`; the row still appears with its count and a null pattern. A literal-only pattern compiles to one
+segment with no wildcards and matches only equal strings (`tag_filter.py:142-146`), so every non-null row matches. The
 per-tag byte bound is `tag_filter.MAX_TAG_BYTES = 4096` (`tag_filter.py:20`), unrelated to the 16 MiB manifest budget.
 
 ## 5. Checker and consumers
 
 The checker is unchanged: no finding code, severity, schema version, locator kind, data field, or manifest, and
 `validate`, `inspect`, `db-*`, and the workspace CLI cannot observe the route. The route does not predict an `init`
-outcome: a successful listing does not promise that replaying its patterns selects the same entries within `init`'s
-budget. `tag_filter.MAX_PATTERNS = 256` (`tag_filter.py:21`) means a list of more than 256 non-null patterns cannot be
-replayed in one `init --tags` call, so the route helps form patterns and does not promise one-call replay.
+outcome: a successful listing does not promise that replaying its patterns selects the same entries within budget.
+`tag_filter.MAX_PATTERNS = 256` (`tag_filter.py:21`) means more than 256 non-null patterns cannot be replayed in one
+`init --tags` call, so the route helps form patterns and does not promise one-call replay.
 
 ## 6. Adapter and CLI
 
@@ -254,8 +276,9 @@ It returns only builtins:
 ```
 
 Rows are `[tag_bytes, count]` pairs in any order; core sorts. The adapter returns no totals, no booleans, no summary, and
-no text, because core owns all public text. The only refusal it returns for its own state is `ADAPTER_INCOMPATIBLE`;
-every other refused code reports a cap or content failure found during the walk or scan.
+no text, because core owns all public text: it sends only the `event_files` count, which core validates. The only refusal
+it returns for its own state is `ADAPTER_INCOMPATIBLE`; every other refused code reports a cap or content failure found
+during the walk or scan.
 
 ### 6.2 Envelope validation
 
@@ -263,15 +286,18 @@ Core validates before rendering, in this order:
 
 1. The value is a dict whose `status` is a string in `{"ok", "refused"}`.
 2. For `refused`: `code` is a string in the adapter set of section 7. The refusal is returned.
-3. For `ok`: `rows` is a list, and `event_files` is an int (not a bool) with `0 <= event_files <= 1_024`.
-4. Each row is a list or tuple of exactly two items; the tag is `bytes`, 1 to 4,096 bytes, decodes as UTF-8, and is 1 to
-   4,096 code points; the count is an int (not a bool) and at least 1; tags are distinct.
-5. `len(rows) <= 10_000` and the sum of distinct tag byte lengths is at most 16 MiB. An over-cap envelope is
-   `INVALID_ADAPTER_RESULT`, never a cap refusal, because a violating envelope is malformed.
+3. For `ok`: `rows` is a list, and `len(rows) > 10_000` is rejected here, before any row is examined, so a malformed
+   row can never make core do 10,001 units of work.
+4. `event_files` is an int (not a bool) with `0 <= event_files <= 1_024`, and at least 1 when `rows` is non-empty.
+5. Each row is a list or tuple of exactly two items: the tag is `bytes`, 1 to 4,096 bytes, decoding as UTF-8; the count
+   is an int (not a bool) from 1 to 2,000,000; the running sum of counts is at most 2,000,000; tags are distinct.
+6. The sum of distinct tag byte lengths is at most 16 MiB. An over-cap envelope is `INVALID_ADAPTER_RESULT`, never a cap
+   refusal, because a violating envelope is malformed.
 
 Anything else is `INVALID_ADAPTER_RESULT`, as is any exception the adapter method raises outside the errors core maps to
-codes; core never prints a traceback. Core derives `tags`, `entries`, and `tag_bytes` from the rows, so no total can
-disagree with them.
+codes; core never prints a traceback. Core derives `tags`, `entries`, and `tag_bytes` from the rows, so those totals cannot
+disagree with them. `event_files` is adapter-provided, and core checks it against the rows rather than recomputing it, so
+it cannot claim event files for an empty inventory.
 
 ### 6.3 Feature detection and imports
 
@@ -295,8 +321,9 @@ Inside `_tag_inventory`, before the walk, the adapter imports `iter_scan_files` 
 `runevidence.checks.files` and requires each to be `callable()` and each `inspect.signature(...).bind(...)` to succeed
 with the arguments the method will use. `ImportError`, `AttributeError`, `TypeError`, and `ValueError` are caught around
 both the import and the calls, and any failure returns a refused envelope with `code: "ADAPTER_INCOMPATIBLE"`. Core maps
-that code to the fixed text, validates the envelope, and exits 2, so no traceback escapes. The catch is deliberately
-broad: a `TypeError` inside the helper reports `ADAPTER_INCOMPATIBLE`, which refuses rather than guessing. This is a
+that code to the fixed text, validates the envelope, and exits 2, so no traceback escapes. The same guard wraps every
+later helper call, so a `TypeError` or `ValueError` raised mid-walk or mid-read is terminal and outranks a failure already
+recorded. The catch is deliberately broad: a `TypeError` inside the helper refuses rather than guessing. This is a
 defensive guard, not a supported pairing: with released pairs the helpers and the route ship together, so it is reachable
 only with a future or patched core. An older core rejects the command as an unknown subcommand before any adapter is
 reached, and an adapter with no `_tag_inventory` remains `ADAPTER_UNSUPPORTED` (6.3); neither pairing walks.
@@ -307,8 +334,9 @@ reached, and an adapter with no `_tag_inventory` remains `ADAPTER_UNSUPPORTED` (
   block, after the current last subcommand `adapters` (`src/runevidence/cli.py:3444`), so `ROUTES` is extended at the end.
 - `--json` is read from raw argv by `_adapter_tags_main(raw)`, mirroring `_migrate_main` (`cli.py:3485-3504`): build the
   parser, parse under `redirect_stderr`, and on a non-zero `SystemExit` emit exactly the `INVALID_ARGUMENTS` document or
-  text. Diagnostics are discarded, so usage errors never print an argparse line, and `--json` is honoured even after the
-  bad token; `--help` keeps stdout and exit 0.
+  text. Diagnostics are discarded, `--json` is honoured even after the bad token, and `--help` keeps stdout and exit 0.
+  One deliberate difference from `_migrate_main`: its text refusals go to stdout, while a text refusal here goes to
+  stderr and leaves stdout empty, so a failed run can never be mistaken for a success document.
 - `_main` dispatches on `raw[0] == "adapter-tags"` beside the special commands (`cli.py:3572-3573`). `cmd_adapter_tags`
   never enters `cmd_init`, `_init_under_lock`, or `_writer_lock` (`cli.py:213`), never loads a manifest, and never opens a
   file for writing; `main` keeps its `BrokenPipeError` handling (`cli.py:3549-3559`).
@@ -340,7 +368,7 @@ The fifteen adapter-returnable codes are `ADAPTER_INCOMPATIBLE`, `SCAN_LIMIT`, `
 | Backslash in an event path on POSIX | `EVENT_PATH_BACKSLASH` | 2 | `an event path contains a backslash; nothing was written` |
 | File over 128 MiB at the descriptor | `FILE_OVER_CAP` | 2 | `the event file exceeds the 128 MiB TensorBoard limit; nothing was written` |
 | Open, profile, framing, or race refusal | `EVENT_PROFILE` | 2 | `the event file does not satisfy the strict TensorBoard profile; nothing was written` |
-| Empty, invalid-UTF-8, or over-4,096 tag | `TAG_UNREPRESENTABLE` | 2 | `a scalar tag cannot be represented in schema 0.5; nothing was written` |
+| Empty, invalid-UTF-8, or over-4,096-byte tag | `TAG_UNREPRESENTABLE` | 2 | `a scalar tag cannot be represented in schema 0.5; nothing was written` |
 | Total read would exceed 512 MiB | `TOTAL_READ_OVER_CAP` | 2 | `the event files exceed the 512 MiB total read limit; nothing was written` |
 | More than 2,000,000 entries | `ENTRY_LIMIT` | 2 | `the scalar scan exceeds the 2,000,000-entry limit; nothing was written` |
 | More than 64 MiB of tag bytes | `TAG_BYTE_SCAN_LIMIT` | 2 | `the scalar scan exceeds the 64 MiB tag-byte limit; nothing was written` |
@@ -350,30 +378,35 @@ The fifteen adapter-returnable codes are `ADAPTER_INCOMPATIBLE`, `SCAN_LIMIT`, `
 
 The `SCAN_LIMIT` text is formatted at import from the three `files.MAX_SCAN_*` constants (`files.py:30-32`), and a test
 asserts the emitted sentence equals the formatted one. The third number is `MAX_SCAN_FILES` reused as the entry cap, and
-the noun is `entry` because `iter_scan_files` counts every entry. Four sentences are byte-identical to the delivered
-constants at `adapter.py:131-136` and `adapter.py:170-171` (profile, over-cap, backslash, surrogate); the `NO_FILES`
+the noun is `entry` because `iter_scan_files` counts every entry. Five sentences are byte-identical to the delivered
+constants at `adapter.py:131-137` and `adapter.py:170-171` (profile, over-cap, tag, backslash, surrogate); the `NO_FILES`
 sentence keeps the delivered first clause and drops the guidance, so it is not byte-identical.
 
 The total order, highest first, with every tie-break named:
 
-1. `INVALID_ARGUMENTS` from the grammar.
-2. Before any walk, in this exact order: `NOT_A_DIRECTORY`, `UNKNOWN_ADAPTER`, `ADAPTER_UNSUPPORTED`,
-   `ADAPTER_INCOMPATIBLE`. The path check precedes adapter resolution, and the guard runs before the first read.
-3. Discovery, per entry: the entry cap first, then `PATH_UNREPRESENTABLE`, then `TOO_MANY_EVENT_FILES` before
-   `EVENT_PATH_LIMIT`. The entry count increments before classification, and the event-file count before path bytes.
-4. After the walk: `NO_FILES`, then `EVENT_PATH_BACKSLASH`.
-5. Reads, in sorted event-path order. Per record: validate the tag (`TAG_UNREPRESENTABLE` is recorded, the scan
-   continues), then increment entries, then add scanned tag bytes, then check `ENTRY_LIMIT` before
-   `TAG_BYTE_SCAN_LIMIT`, then before inserting a new tag check `ROW_LIMIT` before `RETAINED_BYTE_LIMIT`.
-6. A recorded profile or over-cap failure aborts at the end of the file that produced it; a recorded tag failure does not
-   abort. A scan cap stops the scan immediately and never reads a further file. On any stop the order is the recorded
-   profile failure, else the recorded tag failure, else the cap. After a complete scan it is the profile failure, else
-   the tag failure, else the retained cap, else success.
+1. `INVALID_ARGUMENTS` from the grammar. Nothing is resolved before it, so nothing can tie with it.
+2. `ADAPTER_INCOMPATIBLE` whenever it occurs, pre-walk, mid-walk, or mid-read. A broken helper contract invalidates any
+   content conclusion, so it is terminal and outranks everything already observed: the route stops at once and discards
+   the recorded failure. The three checks that cannot tie with it are `NOT_A_DIRECTORY`, `UNKNOWN_ADAPTER`, and
+   `ADAPTER_UNSUPPORTED`, which all run before the first helper call.
+3. Discovery, by rank and not by arrival: `SCAN_LIMIT` (1), `PATH_UNREPRESENTABLE` (2), `TOO_MANY_EVENT_FILES` (3),
+   `EVENT_PATH_LIMIT` (4). The first occurrence of each rank is recorded; the walk continues after 2 to 4 and stops at 1;
+   the lowest recorded rank is reported. That is what makes the result independent of `os.scandir` order.
+4. After the walk, only when no discovery rank was recorded: `NO_FILES`, then `EVENT_PATH_BACKSLASH`.
+5. Reads, in sorted event-path order. For one file, `FILE_OVER_CAP` from the fstat precedes `TOTAL_READ_OVER_CAP`, which
+   precedes any classification of bytes. Per record: validate the tag (`TAG_UNREPRESENTABLE` is recorded, the scan
+   continues), increment entries, add scanned tag bytes, check `ENTRY_LIMIT` before `TAG_BYTE_SCAN_LIMIT`, then before
+   inserting a new tag check `ROW_LIMIT` before `RETAINED_BYTE_LIMIT`.
+6. A profile failure, including `FILE_OVER_CAP`, aborts at the end of the file that produced it; a recorded tag failure
+   does not abort. A scan cap, `ROW_LIMIT` and `RETAINED_BYTE_LIMIT` included, stops the scan immediately and never reads
+   a further file. On any stop the order is the recorded profile failure, else the recorded tag failure, else the cap
+   that stopped the scan. A cap is reported when it binds, or not at all; there is no completed-scan path.
 7. `INVALID_ADAPTER_RESULT` only when nothing else failed and the envelope is invalid.
 
-These are rules, not cases: entry cap first; `ENTRY_LIMIT` before `TAG_BYTE_SCAN_LIMIT`; `ROW_LIMIT` before
-`RETAINED_BYTE_LIMIT`; profile before tag; an observed failure before a cap. A cap refusal prints its one fixed text and
-nothing else: no summary header, no rows, no elision line, in either mode.
+These are rules, not cases: entry cap rank first; `ENTRY_LIMIT` before `TAG_BYTE_SCAN_LIMIT`; `ROW_LIMIT` before
+`RETAINED_BYTE_LIMIT`; `FILE_OVER_CAP` before `TOTAL_READ_OVER_CAP`; profile before tag; an observed failure before a
+cap; `ADAPTER_INCOMPATIBLE` before everything observed. A cap refusal prints its one fixed text and nothing else: no
+summary header, no rows, no elision line, in either mode.
 
 ## 8. Per-module admission checklist
 
@@ -389,15 +422,13 @@ nothing else: no summary header, no rows, no elision line, in either mode.
 | `tests/test_experimental_staged_reader.py`, `tests/test_experimental_versioned_manifest.py` | Add the route, 38 to 39 (line 500 and line 359) | Both public route-set pins |
 | `tests/test_cli_writer_admission.py` | `len(sub.choices)` 38 to 39 (line 1526) | Subcommand count pin |
 | `tests/test_docs_contract.py` | Add one assertion that the guide names the route; README satisfies lines 111-119, 133-150 | Docs cannot lag the route or its options |
-| `README.md` | Route row beside `adapters` (line 370) | Names the route and both options |
-| `docs/adapters.md` | TensorBoard section (lines 364-429) | Caps, streams, no-manifest behaviour |
-| `docs/tensorboard-guide.md` | Quick reference and caps (lines 11-25, 96-99) | Connects the at-the-limit diagnostic to the route |
+| `README.md`, `docs/adapters.md`, `docs/tensorboard-guide.md` | Route row beside `adapters` (line 370); TensorBoard section (lines 364-429); quick reference and caps (lines 11-25, 96-99) | Names the route, its options, caps, and streams |
 
 No other file is admitted. The count 38 lives in four places plus the tuple: `ROUTES` and its assertion
-(`tests/test_experimental_cli_parser_contract.py:217`, `:275`), the two route sets (staged reader `:500`,
-versioned manifest `:359`), and `len(sub.choices)` (`tests/test_cli_writer_admission.py:1526`); all five move to 39,
-and `adapter-tags` is appended last because `ROUTES` pins registration order. The current `CLI_HASH` pair joins the
-historical union (`:240-243`) and both exclusion checks (`:230-238`, `:287-291`); the current `READER_HASH` joins
+(`tests/test_experimental_cli_parser_contract.py:217`, `:275`), the two route sets (staged reader `:500`, versioned
+manifest `:359`), and `len(sub.choices)` (`tests/test_cli_writer_admission.py:1526`); all five move to 39, with
+`adapter-tags` appended last because `ROUTES` pins registration order. The current `CLI_HASH` pair joins the historical
+union (`:240-243`) and both exclusion checks (`:240-244`, `:288-291`); the current `READER_HASH` joins
 `HISTORICAL_READER_HASHES` (`:172-195`), and both route projections (`:280`, `:282`) gain `adapter-tags`.
 
 ## 9. Verification plan
@@ -414,15 +445,19 @@ historical union (`:240-243`) and both exclusion checks (`:230-238`, `:287-291`)
    dangling links, FIFOs, ignored directory entries, and containment rejects; a 1,025th event file refuses, and a patched
    path byte cap refuses with `EVENT_PATH_LIMIT`. A surrogate filename returns `PATH_UNREPRESENTABLE`; a backslash event
    filename returns `EVENT_PATH_BACKSLASH`. A corrupt early event file plus a late surrogate returns the surrogate text
-   with a read sentinel proving no open.
-4. **`iter_files` unchanged.** On a fixture tree with nested directories, an in-root link, an outside link, an ignored
-   directory, a dangling link, and a FIFO, assert the exact `iter_files` path list and order against a pre-refactor
-   recording, and assert `iter_scan_files` visits the same regular files and counts every entry.
+   with a read sentinel proving no open. A surrogate plus a later event-count overflow returns `PATH_UNREPRESENTABLE` in
+   both `scandir` orders.
+4. **`iter_files` unchanged.** On a fixture tree with nested directories, an unreadable directory, an in-root link, an
+   outside link, an ignored directory, a dangling link, and a FIFO, assert the exact `iter_files` path list and order
+   against a pre-refactor recording, and assert `iter_scan_files` visits the same regular files, skips the unreadable
+   directory silently, and counts every entry.
 5. **File and race edges.** 1,024 tiny event files succeed and 1,025 refuse with empty stdout. With a small per-file cap:
-   a file at the cap parses; cap plus one refuses; a file that grows past the cap during the read refuses over-cap; a file
-   that shrinks reports `changed`; an fstat over the cap refuses without a read, proven by a read sentinel. With a small
-   total cap, two files refuse before the second read, and a per-file over-cap there reports `FILE_OVER_CAP` first.
-   `read_so_far` sums the returned sizes for `ok`, over-cap, and `changed`, and stays put on over-total.
+   a file at the cap parses; cap plus one refuses; a file that grows past the per-file cap during the read refuses
+   `FILE_OVER_CAP`; a file that shrinks reports `changed`; an fstat over the cap refuses without a read, proven by a read
+   sentinel, and returns size 0. With a small total cap, two files refuse before the second read, a per-file over-cap
+   there reports `FILE_OVER_CAP` first, and a file that grows past the remaining budget mid-read refuses
+   `TOTAL_READ_OVER_CAP` with the bytes actually read. `read_so_far` sums the returned sizes for `ok`, over-cap,
+   `changed`, and over-total, and stays put on a metadata-only refusal.
 6. **Streams, no partial output, and no writes.** A text refusal leaves stdout empty and writes one `ERROR: ` line to
    stderr; a JSON refusal writes one parseable document with no partial rows; a failure in the last file behaves
    identically. AST assertions forbid write calls in `adapter_tags.py` and `cmd_adapter_tags` (`open` write mode,
@@ -431,19 +466,23 @@ historical union (`:240-243`) and both exclusion checks (`:230-238`, `:287-291`)
 7. **JSON errors, totals, and the envelope.** Every code returns `ok: false`, that code, the exact text, and exit 2,
    including `ADAPTER_INCOMPATIBLE` and `NO_FILES`; cover `--bogus --json`, missing `PATH`, missing `--adapter`, a file
    `PATH`, and an unknown adapter. Envelope cases: wrong status, an unknown code, `rows` not a list, a 3-item row, a `str`
-   tag, over-4,096 bytes, over-4,096 points, invalid UTF-8, a bool count, a zero count, a duplicate tag, 10,001 rows, and
-   a 16 MiB plus one byte set; each is `INVALID_ADAPTER_RESULT`. A grep confirms no `selectable_`, `selected_`, or
-   `summary` identifier remains.
-8. **Total order ties.** Each tie-break is asserted with a fixture that trips both sides: entry cap against a surrogate
-   entry, event count against path bytes, `ENTRY_LIMIT` against `TAG_BYTE_SCAN_LIMIT`, `ROW_LIMIT` against
-   `RETAINED_BYTE_LIMIT`, a profile failure against a later tag failure, an observed failure against a scan cap.
+   tag, over-4,096 bytes, invalid UTF-8, a bool count, a zero count, a count over 2,000,000, a sum of counts over
+   2,000,000, `event_files` 0 with rows, a duplicate tag, 10,001 rows whose first row is malformed, and a 16 MiB plus one
+   byte set; each is `INVALID_ADAPTER_RESULT`, and the 10,001-row case must fail on the count before reading a row. A
+   grep scoped to `adapter_tags.py` and `cmd_adapter_tags` finds no `selectable_`, `selected_`, or `summary` identifier;
+   `adapter.py` keeps its `tag_summary` and `TAG_SUMMARY_LIMIT`, which this route never uses.
+8. **Total order ties and order independence.** Fixtures that trip both sides assert each tie-break: `SCAN_LIMIT` against
+   a surrogate entry, `TOO_MANY_EVENT_FILES` against `EVENT_PATH_LIMIT`, `ENTRY_LIMIT` against `TAG_BYTE_SCAN_LIMIT`,
+   `ROW_LIMIT` against `RETAINED_BYTE_LIMIT`, an earlier tag failure against a later profile failure, an observed failure
+   against a scan cap, and `FILE_OVER_CAP` against `TOTAL_READ_OVER_CAP` for one file. The same discovery fixture walked
+   twice with opposite `os.scandir` order (a patched iterator) reports the same code; a `TypeError` from `_read_scan_parts`
+   after a recorded tag failure returns `ADAPTER_INCOMPATIBLE`.
 9. **Compatibility, pins, and docs.** Remove `_tag_inventory`: `ADAPTER_UNSUPPORTED`, exit 2, no walk; a builtin method
    where `inspect.signature` raises refuses identically. Simulate a core without `iter_scan_files` or `_read_scan_parts`:
    `ADAPTER_INCOMPATIBLE`, its text, exit 2, no traceback, adapter still imports. Add a test that no module under
    `src/runevidence` imports `runevidence_tensorboard`; the existing tool-library test (`tests/test_adapters.py:353-359`)
-   matches only the bare `tensorboard`. Put the constant/text equality assertions in the package tests or guard them with
-   `pytest.importorskip`, then run the parser contract, both route sets, the subcommand count, the docs contract, and
-   `runevidence adapters`.
+   matches only the bare `tensorboard`. Guard the constant/text assertions with `pytest.importorskip`, then run the
+   parser contract, both route sets, the subcommand count, the docs contract, and `runevidence adapters`.
 
 ## 10. Decisions requested
 
