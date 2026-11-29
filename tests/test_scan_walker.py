@@ -14,6 +14,24 @@ from conftest import make_dir_link
 
 MANIFEST = "runevidence.json"
 
+# The unreadable-directory case needs POSIX permission bits and a non-root
+# account: root reads a 0o000 directory, and Windows ignores the mode. The
+# getattr guard keeps os.geteuid off platforms that do not define it.
+POSIX_NONROOT = (
+    getattr(os, "geteuid", None) is not None
+    and os.name == "posix"
+    and os.geteuid() != 0
+)
+
+
+def _make_file_link(link: Path, target: Path) -> None:
+    """Create a file link, skipping the test when the platform refuses one."""
+    try:
+        os.symlink(target, link)
+    except (OSError, NotImplementedError):
+        pytest.skip("this platform cannot create a file link")
+
+
 # Recorded before the walker was split. Every path and its position is pinned:
 # the sorted per-directory listing, files before subdirectories, an in-root
 # directory alias followed and an outside one pruned.
@@ -52,7 +70,7 @@ def _build_fixture(root: Path) -> None:
     if not make_dir_link(root / "outside_link", outside):
         pytest.skip("this platform cannot create a directory link")
     # A dangling link is never a regular file.
-    os.symlink(root / "missing.txt", root / "broken")
+    _make_file_link(root / "broken", root / "missing.txt")
     if hasattr(os, "mkfifo"):
         try:
             os.mkfifo(root / "pipe")
@@ -180,7 +198,7 @@ def test_iter_scan_files_counts_dangling_links(tmp_path: Path):
     root = tmp_path / "links"
     root.mkdir()
     for name in ("one", "two"):
-        os.symlink(root / "missing", root / name)
+        _make_file_link(root / name, root / "missing")
 
     with pytest.raises(file_checks.ScanLimitError) as raised:
         list(file_checks.iter_scan_files(root, max_entries=1))
@@ -227,7 +245,7 @@ def test_iter_scan_files_never_lists_a_whole_directory(tmp_path: Path, monkeypat
     root = tmp_path / "many"
     root.mkdir()
     for index in range(300):
-        os.symlink(root / "missing", root / f"link-{index:03d}")
+        _make_file_link(root / f"link-{index:03d}", root / "missing")
 
     consumed = {"entries": 0}
     real_scandir = os.scandir
@@ -247,7 +265,9 @@ def test_iter_scan_files_never_lists_a_whole_directory(tmp_path: Path, monkeypat
     assert consumed["entries"] <= cap + 1
 
 
-@pytest.mark.skipif(os.geteuid() == 0, reason="root can read a 0o000 directory")
+@pytest.mark.skipif(
+    not POSIX_NONROOT, reason="requires POSIX permissions and a non-root account"
+)
 def test_iter_scan_files_skips_an_unreadable_directory(tmp_path: Path):
     root = tmp_path / "root"
     root.mkdir()
