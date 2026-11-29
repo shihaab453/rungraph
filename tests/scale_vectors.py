@@ -1,0 +1,796 @@
+"""Fixtures, builders and one-operation plans for the scale vectors.
+
+Every byte a vector measures is written before its child starts. The shared
+128 MiB event file, the 128 MiB + 1 copy, the two CSV files, the member
+folders and the 16 MiB claim document are built once per session against one
+cumulative allowance; a breach raises :class:`scale_harness.SessionBuildDeadline`
+so every dependent vector errors.
+
+The child imports this module after it has armed its absolute prepare
+deadline. :func:`prepare` performs every non-measured load and returns a
+:class:`Plan` whose ``operation`` runs exactly once inside the measured
+window. ``describe`` and ``post_check`` run after the peak read and never
+allocate inside the window.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shutil
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable
+
+import pytest
+
+import scale_harness
+import tensorboard_builder as tb
+from runevidence.checks import run_checks
+from runevidence.checks import files as check_files
+from runevidence.manifest import dump_manifest, load_manifest
+from runevidence.models import Manifest05
+from runevidence.tensorboard_events import MAX_SUMMARY_BYTES
+from runevidence.workspace import WORKSPACE_FILENAME, load_workspace
+from runevidence.workspace_graph import (
+    build_graph,
+    claim_states,
+    run_member_checks,
+)
+from runevidence_tensorboard.adapter import TensorboardAdapter
+
+# Exact fixture sizes.
+EXACT_EVENT_BYTES = 134_217_728
+PLUS_ONE_EVENT_BYTES = 134_217_729
+EXACT_CSV_BYTES = 52_428_800
+PLUS_ONE_CSV_BYTES = 52_428_801
+DOCUMENT_BYTES = 16 * 1024 * 1024
+
+RESULT_COUNT = 10_000
+CI_MEMBER_COUNT = 2_000
+FULL_MEMBER_COUNT = 10_000
+CLAIM_COUNT = 10_000
+
+# One merged-summary cap per padding record; the final record is solved.
+PADDING_SUMMARIES = 7
+
+SESSION_BUILD_BUDGET_S = 300.0
+
+
+@dataclass
+class Plan:
+    """One prepared fixture: the measured callable and its off-window readers."""
+
+    operation: Callable[[], Any]
+    describe: Callable[[Any], dict[str, Any]]
+    post_check: Callable[[], dict[str, Any]] | None = None
+
+
+# --- event fixtures --------------------------------------------------------
+
+
+def _padding_record_of_size(total: int) -> bytes:
+    """One event record of exactly ``total`` bytes, solved from the framing."""
+    for width in range(8, 0, -1):
+        summary_size = total - 17 - width
+        if summary_size <= 0 or summary_size > MAX_SUMMARY_BYTES:
+            continue
+        if len(tb.varint(summary_size)) != width:
+            continue
+        record = tb.records(tb.event(summary_bytes=tb.padding_summary(summary_size)))
+        if len(record) == total:
+            return record
+    raise ValueError(f"cannot frame a {total}-byte padding record")
+
+
+def build_event_bytes() -> bytes:
+    """The exact 134,217,728-byte scalar event file."""
+    scalar_records = b"".join(
+        tb.records(tb.scalar_event(f"m{index:05d}".encode("ascii"), 0.5, step=index))
+        for index in range(RESULT_COUNT)
+    )
+    padding = tb.records(
+        tb.event(summary_bytes=tb.padding_summary(MAX_SUMMARY_BYTES))
+    )
+    prefix = scalar_records + padding * PADDING_SUMMARIES
+    final = _padding_record_of_size(EXACT_EVENT_BYTES - len(prefix))
+    data = prefix + final
+    if len(data) != EXACT_EVENT_BYTES:
+        raise AssertionError(f"event file is {len(data)} bytes")
+    return data
+
+
+# --- CSV fixtures ----------------------------------------------------------
+
+CSV_HEADER = b"run_id,value\n"
+CSV_ROW_BYTES = 60
+CSV_FINAL_ROW_BYTES = 67
+CSV_ORDINARY_ROWS = 873_812
+CSV_VALUE = "1" + "0" * 47
+CSV_FINAL_VALUE = "1" + "0" * 54
+CSV_FIRST_VALUE = int(CSV_VALUE)
+
+
+def build_csv_bytes() -> bytes:
+    """The exact 52,428,800-byte ``metrics.csv``."""
+    if len(CSV_HEADER) != 13:
+        raise AssertionError(f"CSV header is {len(CSV_HEADER)} bytes")
+    buffer = bytearray(CSV_HEADER)
+    for index in range(1, CSV_ORDINARY_ROWS + 1):
+        row = f"run-{index:06d},{CSV_VALUE}\n".encode("ascii")
+        if len(row) != CSV_ROW_BYTES:
+            raise AssertionError(f"CSV row {index} is {len(row)} bytes")
+        buffer.extend(row)
+    final = f"run-{CSV_ORDINARY_ROWS + 1:06d},{CSV_FINAL_VALUE}\n".encode("ascii")
+    if len(final) != CSV_FINAL_ROW_BYTES:
+        raise AssertionError(f"CSV final row is {len(final)} bytes")
+    buffer.extend(final)
+    if len(buffer) != EXACT_CSV_BYTES:
+        raise AssertionError(f"CSV file is {len(buffer)} bytes")
+    return bytes(buffer)
+
+
+# --- manifests -------------------------------------------------------------
+
+
+def write_manifest(
+    root: Path, results: list[dict[str, Any]], artifacts: list[dict[str, Any]]
+) -> None:
+    document = {
+        "schema_version": "0.5",
+        "project": {"id": "p", "name": "P"},
+        "runs": [{"id": "run", "name": "Run"}],
+        "artifacts": artifacts,
+        "results": results,
+        "evidence": [],
+    }
+    (root / "runevidence.json").write_text(
+        dump_manifest(Manifest05.model_validate(document)),
+        encoding="utf-8",
+        newline="\n",
+    )
+
+
+def _scalar_result(index: int) -> dict[str, Any]:
+    return {
+        "id": f"r{index}",
+        "run_id": "run",
+        "name": f"metric{index}",
+        "value": 0.5,
+        "artifact_id": "a",
+        "locator": {
+            "kind": "tensorboard",
+            "tag": f"m{index:05d}",
+            "step": index,
+            "occurrence": 0,
+        },
+    }
+
+
+def _one_scalar_result() -> dict[str, Any]:
+    return {
+        "id": "r1",
+        "run_id": "run",
+        "name": "metric",
+        "value": 0.5,
+        "artifact_id": "a",
+        "locator": {
+            "kind": "tensorboard",
+            "tag": "m00000",
+            "step": 0,
+            "occurrence": 0,
+        },
+    }
+
+
+def _csv_result() -> dict[str, Any]:
+    return {
+        "id": "r1",
+        "run_id": "run",
+        "name": "metric",
+        "value": CSV_FIRST_VALUE,
+        "artifact_id": "a",
+        "locator": {
+            "kind": "csv-cell",
+            "row": 1,
+            "column": 2,
+            "header": "value",
+        },
+    }
+
+
+# --- workspace fixtures ----------------------------------------------------
+
+
+def _member_manifest(member_id: str) -> dict[str, Any]:
+    return {
+        "schema_version": "0.1",
+        "project": {"id": "p", "name": "P"},
+        "runs": [{"id": f"run-{member_id}", "name": f"Run {member_id}"}],
+    }
+
+
+def build_member_workspace(root: Path, members: int) -> None:
+    root.mkdir(parents=True, exist_ok=True)
+    declared = []
+    for index in range(members):
+        member_id = f"m{index:05d}"
+        folder_name = f"member-{index:05d}"
+        folder = root / folder_name
+        folder.mkdir()
+        (folder / "runevidence.json").write_text(
+            json.dumps(_member_manifest(member_id), sort_keys=True),
+            encoding="utf-8",
+        )
+        declared.append({"id": member_id, "path": folder_name})
+    document = {
+        "format": "rungraph-workspace",
+        "version": "0.1",
+        "id": "study",
+        "name": "Study",
+        "members": declared,
+    }
+    (root / WORKSPACE_FILENAME).write_text(json.dumps(document), encoding="utf-8")
+
+
+def build_document_workspace(root: Path) -> None:
+    """A 16 MiB workspace document with 10,000 claims and one member."""
+    root.mkdir(parents=True, exist_ok=True)
+    folder = root / "member-00000"
+    folder.mkdir()
+    (folder / "runevidence.json").write_text(
+        json.dumps(_member_manifest("m00000"), sort_keys=True), encoding="utf-8"
+    )
+    claims = [{"id": f"c{index:05d}", "claim": ""} for index in range(CLAIM_COUNT)]
+    document = {
+        "format": "rungraph-workspace",
+        "version": "0.1",
+        "id": "study",
+        "name": "Study",
+        "members": [{"id": "m00000", "path": "member-00000"}],
+        "claims": claims,
+    }
+    empty_size = len(_document_bytes(document))
+    base, remainder = divmod(DOCUMENT_BYTES - empty_size, CLAIM_COUNT)
+    if base < 0:
+        raise AssertionError("the empty document already exceeds its cap")
+    for claim in claims:
+        claim["claim"] = "x" * base
+    # One solved claim absorbs the remainder; it stays well under 64 KiB.
+    claims[-1]["claim"] = "x" * (base + remainder)
+    raw = _document_bytes(document)
+    if len(raw) != DOCUMENT_BYTES:
+        raise AssertionError(f"workspace document is {len(raw)} bytes")
+    if len(claims[-1]["claim"]) > 64 * 1024:
+        raise AssertionError("the solved claim exceeds the claim cap")
+    (root / WORKSPACE_FILENAME).write_bytes(raw)
+
+
+def _document_bytes(document: dict[str, Any]) -> bytes:
+    return json.dumps(document, separators=(",", ":"), ensure_ascii=True).encode(
+        "utf-8"
+    )
+
+
+# --- session fixtures ------------------------------------------------------
+
+
+class ScaleFixtures:
+    """Session-scoped fixture factory, keyed and charged once."""
+
+    def __init__(self, base: Path) -> None:
+        self.base = base
+        self.specs = base / "specs"
+        self.roots = base / "roots"
+        self.specs.mkdir(parents=True)
+        self.roots.mkdir(parents=True)
+        self.spent_s = 0.0
+        self._charging = 0
+        self._event_path: Path | None = None
+        self._event_plus_one_path: Path | None = None
+        self._csv_path: Path | None = None
+        self._csv_plus_one_path: Path | None = None
+        self._workspaces: dict[int, Path] = {}
+        self._document_root: Path | None = None
+        self._roots: dict[str, Path] = {}
+        self._file_info: dict[Path, tuple[str, int]] = {}
+
+    def _charge(self, build: Callable[[], Any]) -> Any:
+        """Charge one top-level build; nested builds are part of the outer one."""
+        if self.spent_s > SESSION_BUILD_BUDGET_S:
+            raise scale_harness.SessionBuildDeadline(
+                f"session fixture builds spent {self.spent_s:.1f} s, over the "
+                f"{SESSION_BUILD_BUDGET_S:.0f} s allowance"
+            )
+        if self._charging:
+            return build()
+        self._charging += 1
+        try:
+            started = time.monotonic()
+            value = build()
+            self.spent_s += time.monotonic() - started
+        finally:
+            self._charging -= 1
+        if self.spent_s > SESSION_BUILD_BUDGET_S:
+            raise scale_harness.SessionBuildDeadline(
+                f"session fixture builds spent {self.spent_s:.1f} s, over the "
+                f"{SESSION_BUILD_BUDGET_S:.0f} s allowance"
+            )
+        return value
+
+    def file_info(self, path: Path) -> tuple[str, int]:
+        """The digest and size of one fixture file, computed once."""
+        if path not in self._file_info:
+
+            def build() -> tuple[str, int]:
+                digest = hashlib.sha256()
+                with path.open("rb") as handle:
+                    while True:
+                        chunk = handle.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        digest.update(chunk)
+                return digest.hexdigest(), path.stat().st_size
+
+            self._file_info[path] = self._charge(build)
+        return self._file_info[path]
+
+    def _event(self) -> Path:
+        if self._event_path is None:
+
+            def build() -> Path:
+                path = self.base / "events.tfevents.probe"
+                path.write_bytes(build_event_bytes())
+                return path
+
+            self._event_path = self._charge(build)
+        return self._event_path
+
+    def _event_plus_one(self) -> Path:
+        if self._event_plus_one_path is None:
+
+            def build() -> Path:
+                source = self._event()
+                path = self.base / "events.tfevents.probe.plus-one"
+                shutil.copyfile(source, path)
+                with path.open("ab") as handle:
+                    handle.write(b"\x00")
+                if path.stat().st_size != PLUS_ONE_EVENT_BYTES:
+                    raise AssertionError("the +1 event copy has the wrong size")
+                return path
+
+            self._event_plus_one_path = self._charge(build)
+        return self._event_plus_one_path
+
+    def _csv(self) -> Path:
+        if self._csv_path is None:
+
+            def build() -> Path:
+                path = self.base / "metrics.csv"
+                path.write_bytes(build_csv_bytes())
+                return path
+
+            self._csv_path = self._charge(build)
+        return self._csv_path
+
+    def _csv_plus_one(self) -> Path:
+        if self._csv_plus_one_path is None:
+
+            def build() -> Path:
+                source = self._csv()
+                path = self.base / "metrics.plus-one.csv"
+                shutil.copyfile(source, path)
+                with path.open("ab") as handle:
+                    handle.write(b"\n")
+                if path.stat().st_size != PLUS_ONE_CSV_BYTES:
+                    raise AssertionError("the +1 CSV copy has the wrong size")
+                return path
+
+            self._csv_plus_one_path = self._charge(build)
+        return self._csv_plus_one_path
+
+    def _link(self, source: Path, destination: Path) -> None:
+        try:
+            os.link(source, destination)
+        except OSError:
+            shutil.copyfile(source, destination)
+
+    def event_root(self, name: str) -> Path:
+        """A per-vector artifact root over the shared event file."""
+        if name in self._roots:
+            return self._roots[name]
+
+        def build() -> Path:
+            root = self.roots / name
+            root.mkdir(parents=True)
+            target = root / "events.tfevents.probe"
+            if name == "v2_tb_refuse":
+                self._link(self._event_plus_one(), target)
+                write_manifest(
+                    root,
+                    [_one_scalar_result()],
+                    [
+                        {
+                            "id": "a",
+                            "path": "events.tfevents.probe",
+                            "sha256": "0" * 64,
+                            "size_bytes": PLUS_ONE_EVENT_BYTES,
+                        }
+                    ],
+                )
+            elif name == "v1_check":
+                self._link(self._event(), target)
+                digest, size = self.file_info(self._event())
+                write_manifest(
+                    root,
+                    [_scalar_result(index) for index in range(RESULT_COUNT)],
+                    [
+                        {
+                            "id": "a",
+                            "path": "events.tfevents.probe",
+                            "sha256": digest,
+                            "size_bytes": size,
+                        }
+                    ],
+                )
+            elif name == "v1_adapter":
+                self._link(self._event(), target)
+            elif name == "v2_tb_accept":
+                self._link(self._event(), target)
+                digest, size = self.file_info(self._event())
+                write_manifest(
+                    root,
+                    [_one_scalar_result()],
+                    [
+                        {
+                            "id": "a",
+                            "path": "events.tfevents.probe",
+                            "sha256": digest,
+                            "size_bytes": size,
+                        }
+                    ],
+                )
+            elif name == "v4":
+                self._link(self._event(), target)
+            else:
+                raise ValueError(f"unknown event root {name!r}")
+            return root
+
+        self._roots[name] = self._charge(build)
+        return self._roots[name]
+
+    def csv_root(self, name: str) -> Path:
+        if name in self._roots:
+            return self._roots[name]
+
+        def build() -> Path:
+            root = self.roots / name
+            root.mkdir(parents=True)
+            target = root / "metrics.csv"
+            if name == "v2_csv_accept":
+                self._link(self._csv(), target)
+                digest, size = self.file_info(self._csv())
+                write_manifest(
+                    root,
+                    [_csv_result()],
+                    [
+                        {
+                            "id": "a",
+                            "path": "metrics.csv",
+                            "sha256": digest,
+                            "size_bytes": size,
+                        }
+                    ],
+                )
+            elif name == "v2_csv_refuse":
+                self._link(self._csv_plus_one(), target)
+                digest, size = self.file_info(self._csv_plus_one())
+                write_manifest(
+                    root,
+                    [_csv_result()],
+                    [
+                        {
+                            "id": "a",
+                            "path": "metrics.csv",
+                            "sha256": digest,
+                            "size_bytes": size,
+                        }
+                    ],
+                )
+            else:
+                raise ValueError(f"unknown CSV root {name!r}")
+            return root
+
+        self._roots[name] = self._charge(build)
+        return self._roots[name]
+
+    def workspace(self, members: int) -> Path:
+        if members not in self._workspaces:
+
+            def build() -> Path:
+                root = self.roots / f"workspace-{members}"
+                build_member_workspace(root, members)
+                return root
+
+            self._workspaces[members] = self._charge(build)
+        return self._workspaces[members]
+
+    def document_workspace(self) -> Path:
+        if self._document_root is None:
+
+            def build() -> Path:
+                root = self.roots / "document-workspace"
+                build_document_workspace(root)
+                return root
+
+            self._document_root = self._charge(build)
+        return self._document_root
+
+    def write_spec(self, name: str, spec: dict[str, Any]) -> Path:
+        path = self.specs / f"{name}.json"
+        path.write_text(json.dumps(spec), encoding="utf-8")
+        return path
+
+
+@pytest.fixture(scope="session")
+def scale_fixtures(tmp_path_factory: pytest.TempPathFactory) -> ScaleFixtures:
+    return ScaleFixtures(tmp_path_factory.mktemp("scale-fixtures"))
+
+
+# --- measured plans --------------------------------------------------------
+
+
+def _describe_report(report: Any) -> dict[str, Any]:
+    return {
+        "findings": len(report.findings),
+        "codes": sorted(finding.code.value for finding in report.findings),
+        "messages": [finding.message for finding in report.findings],
+    }
+
+
+def _describe_workspace(loaded: Any) -> dict[str, Any]:
+    member_ids = list(loaded.members)
+    return {
+        "members": len(member_ids),
+        "claims": len(loaded.document.claims),
+        "errors": sorted(
+            member_id
+            for member_id, item in loaded.members.items()
+            if item.error is not None
+        ),
+        "run_ids": {
+            member_id: (
+                item.manifest.runs[0].id
+                if item.manifest is not None and item.manifest.runs
+                else None
+            )
+            for member_id, item in loaded.members.items()
+        },
+    }
+
+
+def _prepare_v1_check(spec: dict[str, Any]) -> Plan:
+    loaded = load_manifest(Path(spec["root"]))
+
+    def describe(report: Any) -> dict[str, Any]:
+        facts = _describe_report(report)
+        facts["results"] = len(loaded.manifest.results)
+        return facts
+
+    return Plan(lambda: run_checks(loaded), describe)
+
+
+def _prepare_v1_adapter(spec: dict[str, Any]) -> Plan:
+    root = Path(spec["root"])
+
+    def operation() -> Any:
+        adapter = TensorboardAdapter()
+        discovery = adapter.discover(root)
+        return adapter.extract(
+            root, discovery, project_id="p", project_name="P"
+        )
+
+    def describe(manifest: Any) -> dict[str, Any]:
+        return {
+            "results": len(manifest.results),
+            "artifacts": len(manifest.artifacts),
+            "schema": manifest.schema_version,
+        }
+
+    return Plan(operation, describe)
+
+
+def _prepare_v2_tb_refuse(spec: dict[str, Any]) -> Plan:
+    loaded = load_manifest(Path(spec["root"]))
+    root = Path(spec["root"])
+
+    def describe(report: Any) -> dict[str, Any]:
+        facts = _describe_report(report)
+        facts["results"] = len(loaded.manifest.results)
+        return facts
+
+    def post_check() -> dict[str, Any]:
+        artifact = loaded.manifest.artifacts[0]
+        parts, parts_state = check_files._targeted_parts(root, artifact.path)
+        read = check_files._read_snapshot_parts(
+            root,
+            parts,
+            cap=check_files.TENSORBOARD_MAX_FILE_BYTES,
+            tensorboard_raised=True,
+        )
+        oracle = hashlib.sha256()
+        with (root / artifact.path).open("rb") as handle:
+            while True:
+                chunk = handle.read(1024 * 1024)
+                if not chunk:
+                    break
+                oracle.update(chunk)
+        snapshot = read.snapshot
+        return {
+            "state": read.state,
+            "parts_state": parts_state,
+            "data_is_none": snapshot is not None and snapshot.data is None,
+            "size": None if snapshot is None else snapshot.size,
+            "reader_digest": None if snapshot is None else snapshot.digest,
+            "oracle_digest": oracle.hexdigest(),
+        }
+
+    return Plan(lambda: run_checks(loaded), describe, post_check)
+
+
+def _prepare_csv(spec: dict[str, Any]) -> Plan:
+    loaded = load_manifest(Path(spec["root"]))
+    return Plan(lambda: run_checks(loaded), _describe_report)
+
+
+def _prepare_workspace_load(spec: dict[str, Any]) -> Plan:
+    root = Path(spec["root"]).resolve()
+    return Plan(lambda: load_workspace(root), _describe_workspace)
+
+
+def _prepare_workspace_members(spec: dict[str, Any]) -> Plan:
+    root = Path(spec["root"]).resolve()
+    loaded = load_workspace(root)
+
+    def operation() -> Any:
+        return run_member_checks(loaded)
+
+    def describe(result: Any) -> dict[str, Any]:
+        facts = _describe_workspace(loaded)
+        facts["reports"] = len(result["reports"])
+        facts["failed"] = sorted(result["failed"])
+        facts["findings"] = sum(
+            len(findings) for findings in result["findings"].values()
+        )
+        return facts
+
+    return Plan(operation, describe)
+
+
+def _prepare_workspace_claims(spec: dict[str, Any]) -> Plan:
+    root = Path(spec["root"]).resolve()
+    loaded = load_workspace(root)
+
+    def operation() -> Any:
+        graph = build_graph(loaded)
+        checked = run_member_checks(loaded)
+        return claim_states(loaded, graph, checked["findings"], checked["failed"])
+
+    def describe(states: Any) -> dict[str, Any]:
+        return {
+            "states": len(states),
+            "labels": [state.label for state in states],
+            "members": len(loaded.members),
+        }
+
+    return Plan(operation, describe)
+
+
+def _prepare_tag_inventory(spec: dict[str, Any]) -> Plan:
+    root = Path(spec["root"]).resolve()
+
+    def operation() -> Any:
+        return TensorboardAdapter()._tag_inventory(root)
+
+    def describe(inventory: Any) -> dict[str, Any]:
+        if inventory.get("status") != "ok":
+            return {
+                "status": inventory.get("status"),
+                "code": inventory.get("code"),
+                "rows": None,
+                "event_files": None,
+            }
+        return {
+            "status": inventory["status"],
+            "event_files": inventory["event_files"],
+            "rows": [
+                [tag.decode("ascii"), count] for tag, count in inventory["rows"]
+            ],
+        }
+
+    return Plan(operation, describe)
+
+
+def _prepare_contract_sleep(spec: dict[str, Any]) -> Plan:
+    time.sleep(float(spec.get("prepare_seconds", 0.0)))
+
+    def operation() -> dict[str, Any]:
+        time.sleep(float(spec.get("operation_seconds", 0.0)))
+        return {"slept": True}
+
+    return Plan(operation, lambda result: dict(result))
+
+
+_PREPARE: dict[str, Callable[[dict[str, Any]], Plan]] = {
+    "v1_check": _prepare_v1_check,
+    "v1_adapter": _prepare_v1_adapter,
+    "v2_tb_accept": _prepare_csv,
+    "v2_tb_refuse": _prepare_v2_tb_refuse,
+    "v2_csv_accept": _prepare_csv,
+    "v2_csv_refuse": _prepare_csv,
+    "v3_load": _prepare_workspace_load,
+    "v3_members": _prepare_workspace_members,
+    "v3_doc_load": _prepare_workspace_load,
+    "v3_claims": _prepare_workspace_claims,
+    "v4_tags": _prepare_tag_inventory,
+    "contract_sleep": _prepare_contract_sleep,
+}
+
+
+def prepare(spec: dict[str, Any]) -> Plan:
+    vector = spec["vector"]
+    try:
+        builder = _PREPARE[vector]
+    except KeyError:
+        raise ValueError(f"unknown scale vector {vector!r}") from None
+    return builder(spec)
+
+
+# --- probes ----------------------------------------------------------------
+
+
+def _probe_reset_proof(spec: dict[str, Any]) -> dict[str, Any]:
+    import mmap
+
+    import runevidence  # noqa: F401 - project code is imported before the fixture
+
+    size = 64 * 1024 * 1024
+    page = 4096
+    before_rss, _before_peak = scale_harness.read_vm()
+    mapping = mmap.mmap(-1, size)
+    try:
+        for offset in range(0, size, page):
+            mapping[offset] = 1
+        touched_rss, _touched_peak = scale_harness.read_vm()
+    finally:
+        mapping.close()
+    stale_rss, stale_peak = scale_harness.read_vm()
+    stale_gap_kb = stale_peak - stale_rss
+    rss_fall_kb = touched_rss - stale_rss
+    scale_harness.reset_peak()
+    reset_rss, reset_peak = scale_harness.read_vm()
+    reset_gap_kb = abs(reset_peak - reset_rss)
+    return {
+        "stale_gap_kb": stale_gap_kb,
+        "rss_fall_kb": rss_fall_kb,
+        "reset_gap_kb": reset_gap_kb,
+        "touched_rss_kb": touched_rss,
+        "before_rss_kb": before_rss,
+        "stale_rss_kb": stale_rss,
+    }
+
+
+_PROBES: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
+    "reset_proof": _probe_reset_proof,
+}
+
+
+def run_probe(spec: dict[str, Any]) -> dict[str, Any]:
+    probe = spec["probe"]
+    try:
+        builder = _PROBES[probe]
+    except KeyError:
+        raise ValueError(f"unknown scale probe {probe!r}") from None
+    return builder(spec)

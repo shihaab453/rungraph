@@ -35,12 +35,19 @@ platform bounds, F3 and B6, listed under Limitations.
 | F1 MLflow summary freshness | COMPLETE | schema 0.1/0.2 verification and refresh (RE-10) |
 | F2 MLflow metric memory | COMPLETE | 50 MiB / 1M rows / 64 KiB line caps (ML-1) |
 | F3 writer concurrency | BOUNDED | POSIX directory flock; Windows keeps the unlocked writer behavior |
-| F4 resource and depth limits | COMPLETE | bounded readers and killing tests |
+| F4 resource and depth limits | COMPLETE | bounded readers, killing tests, and advisory scale measurement under 300 MiB / 2.5x |
 
 ## Verification evidence
 
-- **Full suite**: 6,876 passed, 138 skipped on Python 3.12; 6,778 passed, 146 skipped on
-  Python 3.10 with pydantic 2.6.4.
+- **Full suite**: 6,878 passed, 138 skipped on Python 3.12; the default suite deselects the 19
+  `scale` nodes. The last Python 3.10 run with pydantic 2.6.4 recorded 6,778 passed, 146 skipped.
+- **Scale and memory (advisory)**: `tests/test_scale_memory.py` measures peak additional resident
+  memory and wall time for an exact 128 MiB TensorBoard snapshot, its 128 MiB + 1 refusal, an exact
+  50 MiB CSV snapshot and its +1 refusal, 10,000 TensorBoard results, a 16 MiB workspace document
+  with 10,000 claims, and a 2,000-member workspace load; every vector asserts at most 300 MiB and,
+  where the input dominates, 2.5 times the input. `docs/scale-measurement.md` records the method,
+  its Linux-only limit and the budgets (F4 acceptance: `docs/product-completion.md:129`). The
+  vectors run in the separate advisory `scale memory` job, not in the default suite.
 - **Monorepo CI**: Ubuntu and Windows × Python 3.10 and 3.14, plus minimum dependencies on
   3.10; the packaging advisory and the install-and-run wheel smoke run on every pull request.
 - **Wheel smoke**: all eight wheels build, install into a clean venv, and run
