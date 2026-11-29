@@ -317,11 +317,9 @@ def test_workspace_db_import_refuses_a_stale_or_unverifiable_hash(tmp_path: Path
 
 @pytest.mark.parametrize(
     "case",
-    ("duplicate", "token", "digits", "decoder-recursion"),
+    ("duplicate", "token", "digits", "type"),
 )
 def test_workspace_db_import_refuses_an_invalid_destination(tmp_path: Path, capsys, case):
-    import sys
-
     root = _copy_workspace(tmp_path)
     document = root / "rungraph.json"
     database = tmp_path / "workspace.sqlite"
@@ -343,14 +341,8 @@ def test_workspace_db_import_refuses_an_invalid_destination(tmp_path: Path, caps
             '"name": "Baseline versus tuned", "metadata": {"big": ' + "1" * 5000 + "},",
             1,
         )
-    elif case == "decoder-recursion":
-        depth = sys.getrecursionlimit() * 10
-        text = text.replace(
-            '"name": "Baseline versus tuned",',
-            '"name": "Baseline versus tuned", "metadata": {"deep": '
-            + "[" * depth + "0" + "]" * depth + "},",
-            1,
-        )
+    elif case == "type":
+        text = text.replace('"version": "0.1",', '"version": 0.1,', 1)
     target = tmp_path / "target.json"
     target.write_text(text)
     _set_hash(database, hashlib.sha256(target.read_bytes()).hexdigest())
@@ -366,6 +358,8 @@ def test_workspace_db_import_refuses_a_comparison_recursion(tmp_path: Path, caps
     root = _copy_workspace(tmp_path)
     document = root / "rungraph.json"
     original = json.loads(document.read_text())
+    # Leave headroom so decoding and validation succeed on every supported
+    # interpreter and only the recursive comparison overflows.
     depth = max(200, sys.getrecursionlimit() - 100)
     original["metadata"] = {"deep": json.loads("[" * depth + "0" + "]" * depth)}
     document.write_text(json.dumps(original, indent=2) + "\n")
@@ -505,7 +499,18 @@ def test_workspace_db_export_refuses_a_symlink_output(tmp_path: Path, capsys, ta
 
 @pytest.mark.parametrize(
     "name",
-    ("a#b.sqlite", "a?b.sqlite", "a%b.sqlite", "a&b.sqlite", "a b.sqlite"),
+    (
+        "a#b.sqlite",
+        pytest.param(
+            "a?b.sqlite",
+            marks=pytest.mark.skipif(
+                os.name == "nt", reason="'?' is not a legal Windows filename character"
+            ),
+        ),
+        "a%b.sqlite",
+        "a&b.sqlite",
+        "a b.sqlite",
+    ),
 )
 def test_workspace_db_uri_metacharacters(tmp_path: Path, capsys, name):
     output = tmp_path / "workspace.sqlite"

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 from pathlib import Path
 
@@ -68,7 +69,18 @@ def test_db_query_reports_a_corrupt_file_with_the_fixed_marker(tmp_path: Path, c
 
 @pytest.mark.parametrize(
     "name",
-    ("cache#1.sqlite", "cache?1.sqlite", "cache%1.sqlite", "cache&1.sqlite", "cache 1.sqlite"),
+    (
+        "cache#1.sqlite",
+        pytest.param(
+            "cache?1.sqlite",
+            marks=pytest.mark.skipif(
+                os.name == "nt", reason="'?' is not a legal Windows filename character"
+            ),
+        ),
+        "cache%1.sqlite",
+        "cache&1.sqlite",
+        "cache 1.sqlite",
+    ),
 )
 def test_db_query_uri_metacharacters(tmp_path: Path, capsys, name):
     base = tmp_path / "base.sqlite"

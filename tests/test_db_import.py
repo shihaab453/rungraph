@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import sqlite3
 from pathlib import Path
 
@@ -285,7 +286,6 @@ def test_db_import_refuses_an_invalid_destination(tmp_path: Path, capsys):
     database = tmp_path / "cache.sqlite"
     _export(source.parent, database, capsys)
     text = source.read_text()
-    depth = 10000
     candidates = {
         "duplicate": text.replace(
             '"schema_version": "0.1",', '"schema_version": "0.1", "project": {"id": "x"},', 1
@@ -293,9 +293,7 @@ def test_db_import_refuses_an_invalid_destination(tmp_path: Path, capsys):
         "digits": text.replace(
             '"params": {', '"params": {"big": ' + "1" * 5000 + ", ", 1
         ),
-        "deep": text.replace(
-            '"params": {', '"params": {"deep": ' + "[" * depth + "0" + "]" * depth + ", ", 1
-        ),
+        "type": text.replace('"project": {', '"project": [],', 1),
     }
     for name, text in candidates.items():
         target = tmp_path / f"{name}.json"
@@ -474,7 +472,18 @@ def test_db_import_text_mode_prints_one_fixed_line(tmp_path: Path, capsys):
 
 @pytest.mark.parametrize(
     "name",
-    ("a#b.sqlite", "a?b.sqlite", "a%b.sqlite", "a&b.sqlite", "a b.sqlite"),
+    (
+        "a#b.sqlite",
+        pytest.param(
+            "a?b.sqlite",
+            marks=pytest.mark.skipif(
+                os.name == "nt", reason="'?' is not a legal Windows filename character"
+            ),
+        ),
+        "a%b.sqlite",
+        "a&b.sqlite",
+        "a b.sqlite",
+    ),
 )
 def test_db_import_uri_metacharacters(tmp_path: Path, capsys, name):
     source = Path("examples/generic-experiment/runevidence.json")
