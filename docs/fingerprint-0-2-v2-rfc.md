@@ -7,11 +7,11 @@ Status: draft for admission, no code change. Format `recorded-manifest-v2`, algo
 1. Add `recorded-manifest-v2`, selected only when `schema_version` is exactly `"0.2"`. 0.1 keeps v1 and its exact bytes; 0.3 through 0.11 keep the delivered refusal and text.
 2. Project the v1 fields plus `Run.conditions`, `Artifact.dataset_id` and `Result.metric_definition`, with every nested model those fields reach.
 3. Encode absent, explicit null and present as three distinct states for every 0.2 slot and nested member. `A` requires the name to be undeclared and the stored value to equal the declared default under the canonical encoding; a stored non-default without declaration is refused.
-4. Pin one allowed stored type for every projected field and every element of a projected list, checked before projection, with one value-free refusal. This rejects shapes the constructors do not produce: a dict `Result.value`, a `JsonlLocator` in 0.2, a dict `runs`, or a wrong-typed condition leaf.
+4. Pin one allowed stored type for every projected field and every element of a projected list, checked before projection, with exactly one value-free text per condition: a specific field rule, then container shape, then per-element class and the child guard, then a generic fallback. This rejects shapes the constructors do not produce: a dict `Result.value`, a `JsonlLocator` in 0.2, a dict `runs`, or a wrong-typed condition leaf.
 5. One authoritative guard order for every model including the root: schema dispatch, exact class, frozen field-name set, stored/presence consistency (including stored shape), presence encoding, value projection. A subclass, including a relabelled `Manifest04`, is refused by the exact-class rule; a model field outside the frozen table is refused even at its default.
 6. Use a type-tagged byte grammar with length-prefixed UTF-8 strings encoded with `surrogatepass`, so `validate` and `fingerprint` agree on lone surrogates and an astral code point cannot collide with a surrogate pair. The digest is defined for surrogates; the delivered writer is not, and no surrogate rewrite is claimed.
-7. Bound projection with three caps derived from the parsed snapshot size, with a floor and a ceiling: visits, byte work and depth. Byte work charges every string occurrence, including pre-de-duplication relationship and evidence fields, so de-duplication input is bounded. The envelope admits 500,000 results and depth 480.
-8. Explain from the same emitted bodies as the digest, so `changed == (not matched)` holds by construction; report nested changes at the outer field name; reuse v1 redaction and bounded formatting. Explain at 500,000 results is measured by the scale harness, not asserted here.
+7. Bound projection with three caps derived from the parsed snapshot size, with a floor and a ceiling: `Kv` visits, `Kb` byte work and `Kd` depth. Byte work charges every string occurrence, including pre-de-duplication relationship and evidence fields, so de-duplication input is bounded. The envelope admits the measured 500,000-result vector (about 68 MB) and depth 480; above 32 MiB the byte cap is flat, and dense inputs beyond that boundary are refused where `validate` and v1 accept them (section 5.3).
+8. Explain from the same emitted bodies as the digest, so `changed == (not matched)` holds by construction; report nested changes at the outer field name; reuse v1 redaction and bounded formatting. Explain runs at 100,000 results with a 1.25 GB peak bound and a 50,000-result fallback; 500,000-result explain is not claimed.
 9. Freeze the format at merge and add one docs page for both algorithms. Adopt v2 for schema 0.2 only; no schema, field, locator kind, value kind, route or flag is added.
 
 ## 1. Problem and scope
@@ -37,7 +37,10 @@ Selection reads `manifest.schema_version`, never `isinstance`. `validate_manifes
 | `"0.1"` | `recorded-manifest-v1` | Delivered output, byte for byte. |
 | `"0.2"` | `recorded-manifest-v2` | New. |
 | `"0.3"` through `"0.11"` | none | Delivered v1 refusal and text, unchanged. |
+| missing or non-string | none | `fingerprint requires a manifest schema_version string`. |
 | anything else | none | The same v1 refusal text. |
+
+Selection reads the stored `schema_version`, not an attribute that may raise: a missing or non-string value gets the missing-version text before the unknown-version fallback, so a `model_construct`-deleted field is never treated as 0.1 or as an unknown version.
 
 `manifest_fingerprint` becomes the dispatcher. It keeps its arguments and gains one optional keyword, `source_size: int | None = None`, used only by v2 for the cap envelope (section 5). A 0.1 call ignores it. A 0.2 call sends it to v2. Every other well-formed version keeps the v1 guard, so the 0.3 through 0.11 text does not move; the CLI never shows a v2 root text for those versions because they dispatch to v1. The docs page notes that the delivered 0.3 text still names v1.
 
@@ -99,33 +102,38 @@ A stored member that is absent is refused (rule 4b), not read as `A`; the earlie
 
 A required nested id has exactly two refusals: absent is the missing-member text, declared null is the explicit-null protocol or metric member text. Neither is ever the stored-shape text. The null rules are the model's rules: four condition members are nullable, the two selectors and `dataset_id` are not (`models.py:619-624`, `:648-651`, `:714-716`), and `metric_definition: null` is recorded UNKNOWN and legal. `conditions: {}` is present but empty, distinct from an absent parent (`docs/comparability-schema-0.2.md:58-64`).
 
-### 3.2 Stored shapes
+### 3.2 Stored shapes and one text precedence
 
-Every projected field and every element of a projected list has exactly one allowed stored type. The check runs on `stored` before projection and before the `A` comparison, including fields that will encode `A` or `N`. "Exact" means `type(x) is` the named type, never a subclass; `bool` is not `int` and `int` is not `bool`.
+Every projected field and every element of a projected list has exactly one allowed stored type. The check runs on `stored` before projection and before the `A` comparison, including fields that will encode `A` or `N`. "Exact" means `type(x) is` the named type, never a subclass; `bool` is not `int` and `int` is not `bool`. The checks for one value run in this order, and the first failure supplies the only text:
+
+1. **Specific field rule.** An object or member id is exact `str` (non-string id text). `supports` and `contradicts` are an exact `list` or `tuple` (stance container text) whose entries are exact `str` (non-string evidence entry). `tags` entries are exact `str` (non-string tag text). Relationship `source` and `target` are exact `str`, `note` is `str` or `None`, and `type` is a `RelationshipType` member (endpoint, note or type text). `Result.value` is exact `bool`, `int`, `float`, `str` or `None` (unsupported value text).
+2. **Container shape.** A model collection (`runs`, `artifacts`, `results`, `evidence`, `relationships`) is an exact `list`; a stance is an exact `list` or `tuple`; a string collection is an exact `list`. A `dict`, `set`, generator, string or list subclass takes the container text (`fingerprint v2 cannot encode a <kind> collection outside its recorded container shape`).
+3. **Exact class and child guard.** A nested-model field is `None` only where the section 3.1 table allows it; otherwise a `BaseModel` of the wrong class takes the wrong-class text, a non-`BaseModel` takes the non-model text, and a right-class child then runs its own section 3.3 guard before its fields are read. Every element of a model collection takes the same per-element check, so a tuple or dict is never iterated as objects.
+4. **Generic shape fallback.** Only a field with no specific rule and no container shape uses the stored-shape text, for example `volatile=1`, `size_bytes=True`, `started_at="x"`, `metadata=[]` or a `JsonlLocator` in `Result.locator`.
 
 | Kind | Allowed stored shapes |
 | --- | --- |
-| `manifest` | `schema_version` str; `project` `Project`; `runs` list of `Run`; `artifacts` list of `Artifact`; `results` list of `Result`; `evidence` list of `Evidence`; `relationships` list of `Relationship` |
+| `manifest` | `schema_version` str; `project` `Project`; `runs` list of `Run`; `artifacts` list of `Artifact`; `results` list of `Result`; `evidence` list of `EvidenceReference`; `relationships` list of `Relationship` |
 | `project` | `id` str; `name` str; `description` str or None; `tags` list of str; `metadata` dict |
 | `run` | `id` str; `name` str or None; `started_at` `datetime` or None; `params` dict; `metadata` dict; `conditions` `RunConditions` or None |
 | `artifact` | `id` str; `path` str; `artifact_type` str; `digest_format` str or None; `sha256` str or None; `size_bytes` int or None; `volatile` bool; `kind` str or None; `run_id` str or None; `metadata` dict; `dataset_id` str or None |
 | `result` | `id` str; `run_id` str; `name` str; `value` bool, int, float, str or None; `artifact_id` str or None; `locator` str or None; `metadata` dict; `metric_definition` `MetricDefinition` or None |
-| `evidence` | `id` str; `claim` str; `supports` list or tuple of str; `contradicts` list or tuple of str; `source` str; `metadata` dict |
+| `evidence` | `id` str; `claim` str; `supports` list or tuple of str; `contradicts` list or tuple of str; `source` str or None; `metadata` dict |
 | `relationship` | `source` str; `target` str; `type` `RelationshipType`; `note` str or None |
 | `run_conditions` | four scalars str or None except `evaluation_protocol` `EvaluationProtocol` or None and `environment` dict or None |
 | `evaluation_protocol` | `protocol_id` str; `version` int, str or None |
 | `metric_definition` | `definition_id` str; `higher_is_better` bool or None; `averaging` str or None; `version` int, str or None |
 
-The refusal is `fingerprint v2 cannot encode a <kind> field outside its recorded stored shape`. `RunConditions.model_construct(evaluation_split=7)`, `Artifact.model_construct(dataset_id=5)`, `MetricDefinition.model_construct(higher_is_better="yes")`, `averaging=5` and `EvaluationProtocol.model_construct(version=1.5)` each get it. `Result.model_copy(update={"value": {"x": 1}})`, a `JsonlLocator` in a 0.2 result, `runs={}` and a tuple `runs` get it too. A right-typed blank or pattern-invalid string is hashed as recorded: v2 does not re-run model validators, and such a value cannot come from a validated load. Evidence stances are checked as list or tuple before `set()` or iteration. Free-form values inside `metadata`, `params` and `environment` are not covered by this table; section 4 walks them and gives the key, type or depth text.
+The refusal for the fallback is `fingerprint v2 cannot encode a <kind> field outside its recorded stored shape`. `RunConditions.model_construct(evaluation_split=7)`, `Artifact.model_construct(dataset_id=5)`, `MetricDefinition.model_construct(higher_is_better="yes")`, `averaging=5`, `EvaluationProtocol.model_construct(version=1.5)` and a `JsonlLocator` in a 0.2 result each get it. Container examples: `runs={}`, a tuple `runs` and `tags={}`. Class examples: a `Run` inside `artifacts` is the wrong-class text; `conditions={"evaluation_split": "train"}` and a plain-dict `metric_definition` are the non-model text. Specific examples: `Result.model_copy(update={"value": {"x": 1}})` is the unsupported-value text, `supports=[1]` the non-string evidence entry, `model_construct(id=5)` the non-string id, and `note=1` the non-string relationship note. A right-typed blank or pattern-invalid string is hashed as recorded: v2 does not re-run model validators, and such a value cannot come from a validated load. Stance containers are checked before `set()` or iteration, so a `str` stance is refused rather than walked character by character. Free-form values inside `metadata`, `params` and `environment` are not covered by this table; section 4 walks them and gives the key, type or depth text. Only exact `dict` and `list` containers are walked there; a tuple, set, `OrderedDict` or `list` subclass is refused with the unsupported-value text, never coerced.
 
 ### 3.3 One guard order
 
 Every projected model, including the root, takes one order. `T` is its frozen table, `stored = obj.__dict__` and `declared = obj.model_fields_set`.
 
 1. **Non-model**: not a `BaseModel` gets the non-model text.
-2. **Schema dispatch**: root only, read `stored.get("schema_version")` and compare to `"0.2"`; a missing or non-string value gets the non-0.2 text, never `AttributeError`. This runs before the class rule so a relabelled `Manifest04` reaches the class text.
-3. **Exact class**: `type(obj) is Expected` for the root (`Manifest`), `Project`, `Run`, `Artifact`, `Result`, `Evidence`, `Relationship`, `RunConditions`, `EvaluationProtocol` and `MetricDefinition`. One wrong-class text covers every subclass, including one carrying a computed field, a populated extra field or extra attributes.
-4. **Frozen field-name set**: `set(type(obj).model_fields) == T`, no `stored` key outside it, no `declared` name outside it, no `model_computed_fields`. Then, in this sub-order: (a) every declared name has a stored value; (b) every table field not declared has a stored value; (c) no declared null where the field forbids null; (d) every projected stored value and list element has its pinned stored shape; (e) every presence slot not declared has a stored value canonically equal to its default.
+2. **Schema dispatch**: root only, read `stored.get("schema_version")`; a missing or non-string value gets the missing-version text, and a string other than `"0.2"` gets the non-0.2 text, never `AttributeError`. The dispatcher runs the same guard before any version fallback, so a deleted `schema_version` is never treated as an unknown version and never reaches v1. This runs before the class rule so a relabelled `Manifest04` reaches the class text.
+3. **Exact class**: `type(obj) is Expected` for the root (`Manifest`), `Project`, `Run`, `Artifact`, `Result`, `EvidenceReference`, `Relationship`, `RunConditions`, `EvaluationProtocol` and `MetricDefinition`. One wrong-class text covers every subclass, including one carrying a computed field, a populated extra field or extra attributes.
+4. **Frozen field-name set**: `set(type(obj).model_fields) == T`, no `stored` key outside it, no `declared` name outside it, no `model_computed_fields`. Then, in this sub-order: (a) every declared name has a stored value; (b) every table field not declared has a stored value; (c) a declared null where a presence slot forbids null takes that slot's explicit-null text, while a declared null on a v1 field that forbids null is left to the generic shape text in 4(d); (d) every projected value runs the section 3.2 precedence, so a specific rule fires before container and element checks and the generic shape text is only the fallback; (e) every presence slot not declared has a stored value canonically equal to its declared default. 4(e) never sees a required id or a v1 field: a required id has no default and is refused by its missing-member text, so `PydanticUndefined` never reaches the canonical encoder.
 5. **Presence encoding**: `A`, `N` or `V` per section 3.1.
 6. **Value type and projection**: free-form mapping keys, leaf types, duplicate ids, depth, and the seven pinned relationship spellings (`produced_by`, `input_to`, `result_of`, `reported_in`, `derived_from`, `supports`, `contradicts`); any other `.value` is the unknown-type text.
 
@@ -140,7 +148,7 @@ Every projected model, including the root, takes one order. `T` is its frozen ta
 
 Step 4's field-name refusals are: a model field outside `T` is the new-field text and is refused at any default; a `stored` key outside the model fields is the undeclared text; a declared phantom is the presence-outside-schema text; a table field missing from the model is the removed text. Because step 3 fixed the class, the computed and extra cases collapse into the wrong-class text and have no separate texts. No field outside `T` is ever compared to a default, so the `{"strict": 0}` versus `False` trap cannot apply to an unknown field; the canonical comparison exists only for step 4e inside `T`.
 
-`model_construct` cases are part of the contract: a stored value outside `_fields_set`, a presence name with no stored value, a missing `protocol_id` or `definition_id`, a `Run.conditions` holding a plain dict, a `Result.metric_definition` holding a plain dict, a non-string `id`, a wrong-typed leaf and a deleted `schema_version` each produce one fixed text from section 7 and never a leaked exception.
+`model_construct` cases are part of the contract: a stored value outside `_fields_set`, a presence name with no stored value, a missing `protocol_id` or `definition_id`, a `Run.conditions` holding a plain dict, a `Result.metric_definition` holding a plain dict, a non-string `id`, a wrong-typed leaf and a deleted `schema_version` each produce one fixed text from section 7 and never a leaked exception. A required id with no default is refused by its missing-member text, never by a default comparison; a declared null on a v1 field that forbids null gets the generic stored-shape text, not an explicit-null text; and a deleted `schema_version` gets the missing-version text in the dispatcher before any fallback.
 
 ## 4. Canonicalization
 
@@ -159,7 +167,7 @@ relationship R<str type><str source><str target>(N | V<str note>)
 entry <str field-name><state>[<value>]
 ```
 
-`<str x>` is `s` + decimal bytes + `:` + `x.encode("utf-8", "surrogatepass")`, with no terminator; every other scalar tag ends in `;`. `#` and `:` after a count are literal. A list or dict emits its count then exactly that many items or pairs, with no brackets or braces. `<decimal>` is `str(int)` with no leading zeros, no `+`, and `-0` normalized to `0`. `<hex>` is `float.hex()` lower case, with `nan`, `inf` and `-inf` for the non-finite values; `-0.0` keeps its sign. All NaNs are one value, as in v1 (`run_fingerprint.py:57`). Lists keep recorded order, dict keys sort by code point, and entries follow the frozen table order, not model order.
+`<str x>` is `s` + decimal bytes + `:` + `x.encode("utf-8", "surrogatepass")`, with no terminator; every other scalar tag ends in `;`. The `<len>` is the UTF-8 byte count of the encoded string, never a code-point count; every length and count is unpadded decimal, and `#` and `:` appear only where this grammar shows them. `#` and `:` after a count are literal. A list or dict emits its count then exactly that many items or pairs, with no brackets or braces. `<decimal>` is `str(int)` with no leading zeros, no `+`, and `-0` normalized to `0`. `<hex>` is `float.hex()` lower case, with `nan`, `inf` and `-inf` for the non-finite values; `-0.0` keeps its sign. All NaNs are one value, as in v1 (`run_fingerprint.py:57`). Lists keep recorded order, dict keys sort by code point, and entries follow the frozen table order, not model order.
 
 An object id is encoded twice: as the `O` header id, which binds the object to the sorted namespace and duplicate check, and as the `id` field entry. Both are string occurrences and both charge bytes.
 
@@ -171,27 +179,29 @@ Booleans are tagged before integers, so `true`, `1` and `1.0` are three values a
 
 This admits the strings `validate` admits, including lone surrogates: `json.loads` accepts a `"\ud800"` escape, and the loader's byte check is `source_bytes.decode("utf-8")` (`manifest.py:413-414`), which refuses only a raw invalid byte sequence. V2 hashes such a value rather than narrowing `validate`.
 
-The writer does not preserve surrogates, so v2 claims a digest, not a rewrite. Measured: a lone surrogate in a metadata value, a relationship note or a programmatically built id makes both `save_manifest` and `dump_manifest(...).encode("utf-8")` raise `UnicodeEncodeError`; a lone surrogate used as a dict key is replaced by U+FFFD by `model_dump(mode="json")`, so a dump and reload changes that key and its digest. Tests compare surrogate digests in memory only and never through the real writer. Canonical bytes with a surrogate are not valid UTF-8: they are an opaque byte string for SHA-256, never decoded or printed, and presentation escapes them with `ensure_ascii=True`. V1's JSON-escape form cannot separate an astral point from its pair, and that theoretical collision stays frozen in v1; v2 removes it without changing any v1 digest.
+The writer does not preserve surrogates, so v2 claims a digest, not a rewrite. Measured: a lone surrogate in a metadata value, a relationship note or a `model_construct` id makes both `save_manifest` and `dump_manifest(...).encode("utf-8")` raise `UnicodeEncodeError` (model validation refuses a surrogate id, so only `model_construct` produces one); a lone surrogate used as a dict key is replaced by U+FFFD by `model_dump(mode="json")`, so a dump and reload changes that key and its digest. Tests compare surrogate digests in memory only and never through the real writer. Canonical bytes with a surrogate are not valid UTF-8: they are an opaque byte string for SHA-256, never decoded or printed, and presentation escapes them with `ensure_ascii=True`. V1's JSON-escape form cannot separate an astral point from its pair, and that theoretical collision stays frozen in v1; v2 removes it without changing any v1 digest.
 
 ### 4.3 Ordering and de-duplication
 
-Objects sort by `id` in one namespace over project, run, artifact, result and evidence. A repeated id is refused, never merged. Evidence `supports` and `contradicts` entries are type-checked as strings, sorted and de-duplicated before tagging, as in v1 (`run_fingerprint.py:115-117`). Relationship rows are de-duplicated on `(type, source, target, note)` and sorted by `(type, source, target, note-is-not-None, note-or-empty)`, so `None` and `""` stay distinct. Manifest order, member order and duplicate rows never change the digest.
+Objects sort by `id` in one namespace over project, run, artifact, result and evidence. A repeated id is refused, never merged. `EvidenceReference.supports` and `.contradicts` entries are type-checked as strings, sorted and de-duplicated before tagging, as in v1 (`run_fingerprint.py:115-117`). Relationship rows are de-duplicated on `(type, source, target, note)` and sorted by `(type, source, target, note-is-not-None, note-or-empty)`, so `None` and `""` stay distinct. Recorded order in the model collections and duplicate rows never change the digest, and model field order never does either because entries follow the frozen table order. Recorded order inside a list value, including tag order, is part of the digest except where a rule sorts: evidence stances, relationship rows and the object namespace.
 
-Every string occurrence charges its bytes to the byte-work counter, including the four fields of each relationship row and each evidence entry before de-duplication. The structural row bytes are charged once, at emission. De-duplication input is therefore bounded: every string it hashes or compares is already charged, so its work is at most `B` (section 5.2).
+Every string occurrence charges its bytes to the byte-work counter, including the four fields of each relationship row and each evidence stance entry before de-duplication. A unique evidence stance string charged at index time is not charged again at emission; a unique relationship row's four strings are charged at inspection, not again at emission. The structural row bytes are charged once, at emission. De-duplication input is therefore bounded because every string it hashes or compares is charged before the sort, but a comparison sort may compare the same bytes more than once, so `Kb` bounds the input charge, not the number of comparisons or the total comparison work (section 5.2).
 
 ### 4.4 Iterative traversal and depth
 
 Free-form values are walked with an explicit stack, never recursion. A field value starts at level 1, each list or dict child adds one level, and a nested model wrapper occupies one level so its member values start one level below. The depth rule is normative before both branches: every node, scalar or container, is checked first, then visited, then encoded. A scalar at level 1025 is refused by the depth rule, not accepted because it is not a container.
 
-Boundary: an environment of 1022 nested dicts with an innermost scalar passes (the scalar is at level 1024) and 1023 refuses (the scalar is at 1025), because the conditions wrapper and environment occupy the two levels above the data. A plain nested list is one level lower: 1023 lists put the scalar at 1025 and refuse, 1022 put it at 1024 and pass. The loader accepts nesting to 9,500, so this is an envelope, not a parse limit. A shared DAG is walked per occurrence; a cycle is caught because every back edge increases depth.
+Boundary, counting the environment mapping itself as the first dict: 1022 dicts with an innermost scalar put the scalar at level 1024 and pass; 1023 put it at 1025 and refuse, because the conditions model wrapper is level 1 and the environment mapping is level 2. A bare list field value starts at level 1 with no model wrapper, so 1023 lists put the scalar at level 1024 and pass while 1024 put it at 1025 and refuse. The loader accepts nesting to 9,500, so this is an envelope, not a parse limit. A shared DAG is walked per occurrence; a cycle is caught because every back edge increases depth.
+
+Free-form containers are exactly `dict` and `list`. A tuple, set, `OrderedDict`, `list` subclass or any other container is treated as an unsupported value and refused with the unsupported-value text; it is never coerced, flattened or walked as a mapping or sequence.
 
 ### 4.5 Digest input and a worked record
 
 ```text
-SHA256( "runevidence\nrecorded-manifest-v2\n0.2\n" || B(o1) || B(o2) || ... || R(r1) || R(r2) || ... )
+SHA256( "runevidence\nrecorded-manifest-v2\n0.2\n" || body(o1) || body(o2) || ... || rel(r1) || rel(r2) || ... )
 ```
 
-`B` is an object body and `R` one unique relationship body, in sorted order. The header is a domain separator excluded from the byte cap. The digest is lower-case hex, and the same bytes explain compares.
+`body(o)` is one object body and `rel(r)` one unique relationship body, in sorted order. The 37-byte header is a domain separator excluded from the byte cap and from the byte-work charge. The digest is lower-case hex, and the same bytes explain compares.
 
 Worked record: project `p` named `P`; run `r` with `conditions.evaluation_split = "train"`. The exact payload (Python adjacent literals; one line) is:
 
@@ -204,7 +214,7 @@ b"s30:evaluation_dataset_artifact_idAs28:model_checkpoint_artifact_idAs15:source
 b"s11:environmentA"
 ```
 
-Its length is 390 bytes and its digest is `c34df9ce53212f4de42288cc1b2d69b2b6ecc537d6bfef52d95f4bc3f802cf94`. The hand-fixed goldens derive from this emitter, not from a second implementation.
+The payload is 390 bytes including the 37-byte header, so the charged body is 353 bytes, and its digest is `c34df9ce53212f4de42288cc1b2d69b2b6ecc537d6bfef52d95f4bc3f802cf94`. The hand-fixed goldens derive from this emitter, not from a second implementation.
 
 ## 5. Caps and enforcement
 
@@ -213,19 +223,19 @@ Its length is 390 bytes and its digest is `c34df9ce53212f4de42288cc1b2d69b2b6ecc
 Caps are an admission envelope, not a parsing bound. `load_manifest` still reads and validates the whole file (`manifest.py:373-403`), and the authoritative size is the exact snapshot parsed (`manifest.py:206-214`, `:400-403`, `:452`). Let `S = len(source_bytes)`, or `0` when a direct caller does not supply it:
 
 ```text
-V = min(32_000_000, max(2_000_000, 8 * S))        projection visits
-B = min(536_870_912, max(33_554_432, 16 * S))     byte work
-D = 1024                                           value nesting depth
+Kv = min(32_000_000, max(2_000_000, 8 * S))        projection visits
+Kb = min(536_870_912, max(33_554_432, 16 * S))     byte work
+Kd = 1024                                           value nesting depth
 ```
 
-The floor applies to small manifests and to a direct call without a size; `S=0` therefore gives exactly `V=2,000,000`, `B=33,554,432`, `D=1024`, and that call can be stricter or looser than the CLI for the same manifest. The digest never depends on `S`; only admission does. Explain computes an envelope per operand from its own size, so neither route can enforce a limit the other does not.
+The floor applies to small manifests and to a direct call without a size; `S=0` therefore gives exactly `Kv=2,000,000`, `Kb=33,554,432`, `Kd=1024`, and that call can be stricter or looser than the CLI for the same manifest. The linear terms reach their ceilings at `S=4,000,000` bytes (`Kv`) and `S=33,554,432` bytes, exactly 32 MiB (`Kb`). Above 32 MiB `Kb` is flat at 512 MiB, so the proportional headroom argument holds only up to that boundary and the flat ceiling governs beyond it. The digest never depends on `S`; only admission does. Explain computes an envelope per operand from its own size, so neither route can enforce a limit the other does not.
 
 ### 5.2 Counting rule
 
-`B` counts byte work, not only emitted bytes. Every string occurrence charges its encoded length once, wherever it appears: field values, mapping keys, evidence entries before de-duplication, and all four fields of every relationship row before de-duplication. Every structural fragment charges its emitted length once, including `;`, `:`, `#`, state bytes, counts and tags. A unique relationship row's strings are charged at inspection, not again at emission; duplicate occurrences charge visits and strings but no structural bytes.
+`Kb` counts byte work, not only emitted bytes. Every string occurrence charges its encoded length once, wherever it appears: field values, mapping keys, evidence entries before de-duplication, and all four fields of every relationship row before de-duplication. Every structural fragment charges its emitted length once, including `;`, `:`, `#`, state bytes, counts and tags. A unique evidence stance string charged before de-duplication is not charged again at emission; a unique relationship row's strings are charged at inspection, not again at emission. Duplicate occurrences charge visits and strings but no structural bytes.
 
 - **Visits**: one per indexed object record; one per free-form scalar, list or dict node; one per nested model body; one per dict key at enumeration; one per raw evidence entry before de-duplication; five per relationship occurrence before de-duplication.
-- **Byte work**: as above. **Depth**: as section 4.4.
+- **Byte work**: as above, capped by `Kb`. **Depth**: as section 4.4, capped by `Kd`.
 
 The ordered pipeline, where the first limit crossed decides the text:
 
@@ -243,17 +253,19 @@ Measured on Python 3.12 with pydantic 2.14; depth rows are counted from the gram
 
 | Case | Source bytes | Value visits | Admitted visits | Byte work | Envelope | Outcome |
 | --- | ---: | ---: | ---: | ---: | --- | --- |
-| 10,000 results | 1,349,023 | 100,012 | 110,015 | 2,738,148 | V 10,792,184, B 33,554,432 | pass, 0.22 s, 58 MB |
-| 195,000 results | 26,604,023 | 1,950,012 | 2,145,015 | 53,988,148 | V 32,000,000, B 425,664,368 | pass |
-| 199,998 results | 27,288,749 | 1,999,992 | 2,199,993 | 55,377,592 | V 32,000,000, B 436,619,984 | pass; the old default refused 199,999 |
-| 500,000 results | about 68,000,000 | 5,000,012 | 5,500,015 | 138,800,000 | V 32,000,000, B 536,870,912 | pass, 11.83 s, 1.74 GB |
-| depth 480 environment | about 3,400 | 962 | 963 | about 3,400 | D 1024 | pass, v1 also passes |
-| depth 1022 environment | about 7,200 | 2,046 | 2,047 | about 7,200 | D 1024 | pass |
-| depth 1023 environment | about 7,200 | 2,048 | 2,049 | about 7,200 | D 1024 | refuse |
+| 10,000 results | 1,349,023 | 100,012 | 110,015 | 2,738,148 | Kv 10,792,184, Kb 33,554,432 | pass, 0.22 s, 58 MB |
+| 195,000 results | 26,604,023 | 1,950,012 | 2,145,015 | 53,988,148 | Kv 32,000,000, Kb 425,664,368 | pass |
+| 199,998 results | 27,288,749 | 1,999,992 | 2,199,993 | 55,377,592 | Kv 32,000,000, Kb 436,619,984 | pass; the old default refused 199,999 |
+| 500,000 results | about 68,000,000 | 5,000,012 | 5,500,015 | 138,800,000 | Kv 32,000,000, Kb 536,870,912 | pass, 11.83 s, 1.74 GB |
+| depth 480 environment | about 3,400 | 962 | 963 | about 3,400 | Kd 1024 | pass, v1 also passes |
+| depth 1022 environment | about 7,200 | 2,046 | 2,047 | about 7,200 | Kd 1024 | pass |
+| depth 1023 environment | about 7,200 | 2,048 | 2,049 | about 7,200 | Kd 1024 | refuse |
 
-A legal free-form value costs at most about 0.5 visits per source byte (`[0,0,...]` is one visit per two bytes), plus per-record overhead. The linear term reaches 32,000,000 at `S = 4,000,000`, after which `V` is flat. A maximally dense value first exceeds the ceiling at about 61 MiB of source (`32,000,000 / 0.5 = 64,000,000` bytes), not at 4 MiB; the 68 MB 500,000-result row passes because it costs 5,500,015 visits. The ceiling is a visit budget, not a source-size limit.
+A legal free-form value costs at most about 0.5 visits per source byte (`[0,0,...]` is one visit per two bytes), plus per-record overhead. The linear term reaches 32,000,000 at `S=4,000,000`, after which `Kv` is flat. A maximally dense value first exceeds the ceiling at about 61 MiB of source (`32,000,000 / 0.5 = 64,000,000` bytes), not at 4 MiB; the 68 MB 500,000-result row passes because it costs 5,500,015 visits. The ceiling is a visit budget, not a source-size limit.
 
-The measured worst canonical-to-source ratio is 8.6 for a minimal run record; the shortest float spelling is 7.7 (`1e9` is three source bytes and 23 canonical bytes). The 16x multiplier leaves under 1.9x headroom, and the ceiling closes it. The old prototype defaults (2,000,000 visits, 64 MiB, 256 levels) counted one visit per free-form node and one per record, without per-key or pre-dedup charges; they refused 199,999 results and depth 255 and are not adopted. V1 has no caps and was measured on a 0.1 equivalent at 500,000 results in 6.43 s and 1.15 GB, with depth 480 passing and 500 hitting `RecursionError`. Above the envelope a manifest is still valid for `validate`; `fingerprint` exits 2. Parsing stays honestly unbounded: no `stat` check, no pre-parse size gate and no parsing-memory claim. The caps bound projection work only, and v1 keeps no caps, so no delivered v1 input is newly refused.
+The measured worst canonical-to-source ratio is 8.6 for a minimal run record; the shortest float spelling is 7.7 (`1e9` is three source bytes and 23 canonical bytes). For `S` between 2 MiB and 32 MiB the 16x multiplier leaves at least 1.86x headroom over that ratio; above 32 MiB the multiplier stops applying and the flat 512 MiB `Kb` governs. Two dense vectors pin that upper boundary, and both are legal input that `validate` and v1 accept: 500,000 results each carrying 1 KiB of metadata (about 512 MB of source, byte work above 512 MiB) refuses at the crossing occurrence on `Kb`; a 60 MB minimal-record manifest of 500,000 results whose free-form values cost near 0.5 visits per byte (about 35.5 million visits including record overhead) refuses on `Kv`. The 500,000-result row above passes because its measured visit and byte work are 5,500,015 and 138,800,000; the claim is "admits the measured 500,000-result vector", not "admits every 500,000-result manifest". This asymmetry is admitted and documented, not argued away.
+
+The old prototype defaults (2,000,000 visits, 64 MiB, 256 levels) counted one visit per free-form node and one per record, without per-key or pre-dedup charges; they refused 199,999 results and depth 255 and are not adopted. V1 has no caps and was measured on a 0.1 equivalent at 500,000 results in 6.43 s and 1.15 GB, with depth 480 passing and 500 hitting `RecursionError`. Above the envelope a manifest is still valid for `validate`; `fingerprint` exits 2. Parsing stays honestly unbounded: no `stat` check, no pre-parse size gate and no parsing-memory claim. The caps bound projection work only, and v1 keeps no caps, so no delivered v1 input is newly refused, but dense v2 input above the flat ceilings is refused where v1 passes.
 
 ## 6. Identity and migration consequences
 
@@ -273,9 +285,9 @@ The delivered writer cannot persist a lone surrogate (`UnicodeEncodeError`) or f
 
 Both routes call the dispatcher with the loaded manifest and its snapshot size. Exit codes are unchanged (`src/runevidence/cli.py:796-844`, `:846-934`): `0` for a produced fingerprint or a matching comparison, `1` for an `--expect` mismatch or a differing comparison, `2` for invalid input, a refusal, a cap or a mixed-format comparison. A 0.1 output is byte-identical to today's. A 0.2 output uses the same envelope keys, with `semantic_format` set to `recorded-manifest-v2` and its own note. `--expect` stays a 64-hex comparison; its help text (`cli.py:4239`) and both docstrings (`:796`, `:850`) lose the word `v1`. The whole file is pinned, so `CLI_HASH` moves (section 8).
 
-`fingerprint-compare` is fingerprint-first, and that order is authoritative: load `before`, load `after`, dispatch and fingerprint `before` completely, then `after`, then compare algorithm and format, then digests, then `--explain`, then redaction. An operand's own refusal precedes anything about the other, and the first operand wins between two refusals. An over-cap 0.2 `before` and a valid 0.3 `after` return the cap error; a 0.3 `before` and an over-cap 0.2 `after` return the 0.3 v1 refusal; 0.1 plus 0.2 reaches the delivered `fingerprint algorithms or semantic formats differ` text. Both orders are tested.
+`fingerprint-compare` loads `before` and then `after`; the precedence summary starts only after both loads succeed, because a load failure on either operand precedes everything below. From there it is fingerprint-first, and that order is authoritative: dispatch and fingerprint `before` completely, then `after`, then compare algorithm and format, then digests, then `--explain`, then redaction. An operand's own refusal precedes anything about the other, and the first operand wins between two refusals. An over-cap 0.2 `before` and a valid 0.3 `after` return the cap error; a 0.3 `before` and an over-cap 0.2 `after` return the 0.3 v1 refusal; 0.1 plus 0.2 reaches the delivered `fingerprint algorithms or semantic formats differ` text. Both orders are tested.
 
-`explain_manifest_difference(before, after, *, before_source_size=None, after_source_size=None)` is format-first, and that order is authoritative: read `before`'s version under the root guard (unsupported gives the delivered `fingerprint v1 explanation only accepts schema 0.1`), then `after`, then refuse a mixed dispatchable pair with `fingerprint explanation requires the same semantic format for both manifests`, then project `before`, then `after`. An over-cap 0.2 plus a 0.3 returns the 0.3 explanation text in either order, because no projection runs before the version is rejected; two over-cap 0.2 operands return `before`'s cap error. The orders differ on purpose: the CLI cannot compare formats until both digests exist, while explain asks format compatibility first. The delivered `explain_fingerprint_difference` stays v1-only, so a direct 0.2 call still refuses as today.
+`explain_manifest_difference(before, after, *, before_source_size=None, after_source_size=None)` is format-first, and that order is authoritative: read `before`'s version under the root guard (unsupported gives the delivered `fingerprint v1 explanation only accepts schema 0.1`), then `after`, then refuse a mixed dispatchable pair with `fingerprint explanation requires the same semantic format for both manifests`, then project `before`, then `after`. An over-cap 0.2 plus a 0.3 returns the 0.3 explanation text in either order, because no projection runs before the version is rejected; two over-cap 0.2 operands return `before`'s cap error. A deleted `schema_version` in either operand gets the missing-version text before any format comparison. The orders differ on purpose: the CLI cannot compare formats until both digests exist, while explain asks format compatibility first. The delivered `explain_fingerprint_difference` stays v1-only, so a direct 0.2 call still refuses as today.
 
 ### 7.2 Explanation, parity and notes
 
@@ -285,7 +297,7 @@ Redaction and bounded formatting are reused unchanged (`run_fingerprint_explain.
 
 The literal v2 result note is: `SHA-256 of normalized recorded manifest assertions under the frozen v2 schema-0.2 projection only, not a digest of the source JSON file or any artifact contents. The v2 projection admits no additive future field; a model addition requires a fingerprint format bump. A digest does not assert that the manifest can be re-saved. Identical fingerprints are not scientific reproducibility or file-integrity proof. No files besides the manifest were read, and no data was modified. Run 'runevidence validate' separately before trusting evidence.` The v2 comparison note is `Equality of recorded manifest assertions under the same fingerprint v2 format only. No artifact contents were checked, and this is not scientific validation. Run 'runevidence validate' separately.` The v2 empty-explanation sentence is `No recorded v2 changes.`
 
-The explain memory peak at 500,000 results is measured by the scale harness, not asserted here: fingerprint peaks at 1.74 GB, and explain holds two canonical bodies of about 139 MB each plus both loaded models. The scale vector fails if explain does not complete under the harness limit; no numeric explain bound is claimed.
+Explain runs at 100,000 results, not 500,000: fingerprint at 500,000 already peaks at 1.74 GB, and explain holds both loaded models plus two canonical bodies, so a 500,000-result explain would not fit the harness child's 2.5 GB `RLIMIT_AS`. The 100,000-result explain vector runs under that 2.5 GB limit and must report a peak at or below 1.25 GB; the test fails if either bound is crossed. 500,000-result explain is not claimed. Fallback if the vector does not fit: drop to 50,000 results and record the lower vector, or raise the 1.25 GB bound in a separate harness change. The design never leaves a vector that may fail with no plan.
 
 ### 7.3 Fixed texts
 
@@ -293,6 +305,7 @@ Every v2 refusal raises `FingerprintError` with one text from this table and exi
 
 | Case | Fixed text |
 | --- | --- |
+| Missing schema version | `fingerprint requires a manifest schema_version string` |
 | Non-0.2 direct call | `fingerprint v2 only accepts manifest schema 0.2; explicit version decision required` |
 | Undeclared stored field | `fingerprint v2 cannot encode undeclared <kind> fields; version bump required` |
 | Presence outside schema | `fingerprint v2 refuses presence outside the <kind> schema` |
@@ -300,7 +313,8 @@ Every v2 refusal raises `FingerprintError` with one text from this table and exi
 | New field | `fingerprint v2 cannot encode new <kind> fields; version bump required` |
 | Non-model value | `fingerprint v2 cannot encode a non-model <kind> value` |
 | Wrong class | `fingerprint v2 cannot encode a <kind> value of the wrong class` |
-| Stored shape | `fingerprint v2 cannot encode a <kind> field outside its recorded stored shape` |
+| Container shape | `fingerprint v2 cannot encode a <kind> collection outside its recorded container shape` |
+| Stored shape fallback | `fingerprint v2 cannot encode a <kind> field outside its recorded stored shape` |
 | Explicit-null conditions parent | `fingerprint v2 cannot encode an explicit-null run conditions object` |
 | Explicit-null dataset id | `fingerprint v2 cannot encode an explicit-null artifact dataset_id` |
 | Explicit-null selector | `fingerprint v2 cannot encode an explicit-null condition selector` |
@@ -311,14 +325,16 @@ Every v2 refusal raises `FingerprintError` with one text from this table and exi
 | Non-string id | `fingerprint v2 requires a string id field` |
 | Stored state outside presence | `fingerprint v2 refuses stored <kind> state outside its presence set` |
 | Non-string mapping key | `fingerprint v2 requires string mapping keys` |
+| Evidence stance container | `fingerprint v2 requires evidence stances as a list or tuple` |
 | Non-string evidence entry | `fingerprint v2 requires string evidence entries` |
+| Non-string tag | `fingerprint v2 requires string tags` |
 | Non-string relationship endpoint | `fingerprint v2 requires string relationship source and target fields` |
 | Non-string relationship note | `fingerprint v2 requires a string or null relationship note` |
 | Unknown relationship type | `fingerprint v2 does not know this relationship type; version bump required` |
 | Unsupported value type | `fingerprint v2 cannot encode a value of this type` |
 | Depth | `fingerprint v2 exceeds maximum value nesting depth 1024` |
-| Visit cap | `fingerprint v2 refuses more than <V> projection visits` |
-| Byte-work cap | `fingerprint v2 refuses byte work larger than <B> bytes` |
+| Visit cap | `fingerprint v2 refuses more than <Kv> projection visits` |
+| Byte-work cap | `fingerprint v2 refuses byte work larger than <Kb> bytes` |
 | Duplicate id | `duplicate object id in <kind>; refusing ambiguous v2 fingerprint` |
 | Duplicate id in explain | `duplicate object id in <kind>; refusing ambiguous v2 explanation` |
 | Mixed formats in explain | `fingerprint explanation requires the same semantic format for both manifests` |
@@ -332,7 +348,7 @@ The v1 texts, including the duplicate text that echoes an id and the 0.3 through
 | Surface | Anchor | Change |
 | --- | --- | --- |
 | `models.py`, `schema/`, `migrate.py` | all | No change. |
-| `run_fingerprint.py` | `:23-39`, `:42-129`, `:132-185` | Add the v2 selector and dispatcher import; keep v1 bytes and `_FIELDS` identical. |
+| `run_fingerprint.py` | `:23-39`, `:42-129`, `:132-185` | Add the v2 selector, the missing-version dispatcher guard and the dispatcher import; keep v1 bytes and `_FIELDS` identical. |
 | new `run_fingerprint_v2.py` | new | Owns `_FIELDS_V2`, stored shapes, guards, emitter and envelope. The dispatcher imports it inside `manifest_fingerprint`; v2 never imports the dispatcher, so there is no cycle. |
 | `run_fingerprint_explain.py` | `:19-39`, `:41-44`, `:46-94`, `:96-123`, `:125-158` | Add the v2 record builder, outer-field reporting, `semantic_format` dispatch and per-format sentence; keep v1 bytes identical. |
 | `cli.py` | `:796-844`, `:846-934`, `:850`, `:4236-4249` | Pass snapshot sizes, call the explain dispatcher, select the per-format note and parity text, drop `v1` from the help and both docstrings. |
@@ -340,9 +356,9 @@ The v1 texts, including the duplicate text that echoes an id and the 0.3 through
 | `tests/test_cli_fingerprint_v1_stability.py` | `:124-128` | Move "future version never borrows v1" from 0.2 to 0.3 and add the v2 counterpart. |
 | `tests/test_cli_manifest_0_5_routes.py`, `tests/test_cli_manifest_0_4_routes.py` | `:128-142`, `:123-137` | Keep the 0.3 through 0.11 refusal assertions; add a 0.2 success case without editing the 0.3 text. |
 | `tests/test_experimental_cli_parser_contract.py` | `:233-238`, `:271-287` | `CLI_HASH` pins the whole file; recompute it as an LF/CRLF pair and move the current pair to the historical set. |
-| `docs/fingerprint-formats.md` | new | Both algorithms, field/presence/shape tables, exact grammar, caps, stability, strict policy, writer limits, stale 0.3 text. |
+| `docs/fingerprint-formats.md` | new | Both algorithms, field/presence/shape tables, exact grammar, caps including the 32 MiB boundary and dense refusals, stability, strict policy, writer limits, stale 0.3 text. |
 | `README.md`, `docs/comparability-schema-0.2.md` | `:411-412`, `:214-215` | State that 0.1 uses v1 and 0.2 uses v2, link the new page from README, and replace the "rejects 0.2" sentence. |
-| `tests/test_docs_contract.py` | `:14-30`, `:137-155` | Assert the new page is linked and the route flags are documented. |
+| `tests/test_docs_contract.py` | `:14-30`, `:137-155` | Add `docs/fingerprint-formats.md` to the page-exists and README-link assertions, and add one case that the page names `fingerprint` and `fingerprint-compare` with `--expect`, `--explain`, `--show-notes` and `--json`; leave the route-flag sweep and the `PAGES` schema map unchanged. |
 
 No new CLI flag, route, schema file, dependency, config key or stored digest. `READER_HASH` does not move.
 
@@ -350,31 +366,33 @@ No new CLI flag, route, schema file, dependency, config key or stored digest. `R
 
 ### 9.1 Goldens and invariance
 
-Hand-fixed v2 digests are literals in the test, derived from the section 4.5 emitter, never regenerated at test time. Vectors: project only; all six conditions with a nested protocol and environment; `dataset_id` absent and present; metric absent, null and present; empty conditions; protocol-only and metric-only; the typed number set; a lone surrogate; an astral point beside its pair; and all twelve v1 goldens as 0.1 controls (`tests/test_cli_fingerprint_golden.py:74-87`). Reordering runs, artifacts, results, evidence, relationships and members must not change the digest; duplicating a shorthand entry or relationship row must not; changing one value, presence state, stored shape or nested member must. Within the writer limits only (UTF-8-encodable values, at most 255 nested containers), a dump and reload keeps every digest including all three presence states; outside them no rewrite is claimed.
+Hand-fixed v2 digests are literals in the test, derived from the section 4.5 emitter, never regenerated at test time. Vectors: project only; all six conditions with a nested protocol and environment; `dataset_id` absent and present; metric absent, null and present; evidence `source` absent, declared null and present; empty conditions; protocol-only and metric-only; the typed number set; a lone surrogate; an astral point beside its pair; and all twelve v1 goldens as 0.1 controls (`tests/test_cli_fingerprint_golden.py:74-87`). Reordering runs, artifacts, results, evidence, relationships, dict keys or model field declarations must not change the digest; duplicating a shorthand entry or relationship row must not; reordering tags or any other list value must change it unless a rule sorts; changing one value, presence state, stored shape or nested member must. Within the writer limits only (UTF-8-encodable values, at most 255 nested containers), a dump and reload keeps every digest including all three presence states; outside them no rewrite is claimed.
 
 ### 9.2 Presence, shapes, guards and surrogates
 
-Six presence cases each for `conditions.evaluation_split`, `dataset_id` and `metric_definition` (absent, null where legal, present) produce distinct digests. `Run(id='r')` encodes `A`. Null where forbidden gets the matching text; a declared null `protocol_id` gets the protocol member text and a declared null `definition_id` the metric member text, never missing-member or shape. A relabelled `Manifest04` whose version is `"0.2"` gets the wrong-class text, as does any other `Manifest0N` subclass.
+Six presence cases each for `conditions.evaluation_split`, `dataset_id` and `metric_definition` (absent, null where legal, present) produce distinct digests. `Run(id='r')` encodes `A`. Null where forbidden gets the matching text; a declared null `protocol_id` gets the protocol member text and a declared null `definition_id` the metric member text, never missing-member or shape. `EvidenceReference.source` is a v1 field and has no presence tag: absent and declared null both encode `Vn;` and must not be refused. A declared null on a v1 field that forbids null, such as `Artifact.path`, gets the generic stored-shape text, not an explicit-null text. A relabelled `Manifest04` whose version is `"0.2"` gets the wrong-class text, as does any other `Manifest0N` subclass.
 
-`model_construct` probes cover the root, each object kind and each nested model: stored outside presence, presence without storage, missing member, phantom presence, undeclared injection, new required field, new field at its default, non-model nested value, non-string id, non-string evidence entry, non-string relationship endpoint or note, plain-string relationship type, deleted `schema_version`, and the wrong-typed leaves in section 3.2. Each gets one fixed text and no leaked exception. A new field at its default is refused, and a dump-then-reload that materialises it is refused identically.
+`model_construct` probes cover the root, each object kind and each nested model: stored outside presence, presence without storage, missing member, missing required id with no default, phantom presence, undeclared injection, new required field, new field at its default, non-model nested value, non-string id, non-string evidence entry, non-string tag, non-string relationship endpoint or note, plain-string relationship type, deleted `schema_version`, declared null on a v1 field, and the wrong-typed leaves in section 3.2. Each gets one fixed text and no leaked exception, and no probe lets `PydanticUndefined` reach the encoder. A new field at its default is refused, and a dump-then-reload that materialises it is refused identically.
 
-Stored-shape probes: dict `Result.value`, `JsonlLocator` in 0.2, `runs={}`, tuple `runs`, tuple `tags`, plain-dict `conditions`, plain-dict `metric_definition`, `volatile=1`, `size_bytes=True`, and each wrong-typed 0.2 leaf. A dumped 0.2 document with a locator object is refused by the loader with `object locators require schema_version 0.3`, not by v2.
+Stored-shape probes: dict `Result.value` gets the unsupported-value text; `JsonlLocator` in 0.2, `volatile=1`, `size_bytes=True` and each wrong-typed 0.2 leaf get the generic shape text; `runs={}`, tuple `runs` and `tags={}` get the container text; a `Run` inside `artifacts` gets the wrong-class text; plain-dict `conditions` and `metric_definition` get the non-model text; a tuple, set or `OrderedDict` inside `metadata` gets the unsupported-value text. A dumped 0.2 document with a locator object is refused by the loader with `object locators require schema_version 0.3`, not by v2.
 
-Surrogate vectors: a lone `\ud800` in a metadata value, a metadata key, a relationship note and a constructed id is accepted by `validate`, hashes deterministically in memory, and differs from `\udc00`; `U+1F600` and its pair differ. The writer residual is asserted: `save_manifest` and `dump_manifest(...).encode("utf-8")` raise `UnicodeEncodeError` for a value, note or id, and a dump with a surrogate key yields U+FFFD. A raw invalid UTF-8 byte sequence is refused by the loader, not v2.
+Surrogate vectors: a lone `\ud800` in a metadata value, a metadata key, a relationship note and a `model_construct` id hashes deterministically in memory and differs from `\udc00`; `U+1F600` and its pair differ. A validated `id` or `claim` carrying a surrogate is refused by model validation first, so v2 sees a surrogate id only through `model_construct`. The writer residual is asserted: `save_manifest` and `dump_manifest(...).encode("utf-8")` raise `UnicodeEncodeError` for a value, note or constructed id, and a dump with a surrogate key yields U+FFFD. A raw invalid UTF-8 byte sequence is refused by the loader, not v2.
 
 ### 9.3 Caps at the chosen scale
 
-Envelope units: `S=0` gives `V=2,000,000`, `B=33,554,432`, `D=1024`; `S=1,349,023` gives the linear visit value; `S` at the ceiling gives the ceiling; each cap admits exactly its limit and refuses one past. A 199,999-result manifest, refused by the prototype default, is admitted. A `-m scale` vector runs 500,000 results and depth 480 under the repository harness (`pyproject.toml:59-62`, `docs/scale-measurement.md`) and asserts deterministic digest, no partial envelope and the same envelope in fingerprint and compare. The same harness runs explain at 500,000 and records its peak; it must complete under the harness limit, and no numeric bound is asserted.
+Envelope units: `S=0` gives `Kv=2,000,000`, `Kb=33,554,432`, `Kd=1024`; `S=1,349,023` gives the linear visit value; `S` at 4,000,000 and 33,554,432 bytes gives each ceiling; each cap admits exactly its limit and refuses one past. A 199,999-result manifest, refused by the prototype default, is admitted. A `-m scale` vector runs 500,000 results and depth 480 under the repository harness (`pyproject.toml:59-62`, `docs/scale-measurement.md`) and asserts deterministic digest, no partial envelope and the same envelope in fingerprint and compare. The same harness runs explain at 100,000 results under the 2.5 GB child limit, asserts a peak at or below 1.25 GB, and records it, with the 50,000-result fallback from section 7.2 if that bound is crossed.
 
-Depth: a node at 1024 passes and 1025 refuses, tested on a scalar and a container; the environment 1022/1023 and list 1022/1023 boundaries are pinned. Byte work: 513 relationship occurrences with a 1 MiB note charge about 513 MiB and refuse at the crossing occurrence, while their visit charge is only 2,565; a total charge at or under `B` passes and de-duplicates. A 1 MiB string passes and a fragment that would cross `B` refuses before it is written. No cap test leaves a digest behind on refusal.
+Dense vectors: 500,000 results each with 1 KiB of metadata (about 512 MB of source) and a 60 MB minimal-record manifest of 500,000 results with dense free-form values (about 35.5 million visits) are both accepted by `validate` and v1, and both refuse under v2 at the first crossing, the first on `Kb` and the second on `Kv`; each asserts its text, no digest and the v1 contrast.
+
+Depth: a node at 1024 passes and 1025 refuses, tested on a scalar and a container; the environment 1022/1023 and list 1023/1024 boundaries are pinned. Byte work: 513 relationship occurrences with a 1 MiB note charge about 513 MiB and refuse at the crossing occurrence, while their visit charge is only 2,565; a total charge at or under `Kb` passes and de-duplicates. A 1 MiB string passes and a fragment that would cross `Kb` refuses before it is written. No cap test leaves a digest behind on refusal.
 
 ### 9.4 Explain, v1 stability and routes
 
-For every v2 pair, including identity, `changed == (not matched)` holds; counts equal rows; rows are deterministic; a nested change reports the outer name and no inner name; notes are redacted, `None` and `""` stay distinct, and post-redaction order holds. Precedence is tested in both operand orders for CLI and direct explain: cap-first versus 0.3-first as section 7.1 states, the mixed text for 0.1 plus 0.2, and `before`'s cap for two over-cap 0.2 operands.
+For every v2 pair, including identity, `changed == (not matched)` holds; counts equal rows; rows are deterministic; a nested change reports the outer name and no inner name; notes are redacted, `None` and `""` stay distinct, and post-redaction order holds. Precedence is tested in both operand orders for CLI and direct explain: cap-first versus 0.3-first as section 7.1 states, the mixed text for 0.1 plus 0.2, `before`'s cap for two over-cap 0.2 operands, a load failure on either operand before any fingerprint, and a deleted `schema_version` in either operand.
 
 All twelve v1 goldens, the v1 note, envelope, explanation text and 0.1 refusal paths stay byte-identical. The only edits to existing test files are the pins and future-version move listed in section 8, and adding 0.2 cases; no delivered v1 assertion changes. Both routes over 0.1, 0.2, 0.3, 0.4 and 0.5: exit 0 for 0.1 and 0.2, exit 2 for 0.3 through 0.5, correct `semantic_format`, `--json` parses, text stays bounded and escaped, and spies on `open`, `read_bytes`, `stat`, `exists`, `urlopen` and `socket.connect` confirm no artifact or network read.
 
-Mutation probes, each killed by a named test: drop `conditions`, `dataset_id` or `environment`; treat an absent slot as null; tag presence for a v1 field; remove the stored/presence guard; compare defaults with `type(v) is type(d)`; accept a new field at its default; remove the stored-shape rule; accept a `JsonlLocator` in 0.2; accept a subclass; encode a nested model as a plain dict; remove `surrogatepass`; encode without the length prefix; charge relationship strings only after de-duplication; disable the visit cap; disable the byte cap; run the depth check only for containers; let explain use v1 records for 0.2; put the CLI format comparison before the fingerprints; put the explain projection before format resolution; collapse `None` and `""`; echo an id in the duplicate text.
+Mutation probes, each killed by a named test: drop `conditions`, `dataset_id` or `environment`; treat an absent slot as null; tag presence for a v1 field; remove the stored/presence guard; compare defaults with `type(v) is type(d)`; accept a new field at its default; remove the specific-rule precedence or the stored-shape fallback; accept a `JsonlLocator` in 0.2; accept a subclass; encode a nested model as a plain dict; accept a tuple inside `metadata`; remove `surrogatepass`; encode without the length prefix; use a code-point length; charge relationship or unique evidence strings again at emission; disable the visit cap; disable the byte cap; make `Kb` keep growing above 32 MiB; run the depth check only for containers; let explain use v1 records for 0.2; explain at the 500,000-result vector; let `PydanticUndefined` reach the encoder; put the CLI format comparison before the fingerprints; put the explain projection before format resolution; collapse `None` and `""`; echo an id in the duplicate text.
 
 Focused tests, then the full suite on 3.12, then on Python 3.10 with pydantic 2.6. No new dependency. Packaging smoke on a clean clone: build the core wheel, install it in a fresh venv, fingerprint a 0.1 and a 0.2 manifest, check exit codes, digests, no artifact read, and the docs contract.
 
@@ -385,11 +403,11 @@ Admit `recorded-manifest-v2` as a public semantic format for schema 0.2 only, wi
 1. **Scope is exactly 0.2.** 0.1 stays on v1 byte for byte; 0.3 through 0.11 keep the exact refusal and text; v1 goldens do not move.
 2. **The three additions are projected with all nested members.** Legacy metadata and first-class conditions stay independent, so fingerprint equality is stricter than comparability equality.
 3. **Presence is three-state for 0.2 slots and nested members,** encoded `A`, `N`, `V`; `A` requires canonical equality with the declared default, and a non-default undeclared value is refused.
-4. **Stored shapes are pinned per field and list element,** with one fixed refusal, so constructor-bypassed dicts, locators, collections and wrong-typed leaves cannot reach the projection.
+4. **Stored shapes are pinned per field and list element,** with one fixed text per condition in the section 3.2 order, so constructor-bypassed dicts, locators, collections and wrong-typed leaves cannot reach the projection.
 5. **One guard order, exact class first,** refuses every subclass and every field outside the frozen table, even at its default, so a model addition requires `recorded-manifest-v3`.
 6. **Lone surrogates are hashed by a length-prefixed `surrogatepass` encoding,** and the writer's inability to persist them is documented rather than claimed away.
-7. **Caps are proportional with a floor and ceiling,** count byte work including pre-dedup strings, and admit 500,000 results and depth 480.
-8. **Explain reports outer field names and reuses v1 redaction,** with `changed == (not matched)` enforced and its 500,000-result memory measured by the scale harness.
+7. **Caps are proportional with a floor and ceiling,** count byte work including pre-dedup strings, and admit the measured 500,000-result vector and depth 480; above 32 MiB the flat `Kb` refuses dense inputs that v1 accepts.
+8. **Explain reports outer field names and reuses v1 redaction,** with `changed == (not matched)` enforced, at 100,000 results with a 1.25 GB peak bound and a 50,000-result fallback; 500,000-result explain is not claimed.
 
 ## 11. Non-goals
 
