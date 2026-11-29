@@ -186,7 +186,7 @@ def test_init_refuses_to_overwrite_without_force(tmp_path, capsys):
     assert main(["init", str(folder)]) == 2
     assert "already exists" in capsys.readouterr().out
 
-    assert main(["init", str(folder), "--force"]) == 0
+    assert main(["init", str(folder), "--force", "--accept-loss"]) == 0
 
 
 def test_init_with_unknown_adapter_exits_two(tmp_path, capsys):
@@ -203,7 +203,7 @@ def test_init_with_invalid_project_id_reports_and_writes_nothing(tmp_path, capsy
     capsys.readouterr()
     original = (folder / MANIFEST).read_bytes()
 
-    assert main(["init", str(folder), "--id", "_bad", "--force"]) == 2
+    assert main(["init", str(folder), "--id", "_bad", "--force", "--accept-loss"]) == 2
     captured = capsys.readouterr()
 
     assert "produced an invalid manifest" in captured.out

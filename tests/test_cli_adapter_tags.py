@@ -29,6 +29,7 @@ import tensorboard_builder as tb
 from test_experimental_cli_parser_contract import (
     CLI_HASH,
     HISTORICAL_38_ROUTE_CLI_HASH,
+    HISTORICAL_39_ROUTE_CLI_HASH,
     HISTORICAL_READER_HASHES,
     READER_HASH,
     ROUTES,
@@ -38,7 +39,7 @@ ROOT = Path(__file__).resolve().parents[1]
 PACKAGE = ROOT / "src" / "runevidence"
 TEXTS = adapter_tags.TEXTS
 EVENT_VERSION = b"brain.Event:2"
-PREVIOUS_READER_PIN = "a7364fbdf4470c4f04a218b50e57961221a141f2baa5115c00069cf8c44e7285"
+PREVIOUS_READER_PIN = "ee55e8524c11f50089148f419c0938ba7e363925b2637019f04acbf94151ad5a"
 
 
 def _folder(tmp_path: Path, name: str = "logs") -> Path:
@@ -868,17 +869,19 @@ def test_route_never_opens_a_file_for_writing_at_runtime(tmp_path, monkeypatch, 
 
 
 def test_route_is_registered_last_and_pinned():
-    assert ROUTES[-1] == "adapter-tags"
+    assert ROUTES[-1] == "rescan"
+    assert ROUTES[-2] == "adapter-tags"
     assert ROUTES.count("adapter-tags") == 1
-    assert len(ROUTES) == 39
+    assert len(ROUTES) == 40
     parser = build_parser()
     sub = next(
         action
         for action in parser._actions
         if isinstance(action, argparse._SubParsersAction)
     )
-    assert list(sub.choices)[-1] == "adapter-tags"
-    assert len(sub.choices) == 39
+    assert list(sub.choices)[-1] == "rescan"
+    assert list(sub.choices)[-2] == "adapter-tags"
+    assert len(sub.choices) == 40
     assert set(sub.choices) == set(ROUTES)
     route = sub.choices["adapter-tags"]
     options = {option for action in route._actions for option in action.option_strings}
@@ -895,6 +898,7 @@ def test_cli_hash_pair_matches_this_checkout():
     assert CLI_HASH == frozenset({lf, crlf})
     assert len(CLI_HASH) == 2
     assert CLI_HASH.isdisjoint(HISTORICAL_38_ROUTE_CLI_HASH)
+    assert CLI_HASH.isdisjoint(HISTORICAL_39_ROUTE_CLI_HASH)
 
 
 def test_reader_pin_covers_the_route_set():

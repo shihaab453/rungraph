@@ -12,8 +12,8 @@ Exit codes (stable, safe to use in CI):
      taken (LOCK_UNAVAILABLE); in both cases nothing was written
 
 validate, validate-batch, inspect and adapters never write. schema -o writes a schema file.
-init, migrate, conditions, rehash and add write the manifest; init --force, migrate
-and conditions keep a backup generation and never overwrite or delete an earlier one.
+init, migrate, conditions, rehash, add and rescan write the manifest; init --force,
+migrate and conditions keep a backup generation and never overwrite or delete an earlier one.
 On hosts with POSIX directory flock (``fcntl.flock``), writers resolve, take one
 non-blocking folder admission lock, then load and write. A second cooperating writer
 refuses with exit 2 rather than waiting, and a lock that cannot be taken is a refusal
@@ -31,6 +31,7 @@ import json
 import hmac
 import re
 import io
+import hashlib
 import os
 import signal
 import sqlite3
@@ -44,16 +45,21 @@ from typing import Optional, Sequence
 from pydantic import ValidationError
 
 from . import __version__
+from . import adapters as adapters_module
 from . import run_comparability
+from . import rescan as rescan_core
 from .adapters import AdapterError, available_adapters, get_adapter
 from .tag_filter import InvalidTagPattern, TagFilter, TagPatternTooExpensive
 from .adapters.generic import valid_slug
-from .checks import EXIT_FINDINGS, EXIT_INVALID, EXIT_OK, Report, run_checks
+from .checks import (EXIT_FINDINGS, EXIT_INVALID, EXIT_OK, Report, _tensorboard_cap,
+                     run_checks)
+from .checks.files import ScanLimitError, _real
 from .checks.results import _tensorboard_path_matches
 from .edit import EditError, glob_match, plan_add, plan_refresh, plan_rehash, select_artifacts
-from .manifest import (LoadedManifest, ManifestLoadError, load_manifest, load_raw,
-                       parse_manifest_source, resolve_manifest_path, save_manifest,
-                       save_raw)
+from .manifest import (LoadedManifest, ManifestLoadError, dump_manifest, dump_raw,
+                       load_manifest, load_raw, parse_manifest_source,
+                       resolve_manifest_path, save_manifest, save_raw,
+                       validate_manifest)
 from . import adapter_tags, authoring, capture
 from .conditions_authoring import FIELDS as CONDITIONS_FIELDS, ConditionsError, author_conditions
 from .migrate import TARGET_VERSIONS, MigrationError, migrate_manifest
@@ -69,6 +75,7 @@ from .models import (
     Manifest10,
     Manifest11,
     backup_generation,
+    is_own_file,
     json_schema,
 )
 from .report import format_findings, format_markdown, format_overview, to_json
@@ -1203,7 +1210,920 @@ def cmd_capture(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+# --- rescan ---------------------------------------------------------------
+
+#: The manifest file cap and the staged-text cap (RFC 7.3).
+RESCAN_MAX_MANIFEST_BYTES = 64 * 1024 * 1024
+RESCAN_MAX_STAGED_BYTES = 64 * 1024 * 1024
+#: The delivered stale-bytes sentence (``manifest.save_raw``); it is the only
+#: ``OSError`` text that separates a stale snapshot from a write failure.
+STALE_BYTES_TEXT = (
+    "Manifest changed since it was loaded. Review the current manifest and retry."
+)
+
+#: RFC 7.2, one fixed, value-free line per rescan refusal key.
+RESCAN_TEXTS = {
+    rescan_core.MISSING_MANIFEST: "no manifest was found to rescan; nothing was written",
+    rescan_core.SIZE: "the manifest exceeds the size limit; nothing was written",
+    rescan_core.LOAD_FAILED: "the manifest could not be loaded; nothing was written",
+    rescan_core.ADAPTER_UNKNOWN: "the adapter is not installed; nothing was written",
+    rescan_core.ADAPTER_INFERENCE: (
+        "cannot infer a merge-capable adapter for this manifest; nothing was written"
+    ),
+    rescan_core.NOT_MERGEABLE: (
+        "the adapter has no result-merge capability; nothing was written"
+    ),
+    rescan_core.SCHEMA_MISMATCH: (
+        "the manifest and adapter schemas for these flags differ; nothing was written"
+    ),
+    rescan_core.UNSUPPORTED_ARTIFACT: (
+        "the manifest records an artifact this version cannot merge; nothing was written"
+    ),
+    rescan_core.NONCANONICAL_PATH: (
+        "an artifact path is not a canonical relative path; nothing was written"
+    ),
+    rescan_core.INVALID_TAGS: "invalid --tags pattern; nothing was written",
+    rescan_core.ALREADY_CAPPED: (
+        "the manifest already exceeds the result or tag limit; nothing was written"
+    ),
+    rescan_core.SCAN_LIMIT: "the folder exceeds the scan limit; nothing was written",
+    rescan_core.EXTRACT_FAILED: (
+        "the adapter could not produce the requested results; nothing was written"
+    ),
+    rescan_core.DUPLICATE_PATH: (
+        "two artifacts record the same path; nothing was written"
+    ),
+    rescan_core.DUPLICATE_KEY: (
+        "two results record the same observation; nothing was written"
+    ),
+    rescan_core.ID_COLLISION: (
+        "a newly observed entry would reuse an existing id; nothing was written"
+    ),
+    rescan_core.TYPE_CONFLICT: (
+        "a recorded artifact changed type on disk; nothing was written"
+    ),
+    rescan_core.CHANGED_DIGEST: (
+        "an artifact changed and one of its results was not compared; nothing was written"
+    ),
+    rescan_core.CONFLICT: (
+        "a recorded value no longer matches the folder; nothing was written"
+    ),
+    rescan_core.CITED_PRUNE: (
+        "a result that is no longer observed is cited; nothing was written"
+    ),
+    rescan_core.MERGED_INVALID: "the merged manifest is not valid; nothing was written",
+    rescan_core.CAP: (
+        "the merged manifest would exceed the result or tag limit; nothing was written"
+    ),
+    rescan_core.STAGED_SIZE: (
+        "the merged manifest text would exceed the size limit; nothing was written"
+    ),
+    rescan_core.BACKUP_FAILED: (
+        "could not back up the existing manifest; nothing was written"
+    ),
+}
+
+#: The include flags rescan shares with ``init`` (RFC 3, RFC 6.2).
+RESCAN_INCLUDE_FLAGS = (
+    "include_strings",
+    "include_histograms",
+    "include_images",
+    "include_audio",
+    "include_tensors",
+    "include_tf2_media",
+    "include_tf2_histograms",
+)
+
+
+def _rescan_flags(args: argparse.Namespace) -> dict[str, bool]:
+    return {
+        name: bool(getattr(args, name, False)) for name in RESCAN_INCLUDE_FLAGS
+    }
+
+
+def _rescan_enabled_kinds(flags: dict[str, bool]) -> frozenset[str]:
+    """The locator kinds these flags select; an unselected kind is out of scope."""
+    kinds = {"tensorboard"}
+    if flags["include_strings"]:
+        kinds.add("tensorboard-string")
+    if flags["include_histograms"]:
+        kinds.add("tensorboard-histogram")
+    if flags["include_images"]:
+        kinds.add("tensorboard-image")
+    if flags["include_audio"]:
+        kinds.add("tensorboard-audio")
+    if flags["include_tensors"]:
+        kinds.add("tensorboard-tensor")
+    if flags["include_tf2_media"]:
+        kinds.update({"tensorboard-tf2-image", "tensorboard-tf2-audio"})
+    if flags["include_tf2_histograms"]:
+        kinds.add("tensorboard-tf2-histogram")
+    return frozenset(kinds)
+
+
+def _rescan_capability(adapter, flags: dict[str, bool]):
+    """The adapter's declared schema, or ``None`` when it is not merge-capable."""
+    if not getattr(adapter, "supports_rescan_merge", False):
+        return None
+    method = getattr(adapter, "schema_for_flags", None)
+    if method is None:
+        return None
+    try:
+        version = method(**flags)
+    except Exception:
+        return None
+    return version if isinstance(version, str) else None
+
+
+def _rescan_adapter_has_tensorboard_locator(manifest: Manifest) -> bool:
+    return any(
+        rescan_core.is_tensorboard_locator(result.locator)
+        for result in manifest.results
+    )
+
+
+def _infer_rescan_adapter(manifest: Manifest, flags: dict[str, bool]):
+    """One tensorboard* locator plus an installed merge-capable adapter."""
+    if not _rescan_adapter_has_tensorboard_locator(manifest):
+        return None
+    names = set(available_adapters()) | set(adapters_module.available_adapters())
+    for name in sorted(names):
+        try:
+            adapter = get_adapter(name)
+        except Exception:
+            continue
+        if _rescan_capability(adapter, flags) is not None:
+            return adapter
+    return None
+
+
+def _rescan_own_reals(loaded: LoadedManifest) -> set[str]:
+    """Resolved spellings of the loaded manifest and every root backup."""
+    found: set[str] = set()
+    real = _real(loaded.path)
+    if real is not None:
+        found.add(real)
+    try:
+        names = os.listdir(loaded.root)
+    except OSError:
+        names = []
+    for name in names:
+        if backup_generation(name) is None:
+            continue
+        candidate = _real(loaded.root / name)
+        if candidate is not None:
+            found.add(candidate)
+    return found
+
+
+def _rescan_is_own_candidate(
+    rel: str, *, root: Path, loaded: LoadedManifest, loaded_real: Optional[str]
+) -> bool:
+    """Whether discovery yielded RunEvidence's own file, before any refusal."""
+    if loaded.path.parent == root and rel == loaded.path.name:
+        return True
+    if "/" not in rel and is_own_file(rel):
+        return True
+    if loaded_real is None:
+        return False
+    candidate = _real(root / rel)
+    return candidate is not None and candidate == loaded_real
+
+
+def _rescan_lstat(path: Path) -> str:
+    """``"missing"``, ``"regular"`` or ``"non-regular"``; other errors propagate."""
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return "missing"
+    if stat.S_ISREG(info.st_mode):
+        return "regular"
+    return "non-regular"
+
+
+def _rescan_empty_report() -> rescan_core.RescanReport:
+    return rescan_core.RescanReport(
+        counts={key: 0 for key in rescan_core.CLASS_KEYS}
+    )
+
+
+def _rescan_envelope(
+    *,
+    ok: bool,
+    exit_code: int,
+    dry_run: bool,
+    loaded: Optional[LoadedManifest],
+    adapter_name: Optional[str],
+    schema_version: Optional[str],
+    wrote: bool,
+    backup: Optional[Path],
+    report: Optional[rescan_core.RescanReport],
+    code: Optional[str] = None,
+    error: Optional[str] = None,
+) -> dict:
+    document = {
+        "format": "runevidence-rescan-v1",
+        "version": "0.1",
+        "ok": ok,
+        "exit_code": exit_code,
+        "dry_run": dry_run,
+        "manifest": None if loaded is None else loaded.path.name,
+        "adapter": adapter_name,
+        "schema_version": schema_version,
+        "wrote": wrote,
+        "backup": None if backup is None else backup.name,
+    }
+    if report is not None:
+        document.update(report.to_json())
+    else:
+        document.update(_rescan_empty_report().to_json())
+    if not ok:
+        document["code"] = code
+        document["error"] = error
+    return document
+
+
+def _rescan_print_json(document: dict) -> None:
+    print(json.dumps(document, indent=2, ensure_ascii=False, allow_nan=False))
+
+
+def _rescan_refuse(
+    args: argparse.Namespace,
+    code: Optional[str],
+    *,
+    loaded: Optional[LoadedManifest] = None,
+    adapter_name: Optional[str] = None,
+    schema_version: Optional[str] = None,
+    report: Optional[rescan_core.RescanReport] = None,
+    backup: Optional[Path] = None,
+) -> int:
+    """Print one fixed refusal line (or the stale-bytes edit error) and exit 2."""
+    if code is None:
+        error = STALE_BYTES_TEXT
+        if not args.json:
+            print(f"ERROR: {error}\nNothing was written.")
+    elif code == rescan_core.BUSY:
+        error = BUSY_TEXT.split("): ", 1)[1]
+        if not args.json:
+            print(BUSY_TEXT)
+    elif code == rescan_core.LOCK_UNAVAILABLE:
+        error = LOCK_UNAVAILABLE_TEXT.split("): ", 1)[1]
+        if not args.json:
+            print(LOCK_UNAVAILABLE_TEXT)
+    else:
+        error = RESCAN_TEXTS[code]
+        if not args.json:
+            print(f"ERROR: {error}")
+    if args.json:
+        _rescan_print_json(_rescan_envelope(
+            ok=False,
+            exit_code=EXIT_INVALID,
+            dry_run=bool(getattr(args, "dry_run", False)),
+            loaded=loaded,
+            adapter_name=adapter_name,
+            schema_version=schema_version,
+            wrote=False,
+            backup=backup,
+            report=report,
+            code=code,
+            error=error,
+        ))
+    return EXIT_INVALID
+
+
+def _rescan_value(value: object) -> str:
+    try:
+        return json.dumps(value, ensure_ascii=False)
+    except (TypeError, ValueError):
+        return repr(value)
+
+
+def _rescan_counts_line(report: rescan_core.RescanReport) -> str:
+    """The count clause of RFC 6.3, omitting zero conditional groups."""
+    counts = report.counts
+    parts = [
+        f"{counts['added']} added",
+        f"{counts['unchanged']} unchanged",
+        f"{len(report.changed_conflict)} changed",
+        f"{_count(len(report.changed_digest_conflict), 'digest conflict')}",
+        f"{_count(len(report.changed_type_conflict), 'type conflict')}",
+    ]
+    if counts["stale"]:
+        parts.append(
+            f"{counts['stale']} stale ({len(report.pruned)} pruned, "
+            f"{len(report.refused_cited)} cited)"
+        )
+    if counts["out_of_scope"]:
+        parts.append(f"{counts['out_of_scope']} out of scope")
+    if counts["orphaned"]:
+        parts.append(f"{counts['orphaned']} orphaned")
+    if counts["authored_preserved"]:
+        parts.append(f"{counts['authored_preserved']} authored-preserved")
+    if counts["not_found"]:
+        parts.append(f"{counts['not_found']} not found")
+    if counts["skipped"]:
+        parts.append(f"{counts['skipped']} skipped")
+    return ", ".join(parts)
+
+
+def _rescan_short(digest: Optional[str]) -> str:
+    return digest[:4] + "..." if digest else "none"
+
+
+def _rescan_text(
+    loaded: LoadedManifest,
+    adapter_name: str,
+    schema_version: str,
+    plan: rescan_core.MergePlan,
+    *,
+    no_op: bool,
+) -> str:
+    """The text report of RFC 6.3, one detail line per entry in count order."""
+    raw = load_raw(loaded)
+    document = plan.document
+    report = plan.report
+    raw_results = {
+        entry.get("id"): entry for entry in raw.get("results", ())
+    }
+    raw_artifacts = {
+        entry.get("id"): entry for entry in raw.get("artifacts", ())
+    }
+    doc_artifacts = {
+        entry.get("id"): entry for entry in document.get("artifacts", ())
+    }
+    doc_results = {
+        entry.get("id"): entry for entry in document.get("results", ())
+    }
+    lines = [
+        f"Rescanned {loaded.root} with {adapter_name} "
+        f"(schema {schema_version})",
+        ("  Nothing to merge: " if no_op else "  ") + _rescan_counts_line(report),
+    ]
+
+    for item in report.added:
+        if item["kind"] == "run":
+            lines.append(f"  + run {item['id']} ({item.get('name')})")
+        elif item["kind"] == "artifact":
+            lines.append(f"  + {item['id']} {item.get('path')}")
+        else:
+            result = doc_artifacts.get(
+                (doc_results.get(item["id"]) or {}).get("artifact_id")
+            )
+            path = "" if result is None else f" ({result.get('path')})"
+            lines.append(f"  + {item['id']} {item.get('name')}{path}")
+
+    for item in report.changed_conflict:
+        name = (raw_results.get(item["id"]) or {}).get("name", "")
+        accepted = " (accepted)" if item.get("accepted") else ""
+        lines.append(
+            f"  ! {item['id']} {name}: recorded "
+            f"{_rescan_value(item['recorded'])}, observed "
+            f"{_rescan_value(item['observed'])}{accepted}"
+        )
+
+    updated = {item["id"]: item for item in report.bytes_updated}
+    for item in report.changed_digest_conflict:
+        artifact = raw_artifacts.get(item["id"], {})
+        path = artifact.get("path", "")
+        change = updated.get(item["id"])
+        if change is None:
+            lines.append(f"  ! {item['id']} {path}: digest accepted")
+            continue
+        old_sha, new_sha = change["sha256"]
+        old_size, new_size = change["size_bytes"]
+        lines.append(
+            f"  artifact {path}: sha256 {_rescan_short(old_sha)} -> "
+            f"{_rescan_short(new_sha)}, "
+            f"{old_size} -> {new_size} bytes"
+        )
+        outside = len(item.get("outside", ()))
+        if outside:
+            lines.append(
+                f"    (digest accepted; {_count(outside, 'result')} "
+                "was not compared)" if outside == 1 else
+                f"    (digest accepted; {outside} results were not compared)"
+            )
+
+    for item in report.changed_type_conflict:
+        artifact = raw_artifacts.get(item["id"], {})
+        lines.append(
+            f"  ! {item['id']} {artifact.get('path', '')}: changed type on disk"
+        )
+
+    for item in report.stale:
+        name = (raw_results.get(item["id"]) or {}).get("name", "")
+        note = ""
+        if item.get("pruned"):
+            note = " (pruned)"
+        elif item.get("cited_by"):
+            note = f" (cited by {', '.join(item['cited_by'])})"
+        lines.append(
+            f"  ~ {item['id']} {name}: no longer observed{note}"
+        )
+
+    reasons = {
+        "tag-not-selected": "tag not selected",
+        "kind-not-enabled": "kind not enabled",
+    }
+    for item in report.out_of_scope:
+        name = (raw_results.get(item["id"]) or {}).get("name", "")
+        reason = reasons.get(item.get("reason"), item.get("reason"))
+        lines.append(f"  = {item['id']} {name}: {reason} (preserved)")
+
+    for item in report.orphaned:
+        name = (raw_results.get(item["id"]) or {}).get("name", "")
+        lines.append(
+            f"  o {item['id']} {name}: artifact no longer in the folder (kept)"
+        )
+
+    for item in report.authored_preserved:
+        reason = item.get("reason")
+        if item["kind"] == "artifact":
+            path = (raw_artifacts.get(item["id"]) or {}).get("path", "")
+            label = {
+                "excluded-path": "path excluded from discovery",
+                "type-conflict": "artifact changed type on disk",
+            }.get(reason, reason)
+            lines.append(f"  = {item['id']} {path}: {label} (preserved)")
+            continue
+        name = (raw_results.get(item["id"]) or {}).get("name", "")
+        label = {
+            "not-event-file": "not an event result",
+            "excluded-path": "path excluded from discovery",
+            "type-conflict": "artifact changed type on disk",
+            "no-artifact": "no artifact recorded",
+            "unknown-artifact": "artifact not in the manifest",
+            "no-locator": "no locator recorded",
+            "locator-string": "string locator preserved",
+            "foreign-locator": "foreign locator preserved",
+        }.get(reason, reason)
+        lines.append(f"  = {item['id']} {name}: {label} (preserved)")
+
+    for item in report.not_found:
+        path = (raw_artifacts.get(item["id"]) or {}).get("path", "")
+        lines.append(f"  ? {item['id']} {path}: no longer in the folder (kept)")
+
+    for item in report.skipped:
+        lines.append(f"  - {item['path']}: not a regular file (skipped)")
+
+    return "\n".join(lines)
+
+
+def _rescan_write_allowed(plan: rescan_core.MergePlan) -> bool:
+    report = plan.report
+    return bool(
+        report.added
+        or report.bytes_updated
+        or report.accepted_values
+        or report.pruned
+    )
+
+
+def cmd_rescan(args: argparse.Namespace) -> int:
+    target = Path(args.path)
+    if not args.dry_run and not _writer_target_folder_exists(target):
+        # No admission is possible: keep rescan's own missing-manifest refusal.
+        return _rescan_under_lock(args, resolve_manifest_path(target))
+    try:
+        # A real run holds the folder lock from before the load through the save;
+        # a dry run takes none.
+        with _writer_lock(target, enabled=not args.dry_run) as manifest_path:
+            return _rescan_under_lock(args, manifest_path)
+    except _WriterBusy:
+        return _rescan_refuse(args, rescan_core.BUSY)
+    except _WriterLockUnavailable:
+        return _rescan_refuse(args, rescan_core.LOCK_UNAVAILABLE)
+
+
+def _rescan_under_lock(args: argparse.Namespace, manifest_path) -> int:
+    out = Path(manifest_path)
+    flags = _rescan_flags(args)
+
+    # 1. Manifest: missing, then the pre-load size cap, then the load.
+    try:
+        info = os.stat(out)
+    except FileNotFoundError:
+        return _rescan_refuse(args, rescan_core.MISSING_MANIFEST)
+    except (OSError, ValueError):
+        return _rescan_refuse(args, rescan_core.LOAD_FAILED)
+    if info.st_size > RESCAN_MAX_MANIFEST_BYTES:
+        return _rescan_refuse(args, rescan_core.SIZE)
+    try:
+        loaded = load_manifest(out)
+    except ManifestLoadError:
+        return _rescan_refuse(args, rescan_core.LOAD_FAILED)
+    out = loaded.path
+    root = loaded.root
+    raw = load_raw(loaded)
+
+    # 2. Adapter and the AND capability gate.
+    if args.adapter is None:
+        adapter = _infer_rescan_adapter(loaded.manifest, flags)
+        if adapter is None:
+            return _rescan_refuse(
+                args, rescan_core.ADAPTER_INFERENCE, loaded=loaded
+            )
+    else:
+        try:
+            adapter = get_adapter(args.adapter)
+        except KeyError:
+            return _rescan_refuse(
+                args, rescan_core.ADAPTER_UNKNOWN, loaded=loaded
+            )
+        if _rescan_capability(adapter, flags) is None:
+            return _rescan_refuse(
+                args, rescan_core.NOT_MERGEABLE, loaded=loaded,
+                adapter_name=adapter.name,
+            )
+    adapter_name = adapter.name
+    schema_version = _rescan_capability(adapter, flags)
+    if schema_version is None:
+        return _rescan_refuse(
+            args, rescan_core.NOT_MERGEABLE, loaded=loaded,
+            adapter_name=adapter_name,
+        )
+
+    # 3. Schema: 0.5 or later, and exactly what these flags select.
+    if loaded.manifest.schema_version not in (
+        "0.5", "0.6", "0.7", "0.8", "0.9", "0.10", "0.11"
+    ) or schema_version != loaded.manifest.schema_version:
+        return _rescan_refuse(
+            args, rescan_core.SCHEMA_MISMATCH, loaded=loaded,
+            adapter_name=adapter_name, schema_version=schema_version,
+        )
+
+    # 4. Recorded artifact surface, spelling and refuse-only lstat.
+    own_reals = _rescan_own_reals(loaded)
+    recorded_reals: dict[str, Optional[str]] = {}
+    for artifact in raw.get("artifacts", ()):
+        path = artifact.get("path")
+        if isinstance(path, str):
+            recorded_reals[path] = _real(root / path)
+    non_regular = False
+    lstat_failed = False
+    for artifact in raw.get("artifacts", ()):
+        path = artifact.get("path")
+        if not isinstance(path, str):
+            continue
+        try:
+            state = _rescan_lstat(root / path)
+        except (OSError, UnicodeError):
+            lstat_failed = True
+            continue
+        if state == "non-regular":
+            non_regular = True
+
+    tag_filter = None
+    invalid_tags = False
+    patterns = list(getattr(args, "tags", None) or [])
+    if patterns:
+        try:
+            tag_filter = TagFilter(patterns)
+        except InvalidTagPattern:
+            invalid_tags = True
+
+    already_capped = False
+    try:
+        already_capped = _tensorboard_cap(loaded.manifest)[0]
+    except Exception:
+        already_capped = False
+
+    facts = rescan_core.PreflightFacts(
+        schema_mismatch=False,
+        unsupported_surface=rescan_core.recorded_surface_refusal(
+            raw, own_reals=own_reals, recorded_reals=recorded_reals
+        ) is not None,
+        noncanonical_recorded=rescan_core.recorded_spelling_refusal(raw) is not None,
+        non_regular_recorded=non_regular,
+        recorded_lstat_failed=lstat_failed,
+        invalid_tags=invalid_tags,
+        already_capped=already_capped,
+    )
+    refusal = rescan_core.preflight_refusal(facts)
+    if refusal is not None:
+        return _rescan_refuse(
+            args, refusal, loaded=loaded, adapter_name=adapter_name,
+            schema_version=schema_version,
+        )
+    if patterns and (
+        not getattr(adapter, "supports_tag_filters", False)
+        or not _accepts_tag_filter(adapter)
+    ):
+        return _rescan_refuse(
+            args, rescan_core.EXTRACT_FAILED, loaded=loaded,
+            adapter_name=adapter_name, schema_version=schema_version,
+        )
+
+    # 5. Discovery and own-file exclusion before the spelling check.
+    try:
+        discovery = adapter.discover(root)
+    except ScanLimitError:
+        return _rescan_refuse(
+            args, rescan_core.SCAN_LIMIT, loaded=loaded,
+            adapter_name=adapter_name, schema_version=schema_version,
+        )
+    except Exception:
+        return _rescan_refuse(
+            args, rescan_core.EXTRACT_FAILED, loaded=loaded,
+            adapter_name=adapter_name, schema_version=schema_version,
+        )
+    loaded_real = _real(loaded.path)
+    kept: list[str] = []
+    for rel in discovery.files:
+        if not isinstance(rel, str):
+            return _rescan_refuse(
+                args, rescan_core.EXTRACT_FAILED, loaded=loaded,
+                adapter_name=adapter_name, schema_version=schema_version,
+            )
+        if _rescan_is_own_candidate(
+            rel, root=root, loaded=loaded, loaded_real=loaded_real
+        ):
+            continue
+        kept.append(rel)
+    for rel in kept:
+        if not rescan_core.canonical_relative_path(rel):
+            return _rescan_refuse(
+                args, rescan_core.NONCANONICAL_PATH, loaded=loaded,
+                adapter_name=adapter_name, schema_version=schema_version,
+            )
+
+    # 6. Post-discovery state: recorded paths, discovered regular files, skips.
+    recorded_keys = {
+        rescan_core._rescan_key(artifact["path"])
+        for artifact in raw.get("artifacts", ())
+        if isinstance(artifact.get("path"), str)
+    }
+    regular_keys: set[str] = set()
+    skipped: list[str] = []
+    for rel in kept:
+        key = rescan_core._rescan_key(rel)
+        try:
+            state = _rescan_lstat(root / rel)
+        except (OSError, UnicodeError):
+            return _rescan_refuse(
+                args, rescan_core.EXTRACT_FAILED, loaded=loaded,
+                adapter_name=adapter_name, schema_version=schema_version,
+            )
+        if state == "missing":
+            continue
+        if state == "non-regular":
+            if key not in recorded_keys:
+                skipped.append(rel)
+            continue
+        regular_keys.add(key)
+
+    recorded_states: dict[str, rescan_core.RecordedState] = {}
+    for artifact in raw.get("artifacts", ()):
+        path = artifact.get("path")
+        if not isinstance(path, str):
+            continue
+        try:
+            state = _rescan_lstat(root / path)
+        except (OSError, UnicodeError):
+            return _rescan_refuse(
+                args, rescan_core.EXTRACT_FAILED, loaded=loaded,
+                adapter_name=adapter_name, schema_version=schema_version,
+            )
+        if state == "missing":
+            recorded_states[path] = rescan_core.RecordedState.MISSING
+        elif state == "non-regular":
+            recorded_states[path] = rescan_core.RecordedState.NON_REGULAR
+        elif rescan_core._rescan_key(path) in regular_keys:
+            recorded_states[path] = rescan_core.RecordedState.DISCOVERED
+        else:
+            recorded_states[path] = rescan_core.RecordedState.EXCLUDED
+
+    extraction_files = [
+        rel for rel in kept if rescan_core._rescan_key(rel) in regular_keys
+    ]
+    scan = rescan_core.ScanState(
+        files=tuple(extraction_files),
+        recorded=recorded_states,
+        skipped=tuple(skipped),
+    )
+
+    # 7. Extraction (never on an empty set: the adapter refuses that).
+    if extraction_files:
+        for name in RESCAN_INCLUDE_FLAGS:
+            if not flags[name]:
+                continue
+            if (
+                not getattr(adapter, "supports_" + name, False)
+                or not _accepts_keyword(adapter, name)
+            ):
+                return _rescan_refuse(
+                    args, rescan_core.EXTRACT_FAILED, loaded=loaded,
+                    adapter_name=adapter_name, schema_version=schema_version,
+                )
+        extra = {name: True for name in RESCAN_INCLUDE_FLAGS if flags[name]}
+        if tag_filter is not None:
+            extra["tag_filter"] = tag_filter
+        discovery.files = extraction_files
+        try:
+            extraction = adapter.extract(
+                root,
+                discovery,
+                project_id=loaded.manifest.project.id,
+                project_name=loaded.manifest.project.name,
+                **extra,
+            )
+        except TagPatternTooExpensive:
+            return _rescan_refuse(
+                args, rescan_core.EXTRACT_FAILED, loaded=loaded,
+                adapter_name=adapter_name, schema_version=schema_version,
+            )
+        except ScanLimitError:
+            return _rescan_refuse(
+                args, rescan_core.SCAN_LIMIT, loaded=loaded,
+                adapter_name=adapter_name, schema_version=schema_version,
+            )
+        except Exception:
+            return _rescan_refuse(
+                args, rescan_core.EXTRACT_FAILED, loaded=loaded,
+                adapter_name=adapter_name, schema_version=schema_version,
+            )
+    else:
+        project = loaded.manifest.project.model_dump(
+            mode="json", exclude_defaults=False
+        )
+        extraction = validate_manifest({
+            "schema_version": loaded.manifest.schema_version,
+            "project": project,
+        })
+
+    # 8. Build, validate, cap and stage.
+    try:
+        plan = rescan_core.build_merge(
+            raw,
+            extraction,
+            scan,
+            enabled_kinds=_rescan_enabled_kinds(flags),
+            tag_filter=tag_filter,
+            accept_values=args.accept_values,
+            prune_stale=args.prune_stale,
+            accept_digest=args.accept_digest,
+        )
+    except rescan_core.RescanRefused as exc:
+        return _rescan_refuse(
+            args, exc.code, loaded=loaded, adapter_name=adapter_name,
+            schema_version=schema_version,
+        )
+    except TagPatternTooExpensive:
+        return _rescan_refuse(
+            args, rescan_core.EXTRACT_FAILED, loaded=loaded,
+            adapter_name=adapter_name, schema_version=schema_version,
+        )
+    except ValidationError:
+        return _rescan_refuse(
+            args, rescan_core.MERGED_INVALID, loaded=loaded,
+            adapter_name=adapter_name, schema_version=schema_version,
+        )
+    if not plan.ok:
+        return _rescan_refuse(
+            args, plan.refusal, loaded=loaded, adapter_name=adapter_name,
+            schema_version=schema_version, report=plan.report,
+        )
+    try:
+        merged_model = validate_manifest(plan.document)
+    except ValidationError:
+        return _rescan_refuse(
+            args, rescan_core.MERGED_INVALID, loaded=loaded,
+            adapter_name=adapter_name, schema_version=schema_version,
+            report=plan.report,
+        )
+    if _tensorboard_cap(merged_model)[0]:
+        return _rescan_refuse(
+            args, rescan_core.CAP, loaded=loaded, adapter_name=adapter_name,
+            schema_version=schema_version, report=plan.report,
+        )
+    staged_text = dump_raw(plan.document)
+    if len(staged_text.encode("utf-8")) > RESCAN_MAX_STAGED_BYTES:
+        return _rescan_refuse(
+            args, rescan_core.STAGED_SIZE, loaded=loaded,
+            adapter_name=adapter_name, schema_version=schema_version,
+            report=plan.report,
+        )
+
+    writes = _rescan_write_allowed(plan)
+    if args.dry_run:
+        if not args.json:
+            print(_rescan_text(
+                loaded, adapter_name, schema_version, plan, no_op=not writes
+            ))
+            print("Dry run: nothing was written.")
+        else:
+            _rescan_print_json(_rescan_envelope(
+                ok=True,
+                exit_code=EXIT_OK,
+                dry_run=True,
+                loaded=loaded,
+                adapter_name=adapter_name,
+                schema_version=schema_version,
+                wrote=False,
+                backup=None,
+                report=plan.report,
+            ))
+        return EXIT_OK
+    if not writes:
+        if not args.json:
+            print(_rescan_text(
+                loaded, adapter_name, schema_version, plan, no_op=True
+            ))
+            print(
+                "The manifest is unchanged and no backup was made\n"
+                f"Next: runevidence validate {args.path}"
+            )
+        else:
+            _rescan_print_json(_rescan_envelope(
+                ok=True,
+                exit_code=EXIT_OK,
+                dry_run=False,
+                loaded=loaded,
+                adapter_name=adapter_name,
+                schema_version=schema_version,
+                wrote=False,
+                backup=None,
+                report=plan.report,
+            ))
+        return EXIT_OK
+
+    # 9. Snapshot pre-check, backup, write.
+    try:
+        current = out.read_bytes()
+    except OSError:
+        return _rescan_refuse(
+            args, rescan_core.LOAD_FAILED, loaded=loaded,
+            adapter_name=adapter_name, schema_version=schema_version,
+            report=plan.report,
+        )
+    if current != loaded.source_bytes:
+        return _rescan_refuse(
+            args, None, loaded=loaded, adapter_name=adapter_name,
+            schema_version=schema_version, report=plan.report,
+        )
+    try:
+        backup = _write_backup_generation(out, loaded.source_bytes)
+    except OSError:
+        return _rescan_refuse(
+            args, rescan_core.BACKUP_FAILED, loaded=loaded,
+            adapter_name=adapter_name, schema_version=schema_version,
+            report=plan.report,
+        )
+    try:
+        save_raw(plan.document, out, expected_bytes=loaded.source_bytes)
+    except OSError as exc:
+        reason = str(exc)
+        if reason == STALE_BYTES_TEXT:
+            return _rescan_refuse(
+                args, None, loaded=loaded, adapter_name=adapter_name,
+                schema_version=schema_version, report=plan.report,
+                backup=backup,
+            )
+        first = f"could not write {out}: {reason}"
+        if not args.json:
+            print(f"ERROR: {first}")
+            print(
+                f"{out} was not replaced. Its previous contents are also saved "
+                f"in {backup}."
+            )
+        else:
+            _rescan_print_json(_rescan_envelope(
+                ok=False,
+                exit_code=EXIT_INVALID,
+                dry_run=False,
+                loaded=loaded,
+                adapter_name=adapter_name,
+                schema_version=schema_version,
+                wrote=False,
+                backup=backup,
+                report=plan.report,
+                code=rescan_core.WRITE_FAILED,
+                error=first,
+            ))
+        return EXIT_INVALID
+
+    if not args.json:
+        print(_rescan_text(loaded, adapter_name, schema_version, plan, no_op=False))
+        print(f"Wrote {out}\nNext: runevidence validate {args.path}")
+    else:
+        _rescan_print_json(_rescan_envelope(
+            ok=True,
+            exit_code=EXIT_OK,
+            dry_run=False,
+            loaded=loaded,
+            adapter_name=adapter_name,
+            schema_version=schema_version,
+            wrote=True,
+            backup=backup,
+            report=plan.report,
+        ))
+    return EXIT_OK
+
+
 def cmd_init(args: argparse.Namespace) -> int:
+    if args.accept_loss and not args.force:
+        print("ERROR: --accept-loss requires --force. Nothing was written.")
+        return EXIT_INVALID
     root: Path = args.path.resolve()
     if not root.is_dir():
         print(f"ERROR: {root} is not a folder")
@@ -1305,6 +2225,67 @@ def _declared_manifest_version(path: Path):
     return None
 
 
+def _manifest_is_empty(manifest: Manifest) -> bool:
+    """The parsed-model empty definition of RFC 7.1.
+
+    No runs, artifacts, results, evidence or relationships, a null project
+    description, and empty project tags and metadata. Such a manifest always
+    has an empty loss report, so ``--force`` may replace it without the flag.
+    """
+    project = manifest.project
+    return (
+        not manifest.runs
+        and not manifest.artifacts
+        and not manifest.results
+        and not manifest.evidence
+        and not manifest.relationships
+        and project.description is None
+        and not project.tags
+        and not project.metadata
+    )
+
+
+def _init_loss_lines(lost: list[str], renamed: list[tuple[str, str]]) -> list[str]:
+    lines = [f"  {item}" for item in lost]
+    if renamed:
+        examples = ", ".join(f"{a!r} is now {b!r}" for a, b in renamed[:3])
+        lines.append(
+            f"  {_count(len(renamed), 'artifact')} got a new ID ({examples}); "
+            "references to the old ID will dangle"
+        )
+    return lines
+
+
+def _print_init_loss_refusal(
+    lost: list[str], renamed: list[tuple[str, str]]
+) -> None:
+    """Report what a forced regeneration would drop, before any backup."""
+    print(
+        "ERROR: the existing manifest holds data that init --force would drop. "
+        "Nothing was written."
+    )
+    for line in _init_loss_lines(lost, renamed):
+        print(line)
+    print("Re-run with --accept-loss to replace it.")
+
+
+def _print_init_unreadable_refusal(data: bytes) -> None:
+    """Report the snapshot a forced regeneration would replace, by bytes and digest."""
+    print(
+        "ERROR: the existing manifest could not be read; init --force would "
+        "replace it. Nothing was written."
+    )
+    print(f"  {len(data)} bytes, sha256 {hashlib.sha256(data).hexdigest()}")
+    print("Re-run with --accept-loss to replace it.")
+
+
+def _print_init_unreadable_report(data: bytes) -> None:
+    print(
+        "The previous manifest could not be read: "
+        f"{len(data)} bytes, sha256 {hashlib.sha256(data).hexdigest()}"
+    )
+
+
 def _init_under_lock(args: argparse.Namespace, root: Path, out: Path) -> int:
     if out.exists() and not args.force:
         print(f"ERROR: {out} already exists. Use --force to overwrite it.")
@@ -1338,6 +2319,25 @@ def _init_under_lock(args: argparse.Namespace, root: Path, out: Path) -> int:
         else:
             print(INIT_0_2_REFUSAL)
         return EXIT_INVALID
+
+    old_bytes: Optional[bytes] = None
+    old_model: Optional[Manifest] = None
+    if out.exists():
+        try:
+            old_bytes = out.read_bytes()
+        except OSError as exc:
+            print(f"ERROR: could not read {out}: {exc}")
+            print(f"Nothing was written; {out} is unchanged.")
+            return EXIT_INVALID
+        try:
+            old_model = load_manifest(out).manifest
+        except ManifestLoadError:
+            old_model = None
+            if not args.accept_loss:
+                _print_init_unreadable_refusal(old_bytes)
+                return EXIT_INVALID
+            _print_init_unreadable_report(old_bytes)
+
     try:
         adapter = get_adapter(args.adapter)
     except KeyError as exc:
@@ -1508,6 +2508,11 @@ def _init_under_lock(args: argparse.Namespace, root: Path, out: Path) -> int:
         return EXIT_INVALID
     if args.volatile:
         manifest = _mark_volatile(manifest, args.volatile)
+    if out.exists() and old_model is not None:
+        lost, renamed = _lost_on_regenerate(old_model, manifest)
+        if not _manifest_is_empty(old_model) and not args.accept_loss:
+            _print_init_loss_refusal(lost, renamed)
+            return EXIT_INVALID
     backup: Optional[Path] = None
     if out.exists():
         try:
@@ -1517,7 +2522,13 @@ def _init_under_lock(args: argparse.Namespace, root: Path, out: Path) -> int:
             print(f"Nothing was written; {out} is unchanged.")
             return EXIT_INVALID
     try:
-        save_manifest(manifest, out)
+        if old_bytes is not None:
+            # Bind the acknowledged write to the snapshot the loss report
+            # described: save_raw re-checks these bytes before replacing.
+            document = json.loads(dump_manifest(manifest))
+            save_raw(document, out, expected_bytes=old_bytes)
+        else:
+            save_manifest(manifest, out)
     except OSError as exc:
         print(f"ERROR: could not write {out}: {exc}")
         if backup is not None:
@@ -2772,6 +3783,24 @@ def _add_under_lock(args: argparse.Namespace, manifest_path) -> int:
     return _finish_edit(args, raw, loaded, summary)
 
 
+def _write_backup_generation(out: Path, data: bytes) -> Path:
+    """Write or reuse the newest backup generation for ``data`` and return it.
+
+    The first backup is ``runevidence.json.bak`` (generation 1), then
+    ``.bak.2``, ``.bak.3``, and so on. An earlier backup is never overwritten
+    or deleted. The newest generation is reused only when it is a regular
+    non-alias file holding exactly ``data``. Raises ``OSError`` before the
+    manifest is touched if the backup cannot be made.
+    """
+    newest_gen, newest = _newest_backup(out.parent)
+    if newest is not None and _reusable_backup(newest, out, data):
+        return newest
+    name = BACKUP_FILENAME if newest_gen == 0 else f"{BACKUP_FILENAME}.{newest_gen + 1}"
+    backup = out.with_name(name)
+    _write_new_file(backup, data)
+    return backup
+
+
 def _backup_existing(out: Path, new: Manifest) -> Path:
     """``init --force`` regenerates from disk, which drops everything written
     by hand. Keep the old file and say exactly what the new one lacks.
@@ -2783,14 +3812,11 @@ def _backup_existing(out: Path, new: Manifest) -> Path:
     current bytes, it is reused instead of writing a duplicate. Raises
     OSError (before the manifest is touched) if the backup cannot be made."""
     data = out.read_bytes()
-    newest_gen, newest = _newest_backup(out.parent)
-    if newest is not None and _reusable_backup(newest, out, data):
-        backup = newest
+    _, newest = _newest_backup(out.parent)
+    backup = _write_backup_generation(out, data)
+    if newest is not None and backup == newest:
         print(f"The previous manifest is already saved in {backup}")
     else:
-        name = BACKUP_FILENAME if newest_gen == 0 else f"{BACKUP_FILENAME}.{newest_gen + 1}"
-        backup = out.with_name(name)
-        _write_new_file(backup, data)
         print(f"Saved the previous manifest to {backup}")
     try:
         old = load_manifest(out).manifest
@@ -2905,9 +3931,11 @@ def _lost_on_regenerate(old: Manifest, new: Manifest) -> tuple[list[str], list[t
     )
     annotated, renamed = 0, []
     volatile_lost = 0
+    dropped_artifacts = 0
     for a in old.artifacts:
         b = new_arts.get(a.path)
         if b is None:
+            dropped_artifacts += 1
             continue
         annotated += bool(_changed(a, b, ("run_id", "kind", "metadata")))
         volatile_lost += a.volatile and not b.volatile
@@ -2918,6 +3946,7 @@ def _lost_on_regenerate(old: Manifest, new: Manifest) -> tuple[list[str], list[t
         _count(len(old.results), "result") if old.results else "",
         _count(len(old.evidence), "claim") if old.evidence else "",
         _count(len(old.relationships), "relationship") if old.relationships else "",
+        _count(dropped_artifacts, "artifact") if dropped_artifacts else "",
         _count(runs_lost, "run") if runs_lost else "",
         f"name/params/metadata on {_count(runs_edited, 'run')}" if runs_edited else "",
         f"run_id/kind/metadata on {_count(annotated, 'artifact')}" if annotated else "",
@@ -2974,7 +4003,7 @@ def build_parser() -> argparse.ArgumentParser:
         prog="runevidence",
         description=(
             "Check that the evidence in an experiment folder still holds. Offline. "
-            "init, migrate, conditions, rehash and add write the manifest; schema -o exports a schema."
+            "init, migrate, conditions, rehash, add and rescan write the manifest; schema -o exports a schema."
         ),
         epilog=(
             "Exit codes: 0 ok, 1 evidence problems found, 2 could not check (bad manifest or arguments). "
@@ -3262,6 +4291,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--id", help="project id (default: derived from name)")
     p.add_argument("--force", action="store_true", help=f"overwrite an existing {MANIFEST_FILENAME}")
     p.add_argument(
+        "--accept-loss",
+        action="store_true",
+        help=(
+            "with --force, replace an existing manifest that holds authored data "
+            "or does not parse; without it init refuses and reports the loss"
+        ),
+    )
+    p.add_argument(
         "--include-histograms",
         action="store_true",
         help=(
@@ -3467,6 +4504,85 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--adapter", required=True, help="installed adapter name (no default)")
     p.add_argument("--json", action="store_true", help="one machine-readable document")
     p.set_defaults(func=cmd_adapter_tags)
+
+    p = sub.add_parser(
+        "rescan",
+        help=(
+            "merge new observations into an existing manifest, preserving "
+            "authored evidence"
+        ),
+    )
+    p.add_argument(
+        "path",
+        type=Path,
+        help=f"experiment folder (containing {MANIFEST_FILENAME}) or manifest file",
+    )
+    p.add_argument(
+        "--adapter",
+        help="installed adapter name (default: infer from the manifest)",
+    )
+    p.add_argument(
+        "--tags",
+        action="append",
+        metavar="PATTERN",
+        help=(
+            "only compare scalars whose tag matches this full-string glob "
+            "(repeatable; * and ? wildcards, backslash escapes)"
+        ),
+    )
+    p.add_argument(
+        "--include-strings",
+        action="store_true",
+        help="compare TensorBoard string summaries (schema 0.6)",
+    )
+    p.add_argument(
+        "--include-histograms",
+        action="store_true",
+        help="compare legacy TensorBoard histograms (schema 0.7)",
+    )
+    p.add_argument(
+        "--include-images",
+        action="store_true",
+        help="compare legacy TensorBoard image summaries (schema 0.8)",
+    )
+    p.add_argument(
+        "--include-audio",
+        action="store_true",
+        help="compare legacy TensorBoard audio summaries (schema 0.8)",
+    )
+    p.add_argument(
+        "--include-tensors",
+        action="store_true",
+        help="compare numeric TensorBoard tensors (schema 0.9)",
+    )
+    p.add_argument(
+        "--include-tf2-media",
+        action="store_true",
+        help="compare TensorFlow 2 image and audio summaries (schema 0.10)",
+    )
+    p.add_argument(
+        "--include-tf2-histograms",
+        action="store_true",
+        help="compare TensorFlow 2 [k,3] histograms (schema 0.11)",
+    )
+    p.add_argument(
+        "--accept-values",
+        action="store_true",
+        help="replace recorded values that no longer match the folder",
+    )
+    p.add_argument(
+        "--prune-stale",
+        action="store_true",
+        help="remove stale results that no claim or relationship cites",
+    )
+    p.add_argument(
+        "--accept-digest",
+        action="store_true",
+        help="accept new bytes when a result on the artifact was not compared",
+    )
+    p.add_argument("--dry-run", action="store_true", help="show the report, write nothing")
+    p.add_argument("--json", action="store_true", help="one machine-readable document")
+    p.set_defaults(func=cmd_rescan)
     return parser
 
 

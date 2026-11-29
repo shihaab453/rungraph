@@ -36,6 +36,8 @@ from runevidence import directory_publication as dp
 from runevidence.manifest import dump_raw
 from runevidence.models import MANIFEST_FILENAME
 
+import tensorboard_builder as tb
+
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="Linux-only evidence")
 
 REPO = Path(__file__).resolve().parents[1]
@@ -193,13 +195,34 @@ def stop_holder(proc: subprocess.Popen) -> None:
     proc.wait(timeout=30)
 
 
+def make_tb_exp(tmp_path: Path) -> Path:
+    """A schema 0.5 TensorBoard fixture with one unrecorded event file."""
+    exp = tmp_path / "rescan"
+    logs = exp / "logs"
+    logs.mkdir(parents=True)
+    first = tb.records(
+        tb.event(file_version=b"brain.Event:2"),
+        tb.scalar_event(b"loss", 1.0, step=1),
+    )
+    (logs / "events.out.tfevents.1").write_bytes(first)
+    code, out = run_cli(["init", str(exp), "--adapter", "tensorboard"])
+    assert code == 0, out
+    second = tb.records(
+        tb.event(file_version=b"brain.Event:2"),
+        tb.scalar_event(b"acc", 0.9, step=1),
+    )
+    (logs / "events.out.tfevents.2").write_bytes(second)
+    return exp
+
+
 def writer_argv(exp: Path, writer: str) -> list[str]:
     return {
-        "init": ["init", str(exp), "--force"],
+        "init": ["init", str(exp), "--force", "--accept-loss"],
         "add": ["add", str(exp), str(exp / "new.txt")],
         "rehash": ["rehash", str(exp), "--all"],
         "migrate": ["migrate", str(exp), "--to", "0.2"],
         "conditions": ["conditions", str(exp), "--run", "run-1", "--clear", "environment"],
+        "rescan": ["rescan", str(exp)],
     }[writer]
 
 
@@ -208,10 +231,12 @@ def writer_exp(tmp_path: Path, writer: str) -> Path:
         return make_exp(tmp_path, version="0.2", conditions=True)
     if writer == "rehash":
         return make_exp(tmp_path, wrong_digest=True)
+    if writer == "rescan":
+        return make_tb_exp(tmp_path)
     return make_exp(tmp_path)
 
 
-WRITERS = ("init", "add", "rehash", "migrate", "conditions")
+WRITERS = ("init", "add", "rehash", "migrate", "conditions", "rescan")
 
 
 # --- contention --------------------------------------------------------------
@@ -1236,10 +1261,11 @@ def dry_run_argv(exp: Path, writer: str) -> list[str]:
         "conditions": [
             "conditions", str(exp), "--run", "run-1", "--clear", "environment", "--dry-run"
         ],
+        "rescan": ["rescan", str(exp), "--dry-run"],
     }[writer]
 
 
-@pytest.mark.parametrize("writer", ("add", "rehash", "migrate", "conditions"))
+@pytest.mark.parametrize("writer", ("add", "rehash", "migrate", "conditions", "rescan"))
 def test_dry_run_succeeds_under_a_held_writer_lock_without_fsync(
     tmp_path, monkeypatch, writer
 ):
@@ -1260,7 +1286,7 @@ def test_dry_run_succeeds_under_a_held_writer_lock_without_fsync(
     assert not any(name.endswith(".tmp") for name in names(exp))
 
 
-@pytest.mark.parametrize("writer", ("add", "rehash", "migrate", "conditions"))
+@pytest.mark.parametrize("writer", ("add", "rehash", "migrate", "conditions", "rescan"))
 def test_import_failure_does_not_block_a_dry_run(tmp_path, monkeypatch, writer):
     exp = writer_exp(tmp_path / writer, writer)
     before = snapshot(exp)
@@ -1288,22 +1314,22 @@ def test_init_force_holds_the_lock_across_backup_and_save(tmp_path, monkeypatch)
     exp = make_exp(tmp_path)
     seen: list[str] = []
     real_backup = cli._backup_existing
-    real_save = cli.save_manifest
+    real_save = cli.save_raw
 
     def backup(out, new):
         assert_cannot_take_lock_again(exp)
         seen.append("backup")
         return real_backup(out, new)
 
-    def save(manifest, path):
+    def save(raw, path, *, expected_bytes):
         assert_cannot_take_lock_again(exp)
         seen.append("save")
-        return real_save(manifest, path)
+        return real_save(raw, path, expected_bytes=expected_bytes)
 
     monkeypatch.setattr(cli, "_backup_existing", backup)
-    monkeypatch.setattr(cli, "save_manifest", save)
+    monkeypatch.setattr(cli, "save_raw", save)
 
-    code, out = run_cli(["init", str(exp), "--force"])
+    code, out = run_cli(["init", str(exp), "--force", "--accept-loss"])
 
     assert code == 0, out
     assert seen == ["backup", "save"]
@@ -1481,7 +1507,7 @@ def test_writers_leak_no_descriptors_locks_or_staging_cells(tmp_path):
     baseline_fds = _open_fds()
 
     for _ in range(2):
-        assert run_cli(["init", str(init), "--force"])[0] == 0
+        assert run_cli(["init", str(init), "--force", "--accept-loss"])[0] == 0
         assert run_cli(["rehash", str(edit), "--all"])[0] == 0
         assert run_cli(["migrate", str(migrate), "--to", "0.2"])[0] == 0
         assert run_cli([
@@ -1523,7 +1549,7 @@ def test_directory_authoring_flag_is_only_on_add_and_rehash():
         for action in parser._actions
         if action.__class__.__name__ == "_SubParsersAction"
     )
-    assert len(sub.choices) == 39
+    assert len(sub.choices) == 40
     assert "--directory" not in parser.format_help()
     for route in ("init", "migrate", "conditions", "add", "rehash", "validate", "inspect"):
         options = {

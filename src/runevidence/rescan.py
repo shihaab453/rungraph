@@ -40,6 +40,7 @@ from pathlib import PureWindowsPath
 from typing import Any, Collection, Iterable, Mapping, Optional, Sequence
 
 from .adapters.generic import _unique, valid_slug
+from .authoring import build_citation_index, cited_by
 from .checks.graph import check_graph
 from .checks.results import _tensorboard_path_matches
 from .findings import Code
@@ -635,35 +636,6 @@ def _append_entries(document: dict, key: str, entries: Sequence[dict]) -> None:
 # --- citation index -------------------------------------------------------
 
 
-def _citation_index(raw: Mapping[str, Any]) -> dict[str, list[str]]:
-    """Map each cited id to the bare claim id or ``relationship:<index>`` names.
-
-    One pass over evidence and relationships, so a stale result's citations
-    cost the same as the first one's (RFC 8).
-    """
-    index: dict[str, list[str]] = {}
-
-    def add(target: Any, source: str) -> None:
-        if not isinstance(target, str):
-            return
-        found = index.setdefault(target, [])
-        if source not in found:
-            found.append(source)
-
-    for evidence in raw.get("evidence", ()):
-        claim = evidence.get("id")
-        if not isinstance(claim, str):
-            continue
-        for field_name in ("supports", "contradicts"):
-            for target in evidence.get(field_name) or ():
-                add(target, claim)
-    for position, relationship in enumerate(raw.get("relationships", ())):
-        source = f"relationship:{position}"
-        add(relationship.get("source"), source)
-        add(relationship.get("target"), source)
-    return index
-
-
 def _claims_at_risk(document: dict, changed_ids: Collection[str]) -> list[str]:
     """Claim ids that rest on a changed observation."""
     changed = set(changed_ids)
@@ -874,7 +846,7 @@ def build_merge(
     refused_cited: list[tuple[_RecordedResult, list[str]]] = []
     withheld_prune = False
 
-    citations = _citation_index(document)
+    citations = build_citation_index(document)
     for item in recorded_results:
         artifact = recorded_by_id.get(item.artifact_id) if item.artifact_id else None
         if item.artifact_id is not None and artifact is None:
@@ -941,9 +913,9 @@ def build_merge(
             item.outcome = "stale"
             stale.append(item)
             changed_ids.add(item.entry_id)
-            cited_by = citations.get(item.entry_id, [])
-            if cited_by:
-                refused_cited.append((item, cited_by))
+            cited = cited_by(citations, item.entry_id)
+            if cited:
+                refused_cited.append((item, cited))
                 if prune_stale:
                     withheld_prune = True
             continue
@@ -961,7 +933,8 @@ def build_merge(
     pruned = [
         item
         for item in stale
-        if prune_stale and not withheld_prune and not citations.get(item.entry_id)
+        if prune_stale and not withheld_prune
+        and not cited_by(citations, item.entry_id)
     ]
 
     # Added entries. Runs are needed by appended artifacts and by results on a
@@ -1176,7 +1149,7 @@ def build_merge(
         {
             "kind": "result",
             "id": item.entry_id,
-            "cited_by": list(citations.get(item.entry_id, [])),
+            "cited_by": cited_by(citations, item.entry_id),
             "pruned": item.entry_id in pruned_ids,
         }
         for item in sorted(stale, key=_result_order)

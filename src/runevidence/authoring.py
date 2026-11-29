@@ -31,6 +31,41 @@ def _find(raw: dict, section: str, entry_id: str) -> int:
     raise AuthoringError(f"no {section[:-1] if section.endswith('s') else section} {entry_id!r}")
 
 
+def build_citation_index(raw: dict) -> dict[str, list[str]]:
+    """Map each cited id to the bare claim id or ``relationship:<index>``.
+
+    One pass over evidence and relationships, so a stale result's citations
+    cost the same as the first one's. Duplicate citations of one target are
+    collapsed, and the first spelling names it.
+    """
+    index: dict[str, list[str]] = {}
+
+    def add(target: Any, source: str) -> None:
+        if not isinstance(target, str):
+            return
+        found = index.setdefault(target, [])
+        if source not in found:
+            found.append(source)
+
+    for evidence in raw.get("evidence", ()):
+        claim = evidence.get("id")
+        if not isinstance(claim, str):
+            continue
+        for field_name in ("supports", "contradicts"):
+            for target in evidence.get(field_name) or ():
+                add(target, claim)
+    for position, relationship in enumerate(raw.get("relationships", ())):
+        source = f"relationship:{position}"
+        add(relationship.get("source"), source)
+        add(relationship.get("target"), source)
+    return index
+
+
+def cited_by(index: dict[str, list[str]], target: str) -> list[str]:
+    """The claim and relationship names that cite ``target``, in index order."""
+    return list(index.get(target, ()))
+
+
 def _check_link_types(manifest) -> None:
     from .checks.graph import ALLOWED_ENDPOINTS, build_index, collect_edges
 

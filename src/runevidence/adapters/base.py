@@ -67,6 +67,8 @@ class Adapter(ABC):
     description: ClassVar[str] = ""
     #: True when ``extract`` accepts a keyword-only ``tag_filter``.
     supports_tag_filters: ClassVar[bool] = False
+    #: True when a rescan may merge this adapter's observations into a manifest.
+    supports_rescan_merge: ClassVar[bool] = False
 
     @abstractmethod
     def discover(self, root: Path) -> Discovery:
@@ -75,6 +77,15 @@ class Adapter(ABC):
     @abstractmethod
     def extract(self, root: Path, discovery: Discovery, *, project_id: str, project_name: str) -> Manifest:
         """Build a manifest from a previous ``discover`` result."""
+
+    def schema_for_flags(self, **flags: Any) -> Optional[str]:
+        """Declared schema a merge-capable adapter writes for these flags.
+
+        The default claims no merge: ``None``. A merge-capable adapter returns
+        the one schema its flag ladder selects, and ``extract`` calls the same
+        rule so the two can never disagree.
+        """
+        return None
 
     # --- optional verified-summary protocol -------------------------------
     # An adapter whose results summarize a file it owns can verify and refresh

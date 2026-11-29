@@ -190,6 +190,7 @@ _NAME = 6
 class TensorboardAdapter(Adapter):
     name = "tensorboard"
     supports_tag_filters = True
+    supports_rescan_merge = True
     supports_include_strings = True
     supports_include_histograms = True
     supports_include_images = True
@@ -200,6 +201,22 @@ class TensorboardAdapter(Adapter):
     description = (
         "TensorBoard log directories: one run per directory, selected scalars or summaries."
     )
+
+    def schema_for_flags(self, **flags) -> str:
+        """The one schema this adapter's flag ladder selects (RFC 6.1)."""
+        if flags.get("include_tf2_histograms"):
+            return SCHEMA_VERSION_0_11
+        if flags.get("include_tf2_media"):
+            return SCHEMA_VERSION_0_10
+        if flags.get("include_tensors"):
+            return SCHEMA_VERSION_0_9
+        if flags.get("include_images") or flags.get("include_audio"):
+            return SCHEMA_VERSION_0_8
+        if flags.get("include_histograms"):
+            return SCHEMA_VERSION_0_7
+        if flags.get("include_strings"):
+            return SCHEMA_VERSION_0_6
+        return SCHEMA_VERSION_0_5
 
     def discover(self, root: Path) -> Discovery:
         root = Path(root)
@@ -234,34 +251,24 @@ class TensorboardAdapter(Adapter):
             )
         event_paths = [path for path in paths if _tensorboard_path_matches(path)]
         _refuse_paths(paths, event_paths)
-        if include_tf2_histograms:
-            schema_version = SCHEMA_VERSION_0_11
-            result_type = Result11
-            manifest_type = Manifest11
-        elif include_tf2_media:
-            schema_version = SCHEMA_VERSION_0_10
-            result_type = Result10
-            manifest_type = Manifest10
-        elif include_tensors:
-            schema_version = SCHEMA_VERSION_0_9
-            result_type = Result09
-            manifest_type = Manifest09
-        elif include_images or include_audio:
-            schema_version = SCHEMA_VERSION_0_8
-            result_type = Result08
-            manifest_type = Manifest08
-        elif include_histograms:
-            schema_version = SCHEMA_VERSION_0_7
-            result_type = Result07
-            manifest_type = Manifest07
-        elif include_strings:
-            schema_version = SCHEMA_VERSION_0_6
-            result_type = Result06
-            manifest_type = Manifest06
-        else:
-            schema_version = SCHEMA_VERSION_0_5
-            result_type = Result05
-            manifest_type = Manifest05
+        schema_version = self.schema_for_flags(
+            include_strings=include_strings,
+            include_histograms=include_histograms,
+            include_images=include_images,
+            include_audio=include_audio,
+            include_tensors=include_tensors,
+            include_tf2_media=include_tf2_media,
+            include_tf2_histograms=include_tf2_histograms,
+        )
+        result_type, manifest_type = {
+            SCHEMA_VERSION_0_5: (Result05, Manifest05),
+            SCHEMA_VERSION_0_6: (Result06, Manifest06),
+            SCHEMA_VERSION_0_7: (Result07, Manifest07),
+            SCHEMA_VERSION_0_8: (Result08, Manifest08),
+            SCHEMA_VERSION_0_9: (Result09, Manifest09),
+            SCHEMA_VERSION_0_10: (Result10, Manifest10),
+            SCHEMA_VERSION_0_11: (Result11, Manifest11),
+        }[schema_version]
 
         state = _State(
             tag_filter,
