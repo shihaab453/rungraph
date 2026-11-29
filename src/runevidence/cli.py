@@ -3631,6 +3631,11 @@ def _refresh_under_lock(
         print(f"  NOTE {note}")
     if plan.claims:
         print(f"Re-read these claims; they rest on what changed: {', '.join(plan.claims)}")
+    if plan.kinds:
+        total = sum(plan.kinds.values())
+        detail = ", ".join(f"{count} {kind}" for kind, count in plan.kinds.items())
+        prefix = "Would check" if args.dry_run else "Checked"
+        print(f"  {prefix} {_count(total, 'result')}: {detail}")
     if changed:
         prefix = "Would re-record" if args.dry_run else "Re-recorded"
         if verified:
@@ -4446,8 +4451,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--refresh-locators",
         action="store_true",
         help=(
-            "verify recorded schema-0.5 TensorBoard scalar locators and re-record only "
-            "artifact bytes; explicit exact IDs; values must already match"
+            "verify recorded schema-0.5 to 0.11 TensorBoard locators and re-record "
+            "only artifact bytes; explicit exact IDs; values must already match"
         ),
     )
     p.add_argument("--dry-run", action="store_true", help="show what would change, write nothing")

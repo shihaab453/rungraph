@@ -39,16 +39,22 @@ platform bounds, F3 and B6, listed under Limitations.
 
 ## Verification evidence
 
-- **Full suite**: 6,735 passed, 138 skipped on Python 3.12; 6,688 passed, 146 skipped on
+- **Full suite**: 6,825 passed, 138 skipped on Python 3.12; 6,778 passed, 146 skipped on
   Python 3.10 with pydantic 2.6.4.
 - **Monorepo CI**: Ubuntu and Windows × Python 3.10 and 3.14, plus minimum dependencies on
   3.10; the packaging advisory and the install-and-run wheel smoke run on every pull request.
 - **Wheel smoke**: all eight wheels build, install into a clean venv, and run
   `runevidence init/validate` and `rungraph discover/init/validate`.
-- **TensorBoard scalar byte refresh**: `rehash --refresh-locators` verifies every
-  recorded schema-0.5 scalar locator from one protected snapshot, updates only
-  artifact digest/size, requires values to match, and refuses unsupported
-  targets before reading. Covered by `tests/test_refresh_locators.py`.
+- **TensorBoard byte refresh, phase 1**: `rehash --refresh-locators` verifies every
+  recorded schema-0.5 to 0.11 scalar locator from one protected snapshot with the
+  schema-keyed scanner `validate` uses, updates only artifact digest/size,
+  requires values to match, and refuses unsupported targets before reading.
+- **TensorBoard byte refresh, phase 2**: the same command verifies all nine
+  TensorBoard locator kinds (scalar, string, histogram, image, audio, tensor,
+  TF2 image, TF2 audio, TF2 histogram) on schemas 0.5 through 0.11, comparing
+  each exactly as `validate` does, and leaves only jsonl/csv-cell/pointer/
+  locator-less results on a target unhandled. Covered by
+  `tests/test_refresh_locators.py`.
 - **Rescan and merge**: `rescan` folds new TensorBoard observations into an existing
   schema 0.5 to 0.11 manifest without rewriting authored entries, under one folder
   lock and one atomic replacement, reporting ten classes plus `skipped` in text or in

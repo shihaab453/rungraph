@@ -2,6 +2,11 @@
 
 Status: design draft for review. New opt-in rehash behavior; no schema change.
 
+> **2026-11-29:** Superseded by
+> [docs/tensorboard-refresh-0-6-rfc.md](tensorboard-refresh-0-6-rfc.md), which
+> keeps the delivered 0.5 behavior and extends the same flag to schemas 0.5
+> through 0.11 and all nine TensorBoard locator kinds.
+
 ## 0. Changes in this version
 
 v0.6 is the closure pass. It adds the real-write trailer, pins the absent old

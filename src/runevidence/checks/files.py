@@ -19,7 +19,39 @@ from ..findings import Code, Finding, Severity
 from ..hashing import sha256_file
 from ..locator_profiles import MAX_FILE_BYTES
 from ..manifest import LoadedManifest
-from ..models import SCHEMA_VERSION_0_5, Artifact, TensorboardLocator, is_own_file
+from ..models import (
+    SCHEMA_VERSION_0_5,
+    SCHEMA_VERSION_0_6,
+    SCHEMA_VERSION_0_7,
+    SCHEMA_VERSION_0_8,
+    SCHEMA_VERSION_0_9,
+    SCHEMA_VERSION_0_10,
+    SCHEMA_VERSION_0_11,
+    Artifact,
+    TensorboardAudioLocator,
+    TensorboardHistogramLocator,
+    TensorboardImageLocator,
+    TensorboardLocator,
+    TensorboardStringLocator,
+    TensorboardTensorLocator,
+    TensorboardTf2AudioLocator,
+    TensorboardTf2HistogramLocator,
+    TensorboardTf2ImageLocator,
+    is_own_file,
+)
+
+# Locator classes ``rehash --refresh-locators`` can verify.
+REFRESHABLE_LOCATOR_TYPES = (
+    TensorboardLocator,
+    TensorboardStringLocator,
+    TensorboardHistogramLocator,
+    TensorboardImageLocator,
+    TensorboardAudioLocator,
+    TensorboardTensorLocator,
+    TensorboardTf2ImageLocator,
+    TensorboardTf2AudioLocator,
+    TensorboardTf2HistogramLocator,
+)
 
 # Folders never treated as experiment content when scanning for hints or
 # untracked files.
@@ -1312,7 +1344,7 @@ def check_artifact(
                     ),
                     hint=(
                         "This artifact feeds recorded values read through a structured locator. "
-                        "If every recorded scalar locator still matches, refresh the bytes with "
+                        "If every recorded TensorBoard locator still matches, refresh the bytes with "
                         f"`runevidence rehash <folder> {art.id} --refresh-locators`; otherwise "
                         "restore the original file."
                         if refreshable
@@ -1797,13 +1829,24 @@ def check_files(
         if result.locator is not None and type(result.locator) is not str
     }
     refreshable_ids: set[str] = set()
-    if loaded.manifest.schema_version == SCHEMA_VERSION_0_5:
+    if loaded.manifest.schema_version in (
+        SCHEMA_VERSION_0_5,
+        SCHEMA_VERSION_0_6,
+        SCHEMA_VERSION_0_7,
+        SCHEMA_VERSION_0_8,
+        SCHEMA_VERSION_0_9,
+        SCHEMA_VERSION_0_10,
+        SCHEMA_VERSION_0_11,
+    ):
         by_artifact: dict[str, list] = {}
         for result in loaded.manifest.results:
             by_artifact.setdefault(result.artifact_id, []).append(result)
         for artifact_id in structured_ids:
             results = by_artifact.get(artifact_id, [])
-            if results and all(isinstance(result.locator, TensorboardLocator) for result in results):
+            if results and all(
+                isinstance(result.locator, REFRESHABLE_LOCATOR_TYPES)
+                for result in results
+            ):
                 refreshable_ids.add(artifact_id)
     for art in loaded.manifest.artifacts:
         targeted = art.id in targeted_ids

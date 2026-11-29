@@ -35,8 +35,13 @@ from .checks.graph import check_graph
 from .checks.results import (
     _MISSING,
     MAX_JSON_BYTES,
-    TENSORBOARD_CAP_MESSAGE,
+    TENSORBOARD_CAP_MESSAGE_11,
     TENSORBOARD_PROFILE_HINT,
+    _check_one_tensorboard_histogram,
+    _check_one_tensorboard_media,
+    _check_one_tensorboard_string,
+    _check_one_tf2_histogram,
+    _locator_kind,
     _tensorboard_path_matches,
     resolve_pointer,
     values_match,
@@ -47,15 +52,40 @@ from .locator_profiles import compare_tensorboard, display_locator
 from .manifest import LoadedManifest, artifact_to_dict, validate_manifest
 from .models import (
     SCHEMA_VERSION_0_5,
+    SCHEMA_VERSION_0_6,
+    SCHEMA_VERSION_0_7,
+    SCHEMA_VERSION_0_8,
+    SCHEMA_VERSION_0_9,
+    SCHEMA_VERSION_0_10,
+    SCHEMA_VERSION_0_11,
     Artifact,
+    AudioValue,
+    HistogramValue,
+    ImageValue,
     Manifest,
+    TensorboardAudioLocator,
+    TensorboardHistogramLocator,
+    TensorboardImageLocator,
     TensorboardLocator,
+    TensorboardStringLocator,
+    TensorboardTensorLocator,
+    TensorboardTf2AudioLocator,
+    TensorboardTf2HistogramLocator,
+    TensorboardTf2ImageLocator,
+    TensorValue,
+    Tf2HistogramValue,
     is_own_file,
 )
 from .tensorboard_events import (
     EventFileError,
     ScalarOutcome,
     scan_scalars,
+    scan_tensorboard_06,
+    scan_tensorboard_07,
+    scan_tensorboard_08,
+    scan_tensorboard_09,
+    scan_tensorboard_10,
+    scan_tf2_histograms,
 )
 from .summaries import (
     SUMMARY_SCHEMAS,
@@ -113,6 +143,7 @@ class RehashPlan:
     values: list[ValueChange] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)  # results that could not be re-read
     claims: list[str] = field(default_factory=list)  # claims resting on what changed
+    kinds: dict[str, int] = field(default_factory=dict)  # verified results per locator kind
 
     @property
     def changed_files(self) -> list[FileChange]:
@@ -429,11 +460,306 @@ _REFRESH_STATE_MESSAGES = {
     "over-cap": "the event file exceeds the 128 MiB TensorBoard limit",
 }
 
-_REFRESH_OUTCOMES = {
-    ScalarOutcome.mismatch: "was not found",
-    ScalarOutcome.unsupported_scalar: "selects an unsupported scalar encoding",
-    ScalarOutcome.unsupported_value: "selects an unsupported value",
+# Schemas this command accepts. The scanner is selected by the manifest's
+# schema on the validator's ladder, so reader strictness matches ``validate``.
+_REFRESH_SCHEMAS = (
+    SCHEMA_VERSION_0_5,
+    SCHEMA_VERSION_0_6,
+    SCHEMA_VERSION_0_7,
+    SCHEMA_VERSION_0_8,
+    SCHEMA_VERSION_0_9,
+    SCHEMA_VERSION_0_10,
+    SCHEMA_VERSION_0_11,
+)
+
+# Handled locator kinds in their printed order. Every other result on a
+# selected artifact refuses the artifact.
+_REFRESH_KINDS = (
+    "tensorboard",
+    "tensorboard-string",
+    "tensorboard-histogram",
+    "tensorboard-image",
+    "tensorboard-audio",
+    "tensorboard-tensor",
+    "tensorboard-tf2-image",
+    "tensorboard-tf2-audio",
+    "tensorboard-tf2-histogram",
+)
+
+_REFRESH_KIND_LABELS = {
+    "tensorboard": "scalar",
+    "tensorboard-string": "string",
+    "tensorboard-histogram": "histogram",
+    "tensorboard-image": "image",
+    "tensorboard-audio": "audio",
+    "tensorboard-tensor": "tensor",
+    "tensorboard-tf2-image": "tf2 image",
+    "tensorboard-tf2-audio": "tf2 audio",
+    "tensorboard-tf2-histogram": "tf2 histogram",
 }
+
+# The value class each locator kind requires before its comparison runs.
+_REFRESH_VALUE_TYPES = {
+    "tensorboard-string": str,
+    "tensorboard-histogram": HistogramValue,
+    "tensorboard-image": ImageValue,
+    "tensorboard-audio": AudioValue,
+    "tensorboard-tensor": TensorValue,
+    "tensorboard-tf2-image": ImageValue,
+    "tensorboard-tf2-audio": AudioValue,
+    "tensorboard-tf2-histogram": Tf2HistogramValue,
+}
+
+_REFRESH_TF2_MEDIA_KINDS = ("tensorboard-tf2-image", "tensorboard-tf2-audio")
+
+
+def _refresh_locator_kind(locator: Any) -> Optional[str]:
+    """Return the handled kind of ``locator``, or ``None`` when it is not one.
+
+    The order follows the validator's own kind ladder so the most specific
+    locator class wins. A string locator, an object locator outside the nine
+    kinds, and a missing locator all return ``None``.
+    """
+    if isinstance(locator, TensorboardTf2ImageLocator):
+        return "tensorboard-tf2-image"
+    if isinstance(locator, TensorboardTf2HistogramLocator):
+        return "tensorboard-tf2-histogram"
+    if isinstance(locator, TensorboardTf2AudioLocator):
+        return "tensorboard-tf2-audio"
+    if isinstance(locator, TensorboardTensorLocator):
+        return "tensorboard-tensor"
+    if isinstance(locator, TensorboardImageLocator):
+        return "tensorboard-image"
+    if isinstance(locator, TensorboardAudioLocator):
+        return "tensorboard-audio"
+    if isinstance(locator, TensorboardHistogramLocator):
+        return "tensorboard-histogram"
+    if isinstance(locator, TensorboardStringLocator):
+        return "tensorboard-string"
+    if isinstance(locator, TensorboardLocator):
+        return "tensorboard"
+    return None
+
+
+def _refresh_unhandled_label(locator: Any) -> str:
+    """Name the result kind this command cannot verify.
+
+    The validator's kind string is reused for every object locator. A string
+    locator is a JSON pointer and a missing locator is locator-less.
+    """
+    if locator is None:
+        return "locator-less"
+    if isinstance(locator, str):
+        return "JSON-pointer"
+    return _locator_kind(locator)
+
+
+def _refresh_requests(results: list) -> dict[str, list]:
+    """Group request tuples by handled kind, keeping manifest order.
+
+    The key is ``(tag bytes, step, occurrence)`` for every kind, plus
+    ``element`` for the two TF2 media kinds.
+    """
+    requests: dict[str, list] = {kind: [] for kind in _REFRESH_KINDS}
+    for result in results:
+        kind = _refresh_locator_kind(result.locator)
+        assert kind is not None
+        locator = result.locator
+        entry = (locator.tag.encode("utf-8"), locator.step, locator.occurrence)
+        if kind in _REFRESH_TF2_MEDIA_KINDS:
+            entry += (locator.element,)
+        requests[kind].append(entry)
+    return requests
+
+
+def _refresh_selections(
+    manifest: Manifest, data: bytes | bytearray, requests: dict[str, list]
+) -> dict[str, dict]:
+    """Select every requested kind with the scanner the validator uses.
+
+    Dispatch follows the schema ladder, and each scanner receives every
+    handled request list. A schema-0.11 file gets the 0.10 scanner and then the
+    TF2 histogram scanner over the same bytes.
+    """
+    version = manifest.schema_version
+    selections: dict[str, dict] = {kind: {} for kind in _REFRESH_KINDS}
+    if version == SCHEMA_VERSION_0_5:
+        selections["tensorboard"] = scan_scalars(data, requests["tensorboard"])
+        return selections
+    if version == SCHEMA_VERSION_0_6:
+        scalar, text = scan_tensorboard_06(
+            data, requests["tensorboard"], requests["tensorboard-string"]
+        )
+        selections["tensorboard"] = scalar
+        selections["tensorboard-string"] = text
+        return selections
+    if version == SCHEMA_VERSION_0_7:
+        scalar, text, hist = scan_tensorboard_07(
+            data,
+            requests["tensorboard"],
+            requests["tensorboard-string"],
+            requests["tensorboard-histogram"],
+        )
+        selections["tensorboard"] = scalar
+        selections["tensorboard-string"] = text
+        selections["tensorboard-histogram"] = hist
+        return selections
+    if version == SCHEMA_VERSION_0_8:
+        scalar, text, hist, image, audio = scan_tensorboard_08(
+            data,
+            requests["tensorboard"],
+            requests["tensorboard-string"],
+            requests["tensorboard-histogram"],
+            requests["tensorboard-image"],
+            requests["tensorboard-audio"],
+        )
+        selections["tensorboard"] = scalar
+        selections["tensorboard-string"] = text
+        selections["tensorboard-histogram"] = hist
+        selections["tensorboard-image"] = image
+        selections["tensorboard-audio"] = audio
+        return selections
+    if version == SCHEMA_VERSION_0_9:
+        scalar, text, hist, image, audio, tensor = scan_tensorboard_09(
+            data,
+            requests["tensorboard"],
+            requests["tensorboard-string"],
+            requests["tensorboard-histogram"],
+            requests["tensorboard-image"],
+            requests["tensorboard-audio"],
+            requests["tensorboard-tensor"],
+        )
+        selections["tensorboard"] = scalar
+        selections["tensorboard-string"] = text
+        selections["tensorboard-histogram"] = hist
+        selections["tensorboard-image"] = image
+        selections["tensorboard-audio"] = audio
+        selections["tensorboard-tensor"] = tensor
+        return selections
+    (
+        scalar,
+        text,
+        hist,
+        image,
+        audio,
+        tensor,
+        tf2_image,
+        tf2_audio,
+    ) = scan_tensorboard_10(
+        data,
+        requests["tensorboard"],
+        requests["tensorboard-string"],
+        requests["tensorboard-histogram"],
+        requests["tensorboard-image"],
+        requests["tensorboard-audio"],
+        requests["tensorboard-tensor"],
+        requests["tensorboard-tf2-image"],
+        requests["tensorboard-tf2-audio"],
+    )
+    selections["tensorboard"] = scalar
+    selections["tensorboard-string"] = text
+    selections["tensorboard-histogram"] = hist
+    selections["tensorboard-image"] = image
+    selections["tensorboard-audio"] = audio
+    selections["tensorboard-tensor"] = tensor
+    selections["tensorboard-tf2-image"] = tf2_image
+    selections["tensorboard-tf2-audio"] = tf2_audio
+    if version == SCHEMA_VERSION_0_11:
+        selections["tensorboard-tf2-histogram"] = scan_tf2_histograms(
+            data, requests["tensorboard-tf2-histogram"]
+        )
+    return selections
+
+
+def _refresh_selection_phrase(kind: str, selection: Any) -> str:
+    """Map one selection outcome to its fixed refresh phrase.
+
+    The TF2 histogram scanner reports string outcomes; every other scanner
+    reports ``ScalarOutcome``.
+    """
+    label = _REFRESH_KIND_LABELS[kind]
+    if selection is None:
+        return "was not found"
+    if kind == "tensorboard-tf2-histogram":
+        if selection.outcome == "missing":
+            return "was not found"
+        if selection.outcome == "unsupported_encoding":
+            return f"selects an unsupported {label} encoding"
+        return "selects an unsupported value"
+    if selection.outcome is ScalarOutcome.mismatch:
+        return "was not found"
+    if selection.outcome is ScalarOutcome.unsupported_scalar:
+        return f"selects an unsupported {label} encoding"
+    return "selects an unsupported value"
+
+
+def _refresh_selection_is_value(kind: str, selection: Any) -> bool:
+    if selection is None:
+        return False
+    if kind == "tensorboard-tf2-histogram":
+        return selection.outcome == "value"
+    return selection.outcome is ScalarOutcome.value
+
+
+def _refresh_recorded_type_matches(kind: str, recorded: Any) -> bool:
+    """The recorded value must already be the kind's own value class.
+
+    The check helpers would otherwise report a wrong class as a selection or
+    comparison outcome, so refresh gates the class before calling them.
+    """
+    if kind == "tensorboard":
+        return not isinstance(recorded, bool) and isinstance(recorded, (int, float))
+    return isinstance(recorded, _REFRESH_VALUE_TYPES[kind])
+
+
+def _refresh_comparison_failed(
+    kind: str, result, artifact_path: str, selection: Any
+) -> bool:
+    """Compare one resolved selection with the validator's own verdict.
+
+    Scalars keep the delivered tolerance comparator. Every other kind calls
+    the validator's check helper and treats any finding as a failed
+    comparison, because the recorded-type gate already guarantees the class.
+    """
+    if kind == "tensorboard":
+        return not compare_tensorboard(
+            result.value, selection.value, float32=selection.float32
+        )
+    if kind == "tensorboard-string":
+        _, failed = _check_one_tensorboard_string(
+            result, artifact_path, result.locator, selection
+        )
+        return failed
+    if kind == "tensorboard-histogram":
+        _, failed = _check_one_tensorboard_histogram(
+            result, artifact_path, result.locator, selection
+        )
+        return failed
+    if kind == "tensorboard-tf2-histogram":
+        _, failed = _check_one_tf2_histogram(
+            result, artifact_path, result.locator, selection
+        )
+        return failed
+    if kind in _REFRESH_TF2_MEDIA_KINDS:
+        _, failed = _check_one_tensorboard_media(
+            result,
+            artifact_path,
+            result.locator,
+            selection,
+            kind="image" if kind.endswith("image") else "audio",
+            model=ImageValue if kind.endswith("image") else AudioValue,
+            label=_REFRESH_KIND_LABELS[kind],
+        )
+        return failed
+    _, failed = _check_one_tensorboard_media(
+        result,
+        artifact_path,
+        result.locator,
+        selection,
+        kind=kind.removeprefix("tensorboard-"),
+        model=_REFRESH_VALUE_TYPES[kind],
+    )
+    return failed
 
 
 def _refresh_error(artifact_id: str, message: str) -> EditError:
@@ -452,15 +778,17 @@ def _refresh_state_error(artifact_id: str, state: str) -> EditError:
 
 
 def plan_refresh(loaded: LoadedManifest, raw: dict, targets: list[str]) -> RehashPlan:
-    """Verify schema-0.5 TensorBoard scalar locators and record only bytes.
+    """Verify schema-0.5 to 0.11 TensorBoard locators; record only bytes.
 
     Every value is read from the same protected snapshot as the digest. The
     command never rewrites a result value; a changed value is refused and must
     be recorded with ``result edit`` first.
     """
     manifest, root = loaded.manifest, loaded.root
-    if manifest.schema_version != SCHEMA_VERSION_0_5:
-        raise EditError("rehash cannot refresh: the manifest is not schema 0.5")
+    if manifest.schema_version not in _REFRESH_SCHEMAS:
+        raise EditError(
+            "rehash cannot refresh: the manifest schema is not 0.5 through 0.11"
+        )
 
     known = {artifact.id: artifact for artifact in manifest.artifacts}
     selected: list[Artifact] = []
@@ -491,17 +819,32 @@ def plan_refresh(loaded: LoadedManifest, raw: dict, targets: list[str]) -> Rehas
         if not _tensorboard_path_matches(artifact.path):
             raise _refresh_error(artifact.id, "the path is not a TensorBoard event file")
         results = by_artifact.get(artifact.id, [])
-        if any(not isinstance(result.locator, TensorboardLocator) for result in results):
-            raise _refresh_error(artifact.id, "the artifact mixes locator styles")
+        unhandled = next(
+            (
+                result
+                for result in results
+                if _refresh_locator_kind(result.locator) is None
+            ),
+            None,
+        )
+        if unhandled is not None:
+            raise _refresh_error(
+                artifact.id,
+                f"the artifact reads a {_refresh_unhandled_label(unhandled.locator)} "
+                "result, which this command does not refresh",
+            )
         if not results:
-            raise _refresh_error(artifact.id, "the artifact has no TensorBoard scalar locators")
+            raise _refresh_error(
+                artifact.id, "the artifact has no TensorBoard locator results"
+            )
 
     capped, _ = _tensorboard_cap(manifest)
     if capped:
-        raise EditError(TENSORBOARD_CAP_MESSAGE)
+        raise EditError(TENSORBOARD_CAP_MESSAGE_11)
 
     files: list[FileChange] = []
     notes: list[str] = []
+    kinds: dict[str, int] = {}
     digest_changed: set[str] = set()
     for artifact in selected:
         parts, path_state = _targeted_parts(root, artifact.path)
@@ -518,41 +861,40 @@ def plan_refresh(loaded: LoadedManifest, raw: dict, targets: list[str]) -> Rehas
         snapshot = read.snapshot
         results = by_artifact[artifact.id]
         try:
-            requests = [
-                (result.locator.tag.encode("utf-8"), result.locator.step, result.locator.occurrence)
-                for result in results
-            ]
+            requests = _refresh_requests(results)
         except UnicodeEncodeError:
             raise _refresh_error(artifact.id, "a locator tag is not valid UTF-8") from None
         try:
-            selections = scan_scalars(snapshot.data, requests)
+            selections = _refresh_selections(manifest, snapshot.data, requests)
         except EventFileError:
             raise _refresh_bytes_error(artifact.id, TENSORBOARD_PROFILE_HINT) from None
-        for result, request in zip(results, requests):
-            selection = selections.get(request)
-            if selection is None or selection.outcome is not ScalarOutcome.value:
-                word = _REFRESH_OUTCOMES.get(
-                    selection.outcome if selection is not None else ScalarOutcome.mismatch,
-                    "was not found",
-                )
+        for result in results:
+            kind = _refresh_locator_kind(result.locator)
+            assert kind is not None
+            locator = result.locator
+            key = (locator.tag.encode("utf-8"), locator.step, locator.occurrence)
+            if kind in _REFRESH_TF2_MEDIA_KINDS:
+                key += (locator.element,)
+            selection = selections[kind].get(key)
+            if not _refresh_selection_is_value(kind, selection):
                 raise EditError(
                     f"Cannot refresh result {result.id!r}: locator "
-                    f"{display_locator(result.locator)} {word} in {artifact.path!r}."
+                    f"{display_locator(result.locator)} "
+                    f"{_refresh_selection_phrase(kind, selection)} in {artifact.path!r}."
                 )
-            compared = compare_tensorboard(
-                result.value, selection.value, float32=selection.float32
-            )
-            if compared is None:
+            if not _refresh_recorded_type_matches(kind, result.value):
                 raise EditError(
                     f"Cannot refresh result {result.id!r}: the recorded value is not a "
-                    "TensorBoard scalar. Fix it with 'runevidence result edit' first."
+                    f"TensorBoard {_REFRESH_KIND_LABELS[kind]}. Fix it with "
+                    "'runevidence result edit' first."
                 )
-            if not compared:
+            if _refresh_comparison_failed(kind, result, artifact.path, selection):
                 raise EditError(
                     f"Cannot refresh result {result.id!r}: recorded value does not match the "
                     "current locator. Record the intended value with 'runevidence result edit' "
                     "first."
                 )
+            kinds[kind] = kinds.get(kind, 0) + 1
         files.append(
             FileChange(
                 artifact.id,
@@ -568,9 +910,10 @@ def plan_refresh(loaded: LoadedManifest, raw: dict, targets: list[str]) -> Rehas
         if snapshot.digest != artifact.sha256:
             digest_changed.add(artifact.id)
             notes.append(
-                f"{artifact.id}: accepted new event bytes; recorded scalar locators are "
-                "positional, so a duplicate insertion or deletion can retarget an occurrence "
-                "even when its value is unchanged"
+                f"{artifact.id}: accepted new event bytes; recorded TensorBoard locators "
+                "are positional within their counting family, so a duplicate insertion or "
+                "deletion can retarget an occurrence or a TF2 media element even when its "
+                "value is unchanged"
             )
         del read, snapshot
 
@@ -596,7 +939,8 @@ def plan_refresh(loaded: LoadedManifest, raw: dict, targets: list[str]) -> Rehas
         )
     if any(change.changed for change in files):
         validate_manifest(raw)
-    return RehashPlan(files=files, notes=notes, claims=claims)
+    tally = {kind: kinds[kind] for kind in _REFRESH_KINDS if kinds.get(kind)}
+    return RehashPlan(files=files, notes=notes, claims=claims, kinds=tally)
 
 
 def _set_volatile(entry: dict) -> dict:
