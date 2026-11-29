@@ -1,10 +1,12 @@
-# TensorBoard 0.6+ locator byte refresh, RFC v1
+# TensorBoard 0.6+ locator byte refresh, RFC v2
 
-Status: design draft for review. Extends the delivered opt-in `rehash --refresh-locators` from schema 0.5 scalars to schemas 0.5 through 0.11 and every TensorBoard locator kind. No schema change, no new value kind, no new reader.
+Status: design draft for review. Nothing here is authorized. The wider schema range and the added locator kinds are a request to the review panel; until the panel records that admission, `plan_refresh` keeps its 0.5 gate and the delivered command is unchanged. No schema change, no new value kind, no new reader.
 
 ## 0. Changes in this version
 
-This is the first version of this RFC. It supersedes the schema-0.5 scalar scope of `docs/tensorboard-refresh-rfc.md` v0.6 for manifests at 0.6 and above, and keeps the delivered 0.5 behavior.
+v2 is the pre-freeze correction pass. It states decision 1 as a request to the panel rather than an admission, replaces the blanket one-line refusal claim with the exact line count and stream per refusal class, names the delivered cap text and the constant that pins it, names the tests that pin the current refresh hint, and states the CLI pin rotation per phase. Scope, value matrix and phases are unchanged from v1.
+
+The relaxation is requested, not held: the design asks the panel to admit a wider accepted schema range (0.5-0.11) and a wider handled-kind set on the existing flag. No sentence here may be read as an authorization. This version supersedes the schema-0.5 scalar scope of `docs/tensorboard-refresh-rfc.md` v0.6 for manifests at 0.6 and above, and keeps the delivered 0.5 behavior.
 
 The design is one command and one flag, relaxed in two implementation phases. Phase 1 extends the schema gate to 0.6 through 0.11 and refreshes scalar `tensorboard` locators on 0.5 through 0.11. Phase 2 adds the eight remaining TensorBoard locator kinds. Both phases share one schema gate, one preflight shape, one snapshot rule and one all-or-nothing write.
 
@@ -120,7 +122,7 @@ The validator already verifies all nine kinds on 0.5 through 0.11. Relevant cons
 - `src/runevidence/checks/results.py:1039-1226` collects the nine TensorBoard locator kinds, builds 3-tuple requests for the first seven and 4-tuple requests for TF2 media, and selects the scanner by schema. Refresh follows the same shape.
 - `src/runevidence/checks/__init__.py:126-201` already classifies schemas 0.5-0.11 and all nine locator kinds for the manifest-wide cap. Thresholds are 10,000 eligible results, 16 MiB of tag bytes and 16 MiB of selected histogram JSON (`checks/__init__.py:60-61`). Refresh calls it unchanged and refuses the whole edit when capped, before any file read. The cap is manifest-wide, so a large non-scalar population elsewhere can still cap a scalar refresh; that is the delivered cap rule, not a per-target refusal.
 - `src/runevidence/locator_profiles.py:386-482` already renders every locator kind through `display_locator`, and deliberately omits the tag. The refresh refusal text can use it for every kind without leaking a value or a tag.
-- `src/runevidence/checks/files.py:1799-1807` computes which artifacts get the "refresh the bytes" hint, but only for schema 0.5 and only for an all-`TensorboardLocator` artifact. Phase 1 widens the schema test to 0.5-0.11 and keeps the all-scalar test. Phase 2 widens the locator test to the nine handled kinds and changes the hint text at `checks/files.py:1316` from "scalar locator" to "TensorBoard locator".
+- `src/runevidence/checks/files.py:1799-1807` computes which artifacts get the "refresh the bytes" hint, but only for schema 0.5 and only for an all-`TensorboardLocator` artifact. Phase 1 widens the schema test to 0.5-0.11 and keeps the all-scalar test. Phase 2 widens the locator test to the nine handled kinds and changes the hint text at `checks/files.py:1315-1317` from "scalar locator" to "TensorBoard locator". No test pins that sentence today: `tests/test_refresh_locators.py:317` (`test_validate_points_to_refresh_for_a_changed_scalar`) asserts only that the validate output contains `--refresh-locators`, and `tests/test_files.py:79` pins the hash-mismatch message, not the hint. Phase 1 adds an exact pin for the hint text and for the `refreshable` gate at `:1799-1807`; section 8 lists both.
 - `src/runevidence/checks/files.py:1273` already raises the snapshot cap to 128 MiB for TensorBoard targets. No change.
 
 The manifest-wide 16 MiB text budget is an authoring budget, not a verification cap: `MAX_TEXT_BYTES` lives in the adapter (`packages/runevidence-tensorboard/src/runevidence_tensorboard/adapter.py:128`) and `_tensorboard_cap` does not sum string values. Refresh does not re-enforce an authoring budget on an existing manifest. It does enforce the delivered per-value 64 KiB string cap through the reader.
@@ -142,7 +144,7 @@ Help text by phase:
 - Phase 1: "verify recorded schema-0.5 to 0.11 TensorBoard scalar locators and re-record only artifact bytes; explicit exact IDs; values must already match"
 - Phase 2: "verify recorded schema-0.5 to 0.11 TensorBoard locators and re-record only artifact bytes; explicit exact IDs; values must already match"
 
-Any cli.py edit rotates the current CLI pin. Phase 1 and phase 2 each rotate `CLI_HASH` in `tests/test_experimental_cli_parser_contract.py:217-221`, archive the superseded LF/CRLF pair under a new dated historical constant, and leave `ROUTES` at 39 entries. If both phases ship in one release, only the final pair is current and only one rotation is visible.
+Any `cli.py` edit rotates the current pin, and the help line at `cli.py:3408-3415` changes in both phases. Phase 1 rotates `CLI_HASH` at `tests/test_experimental_cli_parser_contract.py:217-221`; phase 2 rotates it again when it changes that help line; if both phases ship in one release the help changes once and only one rotation is visible. The superseded LF/CRLF pair is archived under a new dated `HISTORICAL_*_CLI_HASH` frozenset, following the convention already in that file: `HISTORICAL_38_ROUTE_CLI_HASH` (`:175-179`) is the previous pair, and `HISTORICAL_26_ROUTE_CLI_HASH` (`:59-171`) accumulates several dated pairs in one set. The route count does not change, so the new constant is `HISTORICAL_39_ROUTE_CLI_HASH`; a second rotation appends its pair to the same set with a dated comment rather than inventing a second name. Each archived set must also join the disjointness union at `:251-255` and the constant test at `:299-304`, or a superseded pair could be offered as current. `ROUTES` stays at 39 entries and the grammar tuple is unchanged.
 
 Output stays one stdout text document. No JSON mode and no second report. The delivered artifact lines, notes, claims and summaries are unchanged, with one added tally line before the summary:
 
@@ -157,7 +159,16 @@ Only nonzero kinds appear, in the fixed order scalar, string, histogram, image, 
 
 No migration is needed. A 0.5-0.11 manifest is used as is. There is no downgrade, no rewrite of results, tags, steps, occurrences, elements or IDs. Schema 0.4 and below are refused before target lookup.
 
-Every refusal is one line. Usage failures print `ERROR: <message>` with no `Nothing was written.` suffix. Post-load failures use `EditError` and print `ERROR: <message>` followed by `Nothing was written.`, as delivered. No refusal contains a recorded value, an event value or a tag. The artifact path and the tag-free `display_locator` form are the only location data.
+Every refusal exits 2 and writes to stdout, never stderr. The line count is not uniform, so the contract is stated per class:
+
+| Refusal class | Lines | Exact form |
+| --- | --- | --- |
+| usage failure | 1 | `ERROR: <message>`, from the four messages and five `print` sites at `cli.py:2551-2574` |
+| post-load preflight refusal | 2 | `ERROR: <message>`, then `Nothing was written.` |
+| result refusal (section 7.2) | 2 | `ERROR: Cannot refresh result 'R': <phrase>`, then `Nothing was written.` |
+| cap refusal | 2 | `ERROR: <0.11 cap sentence>`, then `Nothing was written.` |
+
+Classes (b), (c) and (d) all go through `_edit_error` (`src/runevidence/cli.py:1957-1963`), which appends `\nNothing was written.` inside the same `print` call unless the message already ends with the exact capital form. Each is therefore two lines and one write, and none is one line. `tests/test_edit.py:1092-1100` pins that two-line form byte for byte; `tests/test_refresh_locators.py:98` pins that the sentence appears once. No refusal contains a recorded value, an event value or a tag. The artifact path and the tag-free `display_locator` form are the only location data.
 
 ### 7.1 Preflight, first failure wins
 
@@ -173,7 +184,7 @@ Every refusal is one line. Usage failures print `ERROR: <message>` with no `Noth
 | unhandled result on the artifact | `rehash cannot refresh 'ID': the artifact reads a <label> result, which this command does not refresh` |
 | manifest over cap | `the selected TensorBoard summaries exceed the 10,000-result, 16 MiB tag or 16 MiB histogram-JSON limit; nothing was written` |
 
-`<label>` is exactly one of `jsonl`, `csv-cell`, `JSON-pointer`, `locator-less`, or the locator kind string. The first unhandled result in manifest order names the label. Phase 1 treats the eight non-scalar TensorBoard kinds as unhandled; phase 2 treats only `jsonl`, `csv-cell`, `JSON-pointer` and `locator-less` as unhandled.
+`<label>` is exactly one of `jsonl`, `csv-cell`, `JSON-pointer`, `locator-less`, or the locator kind string. The first unhandled result in manifest order names the label. Phase 1 treats the eight non-scalar TensorBoard kinds as unhandled; phase 2 treats only `jsonl`, `csv-cell`, `JSON-pointer` and `locator-less` as unhandled. Every row in this table is a class (b) refusal: it prints on two stdout lines, and the table gives the first line only.
 
 The preflight order is schema, ID resolution in target order, per-artifact shape in target order, cap, then reads. The cap is checked after the per-artifact shape and before any read, as delivered. A selected null-digest target is refused before the cap, so it is never counted.
 
@@ -239,8 +250,8 @@ Phase 2 replaces "scalar locators" with "TensorBoard locators are positional wit
 - `src/runevidence/checks/__init__.py`: no change. `_tensorboard_cap` already covers 0.5-0.11 and all nine kinds.
 - `src/runevidence/locator_profiles.py`: no change. `display_locator` already renders every kind and omits the tag.
 - `src/runevidence/models.py`: no change. No schema, locator or value model is added.
-- `tests/test_refresh_locators.py`: add the vectors in section 9.
-- `tests/test_experimental_cli_parser_contract.py`: rotate `CLI_HASH`, archive the old pair, keep `ROUTES` and the grammar tuple.
+- `tests/test_refresh_locators.py`: add the vectors in section 9; change the cap assertion at `:211` to the 0.11 sentence and assert two printed lines; add an exact pin for the validate refresh hint and for the `refreshable` gate.
+- `tests/test_experimental_cli_parser_contract.py`: rotate `CLI_HASH` once per shipping phase, archive each superseded pair in `HISTORICAL_39_ROUTE_CLI_HASH`, register that set in both disjointness checks, keep `ROUTES` and the grammar tuple.
 - `README.md`: update the refresh and structured-locator paragraphs (268-280) and the command table row (359).
 - `docs/schema-0.5-tensorboard.md:313`, `docs/tensorboard-guide.md:138`, `docs/authoring-files.md:143`: state the 0.5-0.11 scope and the phase's kinds. `docs/schema-0.6-tensorboard-strings.md:63-64` and `docs/schema-0.7-tensorboard-histograms.md:49` currently say rehash keeps the object-locator rule; revise them. Add a refresh paragraph to the 0.8, 0.9, 0.10 and 0.11 pages. Keep `docs/tensorboard-refresh-rfc.md` frozen with one dated status note pointing here. Update `docs/qualification.md:48-51`.
 - `packages/runevidence-tensorboard`: no change.
@@ -248,7 +259,7 @@ Phase 2 replaces "scalar locators" with "TensorBoard locators are positional wit
 ## 9. Verification plan
 
 1. Phase 1: a 0.6 manifest with a scalar target and a string result on another artifact refreshes, updates only digest and size, preserves values, and passes `validate --strict`.
-2. Phase 1: a 0.6 target that also has a string result refuses with the `tensorboard-string` label, one line, and a byte-identical manifest.
+2. Phase 1: a 0.6 target that also has a string result refuses with the `tensorboard-string` label, two stdout lines, and a byte-identical manifest.
 3. Phase 2: one success vector per kind, each with an appended record on the same artifact, asserting only digest and size change and an exact per-kind tally line.
 4. Phase 2: one value-change vector per kind. Each exits 2, writes nothing, prints the fixed mismatch line, and succeeds after `result edit`.
 5. Phase 2: one wrong-recorded-type vector per kind, including a scalar recorded for a string locator and a string recorded for a histogram locator.
@@ -256,7 +267,7 @@ Phase 2 replaces "scalar locators" with "TensorBoard locators are positional wit
 7. Occurrence shift with equal values succeeds and prints the phase's exact positional note. Occurrence past the end refuses as `was not found`.
 8. TF2 element: a missing element refuses; a prepended identical element succeeds with the note; a prepended different element refuses.
 9. Per-kind isolation: adding a record of another kind at the same `(tag, step)` does not change this kind's occurrence numbering.
-10. Cap: 10,001 eligible results, one byte over 16 MiB of tag bytes, and one byte over 16 MiB of histogram JSON each refuse before a read with the exact unified cap text. A selected null-digest target is refused first.
+10. Cap: 10,001 eligible results, one byte over 16 MiB of tag bytes, and one byte over 16 MiB of histogram JSON each refuse before a read with the exact unified cap text on two stdout lines. A selected null-digest target is refused first.
 11. Snapshot states: `missing`, `unreadable`, `changed`, `symlinked-parent`, `refused-path`, `refused-alias`, `escapes-root`, `over-cap` and a malformed `EventFileError` refuse with the delivered texts. `TENSORBOARD_PROFILE_HINT` is reused verbatim.
 12. Read spy: one `_read_snapshot_parts` call per artifact, no `sha256_file` and no second file read. For 0.11, assert two selection passes over one snapshot and no second read.
 13. Two selected artifacts, the second fails: the manifest is byte-identical, no temp file remains, and the first artifact is not written.
@@ -267,14 +278,14 @@ Phase 2 replaces "scalar locators" with "TensorBoard locators are positional wit
 
 ## 10. Decisions
 
-1. **Same flag, admitted behavior.** Relaxing `--refresh-locators` is an admitted extension of an opt-in flag, not a breaking change and not a new flag. The flag previously refused these inputs; no existing success changes meaning. A second flag such as `--refresh-tensorboard` would duplicate the surface and split documentation for no safety gain.
+1. **Same flag, admission requested.** The design asks the panel to admit two relaxations on the existing `--refresh-locators` flag: the accepted schema range widens from 0.5 to 0.5-0.11, and the handled kinds widen from the one scalar class to the delivery phase's set. This is a request, not a finding: the delivered gate at `src/runevidence/edit.py:462-463` refuses these inputs today, so no existing success changes meaning once the panel admits the change. A new flag such as `--refresh-tensorboard` is not needed: it would duplicate the command shape, the lock, the snapshot and the all-or-nothing write, split the documentation, and add no safety, because the safety properties are value verification and a fixed handled set, not the flag name.
 2. **One gate, two phases.** The schema gate accepts 0.5-0.11 once. Phase 1 ships scalar-only; phase 2 adds the remaining eight kinds. Each phase is independently shippable and keeps its help, docs and tests consistent.
 3. **One handled set, version-independent.** Phase 2's handled set is the nine TensorBoard locator classes for every schema. The manifest model's per-version allow-list remains the authority on what can appear.
 4. **Per-artifact all-or-nothing.** A selected artifact is refreshable only when every result that names it is handled by the phase. A jsonl, csv-cell, pointer or locator-less result on the target blocks the artifact, because accepting the bytes would leave that value unverified. Results on other artifacts do not block.
 5. **Exact non-scalar comparison.** Scalars keep the delivered tolerance comparator. Strings, histograms, media, tensors and TF2 histograms use exact whole-object equality, matching `validate`. No tolerance is added to a digest, bucket count or string.
 6. **Positions are never renumbered.** A retarget with an equal value is accepted with the positional note, as delivered. A resolution failure or a changed value refuses. TF2 elements follow the same rule with the element coordinate.
-7. **Reuse, not restate.** Phase 2 calls the delivered scanners and per-kind check helpers. Schema 0.11 makes at most two selection passes over one snapshot, matching the validator; this is the accepted reading of "no second parse", which means no second file read and no second parser.
-8. **One cap text and one tally line.** Refresh uses the 0.11 cap message for all schemas because the cap already counts histogram JSON, and prints one per-kind tally line. The phase-2 positional note is widened to all kinds.
+7. **Reuse, not restate.** Phase 2 calls the delivered scanners and per-kind check helpers. Schema 0.11 makes at most two selection passes over one snapshot, matching the validator; this design reads "no second parse" as no second file read and no second parser.
+8. **One cap text, from phase 1.** The delivered refusal text is `TENSORBOARD_CAP_MESSAGE` (`src/runevidence/checks/results.py:94-97`), "the manifest exceeds the tensorboard verification limit (10,000 entries or 16 MiB of tag metadata); no TensorBoard scalar was read", raised at `src/runevidence/edit.py:501`. Phase 1 replaces it with `TENSORBOARD_CAP_MESSAGE_11` (`results.py:86-89`) because phase 1 already accepts manifests whose cap counts histogram JSON, so the scalar-only wording is false. Phase 1 changes the text; phase 2 does not change it again. The test that must change is `test_cap_is_checked_before_reads` (`tests/test_refresh_locators.py:184-212`), which asserts the substring `tensorboard verification limit` at `:211` and must assert the 0.11 sentence and two printed lines. Validate keeps its per-schema texts (`results.py:871-887`) and their pins (`tests/test_locator_tensorboard.py:67`, `:552`, `:569`, `:618`, `:650`, `:667`) unchanged, because the shared constants are not edited. The printed form stays two lines: the 0.11 clause ends with lowercase "nothing was written" and no period, so the delivered suffix test does not recognize it and appends its own line. The design accepts that redundancy rather than editing validate's message.
 9. **No migration, no backup, no new writer.** The manifest rewrite is the existing validated `save_raw` path with no backup, exactly as delivered.
 
 ## 11. Non-goals
