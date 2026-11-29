@@ -776,3 +776,417 @@ def test_discovery_refuses_a_tree_over_the_depth_cap(tmp_path: Path, capsys):
         MlflowAdapter().discover(tmp_path)
     assert main(["init", str(tmp_path), "--adapter", "mlflow"]) == 2
     assert not (tmp_path / "runevidence.json").exists()
+
+
+# --- reported environment tags ---------------------------------------------
+
+COMMIT_SHA1 = "4f9d5ab8c0e1d2f3a4b5c6d7e8f90123456789ab"
+COMMIT_SHA256 = "0123456789abcdef" * 4
+
+
+def add_tag(run_dir: Path, key: str, value: str | bytes) -> None:
+    path = run_dir / "tags" / key
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if isinstance(value, bytes):
+        path.write_bytes(value)
+    else:
+        write(path, value)
+
+
+def reported_of(run) -> object:
+    return run.metadata["mlflow"].get("reported")
+
+
+def test_tag_files_yield_the_reported_object_from_the_real_layout(tmp_path):
+    root = tmp_path / "store"
+    run_dir = make_store(root)
+    add_tag(run_dir, "mlflow.source.git.commit", COMMIT_SHA1)
+    add_tag(run_dir, "mlflow.source.type", "LOCAL")
+    add_tag(run_dir, "mlflow.runName", "not-copied")
+    add_tag(run_dir, "team", "not-copied-either")
+
+    manifest = extract(root)
+    (run,) = manifest.runs
+
+    assert reported_of(run) == {
+        "basis": "mlflow-run-tag",
+        "values": {"git_commit": COMMIT_SHA1, "source_type": "LOCAL"},
+    }
+    assert list(reported_of(run)["values"]) == ["git_commit", "source_type"]
+    assert run.metadata["mlflow"]["run_name"] == "run-run1"
+    artifacts = {a.path: a for a in manifest.artifacts}
+    for key in ("mlflow.source.git.commit", "mlflow.source.type", "mlflow.runName", "team"):
+        artifact = artifacts[f"0/run1/tags/{key}"]
+        assert artifact.kind == "tag"
+        assert artifact.sha256 == sha256_file(root / "0" / "run1" / "tags" / key)
+
+
+def test_a_tool_written_version_tag_adds_the_third_value_in_sorted_order(tmp_path):
+    root = tmp_path / "store"
+    run_dir = make_store(root)
+    add_tag(run_dir, "mlflow.source.git.commit", COMMIT_SHA256)
+    add_tag(run_dir, "mlflow.version", "2.22.2")
+    add_tag(run_dir, "mlflow.source.type", "PROJECT")
+
+    (run,) = extract(root).runs
+
+    assert reported_of(run) == {
+        "basis": "mlflow-run-tag",
+        "values": {
+            "git_commit": COMMIT_SHA256,
+            "mlflow_version": "2.22.2",
+            "source_type": "PROJECT",
+        },
+    }
+    assert list(reported_of(run)["values"]) == ["git_commit", "mlflow_version", "source_type"]
+
+
+def test_a_run_without_tag_files_has_no_reported_key(tmp_path):
+    root = tmp_path / "store"
+    make_store(root)
+
+    (run,) = extract(root).runs
+
+    assert "reported" not in run.metadata["mlflow"]
+    assert run.metadata["mlflow"] == {
+        "experiment_id": "0",
+        "experiment_name": "Default",
+        "run_id": "run1",
+        "run_name": "run-run1",
+        "lifecycle_stage": "active",
+        "status": "FINISHED",
+    }
+
+
+@pytest.mark.parametrize("value", [COMMIT_SHA1, COMMIT_SHA256])
+def test_commit_pattern_accepts_sha1_and_sha256(tmp_path, value):
+    root = tmp_path / "store"
+    add_tag(make_store(root), "mlflow.source.git.commit", value)
+
+    (run,) = extract(root).runs
+
+    assert reported_of(run)["values"] == {"git_commit": value}
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "4f9d5ab",
+        "4f9d5ab8c0e1d2f3a4b5c6d7e8f90123456789",
+        COMMIT_SHA1 + "0",
+        COMMIT_SHA1.upper(),
+        "4F9D5ab8c0e1d2f3a4b5c6d7e8f90123456789ab",
+        "4f9d5ab8c0e1d2f3a4b5c6d7e8f90123456789az",
+        "4f9d5ab8c0e1d2f3a4b5c6d7e8f90123456789a\n",
+    ],
+)
+def test_commit_pattern_rejections_are_omitted_and_siblings_kept(tmp_path, value):
+    root = tmp_path / "store"
+    run_dir = make_store(root)
+    add_tag(run_dir, "mlflow.source.git.commit", value)
+    add_tag(run_dir, "mlflow.source.type", "LOCAL")
+
+    (run,) = extract(root).runs
+
+    assert reported_of(run) == {"basis": "mlflow-run-tag", "values": {"source_type": "LOCAL"}}
+
+
+@pytest.mark.parametrize("value", ["2.22.2", "2.22.0rc1", "3.0.0dev0", "2.22.2post1"])
+def test_version_pattern_accepts_dotted_values(tmp_path, value):
+    root = tmp_path / "store"
+    add_tag(make_store(root), "mlflow.version", value)
+
+    (run,) = extract(root).runs
+
+    assert reported_of(run)["values"] == {"mlflow_version": value}
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "2",
+        "2.",
+        "v2.22.2",
+        "2.22.2+local",
+        "2.22.2.post1",
+        "2.22.2rc",
+        "2.22.2rc1x",
+        "2.22.2-RC1",
+        " 2.22.2",
+        "2.22.2\n",
+    ],
+)
+def test_version_pattern_rejections_are_omitted_and_siblings_kept(tmp_path, value):
+    root = tmp_path / "store"
+    run_dir = make_store(root)
+    add_tag(run_dir, "mlflow.version", value)
+    add_tag(run_dir, "mlflow.source.type", "LOCAL")
+
+    (run,) = extract(root).runs
+
+    assert reported_of(run) == {"basis": "mlflow-run-tag", "values": {"source_type": "LOCAL"}}
+
+
+@pytest.mark.parametrize("value", ["LOCAL", "PROJECT", "NOTEBOOK", "JOB", "RECIPE", "UNKNOWN"])
+def test_source_type_pattern_accepts_the_closed_set(tmp_path, value):
+    root = tmp_path / "store"
+    add_tag(make_store(root), "mlflow.source.type", value)
+
+    (run,) = extract(root).runs
+
+    assert reported_of(run)["values"] == {"source_type": value}
+
+
+@pytest.mark.parametrize(
+    "value", ["local", "LOCAL ", "PIPELINE", "CONTAINER", "4", "", "L O C A L"]
+)
+def test_source_type_pattern_rejections_are_omitted_and_siblings_kept(tmp_path, value):
+    root = tmp_path / "store"
+    run_dir = make_store(root)
+    add_tag(run_dir, "mlflow.source.type", value)
+    add_tag(run_dir, "mlflow.source.git.commit", COMMIT_SHA1)
+
+    (run,) = extract(root).runs
+
+    assert reported_of(run) == {"basis": "mlflow-run-tag", "values": {"git_commit": COMMIT_SHA1}}
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [b"\xff\xfe", b"\xed\xa0\x80", b"4f9d5ab8c0e1d2f3a4b5c6d7e8f90123456789ab" + b"a" * 1024],
+)
+def test_oversize_and_undecodable_tag_files_are_omitted_but_still_hashed(tmp_path, capsys, raw):
+    root = tmp_path / "store"
+    run_dir = make_store(root)
+    add_tag(run_dir, "mlflow.source.git.commit", raw)
+    add_tag(run_dir, "mlflow.source.type", "RECIPE")
+
+    (run,) = extract(root).runs
+
+    assert reported_of(run) == {"basis": "mlflow-run-tag", "values": {"source_type": "RECIPE"}}
+    artifact = next(a for a in extract(root).artifacts if a.path == "0/run1/tags/mlflow.source.git.commit")
+    assert artifact.kind == "tag"
+    assert artifact.size_bytes == len(raw)
+
+    assert main(["init", str(root), "--adapter", "mlflow"]) == 0
+    capsys.readouterr()
+    assert main(["validate", str(root), "--strict"]) == 0
+
+
+def test_an_unreadable_tag_file_is_omitted_by_the_helper(tmp_path, monkeypatch):
+    root = tmp_path / "store"
+    run_dir = make_store(root)
+    add_tag(run_dir, "mlflow.source.git.commit", COMMIT_SHA1)
+    add_tag(run_dir, "mlflow.source.type", "JOB")
+    real_read = adapter_module.read_bounded
+    unreadable = "0/run1/tags/mlflow.source.git.commit"
+
+    def fake_read(read_root, rel_path, cap=adapter_module.MAX_REPORTED_BYTES):
+        if rel_path == unreadable:
+            return None, "unreadable"
+        return real_read(read_root, rel_path, cap)
+
+    monkeypatch.setattr(adapter_module, "read_bounded", fake_read)
+
+    (run,) = extract(root).runs
+
+    assert reported_of(run) == {"basis": "mlflow-run-tag", "values": {"source_type": "JOB"}}
+    artifact = next(a for a in extract(root).artifacts if a.path == unreadable)
+    assert artifact.kind == "tag"
+    assert artifact.sha256 == sha256_file(root / unreadable)
+
+
+def test_source_identity_and_branch_values_never_become_reported_claims(tmp_path):
+    root = tmp_path / "store"
+    run_dir = make_store(
+        root,
+        run_text=(
+            "artifact_uri: file:///tmp/mlruns/0/run1/artifacts\n"
+            "entry_point_name: /private/source/train.py\n"
+            "experiment_id: '0'\n"
+            "lifecycle_stage: active\n"
+            "run_id: run1\n"
+            "source_name: file:///private/source/train.py\n"
+            "source_type: 4\n"
+            "source_version: 9f8e7d6c5b4a39281706f5e4d3c2b1a0\n"
+            "start_time: 1729000000000\n"
+            "status: FINISHED\n"
+            "tags: []\n"
+            "user_id: secret-person\n"
+        ),
+    )
+    add_tag(run_dir, "mlflow.source.name", "file:///private/source/train.py")
+    add_tag(run_dir, "mlflow.source.git.branch", "feature/secret-branch")
+    add_tag(run_dir, "mlflow.user", "secret-person")
+    add_tag(run_dir, "mlflow.source.type", "LOCAL")
+
+    manifest = extract(root)
+    (run,) = manifest.runs
+    text = dump_manifest(manifest)
+
+    assert reported_of(run) == {"basis": "mlflow-run-tag", "values": {"source_type": "LOCAL"}}
+    for forbidden in (
+        "secret-person",
+        "secret-branch",
+        "/private/source",
+        "source_name",
+        "source_version",
+        "9f8e7d6c5b4a39281706f5e4d3c2a1b0",
+    ):
+        assert forbidden not in text
+    assert "git_branch" not in text and "entry_point" not in text
+
+
+def test_declaration_artifacts_are_labelled_by_basename_only_under_artifacts(tmp_path):
+    root = tmp_path / "store"
+    run_dir = make_store(root)
+    write(run_dir / "artifacts" / "model" / "conda.yaml", "name: demo\n")
+    write(run_dir / "artifacts" / "requirements.txt", "numpy==2.0\n")
+    write(run_dir / "artifacts" / "nested" / "deeper" / "python_env.yaml", "python: 3.12\n")
+    write(run_dir / "params" / "conda.yaml", "param-value\n")
+    write(run_dir / "tags" / "requirements.txt", "tag-value\n")
+    write(run_dir / "metrics" / "python_env.yaml", "100 0.5 0\n")
+    write(root / "conda.yaml", "outside\n")
+
+    manifest = extract(root)
+    kinds = {a.path: a.kind for a in manifest.artifacts}
+
+    assert kinds["0/run1/artifacts/model/conda.yaml"] == "environment-declaration"
+    assert kinds["0/run1/artifacts/requirements.txt"] == "environment-declaration"
+    assert kinds["0/run1/artifacts/nested/deeper/python_env.yaml"] == "environment-declaration"
+    assert kinds["0/run1/params/conda.yaml"] == "param"
+    assert kinds["0/run1/tags/requirements.txt"] == "tag"
+    assert kinds["0/run1/metrics/python_env.yaml"] == "metrics"
+    assert kinds["conda.yaml"] is None
+    assert [r.name for r in manifest.results] == ["python_env.yaml"]
+
+
+def test_a_declaration_with_hostile_bytes_is_hashed_and_never_parsed(tmp_path, capsys):
+    root = tmp_path / "store"
+    run_dir = make_store(root)
+    target = run_dir / "artifacts" / "model" / "conda.yaml"
+    target.parent.mkdir(parents=True)
+    target.write_bytes(b"!!python/object/apply:os.system ['false']\n\xff\n")
+
+    assert main(["init", str(root), "--adapter", "mlflow"]) == 0
+    capsys.readouterr()
+    assert main(["validate", str(root), "--strict"]) == 0
+    manifest = load_manifest(root).manifest
+    artifact = next(a for a in manifest.artifacts if a.path == "0/run1/artifacts/model/conda.yaml")
+    assert artifact.kind == "environment-declaration"
+    assert artifact.sha256 == sha256_file(target)
+
+
+def test_canonical_reported_path_vectors():
+    check = adapter_module._canonical_reported_path
+
+    assert check("0/run1/tags/mlflow.source.type")
+    assert check("mlruns/0/run1/tags/mlflow.version")
+    for bad in (
+        "",
+        "/abs/tags/mlflow.source.type",
+        "./0/run1/tags/mlflow.source.type",
+        "0/run1/../tags/mlflow.source.type",
+        "0/./run1/tags/mlflow.source.type",
+        "0//run1/tags/mlflow.source.type",
+        "0/run1/tags/",
+        "0\\run1\\tags\\mlflow.source.type",
+        "C:/mlruns/0/tags/mlflow.source.type",
+        "C:mlruns/tags/mlflow.source.type",
+        "0/run1/tags/mlflow.source.type\x00",
+        "0/run1/\ud800/tags/mlflow.source.type",
+    ):
+        assert not check(bad), bad
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows cannot name a folder with a backslash")
+def test_a_noncanonical_run_folder_never_reads_the_folded_tag_path(tmp_path):
+    root = tmp_path / "store"
+    write(root / "0" / "meta.yaml", experiment_meta())
+    write(root / "0" / "a\\b" / "meta.yaml", run_meta("run1"))
+    write(root / "0" / "a" / "b" / "tags" / "mlflow.source.type", "LOCAL")
+
+    manifest = extract(root)
+    (run,) = manifest.runs
+
+    assert reported_of(run) is None
+    assert "LOCAL" not in dump_manifest(manifest)
+    assert "0/a/b/tags/mlflow.source.type" in {a.path for a in manifest.artifacts}
+
+
+def test_a_root_reached_through_a_link_records_no_reported_values_on_posix(tmp_path):
+    from runevidence import summaries
+
+    if not getattr(summaries, "_DIR_FD", False):
+        pytest.skip("bounded reads do not use dir_fd on this host")
+    real = tmp_path / "store"
+    add_tag(make_store(real), "mlflow.source.type", "LOCAL")
+    alias = tmp_path / "alias"
+    if not make_dir_link(alias, real):
+        pytest.skip("this platform cannot create directory links")
+
+    manifest = extract(alias)
+    (run,) = manifest.runs
+
+    assert reported_of(run) is None
+    assert "0/run1/tags/mlflow.source.type" in {a.path for a in manifest.artifacts}
+
+
+def test_the_shipped_example_still_has_no_reported_values(tmp_path, capsys):
+    manifest = extract(EXAMPLE)
+    by_name = {r.name: r for r in manifest.runs}
+
+    assert by_name["baseline"].metadata["mlflow"] == {
+        "experiment_id": "0",
+        "experiment_name": "Default",
+        "run_id": RUN_A,
+        "run_name": "baseline",
+        "lifecycle_stage": "active",
+        "status": "FINISHED",
+    }
+    assert by_name["tuned"].metadata["mlflow"] == {
+        "experiment_id": "0",
+        "experiment_name": "Default",
+        "run_id": RUN_B,
+        "run_name": "tuned",
+        "lifecycle_stage": "active",
+        "status": "FINISHED",
+    }
+    assert all("reported" not in r.metadata["mlflow"] for r in manifest.runs)
+    assert not any(a.kind == "environment-declaration" for a in manifest.artifacts)
+
+    dest = copy_example(tmp_path)
+    assert main(["init", str(dest), "--adapter", "mlflow"]) == 0
+    capsys.readouterr()
+    assert main(["validate", str(dest), "--strict"]) == 0
+
+
+def test_init_and_validate_lifecycle_with_tags_and_a_declaration(tmp_path, capsys):
+    dest = copy_example(tmp_path)
+    run_a = dest / "mlruns" / "0" / RUN_A
+    add_tag(run_a, "mlflow.source.git.commit", COMMIT_SHA1)
+    add_tag(run_a, "mlflow.source.type", "PROJECT")
+    write(run_a / "artifacts" / "model" / "conda.yaml", "name: demo\n")
+
+    assert main(["init", str(dest), "--adapter", "mlflow"]) == 0
+    capsys.readouterr()
+    assert main(["validate", str(dest), "--strict"]) == 0
+    capsys.readouterr()
+
+    manifest = load_manifest(dest).manifest
+    runs = {r.name: r for r in manifest.runs}
+    assert runs["baseline"].metadata["mlflow"]["reported"] == {
+        "basis": "mlflow-run-tag",
+        "values": {"git_commit": COMMIT_SHA1, "source_type": "PROJECT"},
+    }
+    assert "reported" not in runs["tuned"].metadata["mlflow"]
+    assert "environment" not in runs["baseline"].metadata
+    assert runs["baseline"].conditions is None
+    artifacts = {a.path: a for a in manifest.artifacts}
+    declaration = artifacts[f"mlruns/0/{RUN_A}/artifacts/model/conda.yaml"]
+    assert declaration.kind == "environment-declaration"
+    assert declaration.run_id == runs["baseline"].id
+
+    assert main(["validate", str(dest), "--strict"]) == 0
+    again = load_manifest(dest).manifest
+    assert dump_manifest(again) == dump_manifest(manifest)
