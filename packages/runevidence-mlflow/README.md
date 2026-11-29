@@ -63,6 +63,17 @@ For each run the manifest records:
 | `metadata.mlflow.experiment_id`, `experiment_name` | the enclosing experiment's `meta.yaml` |
 | `metadata.mlflow.run_id`, `run_name`, `lifecycle_stage`, `status` | whitelisted run metadata; `run_id` falls back to older `run_uuid` |
 | `metadata.mlflow.unreadable` | metric files that could not be summarized |
+| `metadata.mlflow.reported` | up to three machine-validated values copied from the run's tag files |
+
+`metadata.mlflow.reported` carries `git_commit`, `mlflow_version` and
+`source_type` when those values survive their patterns. The tag files are
+`tags/mlflow.source.git.commit` (exactly 40 or 64 lowercase hexadecimal
+characters), `tags/mlflow.version` (dotted, with an optional `rc`, `post` or
+`dev` suffix; stock MLflow writes no such tag) and `tags/mlflow.source.type`
+(one of `LOCAL`, `PROJECT`, `NOTEBOOK`, `JOB`, `RECIPE`, `UNKNOWN`). Each file
+is read whole, bounded at 1024 bytes and decoded as strict UTF-8. The marker
+`basis: "mlflow-run-tag"` labels every value a client claim, never execution
+truth. When no value survives, the key is absent.
 
 MLflow persists run status as an integer enum in the file store. Known values
 are recorded by name (`1` RUNNING, `2` SCHEDULED, `3` FINISHED, `4` FAILED, `5`
@@ -71,13 +82,19 @@ KILLED); an unknown integer is preserved, and a string status is kept as-is.
 Project metadata lists each experiment's `experiment_id`, `name`, and
 `lifecycle_stage`. Nothing else from `meta.yaml` is copied. In particular,
 `user_id`, `source_name`, source versions, arbitrary tags, `artifact_uri`, and
-`artifact_location` stay out of the manifest. Those URIs are never opened, even
-when they point at a local folder. Only files physically inside the scanned
-folder are tracked.
+`artifact_location` stay out of the manifest. Only the three reportable tag
+files above are read; every other run tag, including `mlflow.source.name`,
+`mlflow.source.git.branch` and `mlflow.user`, is hashed but never copied. Those
+URIs are never opened, even when they point at a local folder. Only files
+physically inside the scanned folder are tracked.
 
 Every ordinary file is hashed, including experiment and run `meta.yaml`, params,
 tags, artifacts, unrelated project files, and files under `.trash`. Files in
 `.trash` may therefore be preserved by the manifest, but they never become runs.
+`conda.yaml`, `requirements.txt` and `python_env.yaml` at any depth under a
+recognized run's `artifacts/` are labelled `environment-declaration`; the same
+names under `params/`, `tags/` or `metrics/`, or outside `artifacts/`, keep their
+existing kind. These files are only hashed, never parsed or resolved.
 
 ### Metric histories
 

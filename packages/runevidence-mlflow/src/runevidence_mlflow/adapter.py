@@ -28,8 +28,12 @@ What the manifest gets:
   The recorded value is the row with the greatest ``(step, timestamp, value)``,
   not simply the last physical line;
 * ``metadata.mlflow`` with a small whitelist only: experiment id, name and
-  lifecycle, run id/name/lifecycle/status, and the paths of metric files that
-  could not be summarized.
+  lifecycle, run id/name/lifecycle/status, the paths of metric files that
+  could not be summarized, and up to three machine-validated values copied
+  from the run's tag files under ``metadata.mlflow.reported``,
+  ``mlflow.source.git.commit``, ``mlflow.version`` (only when a tool wrote it)
+  and ``mlflow.source.type``, which are what the store reported, not
+  execution truth.
 
 Deliberately left out: user ids, source names/versions, arbitrary tags,
 ``artifact_uri`` and ``artifact_location``. Those URIs are never followed,
@@ -52,7 +56,7 @@ import os
 import re
 import stat
 from datetime import datetime, timezone
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Iterator, Optional
 
 import yaml
@@ -197,6 +201,8 @@ class MlflowAdapter(Adapter):
                     mlflow["unreadable"] = unreadable[run_dir]
                 if unreadable_reasons[run_dir]:
                     mlflow["unreadable_reasons"] = unreadable_reasons[run_dir]
+                if info.get("reported") is not None:
+                    mlflow["reported"] = info["reported"]
                 runs.append(
                     Run(
                         id=run_ids[run_dir],
@@ -373,6 +379,7 @@ def _read_experiments(root: Path, base: Path) -> list[dict[str, Any]]:
                     "lifecycle_stage": _optional_str(run_doc, "lifecycle_stage", run_rel, "run"),
                     "status": _status_value(run_doc, run_rel),
                     "started_at": _start_time(run_doc, run_rel),
+                    "reported": _read_reported(root, run_dir.relative_to(root).as_posix()),
                 }
             )
         experiments.append(
@@ -562,6 +569,76 @@ MAX_METRIC_BYTES = 50 * 1024 * 1024
 MAX_METRIC_ROWS = 1_000_000
 MAX_METRIC_LINE_BYTES = 64 * 1024
 
+MAX_REPORTED_BYTES = 1024
+REPORTED_BASIS = "mlflow-run-tag"
+_GIT_COMMIT = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+_MLFLOW_VERSION = re.compile(r"[0-9]+(\.[0-9]+)+((rc|post|dev)[0-9]+)?")
+_SOURCE_TYPES = frozenset({"LOCAL", "PROJECT", "NOTEBOOK", "JOB", "RECIPE", "UNKNOWN"})
+# (reported key, tag file name, whole-value acceptance test), fixed order.
+_REPORTED_TAGS = (
+    ("git_commit", "mlflow.source.git.commit", lambda value: bool(_GIT_COMMIT.fullmatch(value))),
+    ("mlflow_version", "mlflow.version", lambda value: bool(_MLFLOW_VERSION.fullmatch(value))),
+    ("source_type", "mlflow.source.type", lambda value: value in _SOURCE_TYPES),
+)
+
+
+def _canonical_reported_path(path: str) -> bool:
+    """Whether ``path`` is the single spelling this adapter is willing to read.
+
+    The bounded reader rewrites ``\\`` to ``/`` before opening, so a path that
+    is not already canonical could name a different file than the one read.
+    This mirrors core's rescan predicate without importing it."""
+    if not isinstance(path, str) or not path:
+        return False
+    try:
+        path.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    if "\x00" in path or "\\" in path:
+        return False
+    if path.startswith("/") or os.path.isabs(path):
+        return False
+    if PureWindowsPath(path).drive:
+        return False
+    if path.endswith("/"):
+        return False
+    parts = path.split("/")
+    if any(part == "" or part in (".", "..") for part in parts):
+        return False
+    if path.startswith("./"):
+        return False
+    key = path.replace("\\", "/") if os.name == "nt" else path
+    while key.startswith("./"):
+        key = key[2:]
+    return key == path
+
+
+def _read_reported(root: Path, run_dir: str) -> Optional[dict[str, Any]]:
+    """The ``reported`` object for one run, or None when no value survives.
+
+    Each tag file is read once, whole, and kept only when it matches its
+    pattern. Nothing is stripped, folded, repaired or truncated, and a path
+    that is not canonical omits every value for the run."""
+    values: dict[str, str] = {}
+    for key, tag, accept in _REPORTED_TAGS:
+        rel = f"{run_dir}/tags/{tag}"
+        if not _canonical_reported_path(rel):
+            return None
+        data, _state = read_bounded(root, rel, MAX_REPORTED_BYTES)
+        if data is None:
+            continue
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+        if not accept(text):
+            continue
+        values[key] = text
+    if not values:
+        return None
+    return {"basis": REPORTED_BASIS, "values": {key: values[key] for key in sorted(values)}}
+
+
 # Exactly the boundaries str.splitlines() recognizes, in UTF-8 bytes.
 _LINE_BREAK = re.compile(
     rb"\r\n|\r|\n|\x0b|\x0c|\x1c|\x1d|\x1e|\xc2\x85|\xe2\x80\xa8|\xe2\x80\xa9"
@@ -679,11 +756,16 @@ def _metric_name(rel: str, run_dir: str) -> Optional[str]:
     return name or None
 
 
+ENVIRONMENT_DECLARATIONS = frozenset({"conda.yaml", "requirements.txt", "python_env.yaml"})
+
+
 def _kind(rel: str, run_dir: Optional[str]) -> Optional[str]:
     name = PurePosixPath(rel).name
     if name == META_FILE:
         return "metadata"
     if run_dir is not None:
+        if rel.startswith(f"{run_dir}/artifacts/") and name in ENVIRONMENT_DECLARATIONS:
+            return "environment-declaration"
         if rel.startswith(f"{run_dir}/metrics/"):
             return "metrics"
         if rel.startswith(f"{run_dir}/params/"):

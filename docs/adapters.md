@@ -299,6 +299,27 @@ How it reads the folder:
   including metadata, params, metric histories and logged artifacts. Files
   under a recognized run belong to that run. Experiment metadata and
   project files have no producing run.
+- **Reported environment tags:** `metadata.mlflow.reported` copies up to
+  three run tag files, each read whole and bounded at 1024 bytes:
+  `tags/mlflow.source.git.commit` (exactly 40 or 64 lowercase hex
+  characters), `tags/mlflow.version` (dotted, optional `rc`/`post`/`dev`
+  suffix; stock MLflow writes no version tag) and `tags/mlflow.source.type`
+  (one of `LOCAL`, `PROJECT`, `NOTEBOOK`, `JOB`, `RECIPE`, `UNKNOWN`).
+  Values are recorded in sorted key order under the fixed marker
+  `basis: "mlflow-run-tag"`; absent, non-canonical, oversize, undecodable,
+  unreadable or pattern-failing files are omitted, and the key is absent
+  when nothing survives. One tag file is the only source for each claim, so
+  `meta.yaml` `source_name`, `user_id`, `source_version`, `entry_point_name`
+  and other tags are still ignored. These are client-written declarations,
+  not execution truth: a client can choose a value shaped like a commit, a
+  numeric id or the enum token, and no reported value feeds conditions,
+  comparability or verification.
+- **Environment declarations:** `conda.yaml`, `requirements.txt` and
+  `python_env.yaml` at any depth under a run's `artifacts/` (including
+  `artifacts/<model>/` written by `log_model`) get artifact kind
+  `environment-declaration`. The same basenames under `params/`, `tags/` or
+  `metrics/`, or outside a run's `artifacts/`, keep their existing kind. The
+  files are hashed only; nothing parses, resolves or compares them.
 
 Limits and edge cases:
 
