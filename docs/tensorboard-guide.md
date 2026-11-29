@@ -136,26 +136,42 @@ declared manifest whose schema it cannot carry over. An event artifact can never
 be marked `--volatile`.
 
 For a schema 0.5 through 0.11 manifest, `rehash PATH ID --refresh-locators`
-verifies every recorded TensorBoard scalar locator from one protected read,
-using the scanner `validate` uses for that schema, and updates only the artifact
-digest and size. Values must already match; record an intentional change with
-`result edit` first. It accepts explicit exact IDs only and refuses `--all`,
-volatile and directory targets. A target that also reads a non-scalar
-TensorBoard kind or a `jsonl`, `csv-cell`, JSON-pointer or locator-less result
-is refused with the fixed sentence `the artifact reads a <kind> result, which
-this command does not refresh`; result values on unrelated artifacts do not
-block.
+verifies every recorded TensorBoard locator from one protected read, using the
+scanner `validate` uses for that schema, and updates only the artifact digest
+and size. It handles all nine kinds: scalar, string, histogram, image, audio,
+tensor, TF2 image, TF2 audio and TF2 histogram. Each is identified by `(tag,
+step, occurrence)`, plus a zero-based `element` in `0..63` for TF2 image and
+audio, and occurrence counts per artifact, per counting family and per exact
+`(tag, step)` in wire order. Scalars keep the delivered tolerance comparison
+(float32 `1e-6`, float64 `1e-9`, `abs_tol 1e-12`, NaN equals NaN); the other
+eight are compared exactly as `validate` compares them: decoded string text,
+the full recorded object for histograms, media, tensors and TF2 media, and the
+`kind` plus bucket list for TF2 histograms. Values must already match; record
+an intentional change with `result edit` first. It accepts explicit exact IDs
+only and refuses `--all`, volatile and directory targets. A target that also
+reads a `jsonl`, `csv-cell`, JSON-pointer or locator-less result is refused
+with the fixed sentence `the artifact reads a <kind> result, which this command
+does not refresh`; result values on unrelated artifacts do not block. A
+position change with an equal value is accepted and prints:
+
+```text
+<id>: accepted new event bytes; recorded TensorBoard locators are positional within their counting family, so a duplicate insertion or deletion can retarget an occurrence or a TF2 media element even when its value is unchanged
+```
 
 After the per-file lines, any `NOTE` lines and the claims it re-reads, the
-command prints one indented per-kind tally of the results it checked:
+command prints one indented per-kind tally of the results it checked, in the
+fixed order scalar, string, histogram, image, audio, tensor, TF2 image, TF2
+audio and TF2 histogram:
 
 ```
-  Checked 2 results: 2 tensorboard
+  Checked 4 results: 3 tensorboard, 1 tensorboard-string
 ```
 
-A dry run says `Would check` and changes nothing. Both the result count and the
-kind count read singular at one (`Checked 1 result: 1 tensorboard`) and plural
-above it.
+A dry run says `Would check` and changes nothing. Only nonzero kinds appear,
+and both the result count and each kind count read singular at one (`Checked 1
+result: 1 tensorboard`) and plural above it. The manifest-wide caps (10,000
+results, 16 MiB of tag bytes and 16 MiB of histogram JSON) and the per-kind
+reader limits are in [Caps and budgets](#caps-and-budgets).
 
 ## Deliberate limits
 

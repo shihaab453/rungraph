@@ -3414,7 +3414,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--refresh-locators",
         action="store_true",
         help=(
-            "verify recorded schema-0.5 to 0.11 TensorBoard scalar locators and re-record "
+            "verify recorded schema-0.5 to 0.11 TensorBoard locators and re-record "
             "only artifact bytes; explicit exact IDs; values must already match"
         ),
     )

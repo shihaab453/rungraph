@@ -311,14 +311,13 @@ The optional package `packages/runevidence-tensorboard` registers the
   `comparability` refuses 0.5; `fingerprint` keeps v1's 0.1-only guard;
   `rehash` refuses an artifact read through a `tensorboard` locator
   (`LOCATOR_REFRESH_UNSUPPORTED`) unless `--refresh-locators` is used with
-  explicit exact IDs. That opt-in accepts schema 0.5 through 0.11, verifies
-  every recorded scalar locator with the scanner `validate` uses for the
-  schema, and updates only the artifact digest/size; a value must be recorded
-  with `result edit` first. It refuses `--all`, volatile and directory targets.
-  It also refuses a target that reads a non-scalar TensorBoard kind or a
-  `jsonl`, `csv-cell`, JSON-pointer or locator-less result, with the fixed
-  sentence `the artifact reads a <kind> result, which this command does not
-  refresh`. Unrelated artifacts are accepted; `add` accepts a 0.5 manifest.
+  explicit exact IDs. That opt-in accepts schema 0.5 through 0.11 and every
+  TensorBoard locator kind (see [Byte refresh](#byte-refresh)); a value must be
+  recorded with `result edit` first. It refuses `--all`, volatile and directory
+  targets, and a target that reads a `jsonl`, `csv-cell`, JSON-pointer or
+  locator-less result, with the fixed sentence `the artifact reads a <kind>
+  result, which this command does not refresh`. Unrelated artifacts are
+  accepted; `add` accepts a 0.5 manifest.
 - `validate`, `inspect`, `validate-batch` and the other manifest-reading routes
   load 0.5 through the one dispatcher. The `schema` CLI route is unchanged (it
   prints 0.1); the 0.5 schema is available as a file and through
@@ -329,6 +328,59 @@ The optional package `packages/runevidence-tensorboard` registers the
   An existing manifest is recorded data, so it stays valid, but its ids and
   names differ from a fresh scan. Move it aside before re-running `init`;
   there is no id remapping tool.
+
+### Byte refresh
+
+`runevidence rehash PATH ID --refresh-locators` verifies every result on an
+explicitly named artifact and then re-records only that artifact's `sha256` and
+`size_bytes`. It covers the nine TensorBoard locator kinds on schemas 0.5
+through 0.11: `tensorboard`, `tensorboard-string`, `tensorboard-histogram`,
+`tensorboard-image`, `tensorboard-audio`, `tensorboard-tensor`,
+`tensorboard-tf2-image`, `tensorboard-tf2-audio` and
+`tensorboard-tf2-histogram`. Only `jsonl`, `csv-cell`, JSON-pointer and
+locator-less results on a target stay unhandled and refuse it. The manifest
+model still decides which kinds a schema may carry.
+
+The comparison per kind is the one `validate` applies:
+
+| Kind | Compared |
+| --- | --- |
+| `tensorboard` | recorded number against the selected value, float32 `1e-6`, float64 `1e-9`, `abs_tol 1e-12`, NaN equals NaN |
+| `tensorboard-string` | exact decoded UTF-8 text |
+| `tensorboard-histogram` | exact eight-key object: `kind`, `min`, `max`, `num`, `sum`, `sum_squares`, `bucket_limit`, `bucket` |
+| `tensorboard-image` | exact `kind`, `media_type`, `sha256`, `size_bytes`, `width`, `height` |
+| `tensorboard-audio` | exact `kind`, `media_type`, `sha256`, `size_bytes` |
+| `tensorboard-tensor` | exact `kind`, `dtype`, `shape`, `element_count`, `sha256` |
+| `tensorboard-tf2-image` | exact `ImageValue` for the selected element |
+| `tensorboard-tf2-audio` | exact `AudioValue` for the selected element |
+| `tensorboard-tf2-histogram` | exact `kind` and bucket list `{left, right, count}` |
+
+Every locator is identified by `(tag, step, occurrence)`; TF2 image and audio
+add a zero-based `element` in `0..63`. Occurrence counts per artifact, per
+counting family (scalar, string, histogram, image, audio, tensor, TF2 image,
+TF2 audio, TF2 histogram) and per exact `(tag, step)` in wire order. Positions
+are never renumbered, so a duplicate insertion or deletion that still resolves
+to an equal value is accepted, and one that resolves to a different or missing
+value refuses. When the digest changes, the command prints:
+
+```text
+<id>: accepted new event bytes; recorded TensorBoard locators are positional within their counting family, so a duplicate insertion or deletion can retarget an occurrence or a TF2 media element even when its value is unchanged
+```
+
+The manifest-wide cap is 10,000 eligible results, 16 MiB of tag UTF-8 bytes and
+16 MiB of selected histogram JSON, checked before any event-file read; the
+reader keeps its per-value limits of 64 KiB of string text, 1,024 histogram
+buckets, 16 MiB per media payload, 1,000,000 tensor elements at rank 1..8, 64
+TF2 media elements and IHDR dimensions in 1..65,535, plus the 128 MiB event-file
+and 16 MiB merged-summary ceilings. After the per-file lines, notes and claims
+the command prints one per-kind tally in the fixed order above, for example:
+
+```text
+  Checked 4 results: 3 tensorboard, 1 tensorboard-string
+```
+
+A dry run prints `Would check` instead. Only nonzero kinds appear, and both
+counts are singular at one.
 
 ## Not implemented
 
