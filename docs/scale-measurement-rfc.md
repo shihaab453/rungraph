@@ -1,4 +1,4 @@
-# Scale and memory measurement near the 10,000-result, 128 MiB and workspace limits (design RFC v0.3)
+# Scale and memory measurement near the 10,000-result, 128 MiB and workspace limits (design RFC v0.4)
 
 Status: **DESIGN PROPOSAL. TESTS, CI AND DOCS ONLY. NOTHING IMPLEMENTED BY THIS DOCUMENT.**
 
@@ -8,30 +8,15 @@ code, schema or adapter behavior. A budget breach becomes a recorded observation
 
 ## 0. Changes in this version
 
-v0.1 defined the harness, four families, budgets, matrix, advisory `scale` job and docs. v0.2
-proved the reset (`5` to `clear_refs`, post-reset `VmHWM` baseline, self-test), split the three
-deadlines, asserted the loaded workspace evidence, added the digest proof, and kept the `db-query`
-case in the default suite. v0.3 resolves these points:
-
-1. **V3 members re-measured.** On the final fixture (2,000 members, each with `run-<id>`) V3-load
-   measures 9.1 MiB and 78.3 s, and V3-members 0.4 MiB and 0.07 s. The earlier 3.8 MiB and
-   0.1 MiB / 0.1 s predate that fixture and are withdrawn; §3.3 explains the small retained cost and
-   the 1.64 MiB allocation churn.
-2. **Reset-gap role.** The 64 MiB self-test is primary evidence; the per-vector 512 KiB gap is
-   secondary and could pass a kernel that ignored `clear_refs` on a light vector (§2.2, §2.3).
-3. **10,000-member cap.** The 2,000 CI vector never reaches it. A `MAX_MEMBERS = 2` case refuses
-   three members unmarked; the at-cap accept is opt-in only (§3.3, §4, §6.1).
-4. **Environment prefix.** `RUNEVIDENCE_SCALE_REQUIRED` and `RUNEVIDENCE_SCALE_WORKSPACE_FULL` use
-   the delivered `RUNEVIDENCE_` prefix and match `RUNEVIDENCE_DIRECTORY_*` (§2.2, §6.2, §6.3).
-5. **CSV arithmetic.** 873,813 rows of 60 bytes is 52,428,780, so even an 11-byte header leaves the
-   file 9 bytes short. §3.2 gives the exact construction: a 13-byte header, 873,812 rows of 60
-   bytes and one 67-byte row, totalling 52,428,800.
-6. **Naming and anchors.** `adapter.discover(root)`, one name `V3-load-cap`, the job
-   `scale memory (advisory)`, and the adapter cap test anchored at its `def` on line 644 (§3.1,
-   §6.2).
-7. **Wall claims.** The 10,000-member 33-minute figure is an explicit extrapolation, never a
-   measurement; V3-load's 240 s bound is about 3x the local 78.3 s; every wall bound is advisory
-   until CI times are recorded (§2.4, §5.3).
+v0.1 defined the harness, families, budgets, matrix, advisory `scale` job and docs; v0.2 proved the
+reset, split the deadlines, added the loaded-workspace evidence and the digest proof, and kept
+`db-query` in the default suite; v0.3 re-measured V3-load (9.1 MiB, 78.3 s) and V3-members (0.4 MiB,
+0.07 s), made the self-test primary and the 512 KiB gap secondary, kept the member cap in an
+unmarked `MAX_MEMBERS = 2` case plus an opt-in at-cap accept, moved both env vars to `RUNEVIDENCE_`,
+fixed the CSV construction, and marked every wall advisory. v0.4 fixes the digest-proof reader, the
+self-test's `>= 32` MiB pre-reset floor and fresh child, the shared preparation budget, the
+session-scoped fixture and mutation wording, the V4 bytes-tag assertion, the anchors and deadline
+count, and the CSV/ratio corrections (§1.1, §2.1-§2.4, §3.2, §3.4, §5.2, §6.1).
 
 ## 1. Problem and scope
 
@@ -48,8 +33,9 @@ case in the default suite. v0.3 resolves these points:
 - **File caps partly.** A 100 MiB artifact uses 128 MiB for TensorBoard and 50 MiB for csv-cell
   (`tests/test_locator_tensorboard.py:690-709`); 129 MiB is refused after hashing (`:712-727`); a
   51 MiB CSV is refused before parsing (`tests/test_csv_profile.py:412-420`); a 60 MiB JSONL
-  artifact is hashed and its locator refused (`tests/test_locator_snapshot.py:157-180`, assertion at
-  `:170`). The exact 128 MiB and 50 MiB accept cases are absent.
+  artifact is hashed and its locator refused (`tests/test_locator_snapshot.py:157-180`: the first run
+  asserts one open, no `hash-mismatch` and one `locator-unreadable` at `:171-173`; the wrong-digest
+  run asserts both findings at `:179-180`). The exact 128 MiB and 50 MiB accept cases are absent.
 - **`tracemalloc` budgets elsewhere.** The JSONL line reader stays under 6 MiB traced
   (`tests/test_locator_profiles.py:87-107`), the graph depth under 30 MB
   (`tests/test_graph_depth.py:80-89`), and Hydra and MLflow have their own budgets.
@@ -66,7 +52,7 @@ marks uncovered, pytest's RSS, virtual memory, CPU time, other filesystems and p
 ### 2.1 The mixed-baseline flaw and the conformance gap
 
 - `tests/test_tensorboard_events.py:1167-1173` reads `VmRSS` as the baseline, reads the 16 MiB
-  input from stdin at `:1169` after it, then reads `VmHWM` as the peak. The delta includes the input
+  input from stdin at `:1168` after it, then reads `VmHWM` as the peak. The delta includes the input
   and any earlier spike.
 - `tests/test_tensorboard_tensors.py:256-269` reads `VmHWM` on both sides. The input is read into
   `data` before the baseline, so the input is excluded while a second copy is included.
@@ -86,7 +72,8 @@ vectors in `tests/test_scale_memory.py`:
    with pytest.
 2. **Fixture first.** The parent writes every fixture byte, manifest and `spec.json` before the child
    starts; `spec.json` sits beside, not inside, the artifact root, so V1-adapter discovery never sees
-   it. Nothing is created after the reset.
+   it. Nothing is created after the reset. The build's duration is charged to the vector's single
+   preparation budget, and only the remainder is passed to the child (§2.4).
 3. **Prepare, then reset.** The child calls `prepare(spec)`, which performs every non-measured load
    (`load_manifest`, or `load_workspace` for V3-members and V3-claims) and returns a zero-argument
    callable. Fixtures stay referenced until after the peak read. Before the reset it runs
@@ -104,44 +91,58 @@ vectors in `tests/test_scale_memory.py`:
    `python`, `kernel`, `outcome`. `delta_mb = (peak_kb - baseline_kb) / 1024.0`, the delivered
    arithmetic (`tests/test_tensorboard_events.py:1179`); the field says MB, the unit is MiB. Both
    terms are post-reset `VmHWM` readings, one counter and one start point.
-7. **Guards.** `resource.setrlimit(RLIMIT_AS, 2_500_000 * 1024)`, the delivered ceiling
+7. **Address-space limit.** `resource.setrlimit(RLIMIT_AS, 2_500_000 * 1024)`, the delivered ceiling
    (`tests/test_tensorboard_events.py:1189-1193`). A kill or deadline fails, never skips.
 8. **Parent checks.** Exit 0, expected `outcome`, budget, and `delta_mb >= -0.5` MiB. The tolerance
    exists because Linux split-RSS counting can move `VmHWM` by a few hundred KiB without a reset.
    Exit 77 is a skip locally and a failure under `RUNEVIDENCE_SCALE_REQUIRED=1`; other exits fail
    with stderr.
 
-The 128 MiB event file (build 30.5 s) is built once per module and shared by V1-check, V1-adapter,
-V2-tb-accept, V2-tb-refuse (which appends one byte to a copy) and V4.
+The 128 MiB event file (build 30.5 s) and the V3 fixtures are built once per session; the file is
+shared by V1-check, V1-adapter, V2-tb-accept, V2-tb-refuse (which appends one byte to a copy) and V4.
 
 ### 2.3 The reset-proof self-test
 
-`test_reset_proof`, in the same module and marker: read `VmHWM`, allocate
-`bytearray(64 * 1024 * 1024)`, touch one byte per 4 KiB page, assert `VmHWM` rose by at least 64 MiB;
-`del`, `gc.collect()`, `malloc_trim(0)` where available, read `VmRSS`; write `b"5\n"` to
-`/proc/self/clear_refs`; read `VmRSS` and `VmHWM` and assert `abs(VmHWM - VmRSS) <= 512` KiB.
-Without the reset the gap is about the 64 MiB touched.
+`test_reset_proof` runs in its own fresh child through the same runner, never in the pytest parent
+after the 128 MiB build, whose peak could otherwise fail the pre-reset assertion for the wrong
+reason. It imports and calls the **same reset helper the vectors use** (it writes `b"5\n"` to
+`/proc/self/clear_refs`), never an inline write, so deleting the helper's write still fails. In the
+child: read `VmHWM`, allocate `bytearray(64 * 1024 * 1024)`, touch one byte per 4 KiB page, assert
+`VmHWM` rose by at least 64 MiB; `del`, `gc.collect()`, `malloc_trim(0)` where available, read
+`pre_reset_VmRSS` and `VmHWM`, and **assert `VmHWM - pre_reset_VmRSS >= 32` MiB** (well below the
+64 MiB buffer; the reference host measures about 60 MiB after release). A retaining allocator keeps
+`pre_reset_VmRSS` high, collapses the gap and fails the probe, so it cannot pass vacuously. Then call
+the helper, re-read both, and assert `abs(VmHWM - VmRSS) <= 512` KiB; without the reset the gap is the
+proven stale peak.
 
 This self-test is the **primary** evidence; the per-vector gap is secondary (§2.2 step 4). The touched
 buffer is two orders of magnitude above the tolerance, so a kernel that ignored `clear_refs` fails
 here even where a vector's small gap would pass. **Mutation killed:** deleting the `clear_refs` write
-fails this assertion and every step-4 proof.
+fails this proof self-test and any vector whose stale gap exceeds the tolerance, not every per-vector
+gap.
 
-### 2.4 Separate deadlines
+### 2.4 One preparation budget and the outer deadlines
 
-- `prepare_deadline_s` covers the parent build, process start and the child's `prepare`; the parent
-  enforces the build around `build`, the child enforces the rest with `signal.setitimer`.
-- `reset_deadline_s` is fixed at 10 s and counts against preparation.
-- `operation_deadline_s` starts after `prepare` and the reset proof, and covers exactly the one
+Build and child preparation share **one** measured allowance, `prepare_budget_s` per vector (the
+`Prep (s)` column in §3.6), so they cannot each consume a full budget.
+
+- **Parent build and remainder.** The parent times `build` with `time.monotonic()`, records
+  `build_seconds`, computes `remaining_prepare_s = prepare_budget_s - build_seconds`, writes it to
+  `spec.json` as `prepare_remaining_s`, and fails with `prepare-deadline` if it is `<= 0`.
+- **Child preparation.** The child arms `signal.setitimer(ITIMER_REAL, prepare_remaining_s)`, exactly
+  the passed value, never a fresh full budget, and raises `prepare-deadline` if it fires. Process
+  start and `prepare` must fit in what the build left.
+- **Reset and operation.** After `prepare` the child disarms the timer; the reset and its proof get a
+  separate fixed `reset_deadline_s` of 10 s. `operation_deadline_s` then covers exactly the one
   callable; the child raises `operation-deadline` if it fires.
-- `child_deadline_s = prepare + 10 + operation + 30` is the outer `subprocess.run` timeout, a
-  backstop distinct from the measured wall bound.
-- Values: V3-load 520 s, V3-members 400 s, both above a slow prepare; V3-load-cap is 600 s prepare
-  and 2,700 s operation, 3,340 s child. The 2,700 s operation covers a quadratic extrapolation of
-  about 33 minutes from the 2,000-member measurement (F-S1, §5.5); it is not a measured wall time.
+- **Outer timeout.** `child_deadline_s = prepare_budget_s + 10 + operation_deadline_s + 30` is the
+  `subprocess.run` timeout; a contract test asserts the equality, so a mis-set timeout fails.
+- **Values.** V3-load: 240 s preparation, 240 s operation, 520 s child; V3-members: 300/60/400;
+  V3-load-cap: 600/2,700/3,340. The 2,700 s operation covers a quadratic extrapolation of about 33
+  minutes from the 2,000-member measurement (F-S1, §5.5); it is not a measured wall time.
 
-A 60 s wall bound therefore cannot kill a 79 s prepare: the bound applies to the operation only,
-and the child deadline is the outer limit.
+A 200 s build under a 240 s preparation budget leaves 40 s, so a `prepare` that needs 150 s is killed
+at 40 s: the two cannot both fit. A 60 s wall bound cannot kill a 79 s prepare, which it never covers.
 
 ### 2.5 The delta is a lower bound
 
@@ -162,12 +163,14 @@ proves the check detects a missing reset. Baseline is `VmHWM`: freeing pages low
 
 If `/proc/self/status`, `/proc/self/clear_refs` or `VmRSS`/`VmHWM` is missing, the child writes
 `{"unavailable": "<reason>"}` and exits 77; the test skips with that reason. There is no fallback to
-a lifetime baseline; on non-Linux the skip reason is `VmHWM and clear_refs are Linux-only`.
+a lifetime baseline. The non-Linux guard fires before any `/proc` probe, so Windows and macOS skip
+with `VmHWM and clear_refs are Linux-only`, never the exit-77 path.
 
 ## 3. Vectors
 
-Each vector has one builder, one measured operation, one preparation deadline, one operation
-deadline, one child deadline and one budget. Numbers come from one Linux host, CPython 3.12.
+Each vector has one builder, one measured operation, one preparation budget, one reset deadline, one
+operation deadline, one child deadline and one peak budget. Numbers come from one Linux host,
+CPython 3.12.
 
 ### 3.1 V1: combined worst case
 
@@ -190,12 +193,15 @@ ingest, 10,000 results, no `AdapterError`. Measured: checker 132.8 MiB, 6.9 s, 1
 **Fixtures and operations.** Four children. 128 MiB accepted: the V1 file, one-result manifest,
 no findings. 128 MiB + 1 refused: the same bytes plus one byte; `size_bytes` is 134,217,729 and
 `sha256` is deliberately `"0" * 64`. 50 MiB CSV accepted: `metrics.csv` of exactly 52,428,800
-bytes, header `run_id,value` plus newline (13 bytes), then 873,812 rows of 60 bytes and one final
-row of 67 bytes (a value field two digits longer). The arithmetic is
-`13 + 873,812 * 60 + 67 = 13 + 52,428,720 + 67 = 52,428,800`. One csv-cell result at row 1, under
-`MAX_RECORD_BYTES`, `MAX_FIELD_BYTES`, `MAX_COLUMNS` (`src/runevidence/checks/csv.py:68-72`).
-50 MiB + 1 refused: the same CSV plus one newline, 52,428,801 bytes, both `size_bytes` and
-`sha256` updated.
+bytes. The header is `run_id,value` plus a newline (13 bytes). Each of 873,812 ordinary rows is 60
+bytes: `run-000001,` (11 bytes, six-digit index), a 48-character decimal value and a newline. The
+final row is 67 bytes: the same 11-byte prefix and newline with a 55-character value, seven
+characters longer, so all seven extra bytes are in the value field. The arithmetic is
+`13 + 873,812 * 60 + 67 = 52,428,800`, and the builder asserts `len(data) == 52_428_800` before
+writing. Both value widths are valid decimal literals, so the profile parses every row. One csv-cell
+result at row 1, under `MAX_RECORD_BYTES`, `MAX_FIELD_BYTES`, `MAX_COLUMNS`
+(`src/runevidence/checks/csv.py:68-72`). 50 MiB + 1 refused: the same CSV plus one newline,
+52,428,801 bytes (the builder asserts that length too), both `size_bytes` and `sha256` updated.
 
 **Assertions.** Accepted files: no findings, snapshot `ok`, value verified. Refused files: exactly
 one `locator-unreadable` with `was not read because the artifact exceeds 128 MiB` or
@@ -203,13 +209,20 @@ one `locator-unreadable` with `was not read because the artifact exceeds 128 MiB
 stream-hashed and never parsed (`src/runevidence/checks/files.py:1566-1569`, `:1605-1609`).
 
 **Digest proof.** The 128 MiB + 1 child asserts one `hash-mismatch` (the wrong manifest digest) and
-one `locator-unreadable`. Separately, after the peak read, `_read_snapshot(target, root)` returns
-state `over-cap`, `data is None`, `size == 134_217_729`, and a `digest` equal to a fresh in-test
-`hashlib.sha256` over the complete file in 1 MiB chunks. The observed digest does not rely on the
-manifest. A reader that stops at 128 MiB hashes 134,217,728 bytes and fails this assertion. The
-50 MiB + 1 child updates both size and digest, so it asserts one `locator-unreadable` and no
-`hash-mismatch`. Measured: 128 MiB accept 130.0 MiB, 6.4 s; +1 refusal 1.8 MiB, 0.1 s; 50 MiB
-accept 100.2 MiB, 0.6 s; +1 refusal 51.9 MiB, 0.1 s.
+one `locator-unreadable`. After the peak read it calls the vector's own dispatch,
+`_read_snapshot_parts(root, parts, cap=TENSORBOARD_MAX_FILE_BYTES, tensorboard_raised=True)`, where
+`parts` comes from `_parts_for(root, path)`; that reaches `_read_tensorboard_snapshot`
+(`src/runevidence/checks/files.py:1550`, selected at `:1510-1511`). The cap applies the vector's
+128 MiB ceiling, and `tensorboard_raised` selects the fstat-sized TensorBoard reader instead of the
+generic 50 MiB loop; the default `_read_snapshot(target, root)` would take that loop and could pass
+while the reader skipped the appended byte. `_read_snapshot_parts` returns a `SnapshotRead`:
+`read.state == "over-cap"`, `read.snapshot.data is None`, `read.snapshot.size == 134_217_729`, and
+`read.snapshot.digest` equal to a fresh in-test `hashlib.sha256` over the complete 134,217,729-byte
+file in 1 MiB chunks, an oracle independent of the manifest and reader. A reader that stops at
+128 MiB hashes 134,217,728 bytes and fails. The proof and vector share one read path; any other
+reader invalidates it. The 50 MiB + 1 child updates size and digest, so it asserts one
+`locator-unreadable` and no `hash-mismatch`. Measured: 128 MiB accept 130.0 MiB, 6.4 s; +1 refusal
+1.8 MiB, 0.1 s; 50 MiB accept 100.2 MiB, 0.6 s; +1 refusal 51.9 MiB, 0.1 s.
 
 ### 3.3 V3: workspace scale
 
@@ -224,9 +237,10 @@ limit. Operations: `load_workspace`, `run_member_checks`
 (`src/runevidence/workspace_graph.py:597`), `load_workspace` over the document, and `build_graph`
 plus `run_member_checks` plus `claim_states` (`src/runevidence/workspace_graph.py:405`).
 
-**Prepare split.** V3-load's `prepare` only resolves the root; `load_workspace` is the measured call
-and pays the full member load inside the window. V3-members' `prepare` calls `load_workspace`, so its
-preparation deadline admits the 2,000 writes and that load.
+**Prepare split.** V3-load and V3-doc-load `prepare` only resolve the root; their measured
+`load_workspace` does the member load or document parse inside the window. V3-members' `prepare`
+calls `load_workspace`, so its preparation allowance admits that load; the 2,000 folders are written
+by the parent and charged to the same one allowance (§2.4).
 
 **Assertions.** No `WorkspaceError`; expected counts; §5 budgets; and for V3-load and V3-members at
 2,000, plus V3-load-cap when opted in: `len(loaded.members) == expected`; no `item.error`; every
@@ -260,10 +274,11 @@ and it does not test 10,001. Neither case lets a CI vector claim the real cap is
 operation is `TensorboardAdapter()._tag_inventory(root)`.
 
 **Assertion and result.** `status == "ok"`, `event_files == 1`, exactly 10,000 rows, no duplicate
-tags, rows equal all `[f"m{i:05d}", 1]` pairs for `i` in `0..9999`, plus the budget. The scan is a
+tags, rows equal all `[f"m{i:05d}".encode("ascii"), 1]` pairs for `i` in `0..9999` (the adapter
+returns `bytes` tags, never `str`), plus the budget. The scan is a
 single-pass read with a two-copy allocation: a `bytearray` converted to `bytes`
 (`src/runevidence/checks/files.py:1676-1705`), so the peak is about twice the file. Measured
-256.0 MiB, 6.2 s, 2.00x, 44 MiB under the guard. `_tag_inventory` returns a raw dict and never
+256.0 MiB, 6.2 s, 2.00x, 44 MiB under the 300 MiB budget. `_tag_inventory` returns a raw dict and never
 calls `adapter_tags.validate_envelope`/`inventory`, so the core `runevidence-adapter-tags-v1`
 envelope (`src/runevidence/adapter_tags.py:33-38`) is **not measured here** and is marked so in §4;
 the vector does not claim it.
@@ -296,7 +311,8 @@ output change.
 | V3-load-cap (opt-in) | 10,000 real members | `load_workspace` | not measured | not measured | 600 | 2,700 | 300 MiB | none |
 
 Child deadlines (§2.4): 520 s for V3-load, 400 s for V3-members, 3,340 s for V3-load-cap, which
-asserts no wall, only its peak and load evidence (§6.3).
+asserts no wall, only its peak and load evidence (§6.3). `Prep (s)` includes the parent build and
+the child gets only the remainder; `child = Prep + 10 + Op + 30` is the outer timeout.
 
 ## 4. Limit-to-vector coverage matrix
 
@@ -340,17 +356,16 @@ it, which is why F-S2 is recorded, not relied on.
 ### 5.2 Ratio
 
 Where input dominates, each vector asserts `delta_mb <= 2.5 * input_mb`; the five ratios are 1.04
-(V1-check), 1.00 (V1-adapter), 1.02 (V2-tb-accept), 1.02 (V2-csv-accept) and 2.00 (V4). At 128 MiB
-the ratio bound is 320 MiB, so it can never bind under the 300 MiB budget; it only bites for
-V2-csv, where 2.5x of 50 MiB is 125 MiB. V2-csv-refuse is O(cap), about 52 MiB, because the read
-buffers to the cap; V2-tb-refuse streams at 1.8 MiB.
+(V1-check), 1.00 (V1-adapter), 1.02 (V2-tb-accept), 2.00 (V2-csv-accept, 100.2/50) and 2.00 (V4,
+256.0/128). The 256 MiB at-cap case is V4 only; V2-csv's 50 MiB file peaks at 100.2 MiB. At 128 MiB
+the bound is 320 MiB, so it never binds under 300 MiB; it only bites for V2-csv, where 2.5x of
+50 MiB is 125 MiB. V2-csv-refuse buffers to the cap, about 52 MiB; V2-tb-refuse streams at 1.8 MiB.
 
 ### 5.3 Wall time
 
 `seconds` covers only the measured callable. Bounds: 60 s for file vectors, 240 s for the
-2,000-member load (78.3 s local, 240 s is 3.07x), 60 s for other workspace operations. V3-load-cap
-asserts no wall bound and records no measured wall; its 2,700 s operation deadline is a backstop for
-the extrapolation of §5.5. **Every wall bound here is advisory** until the first CI wall times are
+2,000-member load (78.3 s local, 240 s is 3.07x) and 60 s for other workspace operations. V3-load-cap
+asserts no wall; its 2,700 s operation deadline backs the §5.5 extrapolation. **Every wall bound here is advisory** until the first CI wall times are
 recorded on the page: they are first-cut guards on one Linux host, and CI's runner image, filesystem
 and load may move them. Peak budgets do not depend on CI timing; they are the measured claims.
 
@@ -392,7 +407,7 @@ The measurement module **and** the harness-contract tests carry `@pytest.mark.sc
 measured nodes, V3-load-cap, the reset-proof self-test and the contract checks, which need Linux
 `/proc`. The `db-query` truncation test and the tightened-limit member cap case are deliberately
 unmarked and stay in the default suite. `pyproject.toml` registers the marker and adds
-`-m "not scale"` to `addopts` (`pyproject.toml:55-60`), so the default run collects both unmarked
+`-m "not scale"` to `addopts` (`pyproject.toml:55-59`), so the default run collects both unmarked
 cases and never the measurement nodes. The cap case is cheap: three tiny member folders and a
 monkeypatched `MAX_MEMBERS`. This excludes only tests carrying the new marker: no existing test is
 removed, reclassified or marked, including the delivered 300 MB tests
@@ -400,9 +415,8 @@ removed, reclassified or marked, including the delivered 300 MB tests
 keep running in the default job. `--collect-only` checks both directions; if the override fails, the
 module uses an environment-gated skip instead.
 
-The `addopts` edit changes default selection for every run, not only this job, so it needs
-lightweight owner sign-off before merge. The new job is advisory and changes no ruleset or required
-context.
+The `addopts` edit changes default selection for every run, not only this job, so it is called out as
+part of what §10 admits; the new job is advisory and changes no ruleset or required context.
 
 ### 6.2 The dedicated job
 
@@ -412,8 +426,10 @@ the test job (`:67-75`), `RUNEVIDENCE_SCALE_REQUIRED: "1"`, one step `python -m 
 The name follows the delivered `packaging (advisory)` and `wheel smoke (advisory)` style. It runs no
 existing test, reclassifies none, and is not added to the `test` matrix (`:28-91`), whose 10-minute
 timeout is untouched. `RUNEVIDENCE_SCALE_REQUIRED=1` makes an unavailable `/proc` fail, so the job
-cannot be green with nothing measured. V3-load-cap and the 10,000-member load are not in this job;
-the job's measurements stop at 2,000 members.
+cannot be green with nothing measured. `test_v3_load_cap` is marked `scale` and collected, but it
+self-skips via an ordinary `pytest.skip` unless `RUNEVIDENCE_SCALE_WORKSPACE_FULL=1`, which this job
+does not set; measurements stop at 2,000 members. That skip is not the exit-77 unavailable-`/proc`
+path, so `RUNEVIDENCE_SCALE_REQUIRED=1` does not turn the missing opt-in into a failure.
 
 ### 6.3 Local reproduction
 
@@ -422,9 +438,9 @@ python -m pytest -m scale -q
 RUNEVIDENCE_SCALE_WORKSPACE_FULL=1 python -m pytest -m scale -q -k v3_load_cap
 ```
 
-`test_v3_load_cap` is the node for V3-load-cap. It prints the cap-sized wall and asserts only its peak
-and the load evidence, never a wall bound. Without `/proc/self/clear_refs` every vector skips with the
-harness reason, which is why the job sets `RUNEVIDENCE_SCALE_REQUIRED=1`.
+`test_v3_load_cap` is the node for V3-load-cap. It prints the cap-sized wall locally only and asserts
+only its peak and load evidence, never a wall bound; without `/proc/self/clear_refs` every vector
+skips with the harness reason, which is why the job sets `RUNEVIDENCE_SCALE_REQUIRED=1`.
 
 ## 7. Docs, counts and public claims
 
@@ -460,28 +476,30 @@ pointing at the page.
 - **Production code: none.** No change to `src/` or `packages/*/src/`; every cap and text in §4
   stays byte-identical. No schema, locator, finding text, exit code or adapter behavior change.
 - `tests/scale_harness.py` and `tests/scale_vectors.py` (new): reset, proof, baseline, peak, JSON
-  protocol, three deadlines, module-scoped event file, child runner, skip reason; event, CSV and
-  workspace builders; one `prepare` per vector. No assertions.
+  protocol, the shared preparation budget and deadlines (`child = prep + 10 + op + 30`),
+  session-scoped event file, child runner, skip reason; builders; one `prepare` per vector.
 - `tests/test_scale_memory.py` (new): the eleven vectors, V3-load-cap, reset proof, contract
   checks, `pytest.mark.scale`, Linux guard and budgets.
 - `tests/test_db_query.py` (edit, unmarked): limits 2 and 1.
 - `tests/test_workspace.py` (edit, unmarked): the tightened-limit member cap case
   (`MAX_MEMBERS = 2`, two members load, three refused).
 - `pyproject.toml` and `.github/workflows/ci.yml` (edits): marker, `addopts` exclusion, advisory job;
-  the `addopts` edit needs sign-off.
+  the `addopts` change is part of what §10 admits.
 - `docs/scale-measurement.md` (new); `docs/qualification.md`, `docs/platform.md` and
   `docs/product-completion.md` (edits).
 
 ## 9. Verification plan
 
-1. **Reset proof.** The self-test passes; a simulated stale counter is rejected; missing `/proc`
-   yields exit 77.
+1. **Reset proof.** The self-test runs in a fresh child, proves a `>= 32` MiB pre-reset stale peak
+   and a `<= 512` KiB post-reset gap; a simulated stale counter fails; missing `/proc` exits 77.
 2. **Harness contract.** JSON keys; `baseline_kb` is post-reset `VmHWM`; `seconds` excludes
-   `prepare`; each deadline fires on its own phase; the near-zero tolerance is documented.
-3. **Fixture exactness.** Event file exactly 134,217,728 bytes and the +1 exactly 134,217,729;
-   CRCs valid; 10,000 scalars; padding at most 16 MiB; the file is built once per module.
-4. **V1, V2, V4.** States, counts, refusal texts, budgets; digest equals the in-test file SHA-256;
-   wrong digest yields `hash-mismatch`; V4 asserts all pairs and one event file.
+   `prepare`; each deadline fires on its own phase; `child_deadline_s` equals
+   `prepare_budget_s + 10 + operation_deadline_s + 30`; the near-zero tolerance is documented.
+3. **Fixture exactness.** Event file exactly 134,217,728 bytes and the +1 exactly 134,217,729; CSV
+   exactly 52,428,800 and 52,428,801 bytes; CRCs valid; 10,000 scalars; padding at most 16 MiB; the
+   event file is built once per session.
+4. **V1, V2, V4.** States, counts, refusal texts, budgets; the TensorBoard-reader digest equals the
+   in-test file SHA-256; wrong digest yields `hash-mismatch`; V4 asserts all pairs and one event file.
 5. **V3.** Exact member count, no `item.error`, each member with its run id, 2,000 reports, 10,000
    claim states, the §5 budgets; V3-load-cap adds the peak. The tightened-limit case loads two
    members and refuses three under `MAX_MEMBERS = 2`, the only CI check of the cap branch.
@@ -489,15 +507,17 @@ pointing at the page.
    measurement nodes excluded; `-m scale` selects exactly them; `--strict-markers` passes; 3.12 adds
    only the `db-query` and cap cases; delivered 300 MB tests pass; docs-contract test and §7.3
    read-through pass.
-7. **Mutation probes.** Remove `clear_refs` (reset proof and gap fail); stop the over-cap read at
-   128 MiB (digest proof fails); drop the digest comparison (control loses `hash-mismatch`); return
-   `truncated` without slicing (`db-query` fails); remove the member cap branch (cap case fails).
+7. **Mutation probes.** Remove the helper's `clear_refs` write (the self-test fails on its `>= 32` MiB
+   pre-reset stale peak, and any vector whose stale gap exceeds 512 KiB fails); stop the over-cap
+   read at 128 MiB (digest proof fails); drop the digest comparison (control loses `hash-mismatch`);
+   return `truncated` without slicing (`db-query` fails); remove the member cap branch (cap fails).
 
 ## 10. Decisions requested
 
 This slice changes tests, CI and documentation, no delivered behavior. It asks whether such a
-contract needs formal admission; if so, it is requested here, otherwise implementation proceeds as
-scoped. The `pyproject.toml` `addopts` change separately needs lightweight sign-off.
+contract needs formal admission; if so, it is requested here, and implementation proceeds only after
+that admission. The `pyproject.toml` `addopts` change is part of what is being admitted, because it
+alters default test selection, not only this job's collection.
 
 ## 11. Non-goals
 
