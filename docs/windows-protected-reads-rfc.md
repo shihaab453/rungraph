@@ -10,201 +10,263 @@
 
 ## 0. Decision in one paragraph
 
-Add a Windows-native protected reader inside `src/runevidence/checks/files.py`, selected by a
-new per-root predicate, while leaving `_DIR_FD` and the path fallback in place. It opens the
-root with `CreateFileW`, verifies a real directory, then opens every component with
-`NtCreateFile` relative to the verified parent (`FILE_OPEN_REPARSE_POINT`, `FILE_DIRECTORY_FILE`
-or `FILE_NON_DIRECTORY_FILE`, read/write sharing, no delete sharing). A reparse parent refuses
-as `symlinked-parent`; a leaf link follows the alias policy. Identity is `FILE_ID_INFO`, before
-and after. A spelling precheck refuses device names, alternate data streams, trailing dot or
-space, and drive-relative spellings. Only fixed local NTFS is admitted. The four adapter gates
-use "protected reads are available for this root", so they succeed on supported roots and still
-refuse elsewhere. POSIX stays as is.
+Add a Windows-native protected reader inside `src/runevidence/checks/files.py`. Admission is a
+per-extract native root context, not a probe: `_admit_native_root` opens the selected root once,
+verifies it on that handle, and keeps the handle as the anchor. The four adapters call it before
+discovery and hold it through extraction; every read opens each component with `NtCreateFile`
+relative to the verified parent. After admission a native error is a closed state (`unreadable`,
+`changed`, `missing`), never a fallback. Parent reparse points refuse as `symlinked-parent`; only
+a leaf symlink is resolved, under `_resolve_alias`, on the same anchor. Identity is
+`FILE_ID_INFO` before and after; absolute legacy reads stay on the weaker path, outside the
+guarantee. POSIX stays as is.
 
 ## 1. Problem and scope
 
 **Fact.** `_DIR_FD` is computed once from `os.open`, `os.stat` and `os.readlink` membership in
 `os.supports_dir_fd` (`src/runevidence/checks/files.py:317-328`). On Windows it is false, so
-`_open_protected` takes the path fallback (`src/runevidence/checks/files.py:607-609`). That
-fallback opens the final component with `O_NOFOLLOW|O_NONBLOCK` and checks identity before and
-after, but its docstring says "a parent swap is not detectable without a descriptor walk"
-(`:566-571`). The design comment says the boundary is the descriptor walk, never a `resolve()`
-or path-prefix check (`:282-288`).
-
-**Fact.** The four adapters refuse before extraction when `_DIR_FD` is false: Sacred
-(`packages/runevidence-sacred/src/runevidence_sacred/adapter.py:83-87`), Keras
+`_open_protected` takes the path fallback (`:607-609`). The fallback opens the leaf with
+`O_NOFOLLOW|O_NONBLOCK` and checks identity, but "a parent swap is not detectable without a
+descriptor walk" (`:566-571`); the boundary is the descriptor walk, never a `resolve()` or
+path-prefix check (`:282-288`). The four adapters refuse before extraction when `_DIR_FD` is
+false: Sacred (`packages/runevidence-sacred/src/runevidence_sacred/adapter.py:83-87`), Keras
 (`packages/runevidence-keras/src/runevidence_keras/adapter.py:54-58`), Lightning
-(`packages/runevidence-lightning/src/runevidence_lightning/adapter.py:61-65`) and W&B
+(`packages/runevidence-lightning/src/runevidence_lightning/adapter.py:61-65`), W&B
 (`packages/runevidence-wandb/src/runevidence_wandb/adapter.py:83-87`).
 
 **Fact.** TensorBoard, core checks, workspace manifest reads and locator rehash already call
-`_read_snapshot_parts`, so on Windows they already use the weaker fallback
-(`packages/runevidence-tensorboard/src/runevidence_tensorboard/adapter.py:822`,
+`_read_snapshot_parts` and use the weaker fallback on Windows
+(`packages/runevidence-tensorboard/src/runevidence_tensorboard/adapter.py:822-826`,
 `src/runevidence/workspace.py:295-299`, `src/runevidence/edit.py:853-858`). MLflow and the
-summary refresh call `summaries.read_bounded`, which has its own `_read_direct` fallback
-(`src/runevidence/summaries.py:147`, `181-234`, `src/runevidence/edit.py:395`).
+summary refresh call `summaries.read_bounded`, whose `_read_direct` fallback returns `not-regular`
+for a link, reparse point or directory (`src/runevidence/summaries.py:147`, `154-156`,
+`181-234`).
 
 **Inference.** The four adapters refuse because they promise a stronger boundary than the
-fallback, while the reader they call would silently use that fallback. The bounded fix is a
-native branch in the shared reader, not a weaker adapter promise. Out of scope: MLflow and
-`summaries.read_bounded`; directory artifacts; the legacy streaming hash; any new CLI surface.
+fallback. The bounded fix is a native branch in the shared reader; MLflow, `summaries.read_bounded`,
+the legacy hash, and any CLI or scanner change are out of scope.
 
 ## 2. Current behavior inventory
 
 **Fact.** The snapshot reader compares the pre-read identity to `fstat`, reads to EOF, then
-compares the post-read name stat (`src/runevidence/checks/files.py:1496-1547`). The TensorBoard
-branch adds `fstat`-sized allocation and a shrink/grow classification (`:1550-1622`); the scan
-reader charges bytes against a budget and also checks the post-read identity (`:1625-1707`).
+compares a post-read name stat (`src/runevidence/checks/files.py:1496-1547`). The TensorBoard
+branch adds `fstat`-sized allocation and a shrink/grow classification (`:1550-1622`); its
+post-read comparison at `:1591-1596` still compares the POSIX-shaped `(st_dev, st_ino)` tuple, so
+it must be converted with the other call sites; the scan reader checks the same identities
+(`:1625-1707`).
 
-**Fact.** `_post_read_stat` re-stats the leaf name relative to the held parent and returns
-`None` when there is no parent, which is exactly the path fallback
-(`src/runevidence/checks/files.py:671-674`, `1651-1652`). `_identity` is `(st_dev, st_ino)`
-(`:667-668`).
+**Fact.** `_post_read_stat` re-stats the leaf name relative to the held parent and returns `None`
+when there is no parent (`:671-674`). `_identity` is `(st_dev, st_ino)` (`:667-668`).
+`_LEAF_FLAGS`/`_DIR_FLAGS` use conditional `getattr(os, "O_NOFOLLOW", 0)` and friends
+(`:293-306`, `tests/test_locator_snapshot.py:94-99`); fixed texts live in `_targeted_failure`
+(`:1130-1262`).
 
-**Fact.** The states are `ok`, `over-cap`, `missing`, `unreadable`, `changed`,
-`symlinked-parent`, `refused-path`, `refused-alias` and `escapes-root`
-(`src/runevidence/checks/files.py:1456-1459`). Fixed finding texts live in `_targeted_failure`
-(`:1130-1262`); a `refused-path` is `locator-unreadable`, never a race.
+**Fact.** `_parts_for` refuses `..`, `.`, empty components, leading separators and NUL
+(`:397-416`); `_targeted_parts` separates shape from containment (`:419-430`); `_shape_problem`
+names only `dotdot` and `empty` (`:433-446`). Absoluteness follows the host (`:812-820`); the
+Windows-shaped diagnostic is legacy-only (`:823-838`, `935-942`).
 
-**Fact.** The spelling gate is `_parts_for`: `..`, `.`, empty components, leading separators
-and NUL are refused (`src/runevidence/checks/files.py:397-416`). `_targeted_parts` separates a
-bad shape from a containment refusal (`:419-430`); `_shape_problem` names only `dotdot` and
-`empty` (`:433-446`). Absoluteness follows the host (`:812-820`); the Windows-shaped diagnostic
-is legacy-only (`:823-838`, `935-942`).
+**Fact.** The Windows scanner proves the native pattern: `NtCreateFile` with the parent
+`RootDirectory` from the verified `ObjectAttributes`
+(`src/runevidence/directory_scanner.py:1512-1516`), `FILE_OPEN_REPARSE_POINT`, read sharing plus
+write sharing only for ancestors, no delete sharing (`:1509-1537`), restricted to a fixed local
+drive whose volume is `NTFS` and whose `QueryDosDeviceW` is `\Device\...` (`:1590-1615`). Its
+identity is the 64-bit `GetFileInformationByHandle` pair (`:1439-1444`, `1656-1668`). It is
+internal and development-only (`:1-4`); the new reader copies the primitive set, not the policy.
 
-**Fact.** The Windows directory scanner already proves the native pattern: `NtCreateFile` with
-`RootDirectory`, `FILE_OPEN_REPARSE_POINT`, read/write sharing and no delete sharing
-(`src/runevidence/directory_scanner.py:1-20`, `1520-1540`), restricted to a fixed local drive
-whose volume name is `NTFS` (`:1590-1615`). Its identity is the 64-bit
-`GetFileInformationByHandle` pair, not `FILE_ID_INFO` (`:1439-1444`, `1656-1668`).
+## 3. Admission: one native root context per extract
 
-**Inference.** The scanner is a working proof of the primitives, but it is internal and
-development-only (`src/runevidence/directory_scanner.py:1-4`). The new reader should copy the
-small primitive set rather than import that module, so a production check does not depend on a
-development-only scanner policy.
+```python
+@dataclass
+class _NativeRoot:
+    handle: int                 # root HANDLE, held for the whole extract
+    final_path: str             # GetFinalPathNameByHandleW, exact case
+    volume: str                 # filesystem name, from the same handle
+    identity: tuple[int, int]   # FILE_ID_INFO of the opened root
 
-## 3. Mechanism
-
-The native branch is entered only when `_DIR_FD` is false and the new Windows predicate is true.
-The selection point stays in `_open_protected`:
-
-```
-if not _DIR_FD:
-    if _win_protected(root):
-        return _open_protected_win(root, parts, depth)
-    return _open_protected_path(root, parts, depth)
-<existing POSIX walk, unchanged>
+def _admit_native_root(root: Path) -> Optional[_NativeRoot]:
+    if _DIR_FD or not _native_reader_on():
+        return None
+    return _open_native_root(root)   # verifies, or raises _NativeRootRefusal
 ```
 
-**Fact.** The POSIX walk opens the root with `O_NOFOLLOW|O_DIRECTORY`, then each parent relative
-to its verified parent, holding only the immediate parent for the leaf
-(`src/runevidence/checks/files.py:613-657`). The Windows walk mirrors that: the root and each
-intermediate handle close as soon as the next component is open. The held parent blocks a
-leaf-name replacement; an ancestor rename cannot redirect an open child handle.
+```python
+def _open_protected(root, parts, depth=0, *, native=None):
+    if native is not None:
+        return _open_protected_native(native, parts, depth)
+    if not _DIR_FD:
+        return _open_protected_path(root, parts, depth)
+    <existing POSIX walk, unchanged>
+```
 
-Mechanism table:
+The fallback is selected by `not _DIR_FD and native is None`, never by `_DIR_FD` alone. There is
+no `_win_protected(root)` probe and no per-root boolean cache: the context opens once per extract,
+once per targeted artifact in a core check, and once per `_read_snapshot_parts` call for other
+callers. A volume cache is optional and keyed by the open handle's volume serial.
 
-| Property | POSIX `_open_protected` | Path fallback | Native Windows |
-| --- | --- | --- | --- |
-| Anchor | root `dir_fd`, then `openat` per parent | full `root.joinpath(*parts)` name at each step | root `HANDLE`, then `NtCreateFile(RootDirectory=parent)` |
-| Parent swap proof | next `O_NOFOLLOW` open fails | none; a check and the open are separate | next relative open is against the verified parent; a reparse parent is refused |
-| Leaf link | `O_NOFOLLOW`, `readlinkat`, `_resolve_alias` | `lstat`, `readlink`, `_resolve_alias`, recurse | `FILE_OPEN_REPARSE_POINT`, `FSCTL_GET_REPARSE_POINT`, alias policy, recurse |
-| Pre-read identity | name `lstat` then `fstat(fd)` | name `lstat` | `FILE_ID_INFO` on the opened leaf handle |
-| Post-read identity | name `stat` relative to held parent | none | fresh `FILE_ID_INFO` through the held parent |
-| Read loop | `os.read(fd)` | `os.read(fd)` | CRT fd from `msvcrt.open_osfhandle`, then `os.read(fd)` |
-| Usable on | POSIX with `dir_fd` | every other host | fixed local NTFS on Windows |
+**Failure closed.** `_open_protected_native` has no call to `_open_protected_path` and no
+`except` that re-enters it. A sharing violation, a delete-pending open, an identity mismatch, an
+unfollowable tag, or an unexpected NTSTATUS returns an existing finding state, and
+`_read_snapshot_parts` never retries with the fallback when `native` is not `None`.
 
-Step detail:
+**Capability split.** The *volume capability* (fixed local NTFS) decides whether the native reader
+may be used; a miss leaves core checks on the path fallback. *Root attributes* are checked inside
+`_open_native_root`; a reparse or non-directory root refuses, never falls back, because following
+it would move the anchor. A core check maps that to `changed`, matching the POSIX root open
+(`:614-616`); an adapter maps it to the volume text and exit 2. The reader never returns
+`symlinked-parent` for a root; that state is only for a parent.
+
+## 4. Root and volume contract
+
+**Fact.** `init` resolves the selected path (`src/runevidence/cli.py:2127`), so the CLI root is
+the target; a direct adapter call can still present a junction or symlink.
 
 1. `CreateFileW(root, GENERIC_READ, FILE_SHARE_READ|FILE_SHARE_WRITE, OPEN_EXISTING,
-   FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT)`, then `FileBasicInfo` and
-   `FILE_ID_INFO`. Require `FILE_ATTRIBUTE_DIRECTORY`, no reparse, recall-on-data-access or
-   offline attribute.
-2. Open each parent with `NtCreateFile` (`FILE_READ_DATA|FILE_TRAVERSE|FILE_READ_ATTRIBUTES|
-   SYNCHRONIZE`, `FILE_DIRECTORY_FILE|FILE_OPEN_REPARSE_POINT|FILE_SYNCHRONOUS_IO_NONALERT`,
-   share `READ|WRITE`, no delete). A directory reparse point is `symlinked-parent`; any other
-   non-directory result is `changed`. The leaf uses `FILE_NON_DIRECTORY_FILE|FILE_SEQUENTIAL_ONLY`;
-   a reparse attribute is a link candidate, and any non-disk or non-regular result is `changed`.
-3. Wrap the leaf `HANDLE` with `msvcrt.open_osfhandle(handle, os.O_RDONLY|os.O_BINARY)`. The CRT
-   fd becomes `_Protected.fd`, so `os.fstat`, `os.read` and `stat.S_ISREG` stay unchanged.
-   `O_BINARY` preserves the reason it is set on the POSIX leaf flags
-   (`src/runevidence/checks/files.py:297-306`).
-4. Capture `FILE_ID_INFO` on the handle and `os.fstat(fd)` for mode and size; a mismatch is
-   `changed`. Read through the existing loop, then re-open the leaf through the held parent with
-   `FILE_READ_ATTRIBUTES|SYNCHRONIZE|FILE_OPEN_REPARSE_POINT` and compare the 128-bit id. A leaf
-   reparse target is read with `FSCTL_GET_REPARSE_POINT`; backslashes and an NT `\??\` prefix are
-   normalized before the alias policy, because `_resolve_alias` splits on `/` only
-   (`src/runevidence/checks/files.py:508-563`).
-5. Close the CRT fd with `os.close`, directory handles with `CloseHandle`, and never close the
-   leaf handle twice.
+   FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT)`: the reparse flag opens the entry
+   itself, so the attributes describe the root the caller named.
+2. `FileBasicInfo`: a directory is required, and `FILE_ATTRIBUTE_REPARSE_POINT` is a refusal
+   (`reparse-root`). Cloud or offline attributes refuse too.
+3. `GetFinalPathNameByHandleW`, then `GetVolumePathNameW`. Reject `\\?\UNC\...`,
+   `\\?\Volume{GUID}\...` and forms with no drive letter. The drive comes from this final path;
+   `\\?\` is stripped only for the volume calls, never used as an open name or admitted from a
+   manifest.
+4. `GetDriveTypeW(volume_root)` must be `DRIVE_FIXED`, and `QueryDosDeviceW(drive)` must start
+   `\Device\`, rejecting subst or redirected drives (`src/runevidence/directory_scanner.py:1599-1601`).
+5. `FileFsDeviceInformation` on the root handle: reject `FILE_REMOTE_DEVICE` (0x4) and
+   `FILE_REMOVABLE_MEDIA` (0x8); `GetVolumeInformationByHandleW` on the same handle (the handle
+   form of `GetVolumeInformationW`) must report `NTFS`.
 
-**Inference.** Wrapping the leaf as a CRT fd avoids rewriting the four read loops and the
-`fstat` sizing rules; the new code is the walk and the identity query, not a parallel reader.
+**Inference.** Steps 3 to 5 prove the volume from the walk's own handle. `GetDriveTypeW(drive +
+"\\")` alone does not: a removable NTFS volume mounted inside a fixed drive passes it, and the
+device query plus `QueryDosDeviceW` close that. Ancestors cannot smuggle a remote volume because
+every later component opens relative to an already-open handle with `FILE_OPEN_REPARSE_POINT`,
+and a reparse parent refuses. No ancestor `QueryDosDeviceW` walk is needed.
 
-## 4. Identity and state mapping
+Refusal reasons are fixed (`reparse-root`, `not-a-directory`, `unc-root`, `volume-guid-root`,
+`not-fixed`, `redirected-drive`, `not-ntfs`, `no-nt-api`). In an adapter, a proven unsupported
+volume or reparse root maps to the volume sentence in section 11 (exit 2); in a core check a
+reparse root is `changed` and a volume miss falls back. A transient root-open failure
+(`STATUS_SHARING_VIOLATION`, `STATUS_ACCESS_DENIED`, `STATUS_DELETE_PENDING`,
+`STATUS_OBJECT_NAME_NOT_FOUND`) is not an unsupported host: it uses the adapter's existing
+unreadable-root error, never the volume sentence.
 
-`FILE_ID_INFO` is a 16-byte `FileId.Identifier` plus a 64-bit `VolumeSerialNumber`, represented
-as `(int(volume_serial), int.from_bytes(identifier, "little"))`. It is not the `(st_dev, st_ino)`
-pair `_identity` returns on POSIX (`src/runevidence/checks/files.py:667-668`), so `_Protected`
-gains a `backend` tag and an `identity` field, and comparisons route through three helpers:
+All four adapters call `_admit_native_root` at the top of `discover` and again at the top of
+`extract`, before any discovery work, so a discovery error cannot pre-empt the volume refusal.
 
-`_pre_identity(opened)` is POSIX `_identity(opened.before)` or the stored Windows pair;
-`_current_identity(opened, current)` is POSIX `_identity(current)` or `FILE_ID_INFO` from the
-CRT fd's handle; `_post_read_identity(opened)` is POSIX `_identity(_post_read_stat(opened))`,
-the fresh Windows name query, or `None` on the path fallback.
-
-**Fact.** The call sites compare `_identity(current) != _identity(opened.before)` and
-`_identity(after) != _identity(opened.before)` (`src/runevidence/checks/files.py:1507-1508`,
-`1533-1537`, `1668-1669`, `1694-1701`, `690-708`). The helpers preserve the POSIX values and the
-fallback's `None` behavior.
-
-State mapping:
-
-| Event | Native result | Existing state | Public outcome |
-| --- | --- | --- | --- |
-| Root not found or denied | not-found / denied | `missing` / `unreadable` | `missing-file` / `locator-unreadable`, exit 1 |
-| Root is a reparse point or not a directory | reparse / no directory attribute | `symlinked-parent` / `changed` | `artifact-changed`, exit 1 |
-| Parent not found or denied | not-found / denied / in use | `missing` / `unreadable` | `missing-file` / `locator-unreadable`, exit 1 |
-| Parent is a directory reparse point or not a directory | reparse / no directory attribute | `symlinked-parent` / `changed` | `artifact-changed`, exit 1 |
-| Leaf missing or not a regular disk file | not-found / wrong type | `missing` / `changed` | `missing-file` / `artifact-changed`, exit 1 |
-| Leaf is a link | reparse attribute | alias resolution | `refused-alias`, `escapes-root`, or recurse |
-| Pre-read or post-read id differs, or leaf gone | two ids / not-found | `changed` | `artifact-changed`, exit 1 |
-| Post-read other failure | denied / sharing violation | `unreadable` | `locator-unreadable`, exit 1 |
-| Bytes over cap | read total | `over-cap` | existing over-cap handling |
-| Spelling refused | precheck | `refused-path` | `locator-unreadable`, exit 1 |
-
-**Inference.** The post-read re-open is not redundant even with no delete sharing: another
-process may have opened the leaf with delete sharing first, leaving a delete pending, and the
-re-open is the check that turns that into `changed`. It is also the exact structural analogue of
-the POSIX name stat.
-
-## 5. Spelling and refusals
-
-On Windows only, before any open, each final component is checked. The guard is `os.name ==
-"nt"`, so POSIX names containing `:`, a trailing dot or a device name are untouched. The
-existing `_parts_for` rules run first (`src/runevidence/checks/files.py:397-416`). For targeted
-artifacts the check sits at the top of `_prepare_target`, before its `_stat_path`, so a device
-name gets the fixed refusal rather than a stat-derived `missing` or `not-a-file`.
-
-Refused on Windows, with a fixed value-free `refused-path` text, no new finding code and no new
-exit code:
-
-| Spelling | Why | Result |
+| Root | On the opened root | Result |
 | --- | --- | --- |
-| any component containing `:` or NUL | alternate data stream (`file:stream`), drive prefix; NUL cannot be opened | `refused-path` |
-| `CON`, `PRN`, `AUX`, `NUL`, `COM1`-`COM9`, `LPT1`-`LPT9`, `CONIN$`, `CONOUT$`, `CLOCK$`, case-insensitive, stem before the first dot | Win32 opens a device, not a file | `refused-path` |
-| component ending in `.` or ` ` | Win32 strips the suffix and opens a different name | `refused-path` |
-| `C:x`, `C:/x`, `\\\\server\\share\\x` | drive-relative; drive-absolute or UNC outside the root | `refused-path` (drive-relative) or `escapes-root` (outside) |
-| `\\?\C:\...`, `\??\C:\...`, `\x` | extended, NT or rooted spelling; cannot be verified relative to the root | `refused-path`, `escapes-root` or `missing` |
+| fixed local NTFS, plain directory | fixed, local, `\Device\...`, NTFS | native reader |
+| reparse or non-directory root | reparse or missing directory attribute | adapter: volume text, exit 2; core: `changed` |
+| fixed drive, ReFS or FAT volume | fixed, local, not NTFS | adapter: volume text; core: fallback |
+| mapped network or removable volume | `DRIVE_REMOTE`/`DRIVE_REMOVABLE`, remote or removable device, or `\\?\UNC\` | adapter: volume text; core: fallback |
+| volume mounted at a folder | parent is a mount-point reparse | `symlinked-parent` (parent slot) |
+| Windows without the NT API | probe raises | `no-nt-api` refusal |
 
-Not refused, deliberately: an in-root absolute spelling such as `C:/work/run/x.jsonl` keeps the
-legacy `absolute-path` warning and containment branch (`src/runevidence/checks/files.py:944-1004`),
-because the precheck sees the reduced components. A hard link is not a reparse point and opens
-normally, the same as POSIX: the folder boundary is a name boundary, not an inode boundary. A
-short 8.3 name is a name in the same directory, not an escape.
+## 5. The native walk
 
-`_shape_problem` gains a third value, `windows`, so `_targeted_failure` selects this text
-without guessing; POSIX never produces it.
+The native walk keeps the POSIX properties: it anchors on the held root instead of a `dir_fd`,
+proves no parent swap by opening each name relative to the verified parent, and reads through the
+same `os.read` loop on a CRT fd. Identity is the one row that differs; section 10 covers it.
+
+1. Take `native.handle`; never reopen the root.
+2. Each parent: `NtCreateFile` with `RootDirectory=parent_handle`, the single component as the
+   name, `FILE_READ_DATA|FILE_TRAVERSE|FILE_READ_ATTRIBUTES|SYNCHRONIZE`,
+   `FILE_DIRECTORY_FILE|FILE_OPEN_REPARSE_POINT|FILE_SYNCHRONOUS_IO_NONALERT`, share
+   `FILE_SHARE_READ|FILE_SHARE_WRITE`, no delete sharing. Every open sets `OBJ_CASE_INSENSITIVE`
+   (0x40), so the NT namespace matches case as Win32 does; the scanner passes 0, a difference.
+3. On `STATUS_NOT_A_DIRECTORY`, make one attribute-only re-open of the component without
+   `FILE_DIRECTORY_FILE` and with `FILE_OPEN_REPARSE_POINT`; a reparse attribute is
+   `symlinked-parent`, anything else `changed`. That mirrors `_parent_component_state`
+   (`files.py:466-482`), so a parent-slot symlink to a *file* is not misreported. The probe
+   handle closes on every success and failure path; no handle leaks per probe.
+4. The leaf: `FILE_READ_DATA|FILE_READ_ATTRIBUTES|SYNCHRONIZE`,
+   `FILE_NON_DIRECTORY_FILE|FILE_SEQUENTIAL_ONLY|FILE_OPEN_REPARSE_POINT`, share
+   `FILE_SHARE_READ` only. Files do not share write. A reparse attribute is a link candidate;
+   any non-disk or non-regular result is `changed`.
+5. Wrap the leaf `HANDLE` with `msvcrt.open_osfhandle(handle, os.O_RDONLY|os.O_BINARY)`; the CRT
+   fd becomes `_Protected.fd`, so `os.fstat`, `os.read` and `stat.S_ISREG` stay unchanged.
+6. `_Protected` keeps its slots (`state`, `fd`, `parent_fd`, `leaf`, `before`) and gains a
+   `backend` tag plus a distinct `win_parent` field for the Windows `HANDLE`. No raw `HANDLE` is
+   stored in `parent_fd` or passed to `os.close`. `_post_read_stat` dispatches on the backend;
+   `_close_protected` closes `parent_fd` with `os.close` and `win_parent` with `CloseHandle`.
+
+The POSIX walk holds only the immediate parent for the leaf (`:613-657`); the Windows walk does
+the same except the root context, which lives for the extract. A held folder handle without delete
+sharing blocks renaming or replacing that folder, not a sibling entry; the leaf name is re-checked.
+
+## 6. Leaf reparse policy
+
+On the leaf, `FILE_OPEN_REPARSE_POINT` opens the entry, not its target. If the attributes show a
+reparse point, `FSCTL_GET_REPARSE_POINT` fills a `REPARSE_DATA_BUFFER`: `ReparseTag` (32 bits),
+`ReparseDataLength` (16), `Reserved` (16), then tag data; offsets are bytes from the start.
+
+| Tag | Value | Data | State |
+| --- | --- | --- | --- |
+| `IO_REPARSE_TAG_SYMLINK` | `0xA000000C` | `SubstituteName`, `Flags` | resolved below |
+| `IO_REPARSE_TAG_MOUNT_POINT` | `0xA0000003` | junction or volume mount | `changed` (refused, not followed) |
+| cloud family, `IO_REPARSE_TAG_ONEDRIVE`, `WOF`, `DEDUP` | cloud tags, `0x80000017`, `0x80000013` | none | `unreadable` |
+| `IO_REPARSE_TAG_LX_SYMLINK` / `_AF_UNIX` | `0xA000001D` / `0x80000023` | none | `unreadable` |
+| `IO_REPARSE_TAG_APPEXECLINK` | `0x8000001B` | none | `unreadable` |
+| anything else | any | none | `unreadable` |
+
+Only `IO_REPARSE_TAG_SYMLINK` is followed. `SubstituteName` is the target the filesystem uses and
+the only name read; `PrintName` is display text, may differ in case or form, and is never opened.
+`Flags & SYMLINK_FLAG_RELATIVE` (1) means the substitute is relative to the link's parent;
+otherwise it is absolute and almost always starts `\??\`. Cleanup runs before any open:
+
+- `\??\UNC\...`, `\\?\...`, `\??\Volume{GUID}\...`, `Volume{GUID}` and `GLOBALROOT` are refused,
+  never reduced to a root-relative name: `escapes-root` when the namespace cannot be attributed,
+  `refused-alias` when the shape cannot be verified.
+- A drive-absolute `\??\X:\...` is normalized only when the drive and the following components
+  match the root's `final_path` exactly, case by case; the remainder becomes root-relative
+  components, checked again, and a case-only or partial match is `escapes-root`.
+- A rooted target (exactly one leading backslash, no drive, `\x`) is `refused-alias` identically
+  on Python 3.10 and 3.14: `ntpath.isabs` returns True before 3.13 and False from 3.13, so the
+  reader classifies rootedness itself and never calls `_is_absolute` on a target. A doubled
+  backslash is a UNC form, refused above.
+- A relative substitute is split on `/` after backslash normalization and passed to
+  `_resolve_alias(root, parents, substitute)`; `..` may climb only out of those parents, and a
+  `..` inside the target itself is `refused-alias`.
+
+Resolution re-enters `_open_protected_native(native, parts, depth + 1)` with the same
+`_NativeRoot`, so the anchor is retained and `_MAX_SYMLINK_DEPTH` applies; every resolved
+component is spelling-checked, and a failure is `refused-alias`. A leaf directory reparse fails
+`FILE_NON_DIRECTORY_FILE` before tag inspection, so it is `changed`, not alias-resolved, whether
+symlink or junction. POSIX resolves an outside directory symlink first and reports `escapes-root`;
+that divergence is documented in section 11, and a leaf junction is never followed.
+
+## 7. Spelling enforcement inside the reader
+
+The rules are enforced in `_open_protected_native` on every component before `NtCreateFile`, and
+that check is authoritative. Workspace member reads, edit rehash, the adapters and TensorBoard
+call the reader directly and never pass through `_prepare_target`; `metrics.jsonl:hidden` must be
+refused before any open, or the reader would open a stream whose bytes are not the file's.
+`_parts_for` runs first. Refuse when a component
+contains `:` or ends in `.` or a space, or when its device stem matches:
+
+```python
+stem = component.split(".", 1)[0].rstrip(" ").upper()
+reserved = stem in {"CON", "PRN", "AUX", "NUL", "CLOCK$", "CONIN$", "CONOUT$"}
+numbered = re.fullmatch(r"(COM|LPT)([1-9]|\u00b9|\u00b2|\u00b3)", stem)
+```
+
+This reproduces Win32 parsing: the base is before the first dot, trailing spaces are ignored, an
+extension does not rescue a reserved name, and the superscript COM/LPT forms are reserved. The
+reason is Win32 compatibility, not a device open: `NtCreateFile` does no Win32 parsing, so `NUL`
+and `file:stream` would be literal names, while every Win32 caller reads them as a device or
+stream.
+
+**Delivered precedence.** An embedded NUL in a targeted artifact stays the delivered
+`missing-file` plus `claim-at-risk` (`tests/test_artifact_path_errors.py:73-83`). The precheck
+returns `None` for a NUL path, so `_prepare_target`'s branch runs; NUL never becomes
+`refused-path`. Existing shape messages keep precedence, and Windows spellings are enforced only
+for components that reach the native reader.
+
+`_shape_problem` (`:433-446`) takes only `raw` and returns `empty` first, so `\\?\C:\...`
+classifies as `empty`, and a raw scan would reject every in-root `C:` spelling. The checks
+therefore sit after `_targeted_parts`/`_absolute_parts`, on those components, including
+link-resolved ones. `_shape_problem` gains `windows` after `dotdot` and `empty`, for message
+selection only; `_stat_path` and `_absolute_path_finding` keep their order and text. In
+`_targeted_failure`, `refused-path` narrows to `dotdot`, `windows`, then the existing text.
 
 New fixed text, reachable only on Windows:
 
@@ -214,227 +276,265 @@ New fixed text, reachable only on Windows:
 Hint: Windows treats names such as `NUL` or `file:stream` as devices or streams, and strips a
 trailing dot or space. Use the exact on-disk relative name.
 
-**Inference.** A single text for all Windows spelling refusals is preferable to five texts: the
-action is identical, the text stays value-free, and it reuses `refused-path` and
-`locator-unreadable` rather than adding a finding code.
+## 8. Absolute spellings and `_within`
 
-## 6. Volume support and capability
+The native reader accepts manifest-relative components only. For an absolute in-root spelling,
+the components must match the root's `final_path` exactly, case by case, before the remainder is
+used; only then is it opened natively, with the existing `absolute-path` warning. A case-only
+prefix, a short 8.3 form, or any other inexact attribution keeps the legacy branch and its
+warning. Absolute legacy reads stay on the weaker path, outside the native guarantee; adapter
+manifests write relative paths, so every adapter read is native.
 
-The capability is a predicate, not a constant, because support depends on the root's volume. The
-new name is `_win_protected(root)`; a module-level `_WIN_PROTECTED` boolean could not express
-"Windows against a supported volume" when one process reads two volumes.
+`_within` case folding cannot authorize a native open. `_real`/`_within` use `os.path.normcase`,
+which lowercases on Windows, and compare resolved strings (`:86-104`). Two spellings differing
+only in case compare equal, and `resolve()` follows the links the walk refuses. `_within` is a
+pathname claim, not a handle-relative proof; exact-case attribution is the stronger rule needed.
 
+## 9. Public validation path
+
+The precheck sequence: (1) NUL defers to `_prepare_target` (delivered `missing-file`);
+(2) containment runs first, so an outside spelling keeps `escapes-root`; (3) the Windows component
+check runs only inside the root and only for `targeted=True`, so legacy outcomes are unchanged;
+(4) the check covers link-resolved components too, the walk-level check is authoritative, and
+`_prepare_target` only selects text.
+
+```python
+if targeted:
+    native, refusal = _targeted_native(root)
+    if refusal is not None:
+        return _targeted_failure(art, out, refusal)
+    state, shape = _targeted_precheck(root, art, native)
+    if state is not None:
+        return _targeted_failure(art, out, state, shape=shape)
+target = _prepare_target(...)
 ```
-_WIN_PLATFORM = os.name == "nt"
 
-def _win_protected(root: Path) -> bool:
-    if not _WIN_PLATFORM:
-        return False
-    try:
-        absolute = abspath(root); drive = splitdrive(absolute)[0]
-        h = CreateFileW(absolute, backup_semantics | open_reparse_point)
-        require(directory and not reparse and not cloud and not offline)
-        require(GetDriveTypeW(drive + "\\") == DRIVE_FIXED)
-        require(GetVolumeInformationByHandleW(h) == "NTFS")
-        return True
-    except OSError:
-        return False
+`_targeted_precheck` runs: NUL deferral; `_targeted_parts` (a None is `refused-path`);
+definitive containment for a UNC, volume-GUID, device or other-root absolute spelling
+(`escapes-root`, without any stat); the Windows component check (`refused-path`, shape `windows`);
+and, when a native root is held, an attribute-only parent walk returning `symlinked-parent` at the
+first reparse parent. It opens no data and does not repeat the leaf classification.
 
-def _protected_reads_available(root: Path) -> bool:
-    return _DIR_FD or _win_protected(root)
-```
+An outside UNC spelling is never stat'ed before containment: the precheck classifies it from the
+spelling and returns `escapes-root`, so `_prepare_target` is not called. A missing or dangling
+outside junction therefore yields `path_escapes_root` or `symlinked-parent`, not
+`reference-failed`. POSIX ordering is unchanged.
 
-`_open_protected` selects the native branch with `_win_protected(root)`; cache that boolean per
-absolute root for one check pass so a 1,000-artifact folder does not re-probe the volume 1,000
-times. Each adapter gate calls `_protected_reads_available(root)` once before extraction; tests
-may monkeypatch `_win_protected` to force the fallback or the refusal.
+## 10. Identity, state and failure closed
 
-Volume table:
+`FILE_ID_INFO` is a 16-byte `FileId.Identifier` plus a 64-bit `VolumeSerialNumber`, represented as
+`(int(volume_serial), int.from_bytes(identifier, "little"))`. `_Protected` carries a `backend`
+tag, an `identity` field and a native id. `_pre_identity(opened)` is POSIX
+`_identity(opened.before)` or the stored native pair; `_current_identity(opened, current)` is
+POSIX `_identity(current)` or `FILE_ID_INFO` from the CRT fd's handle; `_post_read_identity(opened)`
+is POSIX `_identity(_post_read_stat(opened))`, the fresh native name query, or `None` on the path
+fallback.
 
-| Root | `GetDriveTypeW` / FS | `_win_protected` | Adapter |
+**Pre-read and double open.** `_pre_identity` and `_current_identity` both query the same
+handle, so comparing them can never differ; no such comparison is added. The POSIX
+lstat-vs-fstat shape is replaced by the handle identity captured at the relative open (the kernel
+bound the name to the object against the verified parent) plus the opened-path bookkeeping.
+`_read_snapshot_parts` keeps `os.fstat` for mode and size. The only native identity comparison is
+post-read: re-open the leaf by name through the held parent and compare `FILE_ID_INFO`; that
+second open is the sole Windows equivalent of the POSIX name stat.
+
+The conversion list is `:690-708`, `:1507-1508`, `:1536`, `:1591-1596` in
+`_read_tensorboard_snapshot` (`:1550-1596`), `:1668-1669` and `:1700-1701`. On POSIX and the
+fallback, `_post_read_identity` calls the module-global `_post_read_stat` so existing
+monkeypatches keep coverage; all four `opened.before` asserts are unchanged.
+
+NTSTATUS mapping is total, with no new finding or exit code:
+
+| NTSTATUS | Value | State |
+| --- | --- | --- |
+| `STATUS_OBJECT_NAME_NOT_FOUND` / `_PATH_NOT_FOUND` | `0xC0000034` / `0xC000003A` | `missing` |
+| `STATUS_OBJECT_NAME_INVALID` | `0xC0000033` | `refused-path` |
+| `STATUS_OBJECT_NAME_COLLISION` | `0xC0000035` | `changed` |
+| `STATUS_SHARING_VIOLATION` / `STATUS_ACCESS_DENIED` | `0xC0000043` / `0xC0000022` | `unreadable` |
+| `STATUS_DELETE_PENDING` | `0xC0000056` | `unreadable` |
+| `STATUS_REPARSE_POINT_NOT_RESOLVED` | `0xC000028A` | `symlinked-parent` (parent), `unreadable` (leaf) |
+| `STATUS_NOT_A_DIRECTORY` | `0xC0000103` | `changed` (parent, after the probe) |
+| `STATUS_FILE_IS_A_DIRECTORY` | `0xC00000BA` | `changed` (leaf) |
+| anything else | any | `unreadable` |
+
+`STATUS_DELETE_PENDING` normally surfaces to Win32 as `ERROR_ACCESS_DENIED`; it is `unreadable`,
+never `changed`, because a pending delete is an access condition, not evidence of replacement.
+
+**Sharing rule.** Windows evaluates sharing when a handle is opened, against every existing
+handle. A prior handle granted DELETE access makes any new open that does not share delete fail
+with `STATUS_SHARING_VIOLATION`, whatever share mode that prior handle declared. The post-read
+re-open is the detector: it fails and the bytes are not accepted. There is no delete-pending flag
+to observe and no separate state to read.
+
+| Event | Native result | State | Public outcome |
 | --- | --- | --- | --- |
-| fixed local NTFS, ordinary directory | `DRIVE_FIXED` / `NTFS` | true | native reader |
-| fixed local NTFS, reparse or cloud root | reparse / recall / offline | false (root refused) | volume refusal text |
-| ReFS, FAT, exFAT | `DRIVE_FIXED` / not `NTFS` | false | volume refusal text |
-| removable or mapped network drive | `DRIVE_REMOVABLE` / `DRIVE_REMOTE` | false | volume refusal text |
-| UNC root or no drive letter | not a fixed local drive | false | volume refusal text |
-| Windows without the NT API | probe fails | false | volume refusal text |
-| POSIX with `dir_fd` | not evaluated | false | existing POSIX path |
+| Reparse or non-directory root | admission refusal | adapter volume text; core `changed` | exit 2, or `artifact-changed` |
+| Root missing or denied | not-found / denied | `missing` / `unreadable` | `missing-file` / `locator-unreadable` |
+| Parent reparse, or not a directory | reparse / type | `symlinked-parent` / `changed` | `artifact-changed` |
+| Leaf missing, junction, not regular | not-found / directory / type | `missing` / `changed` | `missing-file` / `artifact-changed` |
+| Leaf symlink in root | tag + substitute | alias policy | recurse on the same anchor |
+| Leaf symlink outside or unsupported | tag + target | `escapes-root` / `refused-alias` | containment refusal |
+| Any other reparse tag | tag | `unreadable` | `locator-unreadable` |
+| Pre or post id differs, leaf gone | two ids / not-found | `changed` | `artifact-changed` |
+| Post-read sharing violation, unknown | NTSTATUS | `unreadable` | `locator-unreadable` |
+| Over cap | read total | `over-cap` | existing over-cap handling |
+| Spelling refused | precheck or walk | `refused-path` | `locator-unreadable` |
 
-The reader also refuses a cloud placeholder leaf at open time: a cloud-family reparse tag
-(`IO_REPARSE_TAG_CLOUD`, the numbered variants, `IO_REPARSE_TAG_ONEDRIVE`) is not a symlink or
-junction and is not followed. It maps to `unreadable` with the existing fixed text. Root-level
-cloud detection is best effort; the per-leaf refusal is the actual boundary.
+## 11. Adapter integration and compatibility
 
-## 7. Adapter integration and compatibility
-
-Each of the four gates becomes:
-
-```
-if not check_files._protected_reads_available(root):
-    raise AdapterError(<existing text on a non-Windows host, or the volume text on Windows>)
+```python
+native = check_files._admit_native_root(root)   # raises _NativeRootRefusal
+if native is None and not check_files._DIR_FD:
+    raise AdapterError(<existing POSIX-host text>)
 ```
 
-No other adapter behavior changes. The existing read calls, caps, run layout, manifest shapes and
-exit code 2 for an adapter refusal stay exactly as they are.
+Both `discover` and `extract` begin with that admission, so an unsupported volume or reparse root
+produces the volume sentence even if discovery would have failed. `extract` holds the context and
+passes it to every `_read_snapshot_parts(root, parts, cap=..., native=native)` call (Sacred
+`:227`, W&B `:227`). Read calls, caps, run layout, manifest shapes and exit code 2 are unchanged.
 
-Refusal texts: on a non-Windows host without `dir_fd`, each adapter keeps its existing string
-verbatim (Sacred `:85-86`, Keras `:56-57`, Lightning `:63-64`, W&B `:85-86`), which is true
-there. On Windows with an unsupported volume or root, one shared fixed sentence is used, with
-the adapter name as the only variable: "the NAME adapter needs protected reads that this Windows
-host cannot provide for this folder; use --adapter generic. Nothing was written."
+On a non-Windows host without `dir_fd`, each adapter keeps its string verbatim (Sacred `:85-86`,
+Keras `:56-57`, Lightning `:63-64`, W&B `:85-86`), which is true there. On Windows with a proven
+unsupported volume or reparse root, one shared sentence is used, with the adapter name as the
+only variable: "the NAME adapter needs protected reads that this Windows host cannot provide for
+this folder; use --adapter generic. Nothing was written." A transient root-open failure uses the
+existing unreadable-root error, not this sentence.
 
-**Inference.** Keeping the POSIX-worded string on Windows would be false. The new sentence is
-the one distinct volume-type refusal this design needs; it adds no exit code.
+Other callers: core targeted checks, TensorBoard, workspace reads and rehash get the native
+reader through `_read_snapshot_parts` (`src/runevidence/workspace.py:295-299`,
+`src/runevidence/edit.py:853-858`), each admitting its own root. MLflow and the summary refresh
+keep `summaries.read_bounded` (`:154-156`, `195-206`); the legacy streaming hash stays
+unprotected (`files.py:1383-1388`); the path fallback gains no warning or finding.
 
-Callers outside the four adapters: core targeted checks, TensorBoard, workspace manifest reads
-and locator rehash get the native reader automatically because they call `_read_snapshot_parts`
-(`src/runevidence/workspace.py:295-299`, `src/runevidence/edit.py:853-858`). MLflow and the
-summary refresh keep `summaries.read_bounded` and its `_read_direct` fallback
-(`src/runevidence/summaries.py:147`, `181-234`). The legacy streaming hash is unprotected before
-and after (`src/runevidence/checks/files.py:1383-1388`).
+**Sacred junction gap.** Sacred filters run directories with `Path.is_symlink()`
+(`packages/runevidence-sacred/src/runevidence_sacred/adapter.py:267-273`), false for a junction,
+so a junction-only run reaches the read, which refuses `symlinked-parent`; the `AdapterError`
+differs from the symlink case. The sweep and test plan cover it.
 
-The path fallback remains, is still selected whenever `_win_protected(root)` is false, and gains
-no warning, log line or finding. It stays documented as the weaker path.
+| Case | POSIX `dir_fd` | Windows native |
+| --- | --- | --- |
+| Leaf directory symlink or junction | alias policy, then non-regular `changed`; outside is `escapes-root` | `FILE_NON_DIRECTORY_FILE` `changed` before tag inspection |
+| Root is a link or junction | root `O_NOFOLLOW` fails as `changed` | core `changed`; adapter volume text |
+| Core check on a reparse root | `changed`; path fallback follows | refuses, never falls back |
+| Core read under an in-root junction parent | `symlinked-parent` | `symlinked-parent` (same) |
 
-## 8. Documentation changes and the existing inconsistency
+## 12. Documentation changes
 
-The following public statements become stale and must change with the implementation:
+The following statements become stale with the implementation:
 
 - `docs/platform.md:24-27` marks Keras, Lightning, Sacred and W&B as refused on Windows;
   `:29-33` says "The three refusing adapters" while the table lists four.
-- `docs/qualification.md:249-252` and `docs/adapters.md:112-113`, `128-129`, `146-151`,
-  `166-167` repeat the POSIX-only requirement.
+- `docs/qualification.md:249-252`, `docs/adapters.md:112-113`, `128-129`, `146-151`, `166-167`,
+  `tests/test_e2e_qualification.py:157-158`, and the four package READMEs: Keras `:19`,
+  Lightning `:22`, Sacred `:33`, W&B `:20`.
+- `docs/schema-0.3-locators.md:96-99` and `docs/schema-0.4-csv-cell.md:139-142` say the parent
+  race is not closed on Windows and no parity is claimed.
 - `README.md:1515-1517` names Keras, Lightning and Sacred and omits W&B; `1520-1521` links the
   POSIX explanation.
 
-A second, older inconsistency is about directory reads. `docs/platform.md:52-53` and
-`docs/qualification.md:247-248` say directory-artifact checking is Linux-only, while
-`src/runevidence/directory_scanner.py:1409-1410` implements a Windows backend and
-`tests/test_directory_scanner.py:575-608` exercises it on Windows. That is a backend, not an
-admitted feature: the directory-artifact gate remains Linux/ext4 only, and the docs should say
-so rather than implying no Windows reader exists.
+Directory artifacts need two separate statements. Authoring is Linux-gated in the CLI
+(`src/runevidence/cli.py:3351-3352`, `3386-3387`, `3094-3095`). The public read-only opt-in has
+no platform gate: it calls `scan_directory` (`src/runevidence/checks/files.py:1771`), which on
+Windows reaches `_WindowsBackend` (`src/runevidence/directory_scanner.py:527-533`). The docs
+should name both; this RFC adds no Windows admission and does not call the text false.
 
-Required wording after implementation:
+## 13. Test plan, CI and verification
 
-- Platform matrix and prose: four adapters "yes on fixed local NTFS; refused on other Windows
-  volumes"; the native reader opens each component relative to its verified parent, refuses
-  parent reparse points, and checks `FILE_ID_INFO` before and after.
-- Qualification and adapter pages: protected reads are POSIX `dir_fd` or Windows native NT
-  relative open on fixed local NTFS; ReFS, FAT, network, removable and cloud roots refuse.
-  Remove "POSIX directory-descriptor" as the only supported mechanism.
-- README platform behaviour: all four adapters, fixed local NTFS, other volumes refuse, and the
-  path fallback is documented as weaker.
+Two selectors replace the capability probe. `_native_reader_on()` is a module predicate a test
+can monkeypatch false; `_DIR_FD` keeps its POSIX meaning. The fallback is selected by
+`not _DIR_FD and not native`; a fallback test forces both, since `_DIR_FD` alone is not enough.
 
-## 9. Test plan, CI and verification
-
-Collection changes:
-
-- Remove the four module-level `pytestmark` skips (Sacred `:15-18`, Keras `:15-18`,
-  Lightning `:15-18`, W&B `:16-19`) and gate individual tests on
-  `_protected_reads_available(tmp_path)` through a fixture.
-- Keep `_DIR_FD` monkeypatch and path-fallback tests meaningful: a test that sets
-  `_DIR_FD = False` must also force `_win_protected` false, or run only where the native
-  capability is false. Today those are Sacred `:288-292`, Keras `:126-139` and Lightning
-  `:81-94`; W&B has none, a gap to close. The fallback tests at
-  `tests/test_scan_walker.py:475-483` and `tests/test_summaries.py:137-160` stay unchanged.
-- Keep POSIX-only tests, including `tests/test_locator_safety.py:168-190`, gated on `_DIR_FD`;
-  the Windows parent case is a separate native test.
+- Remove the four module-level `pytestmark` skips (Sacred `:15-18`, Keras `:15-18`, Lightning
+  `:15-18`, W&B `:16-19`) and gate tests with a fixture reporting the capability for `tmp_path`.
+  Removal is per test, never per module.
+- The pre-read identity test that mutates `st_ino` and forbids `os.read`
+  (`tests/test_scan_walker.py:399-414`) selects the fallback with both selectors false. The two
+  patch-based `_post_read_stat` tests are scoped to the POSIX/fallback branch (`:417-465`), and
+  the fallback-named test (`:417-434`) forces the native capability false.
+- The `_DIR_FD = False` refusal tests (Sacred `:288-292`, Keras `:126-135`, Lightning `:81-90`;
+  W&B has none) also force the native capability false. `tests/test_locator_safety.py:168-195`
+  stays POSIX-gated; the summary fallback tests (`tests/test_summaries.py:136-159`) are unchanged.
 
 New native tests, marked `windows` in the style of `tests/test_directory_scanner.py:131`:
 
 | Test | What it proves |
 | --- | --- |
-| junction parent | a parent reparse point is `symlinked-parent`, finding text and exit 1 unchanged |
-| hard-linked leaf | a hard link is opened normally and reports the same `FILE_ID_INFO`; documented name-boundary limit |
-| device names, ADS, trailing dot or space | `NUL`, `nul.txt`, `COM1.log`, `file:stream`, `name.` and `name ` are `refused-path`, exit 1; no stream is opened |
-| drive-relative spelling | `C:x` is `refused-path`; `C:/outside/x` is `escapes-root` |
-| in-root absolute spelling | the legacy `absolute-path` warning and the read are unchanged |
-| held-handle parent swap | while the reader holds the parent, rename and junction replacement fail; the read of the original succeeds |
-| injected post-read id mismatch | a different `FILE_ID_INFO` maps to `changed`, and no bytes are accepted |
-| capability false | `_win_protected` forced false gives exit 2, no manifest, exact volume text |
-| cloud placeholder | a cloud reparse leaf is `unreadable` (injected tag, because CI cannot create a real placeholder) |
+| junction parent | parent reparse is `symlinked-parent`, text and exit 1 unchanged |
+| reparse root | adapter exit 2 with volume text; core `changed`; never `symlinked-parent`; no fallback |
+| leaf symlinks | in-root resolves under `_resolve_alias` and reads on the same anchor; outside is `escapes-root` |
+| `\??\` absolute target | in-root substitute normalized and read; outside refused |
+| relative target with `..` | may climb real parents; `..` in the target is `refused-alias` |
+| non-symlink tags | mount point, cloud, WOF, dedup, LX, AF_UNIX, AppExecLink map per section 6 |
+| device forms | `NUL`, `NUL .txt`, `nul.txt`, `COM1.log`, `COM\u00b9.txt`, `file:stream`, `name.`, `name ` are `refused-path` |
+| drive-relative and outside | `C:x` is `refused-path`; `C:/outside/x` and UNC are `escapes-root` without a stat |
+| in-root absolute | exact long `final_path` attributed; its 8.3 form and case-only prefix stay legacy |
+| held-handle swap | `_TEST_AFTER_PARENT_OPEN` renames and junction-replaces the held parent; the original is read |
+| injected tag and id | `_TEST_REPARSE_BUFFER` fakes the tag; a different `FILE_ID_INFO` is `changed` |
+| post-read sharing violation | `STATUS_SHARING_VIOLATION` is `unreadable`; no fallback read |
+| capability false | exit 2, no manifest, exact volume text |
+| Sacred junction run | a junction-only run directory produces the documented `AdapterError` |
+| core-check tightening | a validated manifest with an in-root junction parent becomes `artifact-changed` |
 
-CI placement:
+`_TEST_AFTER_PARENT_OPEN` is a module-private callable invoked after each parent open, and
+`_TEST_REPARSE_BUFFER` a module-private bytes override for `FSCTL_GET_REPARSE_POINT`, in the style
+of the scanner's private policy seam. Both default to `None`.
 
-- `windows-latest` is a fixed local NTFS root, so `_win_protected` is true there. The native
-  tests run on the three Windows jobs: 3.10 latest, 3.14 latest and 3.10 minimum
-  (`../.github/workflows/ci.yml:35-48`).
-- The POSIX suites and refusal tests run on every job; macOS (`ci.yml:46-48`) proves the
-  fallback. `tests/conftest.py:174-189` already provides `make_dir_link`, a junction via
-  `mklink /J` without elevation.
+CI: `windows-latest` is a fixed local NTFS root, so admission succeeds; the native tests run on
+the three Windows jobs (`.github/workflows/ci.yml:34-47`) and the POSIX suites run everywhere.
+macOS runs the POSIX walk because `_DIR_FD` is true, so it does not prove the fallback; no CI host
+lacks `dir_fd`, and the fallback runs only when both selectors are forced. Untestable in CI:
+ReFS/FAT/exFAT/network/removable/volume-GUID roots, a real cloud placeholder, 128-bit ReFS ids, a
+volume mounted into a folder, a microsecond race, Windows Server/ARM64/locales, long paths.
 
-Cannot be tested in CI:
+Verification: (1) on Linux and macOS run the full suite and a fixed corpus before and after,
+comparing `validate --json` bytes; on Linux assert `_DIR_FD` true, no native admission, and the
+Windows branch never evaluated. (2) On Windows run the corpus with the native reader and with the
+native selector false; findings and link states must match. (3) On a Windows VM with a ReFS
+volume and a mapped drive, each adapter exits 2 with the volume text, a junctioned root exits 2,
+and a clean fixed NTFS root matches Linux. (4) Grep for stale POSIX-only text and re-run the
+adapter suites with module skips removed.
 
-- ReFS, FAT, exFAT, network, removable and volume-GUID roots: GitHub-hosted `windows-latest`
-  offers only a fixed local NTFS workspace.
-- A real OneDrive or Dropbox placeholder, 128-bit ReFS ids, a volume mounted into a fixed
-  drive's folder (the section 11 gap), a hostile microsecond race, Windows Server, ARM64,
-  non-English locales, and long paths without policy.
+## 14. Admission request and compatibility contract
 
-Verification plan:
-
-1. On Linux and macOS, run the full suite and a fixed report corpus before and after; compare
-   `validate --json` bytes for identical findings, ordering and exit codes. On Linux, assert
-   `_DIR_FD` stays true, `_win_protected` false, and the Windows branch is never evaluated.
-2. On Windows, run the corpus with the native reader and with `_win_protected` forced false;
-   clean-file findings must match, and link cases must match their expected states.
-3. Manual qualification on a Windows VM with a ReFS volume and a mapped network drive: each
-   adapter exits 2 with the volume text, a junctioned root exits 2, and a clean fixed NTFS root
-   produces the same manifest as Linux.
-4. Grep for stale "POSIX directory-descriptor" and "three refusing" text, and re-run the four
-   adapter suites with module skips removed; a failure must name the missing capability.
-
-## 10. Admission request and compatibility contract
-
-Request to the review panel: admit lifting the documented Windows safety boundary for these
-four adapters, limited to fixed local NTFS, on the mechanism and evidence above.
-
-The request is bounded because the native reader proves the same property as the POSIX walk:
-each component opens relative to the handle verified immediately before it, so the chain checked
-is the chain opened. Parent reparse points are refused, leaf links follow one policy, and
-identity is checked before and after. The fallback remains for every other case.
-
-Compatibility contract:
+Request to the review panel: admit lifting the documented Windows safety boundary for these four
+adapters, limited to fixed local NTFS, on the mechanism and evidence above. The request is bounded
+because the native reader proves the same property as the POSIX walk: each component opens
+relative to the handle verified immediately before it, the root is proven on its own handle,
+reparse roots and parents refuse, leaf symlinks follow one policy, and identity is checked before
+and after. The fallback remains only for roots never admitted.
 
 1. No manifest, schema, CLI flag, command, finding code or exit code is added or changed.
-2. POSIX with `dir_fd` keeps the same code path, identity values, finding texts and exit codes.
-   The evidence is the unchanged branch plus the byte-identical corpus comparison in section 9.
-3. On Windows, the four adapters change from exit 2 refusal to success on a supported root.
-   Unsupported roots still exit 2, with the new fixed volume sentence and no manifest.
-4. `_DIR_FD` keeps its meaning: POSIX `dir_fd` availability and the path-fallback selector.
-   `_win_protected` is additive and can be forced false in tests.
-5. The new spelling refusals reuse `locator-unreadable`, so the exit code is the existing 1.
-6. The path fallback is not removed and gains no output; core checks on unsupported volumes
-   stay silently on the weaker path. Nothing reads a network, writes a manifest or changes the
-   offline guarantee.
-7. Rollback is a code revert of the predicate and the native branch; there is no runtime flag
-   and no stored state to migrate.
+2. POSIX with `dir_fd` keeps the same code path, identity values, finding texts and exit codes;
+   the evidence is the unchanged branch plus the byte-identical corpus comparison.
+3. On Windows the four adapters change from exit 2 to success on an admitted root; unsupported
+   roots still exit 2 with the new fixed sentence and no manifest.
+4. `_DIR_FD` keeps its meaning; `_native_reader_on` is additive, consulted only when `_DIR_FD`
+   is false, and can be forced false in tests.
+5. Spelling refusals reuse `locator-unreadable`, so the exit code is the existing 1.
+6. The path fallback is not removed and gains no output; unsupported volumes stay silently on
+   the weaker path, and nothing reads a network or writes a manifest.
+7. The Windows differences are the four rows in section 11, each documented and each stricter
+   than or equal to the fallback.
+8. Rollback is a code revert of the admission helper and the native branch; there is no runtime
+   flag and no stored state.
+9. Core checks are deliberately tightened on supported Windows roots: `validate`, TensorBoard,
+   workspace load and rehash move from the fallback to the native walk, so an in-root junction
+   parent that reads today becomes `symlinked-parent`/`artifact-changed`, or a manifest-load
+   error. That is the point of the change, and it is listed in section 11.
 
-## 11. Non-goals, residual risks and open questions
+## 15. Non-goals and residual risks
 
-Non-goals:
+Non-goals: no native reader for `summaries.read_bounded`; no Windows admission for directory
+artifacts, authoring or read-only; no ReFS, FAT, exFAT, network, removable, cloud, long-path or
+`\\?\` support. `FILE_ID_INFO` can represent 128-bit ReFS ids, but ReFS is refused as a volume
+and the scanner's 64-bit identity stays independent. No protection for the legacy streaming
+hash, no change to `_DIR_FD`, the POSIX walk, `_resolve_alias` on POSIX, or any POSIX text. No
+invalid-character policy beyond colon, NUL, device forms, trailing dot or space, and drive
+spellings. No hostile-writer guarantee.
 
-- No native reader for `summaries.read_bounded`, so MLflow and the summary refresh stay on the
-  path fallback.
-- No Windows admission for directory artifacts. The scanner backend exists, but the public
-  feature gate stays Linux/ext4 only.
-- No ReFS, FAT, exFAT, network, removable or cloud-volume support; no long-path or `\\?\`
-  support.
-- No protection for the legacy streaming hash, and no change to `_DIR_FD`, the POSIX walk,
-  `_resolve_alias` on POSIX, or any POSIX finding text.
-- No new invalid-character policy beyond the listed colon, NUL, device, trailing dot or space,
-  and drive spellings.
-- No hostile-writer guarantee. Handles and sharing modes block ordinary replacement, not a
-  kernel filter or a backup-privileged actor.
-
-Residual risks:
-
-- The root open is the one full-path lookup; a swap before it is outside the proof, and the root handle is the trust anchor after it.
-- A hard link inside the root to a file whose other name is outside is read, the same as POSIX:
-  a documented name-boundary limit, not a regression.
-- Cloud detection at the root is best effort; the per-leaf reparse refusal is the real boundary.
-- A network volume mounted under a fixed drive letter could pass the scanner-style
-  `GetDriveTypeW` check if it reports `NTFS`. A future revision should compare the root handle's
-  volume serial with the drive's volume serial; this RFC does not widen the scanner's rule.
-- `FILE_ID_INFO` adds one open and query per artifact; short names and case matching are unchanged.
+Residual risks: the root open is the one full-path lookup, so a swap before it is outside the
+proof. A hard link inside the root to an outside file is read, the same as POSIX. Leaf cloud
+detection is exact by tag; root-level detection is best effort. A mapped network drive is
+rejected by `DRIVE_REMOTE`, `QueryDosDeviceW` and the device query. A remote target could only
+reach the reader through an in-root symlink or folder mount, both refused as reparse points.
+What remains unproven is a device that misreports its locality; `FILE_ID_INFO` adds one open.
