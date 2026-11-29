@@ -90,6 +90,43 @@ jobs:
       - name: Run tests
         run: python -m pytest
 
+  # Advisory Linux scale and memory measurements. This is NOT a required
+  # ruleset context. The job is pinned to ubuntu-latest because /proc and
+  # clear_refs are Linux-only; RUNEVIDENCE_SCALE_REQUIRED=1 turns an
+  # unavailable counter into a failure instead of a skip.
+  scale-memory-advisory:
+    name: scale memory (advisory)
+    runs-on: ubuntu-latest
+    timeout-minutes: 80
+    permissions:
+      contents: read
+    env:
+      RUNEVIDENCE_SCALE_REQUIRED: "1"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            pyproject.toml
+            .github/constraints-minimum.txt
+            packages/runevidence-*/pyproject.toml
+
+      - name: Install package and test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install ".[dev]"
+
+      - name: Install adapter packages
+        run: python -m pip install ./packages/runevidence-hydra ./packages/runevidence-mlflow ./packages/runevidence-tensorboard ./packages/runevidence-sacred ./packages/runevidence-keras ./packages/runevidence-lightning ./packages/runevidence-wandb
+
+      - name: Run scale measurements
+        run: python -m pytest -m scale -q
+
   # Advisory packaging verification. This is NOT a required ruleset context.
   packaging-advisory:
     name: packaging (advisory)

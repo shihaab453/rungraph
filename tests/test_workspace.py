@@ -282,3 +282,20 @@ def test_discovery_refuses_too_many_folders(tmp_path: Path, monkeypatch):
     result = discover(tmp_path)
     assert result.exit_code == 2
     assert any("folders" in error for error in result.errors)
+
+
+def test_member_cap_is_rendered_from_the_tightened_limit(tmp_path: Path, monkeypatch):
+    import runevidence.workspace as workspace_module
+
+    monkeypatch.setattr(workspace_module, "MAX_MEMBERS", 2)
+    for name in ("a", "b", "c"):
+        make_manifest(tmp_path / name)
+    two = [{"id": "a", "path": "a"}, {"id": "b", "path": "b"}]
+    write_workspace(tmp_path, members=two)
+    loaded = load_workspace(tmp_path)
+    assert set(loaded.members) == {"a", "b"}
+
+    three = two + [{"id": "c", "path": "c"}]
+    write_workspace(tmp_path, members=three)
+    with pytest.raises(WorkspaceError, match="at most 2 members are allowed"):
+        load_workspace(tmp_path)

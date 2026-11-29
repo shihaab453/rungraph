@@ -1,0 +1,418 @@
+"""Scale and memory measurement vectors (Linux, opt-in via ``-m scale``).
+
+Each vector runs one fresh child built by :mod:`scale_harness`. The parent
+writes the fixture and ``spec.json`` first, then launches with an absolute
+prepare deadline. The child prepares, resets ``/proc/self/clear_refs``, runs
+exactly one operation and reports post-reset ``VmHWM`` values.
+
+The default suite excludes every node here through the ``scale`` marker. The
+advisory CI job runs ``python -m pytest -m scale -q`` with
+``RUNEVIDENCE_SCALE_REQUIRED=1`` so an unavailable ``/proc`` fails instead of
+skipping.
+"""
+
+from __future__ import annotations
+
+import inspect
+import os
+import platform
+import time
+from pathlib import Path
+
+import pytest
+
+import scale_harness as harness
+import scale_vectors as vectors
+from scale_vectors import scale_fixtures  # noqa: F401 - pytest fixture
+
+pytestmark = [
+    pytest.mark.scale,
+    pytest.mark.skipif(platform.system() != "Linux", reason=harness.LINUX_ONLY_REASON),
+]
+
+PEAK_BUDGET_MB = 300.0
+RATIO_BUDGET = 2.5
+
+
+def _child(
+    spec_path: Path,
+    prepare_deadline: float,
+    operation_deadline_s: float,
+    *,
+    fixed_timeout_s: float | None = None,
+) -> dict:
+    try:
+        return harness.run_child(
+            spec_path,
+            prepare_deadline,
+            operation_deadline_s,
+            fixed_timeout_s=fixed_timeout_s,
+        )
+    except harness.ScaleUnavailable as exc:
+        if os.environ.get(harness.REQUIRED_ENV) == "1":
+            pytest.fail(
+                f"scale measurement unavailable under {harness.REQUIRED_ENV}=1: {exc}"
+            )
+        pytest.skip(f"scale measurement unavailable: {exc}")
+    except (harness.ScaleFailure, harness.PrepareDeadlineExceeded) as exc:
+        pytest.fail(str(exc))
+
+
+def _measure(
+    fixtures: vectors.ScaleFixtures,
+    name: str,
+    root: Path,
+    *,
+    vector: str,
+    prepare_budget_s: float,
+    operation_deadline_s: float,
+    extra: dict | None = None,
+    fixed_timeout_s: float | None = None,
+) -> dict:
+    prepare_deadline = time.monotonic() + prepare_budget_s
+    spec = {
+        "vector": vector,
+        "root": str(root),
+        "operation_deadline_s": operation_deadline_s,
+    }
+    spec.update(extra or {})
+    spec_path = fixtures.write_spec(name, spec)
+    return _child(
+        spec_path,
+        prepare_deadline,
+        operation_deadline_s,
+        fixed_timeout_s=fixed_timeout_s,
+    )
+
+
+def _assert_report(report: dict, *, wall_s: float | None, input_mb: float | None) -> None:
+    assert harness.REPORT_KEYS <= set(report), sorted(report)
+    assert report["outcome"] == "ok", report
+    assert report["reset_gap_kb"] <= harness.RESET_TOLERANCE_KB, report
+    assert report["delta_mb"] >= harness.DELTA_FLOOR_MB, report
+    assert report["delta_mb"] <= PEAK_BUDGET_MB, report
+    assert report["peak_kb"] >= report["baseline_kb"] - harness.RESET_TOLERANCE_KB
+    assert report["nproc"] >= 1
+    assert report["mem_total_kb"] > 0
+    if input_mb is not None:
+        assert report["delta_mb"] <= RATIO_BUDGET * input_mb, report
+    if wall_s is not None:
+        assert report["seconds"] <= wall_s, report
+
+
+# --- V1: combined worst case ----------------------------------------------
+
+
+def test_v1_check(scale_fixtures):
+    report = _measure(
+        scale_fixtures,
+        "v1-check",
+        scale_fixtures.event_root("v1_check"),
+        vector="v1_check",
+        prepare_budget_s=180,
+        operation_deadline_s=90,
+    )
+    _assert_report(report, wall_s=60, input_mb=128)
+    facts = report["facts"]
+    assert facts["findings"] == 0, facts
+    assert facts["results"] == vectors.RESULT_COUNT
+
+
+def test_v1_adapter(scale_fixtures):
+    report = _measure(
+        scale_fixtures,
+        "v1-adapter",
+        scale_fixtures.event_root("v1_adapter"),
+        vector="v1_adapter",
+        prepare_budget_s=180,
+        operation_deadline_s=90,
+    )
+    _assert_report(report, wall_s=60, input_mb=128)
+    facts = report["facts"]
+    assert facts["results"] == vectors.RESULT_COUNT, facts
+    assert facts["artifacts"] == 1
+    assert facts["schema"] == "0.5"
+
+
+# --- V2: exact file boundaries --------------------------------------------
+
+
+def test_v2_tb_accept(scale_fixtures):
+    report = _measure(
+        scale_fixtures,
+        "v2-tb-accept",
+        scale_fixtures.event_root("v2_tb_accept"),
+        vector="v2_tb_accept",
+        prepare_budget_s=180,
+        operation_deadline_s=90,
+    )
+    _assert_report(report, wall_s=60, input_mb=128)
+    assert report["facts"]["findings"] == 0, report["facts"]
+
+
+def test_v2_tb_refuse(scale_fixtures):
+    report = _measure(
+        scale_fixtures,
+        "v2-tb-refuse",
+        scale_fixtures.event_root("v2_tb_refuse"),
+        vector="v2_tb_refuse",
+        prepare_budget_s=180,
+        operation_deadline_s=90,
+    )
+    _assert_report(report, wall_s=60, input_mb=None)
+    facts = report["facts"]
+    assert facts["codes"] == ["hash-mismatch", "locator-unreadable"], facts
+    assert facts["messages"].count(
+        "result 'r1' locator tensorboard:step=0,occurrence=0 was not read "
+        "because the artifact exceeds 128 MiB in 'events.tfevents.probe'"
+    ) == 1
+    post = report["post"]
+    assert post["state"] == "over-cap", post
+    assert post["parts_state"] == "ok"
+    assert post["data_is_none"] is True
+    assert post["size"] == vectors.PLUS_ONE_EVENT_BYTES
+    assert post["reader_digest"] == post["oracle_digest"]
+
+
+def test_v2_csv_accept(scale_fixtures):
+    report = _measure(
+        scale_fixtures,
+        "v2-csv-accept",
+        scale_fixtures.csv_root("v2_csv_accept"),
+        vector="v2_csv_accept",
+        prepare_budget_s=120,
+        operation_deadline_s=60,
+    )
+    _assert_report(report, wall_s=60, input_mb=50)
+    assert report["facts"]["findings"] == 0, report["facts"]
+
+
+def test_v2_csv_refuse(scale_fixtures):
+    report = _measure(
+        scale_fixtures,
+        "v2-csv-refuse",
+        scale_fixtures.csv_root("v2_csv_refuse"),
+        vector="v2_csv_refuse",
+        prepare_budget_s=120,
+        operation_deadline_s=60,
+    )
+    _assert_report(report, wall_s=60, input_mb=None)
+    facts = report["facts"]
+    assert facts["codes"] == ["locator-unreadable"], facts
+    assert len(facts["messages"]) == 1
+    assert "exceeds 50 MiB" in facts["messages"][0]
+
+
+# --- V3: workspace scale --------------------------------------------------
+
+
+def _assert_workspace_members(facts: dict, expected: int) -> None:
+    assert facts["members"] == expected, facts
+    assert facts["errors"] == [], facts["errors"][:5]
+    assert len(facts["run_ids"]) == expected
+    for member_id, run_id in facts["run_ids"].items():
+        assert run_id == f"run-{member_id}", (member_id, run_id)
+
+
+def test_v3_load(scale_fixtures):
+    report = _measure(
+        scale_fixtures,
+        "v3-load",
+        scale_fixtures.workspace(vectors.CI_MEMBER_COUNT),
+        vector="v3_load",
+        prepare_budget_s=240,
+        operation_deadline_s=240,
+    )
+    _assert_report(report, wall_s=240, input_mb=None)
+    _assert_workspace_members(report["facts"], vectors.CI_MEMBER_COUNT)
+
+
+def test_v3_members(scale_fixtures):
+    report = _measure(
+        scale_fixtures,
+        "v3-members",
+        scale_fixtures.workspace(vectors.CI_MEMBER_COUNT),
+        vector="v3_members",
+        prepare_budget_s=300,
+        operation_deadline_s=60,
+    )
+    _assert_report(report, wall_s=60, input_mb=None)
+    facts = report["facts"]
+    _assert_workspace_members(facts, vectors.CI_MEMBER_COUNT)
+    assert facts["reports"] == vectors.CI_MEMBER_COUNT
+    assert facts["failed"] == []
+    assert facts["findings"] == 0
+
+
+def test_v3_doc_load(scale_fixtures):
+    report = _measure(
+        scale_fixtures,
+        "v3-doc-load",
+        scale_fixtures.document_workspace(),
+        vector="v3_doc_load",
+        prepare_budget_s=120,
+        operation_deadline_s=60,
+    )
+    _assert_report(report, wall_s=60, input_mb=None)
+    facts = report["facts"]
+    assert facts["members"] == 1
+    assert facts["claims"] == vectors.CLAIM_COUNT
+
+
+def test_v3_claims(scale_fixtures):
+    report = _measure(
+        scale_fixtures,
+        "v3-claims",
+        scale_fixtures.document_workspace(),
+        vector="v3_claims",
+        prepare_budget_s=120,
+        operation_deadline_s=60,
+    )
+    _assert_report(report, wall_s=60, input_mb=None)
+    facts = report["facts"]
+    assert facts["states"] == vectors.CLAIM_COUNT
+    assert set(facts["labels"]) == {"uncited"}
+    assert facts["members"] == 1
+
+
+@pytest.mark.skipif(
+    os.environ.get(harness.WORKSPACE_FULL_ENV) != "1",
+    reason=f"set {harness.WORKSPACE_FULL_ENV}=1 to load 10,000 workspace members",
+)
+def test_v3_load_cap(scale_fixtures):
+    report = _measure(
+        scale_fixtures,
+        "v3-load-cap",
+        scale_fixtures.workspace(vectors.FULL_MEMBER_COUNT),
+        vector="v3_load",
+        prepare_budget_s=600,
+        operation_deadline_s=2700,
+    )
+    _assert_report(report, wall_s=None, input_mb=None)
+    _assert_workspace_members(report["facts"], vectors.FULL_MEMBER_COUNT)
+
+
+# --- V4: tag inventory ----------------------------------------------------
+
+
+def test_v4_tag_inventory(scale_fixtures):
+    report = _measure(
+        scale_fixtures,
+        "v4-tags",
+        scale_fixtures.event_root("v4"),
+        vector="v4_tags",
+        prepare_budget_s=180,
+        operation_deadline_s=90,
+    )
+    _assert_report(report, wall_s=60, input_mb=128)
+    facts = report["facts"]
+    assert facts["status"] == "ok", facts
+    assert facts["event_files"] == 1
+    assert len(facts["rows"]) == vectors.RESULT_COUNT
+    expected = [[f"m{index:05d}", 1] for index in range(vectors.RESULT_COUNT)]
+    assert sorted(facts["rows"]) == sorted(expected)
+
+
+# --- the reset proof ------------------------------------------------------
+
+
+def test_reset_proof(scale_fixtures):
+    spec_path = scale_fixtures.write_spec(
+        "reset-proof", {"mode": "probe", "probe": "reset_proof"}
+    )
+    report = _child(
+        spec_path,
+        time.monotonic() + 120,
+        0,
+        fixed_timeout_s=120,
+    )
+    assert report["outcome"] == "ok", report
+    facts = report["facts"]
+    assert facts["stale_gap_kb"] >= 60 * 1024, facts
+    assert facts["rss_fall_kb"] >= 32 * 1024, facts
+    assert facts["reset_gap_kb"] <= harness.RESET_TOLERANCE_KB, facts
+
+
+# --- harness contract -----------------------------------------------------
+
+
+def test_report_keys_and_seconds_exclude_prepare(scale_fixtures):
+    report = _measure(
+        scale_fixtures,
+        "contract-report",
+        Path("."),
+        vector="contract_sleep",
+        prepare_budget_s=30,
+        operation_deadline_s=30,
+        extra={"prepare_seconds": 0.2},
+    )
+    _assert_report(report, wall_s=30, input_mb=None)
+    assert report["prepare_seconds"] >= 0.2, report
+    assert report["seconds"] < report["prepare_seconds"], report
+
+
+def test_prepare_deadline_is_absolute_and_cannot_be_restarted(scale_fixtures):
+    deadline = time.monotonic() + 0.8
+    spec_path = scale_fixtures.write_spec(
+        "contract-prepare-deadline",
+        {
+            "vector": "contract_sleep",
+            "root": ".",
+            "operation_deadline_s": 30,
+            "prepare_seconds": 2.0,
+        },
+    )
+    with pytest.raises(harness.ScaleFailure) as caught:
+        harness.run_child(spec_path, deadline, 30)
+    assert caught.value.payload["outcome"] == "prepare-deadline", caught.value.payload
+    # The same absolute deadline cannot be restarted: the parent refuses to
+    # launch rather than giving the child a fresh budget.
+    with pytest.raises(harness.PrepareDeadlineExceeded):
+        harness.run_child(spec_path, deadline, 30)
+    assert "prepare_budget" not in harness.CHILD_SOURCE
+    assert (
+        harness.CHILD_SOURCE.count(
+            "signal.setitimer(signal.ITIMER_REAL, remaining_prepare_s)"
+        )
+        == 1
+    )
+
+
+def test_operation_deadline_fires_on_its_own_phase(scale_fixtures):
+    spec_path = scale_fixtures.write_spec(
+        "contract-operation-deadline",
+        {
+            "vector": "contract_sleep",
+            "root": ".",
+            "operation_deadline_s": 0.3,
+            "operation_seconds": 5.0,
+        },
+    )
+    with pytest.raises(harness.ScaleFailure) as caught:
+        harness.run_child(spec_path, time.monotonic() + 30, 0.3)
+    assert caught.value.payload["outcome"] == "operation-deadline", caught.value.payload
+
+
+def test_a_build_past_the_deadline_launches_nothing():
+    deadline = time.monotonic() - 0.05
+    with pytest.raises(harness.PrepareDeadlineExceeded):
+        harness.run_child(Path("never-read.json"), deadline, 10)
+
+
+def test_launch_timeout_shrinks_with_delay():
+    first = harness.child_timeout(1000.0, 60, now=100.0)
+    second = harness.child_timeout(1000.0, 60, now=105.0)
+    assert first == 1000.0
+    assert second == 995.0
+    assert second < first
+
+
+def test_the_reset_helper_is_the_one_every_vector_and_the_self_test_use():
+    helper_source = inspect.getsource(harness.reset_peak)
+    assert 'b"5\\n"' in helper_source
+    assert "clear_refs" in helper_source
+    assert "scale_harness.reset_peak()" in harness.CHILD_SOURCE
+    assert "scale_harness.reset_peak()" in inspect.getsource(
+        vectors._probe_reset_proof
+    )
+    assert "clear_refs" not in Path(vectors.__file__).read_text(encoding="utf-8")
