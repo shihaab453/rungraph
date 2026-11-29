@@ -400,7 +400,7 @@ def test_reader_only_calls_leave_db_source_and_tree_unchanged(scratch, monkeypat
     assert modes == [False, False] and hits == []
 
 
-def test_public_cli_stays_json_only_and_refuses_stage_paths(scratch, monkeypatch):
+def test_public_cli_refuses_stage_paths_and_has_no_experimental_text(scratch, monkeypatch):
     original, receipt = staged(scratch)
     before = tree_state(scratch)
     hits = no_writers(monkeypatch)
@@ -412,7 +412,7 @@ def test_public_cli_stays_json_only_and_refuses_stage_paths(scratch, monkeypatch
         code, out = run_cli([command, str(original.path)])
         assert code == 1 and "missing-file" in out
     text = Path(cli.__file__).read_text(encoding="utf-8")
-    assert "sqlite" not in text.lower() and "_experimental" not in text
+    assert "_experimental" not in text
     assert tree_state(scratch) == before and hits == []
 
 

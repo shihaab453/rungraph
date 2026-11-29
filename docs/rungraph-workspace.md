@@ -127,11 +127,16 @@ cycles are reported per strongly connected component with a bounded example list
   directory checks and is stated in the header when absent; `--strict` makes warnings fail.
 - `db-export` writes a derived SQLite cache of the workspace, members, claims, claim references
   and relationships to `--output`; `--force` replaces an existing file and `--json` prints a
-  summary. JSON remains the authority; the cache is never read for validation.
+  summary. It refuses an output that resolves to the workspace document or to any loaded member
+  manifest, and an output whose final component is a symbolic link. JSON remains the authority;
+  the cache is never read for validation.
 - `db-check` compares a workspace SQLite cache with the current document and exits `1` on
-  drift; `--db` names the cache and `--json` prints the comparison. `db-import` rebuilds a
-  validated `rungraph.json` from a cache to `--output`; `--force` replaces an existing file
-  after keeping it as a new `.bak` generation, and `--json` prints a summary. JSON remains the authority.
+  drift; `--db` names the cache and `--json` prints the comparison. A missing cache is an error
+  envelope with exit `2`. `db-import` rebuilds a validated `rungraph.json` from a cache to
+  `--output`; `--force` permits replacing an existing file only when it is the document the
+  cache was exported from and the rebuilt document is content-equal to it, otherwise the import
+  refuses and writes nothing. A replaced output is kept as a new `.bak` generation verified
+  equal to the replaced bytes, and `--json` prints a summary. JSON remains the authority.
 - `runs` lists every recorded run across members with its params, recorded conditions, start
   time and per-run artifact/result counts. Adapter metadata is opt-in with `--metadata`;
   `--summaries` adds whitelisted MLflow/Sacred/W&B fields without raw metadata;

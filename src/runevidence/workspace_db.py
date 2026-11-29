@@ -1,4 +1,10 @@
-"""Derived SQLite export of a workspace document (JSON remains authority)."""
+"""Derived SQLite export of a workspace document (JSON remains authority).
+
+A new destination is authored from the cache. An existing destination is
+replaced only when it is the document the cache was exported from and the
+document rebuilt from the cache is content-equal to it, so the cache cannot
+edit an existing workspace document by changing rows.
+"""
 
 from __future__ import annotations
 
@@ -9,7 +15,31 @@ import sqlite3
 from pathlib import Path
 from typing import Any
 
-from .workspace import LoadedWorkspace
+from .db_export import FORMAT as MANIFEST_EXPORT_FORMAT
+from .db_import import (
+    CACHE_UNREADABLE,
+    COMPARE_FAILED,
+    CONTENT_MISMATCH,
+    DESTINATION_CHANGED,
+    DESTINATION_MISSING,
+    STALE_HASH,
+    WRITE_FAILED,
+    CacheReadError,
+    DocumentComparisonError,
+    InvalidDestinationError,
+    _publish,
+    _write_backup,
+    documents_equal,
+)
+from .workspace import (
+    MAX_WORKSPACE_BYTES,
+    LoadedWorkspace,
+    Workspace,
+    WorkspaceError,
+    _no_constants,
+    _no_duplicate_keys,
+    canonical_document,
+)
 
 FORMAT = "rungraph-sqlite-export-v1"
 SCHEMA = """
@@ -20,10 +50,49 @@ CREATE TABLE claim_refs (claim_id TEXT NOT NULL, relation TEXT NOT NULL, member 
 CREATE TABLE relationships (id TEXT PRIMARY KEY, type TEXT NOT NULL, source_member TEXT, source_id TEXT, target_member TEXT, target_id TEXT, note TEXT);
 """
 
+CACHE_INVALID = "db-import: cache content is not a valid workspace document."
+WRONG_KIND = "db-import: cache is a manifest export, not a workspace export."
+NEITHER_KIND = "db-import: cache is neither a manifest export nor a workspace export."
+UNSUPPORTED_VERSION = "db-import: cache version is not supported."
+UNVERIFIABLE_HASH = (
+    "db-import: cache has no verifiable workspace hash; refusing to replace "
+    "an existing workspace document."
+)
+INVALID_DESTINATION = "db-import: destination is not a valid workspace document."
+
+EXPORT_SYMLINK = "db-export: refusing to write the cache to a symlink."
+EXPORT_DOCUMENT = (
+    "db-export: refusing to write the cache over the input workspace document."
+)
+EXPORT_MEMBER = "db-export: refusing to write the cache over an input member manifest."
+EXPORT_WRITE_FAILED = "db-export: the cache could not be written."
+
+_HEX_DIGITS = frozenset("0123456789abcdef")
+
+
+def _same_path(output: Path, source: Path) -> bool:
+    try:
+        if os.path.realpath(output) == os.path.realpath(source):
+            return True
+        return os.path.samefile(output, source)
+    except OSError:
+        return False
+
+
+def _refuse_export_target(output: Path, loaded: LoadedWorkspace) -> None:
+    if os.path.islink(output):
+        raise ValueError(EXPORT_SYMLINK)
+    if _same_path(output, loaded.path):
+        raise ValueError(EXPORT_DOCUMENT)
+    for item in loaded.members.values():
+        if _same_path(output, item.manifest_path):
+            raise ValueError(EXPORT_MEMBER)
+
 
 def export_workspace(loaded: LoadedWorkspace, output: Path, *, force: bool = False) -> dict[str, Any]:
     output = Path(output)
-    if output.exists() and not force:
+    _refuse_export_target(output, loaded)
+    if os.path.lexists(output) and not force:
         raise ValueError(f"{output} already exists; use --force to replace it")
     output.parent.mkdir(parents=True, exist_ok=True)
     staging = output.with_name(f".{output.name}.tmp-{os.getpid()}")
@@ -87,19 +156,27 @@ def export_workspace(loaded: LoadedWorkspace, output: Path, *, force: bool = Fal
     }
 
 
+def _unreadable() -> dict[str, Any]:
+    return {"format": "rungraph-db-check-v1", "ok": False,
+            "error": "database-unreadable", "exit_code": 2}
+
+
 def check_workspace(loaded: LoadedWorkspace, database: Path) -> dict[str, Any]:
     database = Path(database)
     if not database.is_file():
         return {"format": "rungraph-db-check-v1", "ok": False, "error": "database-not-found", "exit_code": 2}
     try:
-        connection = sqlite3.connect(f"file:{database}?mode=ro", uri=True)
-    except sqlite3.Error:
-        return {"format": "rungraph-db-check-v1", "ok": False, "error": "database-unreadable", "exit_code": 2}
-    digest = hashlib.sha256(loaded.path.read_bytes()).hexdigest()
-    mismatches: list[dict[str, Any]] = []
+        connection = sqlite3.connect(database.absolute().as_uri() + "?mode=ro", uri=True)
+    except (sqlite3.Error, OSError):
+        return _unreadable()
     try:
-        row = connection.execute("select value from meta where key='workspace_sha256'").fetchone()
-        if row is None or row[0] != digest:
+        digest = hashlib.sha256(loaded.path.read_bytes()).hexdigest()
+        mismatches: list[dict[str, Any]] = []
+        try:
+            row = connection.execute("select value from meta where key='workspace_sha256'").fetchone()
+            if row is None or row[0] != digest:
+                mismatches.append({"table": "meta", "reason": "workspace-changed"})
+        except (sqlite3.Error, OSError):
             mismatches.append({"table": "meta", "reason": "workspace-changed"})
         expected = {
             "members": {(m.id, m.path, m.manifest, m.role) for m in loaded.document.members},
@@ -125,108 +202,237 @@ def check_workspace(loaded: LoadedWorkspace, database: Path) -> dict[str, Any]:
         for table, expected_rows in expected.items():
             try:
                 actual = {tuple(item) for item in connection.execute(queries[table])}
-            except sqlite3.Error:
+            except (sqlite3.Error, OSError):
                 mismatches.append({"table": table, "reason": "table-missing"})
                 continue
             if actual != expected_rows:
                 mismatches.append({"table": table, "missing": sorted(expected_rows - actual), "extra": sorted(actual - expected_rows)})
+    except (sqlite3.Error, OSError):
+        return _unreadable()
     finally:
-        connection.close()
+        try:
+            connection.close()
+        except sqlite3.Error:
+            pass
     return {"format": "rungraph-db-check-v1", "ok": not mismatches, "workspace_sha256": digest,
             "mismatches": mismatches, "exit_code": 0 if not mismatches else 1}
 
 
-def _backup_output(output: Path) -> Path:
-    data = output.read_bytes()
-    generation = 1
-    while True:
-        suffix = ".bak" if generation == 1 else f".bak.{generation}"
-        candidate = output.with_name(output.name + suffix)
-        if not candidate.exists():
-            break
-        generation += 1
-    with candidate.open("xb") as handle:
-        try:
-            handle.write(data)
-            handle.flush()
-            os.fsync(handle.fileno())
-        except BaseException:
-            handle.close()
-            candidate.unlink(missing_ok=True)
-            raise
-    if candidate.read_bytes() != data:
-        raise OSError(f"backup {candidate} does not match the replaced output")
-    return candidate
+def _connect(database: Path) -> sqlite3.Connection:
+    try:
+        return sqlite3.connect(database.absolute().as_uri() + "?mode=ro", uri=True)
+    except sqlite3.Error:
+        raise CacheReadError(CACHE_UNREADABLE) from None
+
+
+def _read_meta(connection: sqlite3.Connection) -> dict[str, str]:
+    try:
+        rows = list(connection.execute("select key, value from meta"))
+    except sqlite3.Error:
+        raise CacheReadError(CACHE_UNREADABLE) from None
+    meta: dict[str, str] = {}
+    for key, value in rows:
+        if type(key) is not str or type(value) is not str:
+            raise CacheReadError(CACHE_UNREADABLE)
+        meta[key] = value
+    return meta
+
+
+def _decode(text: str) -> Any:
+    return json.loads(text, object_pairs_hook=_no_duplicate_keys)
+
+
+def _read_document(connection: sqlite3.Connection) -> dict[str, Any]:
+    row = connection.execute(
+        "select id, name, description, metadata from workspace"
+    ).fetchone()
+    if row is None:
+        raise CacheReadError(CACHE_UNREADABLE)
+    document: dict[str, Any] = {
+        "format": "rungraph-workspace", "version": "0.1",
+        "id": row[0], "name": row[1], "description": row[2],
+        "metadata": _decode(row[3]),
+        "members": [
+            {"id": m[0], "path": m[1], "manifest": m[2], **({"role": m[3]} if m[3] else {})}
+            for m in connection.execute("select id, path, manifest, role from members order by id")
+        ],
+        "claims": [],
+        "relationships": [],
+    }
+    references: dict[str, dict[str, list[dict[str, str]]]] = {}
+    for claim_id, relation, member, target in connection.execute(
+        "select claim_id, relation, member, target from claim_refs order by rowid"
+    ):
+        ref = {"member": member, "id": target} if member else {"claim": target}
+        references.setdefault(claim_id, {"supports": [], "contradicts": []})[relation].append(ref)
+    for claim_id, text, source, metadata in connection.execute(
+        "select id, text, source, metadata from claims order by id"
+    ):
+        document["claims"].append({
+            "id": claim_id, "claim": text,
+            **({"source": source} if source else {}),
+            "metadata": _decode(metadata),
+            "supports": references.get(claim_id, {}).get("supports", []),
+            "contradicts": references.get(claim_id, {}).get("contradicts", []),
+        })
+    for item in connection.execute(
+        "select id, type, source_member, source_id, target_member, target_id, note "
+        "from relationships order by rowid"
+    ):
+        source = {"member": item[2], "id": item[3]} if item[2] else {"claim": item[3]}
+        target = {"member": item[4], "id": item[5]} if item[4] else {"claim": item[5]}
+        document["relationships"].append({
+            "id": item[0], "type": item[1], "source": source, "target": target,
+            **({"note": item[6]} if item[6] else {}),
+        })
+    return document
+
+
+def _verifiable_hash(meta: dict[str, str]) -> str | None:
+    recorded = meta.get("workspace_sha256")
+    if type(recorded) is not str or len(recorded) != 64:
+        return None
+    if any(character not in _HEX_DIGITS for character in recorded):
+        return None
+    return recorded
+
+
+def _read_before(output: Path) -> bytes:
+    try:
+        return output.read_bytes()
+    except OSError:
+        raise InvalidDestinationError(DESTINATION_MISSING) from None
+
+
+def _strict_document(path: Path, data: bytes) -> Workspace:
+    try:
+        if len(data) > MAX_WORKSPACE_BYTES:
+            raise WorkspaceError("workspace document is too large")
+        raw = json.loads(
+            data.decode("utf-8"),
+            object_pairs_hook=_no_duplicate_keys,
+            parse_constant=_no_constants,
+        )
+        return Workspace.model_validate(raw)
+    except (WorkspaceError, ValueError, RecursionError):
+        raise InvalidDestinationError(INVALID_DESTINATION) from None
+
+
+def _normalize(document: Workspace) -> dict[str, Any]:
+    data = document.model_dump(mode="python")
+    for member in data["members"]:
+        member["role"] = member.get("role") or None
+    data["members"].sort(key=lambda item: item["id"])
+    for claim in data["claims"]:
+        claim["source"] = claim.get("source") or None
+    data["claims"].sort(key=lambda item: item["id"])
+    for relationship in data["relationships"]:
+        relationship["note"] = relationship.get("note") or None
+    return data
+
+
+def _serialize(document: Workspace) -> bytes:
+    try:
+        return canonical_document(document)
+    except Exception:
+        raise DocumentComparisonError(COMPARE_FAILED) from None
 
 
 def import_workspace(database: Path, output: Path, *, force: bool = False) -> dict[str, Any]:
     database, output = Path(database), Path(output)
+    existed = output.exists()
     if not database.is_file():
         raise ValueError("database-not-found")
-    if output.exists() and not force:
+    if existed and not force:
         raise ValueError(f"{output} already exists; use --force to replace it")
-    connection = sqlite3.connect(f"file:{database}?mode=ro", uri=True)
+    connection = _connect(database)
     try:
-        meta = dict(connection.execute("select key, value from meta"))
-        if meta.get("format") != FORMAT:
-            raise ValueError("not a workspace export")
-        row = connection.execute("select id, name, description, metadata from workspace").fetchone()
-        if row is None:
-            raise ValueError("database has no workspace row")
-        document: dict[str, Any] = {
-            "format": "rungraph-workspace", "version": "0.1",
-            "id": row[0], "name": row[1], "description": row[2],
-            "metadata": json.loads(row[3]),
-            "members": [
-                {"id": m[0], "path": m[1], "manifest": m[2], **({"role": m[3]} if m[3] else {})}
-                for m in connection.execute("select id, path, manifest, role from members order by id")
-            ],
-            "claims": [],
-            "relationships": [],
-        }
-        refs: dict[str, dict[str, list[dict[str, str]]]] = {}
-        for claim_id, relation, member, target in connection.execute(
-            "select claim_id, relation, member, target from claim_refs"
-        ):
-            ref = {"member": member, "id": target} if member else {"claim": target}
-            refs.setdefault(claim_id, {"supports": [], "contradicts": []})[relation].append(ref)
-        for claim_id, text, source, metadata in connection.execute(
-            "select id, text, source, metadata from claims order by id"
-        ):
-            document["claims"].append({
-                "id": claim_id, "claim": text,
-                **({"source": source} if source else {}),
-                "metadata": json.loads(metadata),
-                "supports": refs.get(claim_id, {}).get("supports", []),
-                "contradicts": refs.get(claim_id, {}).get("contradicts", []),
-            })
-        for item in connection.execute(
-            "select id, type, source_member, source_id, target_member, target_id, note from relationships"
-        ):
-            source = {"member": item[2], "id": item[3]} if item[2] else {"claim": item[3]}
-            target = {"member": item[4], "id": item[5]} if item[4] else {"claim": item[5]}
-            document["relationships"].append({
-                "id": item[0], "type": item[1], "source": source, "target": target,
-                **({"note": item[6]} if item[6] else {}),
-            })
+        meta = _read_meta(connection)
+        recorded_format = meta.get("format")
+        if recorded_format == MANIFEST_EXPORT_FORMAT:
+            raise ValueError(WRONG_KIND)
+        if recorded_format != FORMAT:
+            raise ValueError(NEITHER_KIND)
+        if meta.get("version") != "0.1":
+            raise ValueError(UNSUPPORTED_VERSION)
+        try:
+            document = _read_document(connection)
+        except CacheReadError:
+            raise
+        except (sqlite3.Error, ValueError, KeyError, TypeError, RecursionError):
+            raise CacheReadError(CACHE_UNREADABLE) from None
     finally:
-        connection.close()
-    from .workspace import Workspace
-    workspace = Workspace.model_validate(document)
-    from .workspace import canonical_document
-    data = canonical_document(workspace)
-    backup = _backup_output(output) if output.exists() else None
+        try:
+            connection.close()
+        except sqlite3.Error:
+            pass
+    try:
+        workspace = Workspace.model_validate(document)
+    except (ValueError, RecursionError):
+        raise ValueError(CACHE_INVALID) from None
+    before: bytes | None = None
+    cache_doc: dict[str, Any] | None = None
+    if existed:
+        before = _read_before(output)
+        recorded_hash = _verifiable_hash(meta)
+        if recorded_hash is None:
+            raise ValueError(UNVERIFIABLE_HASH)
+        if recorded_hash != hashlib.sha256(before).hexdigest():
+            raise ValueError(STALE_HASH)
+        destination = _strict_document(output, before)
+        try:
+            cache_doc = _normalize(workspace)
+            matched = documents_equal(cache_doc, _normalize(destination))
+        except Exception:
+            raise DocumentComparisonError(COMPARE_FAILED) from None
+        if not matched:
+            raise ValueError(CONTENT_MISMATCH)
+    payload = _serialize(workspace)
+    if existed and cache_doc is not None:
+        try:
+            reloaded = _strict_document(output, payload)
+        except InvalidDestinationError:
+            raise DocumentComparisonError(COMPARE_FAILED) from None
+        try:
+            matched = documents_equal(cache_doc, _normalize(reloaded))
+        except Exception:
+            raise DocumentComparisonError(COMPARE_FAILED) from None
+        if not matched:
+            raise ValueError(CONTENT_MISMATCH)
     staging = output.with_name(f".{output.name}.tmp-{os.getpid()}")
+    backup: Path | None = None
+    published = False
     try:
-        staging.write_bytes(data)
-        with staging.open("rb+") as handle:
-            os.fsync(handle.fileno())
-        os.replace(staging, output)
+        try:
+            staging.write_bytes(payload)
+            with staging.open("rb+") as handle:
+                os.fsync(handle.fileno())
+        except OSError:
+            raise ValueError(WRITE_FAILED) from None
+        if existed and before is not None:
+            backup = _write_backup(output, before)
+            current = _read_before(output)
+            if current != before:
+                raise ValueError(DESTINATION_CHANGED)
+            try:
+                os.replace(staging, output)
+            except OSError:
+                raise ValueError(WRITE_FAILED) from None
+        else:
+            _publish(staging, output)
+        published = True
     finally:
-        try: staging.unlink()
-        except OSError: pass
+        try:
+            staging.unlink()
+        except OSError:
+            pass
+        if backup is not None and not published:
+            try:
+                backup.unlink()
+            except OSError:
+                pass
     result = {"format": "rungraph-db-import-v1", "version": "0.1", "path": str(output),
-              "workspace_sha256": hashlib.sha256(data).hexdigest(),
+              "workspace_sha256": hashlib.sha256(payload).hexdigest(),
               "counts": {"members": len(workspace.members), "claims": len(workspace.claims),
                          "relationships": len(workspace.relationships)}, "exit_code": 0}
     if backup is not None:

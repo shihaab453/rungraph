@@ -12,6 +12,7 @@ import sys
 from pathlib import Path
 from typing import Optional, Sequence
 
+from .manifest import ManifestLoadError
 from .workspace import (
     WORKSPACE_FILENAME,
     WORKSPACE_FORMAT,
@@ -34,7 +35,20 @@ from .workspace_consumers import (
     runs_data,
     stats_data,
 )
-from .workspace_db import check_workspace, export_workspace, import_workspace
+from .workspace_db import (
+    EXPORT_WRITE_FAILED,
+    check_workspace,
+    export_workspace,
+    import_workspace,
+)
+from .db_import import (
+    CACHE_UNREADABLE,
+    COMPARE_FAILED,
+    MISSING_DATA,
+    CacheReadError,
+    DocumentComparisonError,
+    InvalidDestinationError,
+)
 from .workspace_graph import build_graph, claim_states, run_member_checks
 
 EXIT_OK = 0
@@ -538,9 +552,18 @@ def cmd_matrix(args: argparse.Namespace) -> int:
 def cmd_db_export(args: argparse.Namespace) -> int:
     try:
         loaded = load_workspace(Path(args.root))
-        data = export_workspace(loaded, args.output, force=args.force)
-    except (WorkspaceError, OSError, ValueError) as exc:
+    except WorkspaceError as exc:
         return _error("db-export", "workspace", str(exc))
+    except OSError:
+        return _error("db-export", "workspace", EXPORT_WRITE_FAILED)
+    try:
+        data = export_workspace(loaded, args.output, force=args.force)
+    except UnicodeError:
+        return _error("db-export", "workspace", EXPORT_WRITE_FAILED)
+    except ValueError as exc:
+        return _error("db-export", "workspace", str(exc))
+    except (OSError, sqlite3.Error):
+        return _error("db-export", "workspace", EXPORT_WRITE_FAILED)
     if args.json:
         _print_json(data)
     else:
@@ -554,6 +577,8 @@ def cmd_db_check(args: argparse.Namespace) -> int:
     except WorkspaceError as exc:
         return _error("db-check", "workspace", str(exc))
     data = check_workspace(loaded, args.db)
+    if data.get("error"):
+        return _error("db-check", "workspace", data["error"])
     if args.json:
         _print_json(data)
     else:
@@ -565,10 +590,21 @@ def cmd_db_import(args: argparse.Namespace) -> int:
     try:
         with workspace_lock(args.output.parent):
             data = import_workspace(args.db, args.output, force=args.force)
+    except (CacheReadError, ManifestLoadError):
+        return _error("db-import", "workspace", CACHE_UNREADABLE)
+    except InvalidDestinationError as exc:
+        return _error("db-import", "workspace", str(exc))
+    except DocumentComparisonError:
+        return _error("db-import", "workspace", COMPARE_FAILED)
     except WorkspaceError as exc:
         return _error("db-import", "workspace", str(exc))
     except (OSError, ValueError, sqlite3.Error, KeyError) as exc:
-        message = f"database is missing required data: {exc}" if isinstance(exc, KeyError) else str(exc)
+        if isinstance(exc, KeyError):
+            message = MISSING_DATA
+        elif isinstance(exc, (OSError, sqlite3.Error)):
+            message = CACHE_UNREADABLE
+        else:
+            message = str(exc)
         return _error("db-import", "workspace", message)
     if args.json:
         _print_json(data)

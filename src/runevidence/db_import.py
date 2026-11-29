@@ -1,157 +1,446 @@
-"""Import a derived manifest SQLite cache back into a new JSON manifest."""
+"""Import a derived manifest SQLite cache back into a new JSON manifest.
+
+A new destination is authored from the cache. An existing destination is
+replaced only when it is the document the cache was exported from and the
+document rebuilt from the cache is content-equal to it, so the cache cannot
+edit an existing manifest by changing rows.
+"""
 
 from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import sqlite3
+from datetime import date, datetime, time
+from enum import Enum
 from pathlib import Path
 from typing import Any
 
-from .manifest import dump_manifest, validate_manifest
+from pydantic import BaseModel, ValidationError
+
+from .db_export import FORMAT as MANIFEST_EXPORT_FORMAT
+from .manifest import (
+    ManifestLoadError,
+    _NONFINITE_FLOATS,
+    _NonFiniteToken,
+    _finite_float,
+    _nonfinite_constant,
+    _unique_object,
+    dump_manifest,
+    parse_manifest_source,
+    validate_manifest,
+)
+from .migrate import TARGET_VERSIONS
+from .models import SCHEMA_VERSION
 
 FORMAT = "runevidence-db-import-v1"
+
+CACHE_UNREADABLE = "db-import: cache could not be read."
+CACHE_INVALID = "db-import: cache content is not a valid manifest."
+WRONG_KIND = "db-import: cache is a workspace export, not a manifest export."
+NEITHER_KIND = "db-import: cache is neither a manifest export nor a workspace export."
+UNSUPPORTED_SCHEMA = "db-import: cache schema version is not supported."
+UNVERIFIABLE_HASH = (
+    "db-import: cache has no verifiable source hash; refusing to replace an "
+    "existing destination."
+)
+DESTINATION_MISSING = "db-import: destination is missing or unreadable."
+STALE_HASH = "db-import: cache does not match the destination."
+INVALID_DESTINATION = "db-import: destination is not a valid manifest."
+CONTENT_MISMATCH = "db-import: cache content does not match the destination document."
+COMPARE_FAILED = "db-import: document comparison or serialization failed."
+DESTINATION_CHANGED = (
+    "db-import: destination changed before replacement; nothing was replaced."
+)
+DESTINATION_APPEARED = (
+    "db-import: destination appeared after the import started; nothing was written."
+)
+BACKUP_FAILED = (
+    "db-import: could not create or verify the backup; nothing was replaced."
+)
+BACKUP_MISMATCH = (
+    "db-import: backup does not match the destination bytes; nothing was replaced."
+)
+WRITE_FAILED = "db-import: could not write the destination."
+MISSING_DATA = "db-import: cache is missing required data."
+
+MANIFEST_SCHEMA_VERSIONS = frozenset((SCHEMA_VERSION, *TARGET_VERSIONS))
+_HEX_DIGITS = frozenset("0123456789abcdef")
+
+
+class CacheReadError(ValueError):
+    """The derived cache could not be read as a manifest export."""
+
+
+class InvalidDestinationError(ValueError):
+    """The destination bytes are missing, unreadable or not a valid manifest."""
+
+
+class DocumentComparisonError(ValueError):
+    """Building, comparing or serializing the document failed."""
+
+
+def _canonical_text(value: Any) -> str:
+    if isinstance(value, (datetime, date, time)):
+        return value.isoformat()
+    if isinstance(value, Enum):
+        return str(value.value)
+    return str(value)
+
+
+def document_tag(value: Any) -> Any:
+    """Type-tagged, order-free form of a validated document value.
+
+    Every JSON scalar keeps its own tag, so ``True``, ``1`` and ``1.0`` never
+    compare equal and a finite float is tagged by its exact hex text.
+    """
+    if isinstance(value, BaseModel):
+        return document_tag(value.model_dump(mode="python"))
+    kind = type(value)
+    if value is None:
+        return ("null",)
+    if kind is bool:
+        return ("bool", value)
+    if kind is int:
+        return ("int", value)
+    if kind is float:
+        if math.isnan(value):
+            return ("float", "nan")
+        if value == math.inf:
+            return ("float", "inf")
+        if value == -math.inf:
+            return ("float", "-inf")
+        return ("float", value.hex())
+    if kind is str:
+        return ("str", value)
+    if kind is dict:
+        return ("dict", tuple(sorted((key, document_tag(item)) for key, item in value.items())))
+    if kind is list or kind is tuple:
+        return ("list", tuple(document_tag(item) for item in value))
+    return (kind.__qualname__, _canonical_text(value))
+
+
+def documents_equal(left: Any, right: Any) -> bool:
+    return document_tag(left) == document_tag(right)
+
+
+def _decode_column(text: str, *, allow_token: bool = False) -> Any:
+    """Decode one JSON cache column with the loader's duplicate and float rules.
+
+    The three legacy non-finite tokens are accepted only for the result value
+    column, and there only as the whole value, exactly where the manifest
+    loader permits them.
+    """
+    value = json.loads(
+        text,
+        object_pairs_hook=_unique_object,
+        parse_constant=_nonfinite_constant,
+        parse_float=_finite_float,
+    )
+    if isinstance(value, _NonFiniteToken):
+        if allow_token:
+            return _NONFINITE_FLOATS[value.text]
+        raise ValueError("unsupported non-finite number")
+    if _contains_token(value):
+        raise ValueError("unsupported non-finite number")
+    return value
+
+
+def _contains_token(value: Any) -> bool:
+    stack = [value]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, _NonFiniteToken):
+            return True
+        if isinstance(node, dict):
+            stack.extend(node.values())
+        elif isinstance(node, list):
+            stack.extend(node)
+    return False
 
 
 def _drop_none(value: dict[str, Any]) -> dict[str, Any]:
     return {key: item for key, item in value.items() if item is not None}
 
 
-def _backup_output(output: Path) -> Path:
-    data = output.read_bytes()
-    generation = 1
-    while True:
-        suffix = ".bak" if generation == 1 else f".bak.{generation}"
-        candidate = output.with_name(output.name + suffix)
-        if not candidate.exists():
-            break
-        generation += 1
-    with candidate.open("xb") as handle:
-        try:
+def _connect(database: Path) -> sqlite3.Connection:
+    try:
+        return sqlite3.connect(database.absolute().as_uri() + "?mode=ro", uri=True)
+    except sqlite3.Error:
+        raise CacheReadError(CACHE_UNREADABLE) from None
+
+
+def _read_meta(connection: sqlite3.Connection) -> dict[str, str]:
+    try:
+        rows = list(connection.execute("select key, value from meta"))
+    except sqlite3.Error:
+        raise CacheReadError(CACHE_UNREADABLE) from None
+    meta: dict[str, str] = {}
+    for key, value in rows:
+        if type(key) is not str or type(value) is not str:
+            raise CacheReadError(CACHE_UNREADABLE)
+        meta[key] = value
+    return meta
+
+
+def _classify_format(meta: dict[str, str]) -> None:
+    from .workspace_db import FORMAT as WORKSPACE_EXPORT_FORMAT
+
+    recorded = meta.get("format")
+    if recorded == MANIFEST_EXPORT_FORMAT:
+        return
+    if recorded == WORKSPACE_EXPORT_FORMAT:
+        raise ValueError(WRONG_KIND)
+    raise ValueError(NEITHER_KIND)
+
+
+def _read_document(connection: sqlite3.Connection, schema_version: str) -> dict[str, Any]:
+    project_columns = {
+        row[1] for row in connection.execute("pragma table_info(project)")
+    }
+    if "tags" in project_columns:
+        project = connection.execute(
+            "select id, name, description, tags, metadata from project"
+        ).fetchone()
+    else:
+        legacy = connection.execute(
+            "select id, name, description, metadata from project"
+        ).fetchone()
+        project = legacy and (*legacy[:3], "[]", legacy[3])
+    if project is None:
+        raise CacheReadError(CACHE_UNREADABLE)
+    document: dict[str, Any] = {
+        "schema_version": schema_version,
+        "project": _drop_none({
+            "id": project[0], "name": project[1], "description": project[2],
+            "tags": _decode_column(project[3]), "metadata": _decode_column(project[4]),
+        }),
+        "runs": [
+            _drop_none({
+                "id": row[0], "name": row[1], "started_at": row[2],
+                "params": _decode_column(row[3]),
+                "conditions": _decode_column(row[4]) if row[4] else None,
+                "metadata": _decode_column(row[5]),
+            })
+            for row in connection.execute(
+                "select id, name, started_at, params, conditions, metadata from runs order by rowid"
+            )
+        ],
+        "artifacts": [
+            _drop_none({
+                "id": row[0], "path": row[1], "sha256": row[2], "size_bytes": row[3],
+                "kind": row[4], "run_id": row[5], "volatile": bool(row[6]),
+                "artifact_type": row[7], "digest_format": row[8], "dataset_id": row[9],
+                "metadata": _decode_column(row[10]),
+            })
+            for row in connection.execute(
+                "select id, path, sha256, size_bytes, kind, run_id, volatile, "
+                "artifact_type, digest_format, dataset_id, metadata from artifacts order by rowid"
+            )
+        ],
+        "results": [
+            _drop_none({
+                "id": row[0], "run_id": row[1], "name": row[2],
+                "value": _decode_column(row[3], allow_token=True) if row[3] is not None else None,
+                "artifact_id": row[4],
+                "locator": _decode_column(row[5]) if row[5] is not None else None,
+                "metadata": _decode_column(row[6]),
+                "metric_definition": _decode_column(row[7]) if row[7] else None,
+            })
+            for row in connection.execute(
+                "select id, run_id, name, value, artifact_id, locator, metadata, "
+                "metric_definition from results order by rowid"
+            )
+        ],
+        "relationships": [
+            {"source": row[0], "target": row[1], "type": row[2], "note": row[3]}
+            for row in connection.execute(
+                "select source, target, type, note from relationships order by rowid"
+            )
+        ],
+    }
+    references: dict[str, dict[str, list[str]]] = {}
+    for evidence_id, relation, target in connection.execute(
+        "select evidence_id, relation, target from evidence_refs order by rowid"
+    ):
+        references.setdefault(evidence_id, {"supports": [], "contradicts": []})[relation].append(target)
+    document["evidence"] = [
+        _drop_none({
+            "id": row[0], "claim": row[1], "source": row[2],
+            "metadata": _decode_column(row[3]),
+            "supports": references.get(row[0], {}).get("supports", []),
+            "contradicts": references.get(row[0], {}).get("contradicts", []),
+        })
+        for row in connection.execute("select id, claim, source, metadata from evidence order by rowid")
+    ]
+    return document
+
+
+def _verifiable_hash(meta: dict[str, str], key: str) -> str | None:
+    recorded = meta.get(key)
+    if type(recorded) is not str or len(recorded) != 64:
+        return None
+    if any(character not in _HEX_DIGITS for character in recorded):
+        return None
+    return recorded
+
+
+def _read_before(output: Path) -> bytes:
+    try:
+        return output.read_bytes()
+    except OSError:
+        raise InvalidDestinationError(DESTINATION_MISSING) from None
+
+
+def _strict_destination(path: Path, before: bytes) -> Any:
+    try:
+        return parse_manifest_source(path, before).manifest
+    except (ManifestLoadError, ValidationError, RecursionError, ValueError):
+        raise InvalidDestinationError(INVALID_DESTINATION) from None
+
+
+def _compare_documents(left: Any, right: Any) -> None:
+    try:
+        matched = documents_equal(left, right)
+    except Exception:
+        raise DocumentComparisonError(COMPARE_FAILED) from None
+    if not matched:
+        raise ValueError(CONTENT_MISMATCH)
+
+
+def _serialize(manifest: Any) -> bytes:
+    try:
+        return dump_manifest(manifest).encode("utf-8") + b"\n"
+    except Exception:
+        raise DocumentComparisonError(COMPARE_FAILED) from None
+
+
+def _write_backup(output: Path, before: bytes) -> Path:
+    candidate: Path | None = None
+    try:
+        data = output.read_bytes()
+        generation = 1
+        while True:
+            suffix = ".bak" if generation == 1 else f".bak.{generation}"
+            attempt = output.with_name(output.name + suffix)
+            if not attempt.exists():
+                break
+            generation += 1
+        with attempt.open("xb") as handle:
+            candidate = attempt
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
-        except BaseException:
-            handle.close()
-            candidate.unlink(missing_ok=True)
-            raise
-    if candidate.read_bytes() != data:
-        raise OSError(f"backup {candidate} does not match the replaced output")
+        readback = candidate.read_bytes()
+    except OSError:
+        if candidate is not None:
+            try:
+                candidate.unlink()
+            except OSError:
+                pass
+        raise ValueError(BACKUP_FAILED) from None
+    if readback != before:
+        try:
+            candidate.unlink()
+        except OSError:
+            pass
+        raise ValueError(BACKUP_MISMATCH)
     return candidate
+
+
+def _publish(staging: Path, output: Path) -> None:
+    try:
+        os.link(staging, output)
+    except FileExistsError:
+        raise ValueError(DESTINATION_APPEARED) from None
+    except OSError:
+        raise ValueError(WRITE_FAILED) from None
 
 
 def import_sqlite(database: Path, output: Path, *, force: bool = False) -> dict[str, Any]:
     database, output = Path(database), Path(output)
+    existed = output.exists()
     if not database.is_file():
         raise ValueError("database-not-found")
-    if output.exists() and not force:
+    if existed and not force:
         raise ValueError(f"{output} already exists; use --force to replace it")
-    connection = sqlite3.connect(f"file:{database}?mode=ro", uri=True)
+    connection = _connect(database)
     try:
-        meta = dict(connection.execute("select key, value from meta"))
-        if meta.get("format") != "runevidence-db-export-v1":
-            raise ValueError("not a runevidence manifest export")
-        if "schema_version" not in meta:
-            raise ValueError("database is missing the schema_version meta row")
-        project_columns = {
-            row[1] for row in connection.execute("pragma table_info(project)")
-        }
-        if "tags" in project_columns:
-            project = connection.execute(
-                "select id, name, description, tags, metadata from project"
-            ).fetchone()
-        else:
-            legacy = connection.execute(
-                "select id, name, description, metadata from project"
-            ).fetchone()
-            project = legacy and (*legacy[:3], "[]", legacy[3])
-        if project is None:
-            raise ValueError("database has no project row")
-        document: dict[str, Any] = {
-            "schema_version": meta["schema_version"],
-            "project": _drop_none({
-                "id": project[0], "name": project[1], "description": project[2],
-                "tags": json.loads(project[3]), "metadata": json.loads(project[4]),
-            }),
-            "runs": [
-                _drop_none({
-                    "id": row[0], "name": row[1], "started_at": row[2],
-                    "params": json.loads(row[3]),
-                    "conditions": json.loads(row[4]) if row[4] else None,
-                    "metadata": json.loads(row[5]),
-                })
-                for row in connection.execute(
-                    "select id, name, started_at, params, conditions, metadata from runs order by rowid"
-                )
-            ],
-            "artifacts": [
-                _drop_none({
-                    "id": row[0], "path": row[1], "sha256": row[2], "size_bytes": row[3],
-                    "kind": row[4], "run_id": row[5], "volatile": bool(row[6]),
-                    "artifact_type": row[7], "digest_format": row[8], "dataset_id": row[9],
-                    "metadata": json.loads(row[10]),
-                })
-                for row in connection.execute(
-                    "select id, path, sha256, size_bytes, kind, run_id, volatile, "
-                    "artifact_type, digest_format, dataset_id, metadata from artifacts order by rowid"
-                )
-            ],
-            "results": [
-                _drop_none({
-                    "id": row[0], "run_id": row[1], "name": row[2],
-                    "value": json.loads(row[3]) if row[3] is not None else None,
-                    "artifact_id": row[4],
-                    "locator": json.loads(row[5]) if row[5] is not None else None,
-                    "metadata": json.loads(row[6]),
-                    "metric_definition": json.loads(row[7]) if row[7] else None,
-                })
-                for row in connection.execute(
-                    "select id, run_id, name, value, artifact_id, locator, metadata, "
-                    "metric_definition from results order by rowid"
-                )
-            ],
-            "relationships": [
-                {"source": row[0], "target": row[1], "type": row[2], "note": row[3]}
-                for row in connection.execute(
-                    "select source, target, type, note from relationships"
-                )
-            ],
-        }
-        refs: dict[str, dict[str, list[str]]] = {}
-        for evidence_id, relation, target in connection.execute(
-            "select evidence_id, relation, target from evidence_refs"
-        ):
-            refs.setdefault(evidence_id, {"supports": [], "contradicts": []})[relation].append(target)
-        document["evidence"] = [
-            _drop_none({
-                "id": row[0], "claim": row[1], "source": row[2],
-                "metadata": json.loads(row[3]),
-                "supports": refs.get(row[0], {}).get("supports", []),
-                "contradicts": refs.get(row[0], {}).get("contradicts", []),
-            })
-            for row in connection.execute("select id, claim, source, metadata from evidence order by rowid")
-        ]
+        meta = _read_meta(connection)
+        _classify_format(meta)
+        schema_version = meta.get("schema_version")
+        if schema_version not in MANIFEST_SCHEMA_VERSIONS:
+            raise ValueError(UNSUPPORTED_SCHEMA)
+        try:
+            document = _read_document(connection, schema_version)
+        except CacheReadError:
+            raise
+        except (sqlite3.Error, ManifestLoadError, ValueError, KeyError, TypeError, RecursionError):
+            raise CacheReadError(CACHE_UNREADABLE) from None
     finally:
-        connection.close()
-    manifest = validate_manifest(document)
-    data = dump_manifest(manifest).encode("utf-8")
-    backup = _backup_output(output) if output.exists() else None
-    staging = output.with_name(f".{output.name}.tmp-{os.getpid()}")
+        try:
+            connection.close()
+        except sqlite3.Error:
+            pass
     try:
-        staging.write_bytes(data + b"\n")
-        with staging.open("rb+") as handle:
-            os.fsync(handle.fileno())
-        os.replace(staging, output)
+        manifest = validate_manifest(document)
+    except (ValidationError, ValueError, RecursionError):
+        raise ValueError(CACHE_INVALID) from None
+    before: bytes | None = None
+    if existed:
+        before = _read_before(output)
+        recorded = _verifiable_hash(meta, "manifest_sha256")
+        if recorded is None:
+            raise ValueError(UNVERIFIABLE_HASH)
+        if recorded != hashlib.sha256(before).hexdigest():
+            raise ValueError(STALE_HASH)
+        destination = _strict_destination(output, before)
+        _compare_documents(manifest, destination)
+    payload = _serialize(manifest)
+    if existed and before is not None:
+        try:
+            round_trip = parse_manifest_source(output, payload).manifest
+        except (ManifestLoadError, ValidationError, RecursionError, ValueError):
+            raise DocumentComparisonError(COMPARE_FAILED) from None
+        _compare_documents(manifest, round_trip)
+    staging = output.with_name(f".{output.name}.tmp-{os.getpid()}")
+    backup: Path | None = None
+    published = False
+    try:
+        try:
+            staging.write_bytes(payload)
+            with staging.open("rb+") as handle:
+                os.fsync(handle.fileno())
+        except OSError:
+            raise ValueError(WRITE_FAILED) from None
+        if existed and before is not None:
+            backup = _write_backup(output, before)
+            current = _read_before(output)
+            if current != before:
+                raise ValueError(DESTINATION_CHANGED)
+            try:
+                os.replace(staging, output)
+            except OSError:
+                raise ValueError(WRITE_FAILED) from None
+        else:
+            _publish(staging, output)
+        published = True
     finally:
         try:
             staging.unlink()
         except OSError:
             pass
+        if backup is not None and not published:
+            try:
+                backup.unlink()
+            except OSError:
+                pass
     result = {
         "format": FORMAT, "version": "0.1", "path": str(output),
         "schema_version": manifest.schema_version,
-        "manifest_sha256": hashlib.sha256(data + b"\n").hexdigest(),
+        "manifest_sha256": hashlib.sha256(payload).hexdigest(),
         "counts": {
             "runs": len(manifest.runs), "artifacts": len(manifest.artifacts),
             "results": len(manifest.results), "evidence": len(manifest.evidence),
