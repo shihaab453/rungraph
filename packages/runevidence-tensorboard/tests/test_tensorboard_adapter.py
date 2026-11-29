@@ -3572,3 +3572,360 @@ def test_init_force_refuses_an_existing_10_manifest(tmp_path, capsys):
     assert main(["init", str(root), "--adapter", "tensorboard", "--include-tf2-media", "--force"]) == 2
     assert cli_module.INIT_0_10_REFUSAL in capsys.readouterr().out
     assert (root / MANIFEST_FILENAME).read_bytes() == before
+
+
+# --- scalar tag inventory ---------------------------------------------------
+
+
+def _inventory(root: Path) -> dict:
+    return TensorboardAdapter()._tag_inventory(root)
+
+
+def _row_pairs(result: dict) -> set[tuple[bytes, int]]:
+    return {(tag, count) for tag, count in result["rows"]}
+
+
+def test_tag_inventory_rows_counts_and_event_files(tmp_path):
+    root = tmp_path / "experiment"
+    root.mkdir()
+    _write(
+        root / "a.tfevents",
+        _records(
+            _scalar_event(b"loss", 1.0, step=0),
+            _scalar_event(b"loss", 2.0, step=0),
+            _scalar_event(b"acc", 0.5, step=0),
+        ),
+    )
+    _write(
+        root / "b.tfevents",
+        _records(
+            _scalar_event(b"loss", 3.0, step=0),
+            _scalar_event(b"eval/acc", 0.9, step=0),
+        ),
+    )
+    try:
+        os.link(root / "a.tfevents", root / "c.tfevents")
+    except OSError:
+        pytest.skip("this host cannot create a hard link")
+
+    result = _inventory(root)
+
+    assert set(result) == {"status", "rows", "event_files"}
+    assert result["status"] == "ok"
+    assert result["event_files"] == 3
+    assert _row_pairs(result) == {
+        (b"loss", 5),
+        (b"acc", 2),
+        (b"eval/acc", 1),
+    }
+    assert all(isinstance(row, list) and len(row) == 2 for row in result["rows"])
+    assert all(
+        isinstance(tag, bytes) and type(count) is int
+        for tag, count in result["rows"]
+    )
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [b"", _records(_histo_event(b"w"))],
+    ids=["empty", "histogram-only"],
+)
+def test_tag_inventory_event_files_without_scalars_are_ok(tmp_path, payload):
+    root = tmp_path / "experiment"
+    root.mkdir()
+    _write(root / "e.tfevents", payload)
+
+    assert _inventory(root) == {"status": "ok", "rows": [], "event_files": 1}
+
+
+def test_tag_inventory_folder_without_event_files_is_ok_not_no_files(tmp_path):
+    root = tmp_path / "experiment"
+    root.mkdir()
+    _write(root / "notes.txt", b"nothing to see\n")
+
+    assert _inventory(root) == {"status": "ok", "rows": [], "event_files": 0}
+
+
+def test_tag_inventory_refuses_an_empty_folder(tmp_path):
+    root = tmp_path / "empty"
+    root.mkdir()
+
+    assert _inventory(root) == {"status": "refused", "code": "NO_FILES"}
+
+
+def test_tag_inventory_refuses_a_manifest_only_folder(tmp_path):
+    root = tmp_path / "experiment"
+    root.mkdir()
+    (root / MANIFEST_FILENAME).write_bytes(b"{}")
+
+    assert _inventory(root) == {"status": "refused", "code": "NO_FILES"}
+
+
+@pytest.mark.parametrize(
+    "raw_tag",
+    [b"", b"\xff", b"x" * 4097],
+    ids=["empty", "invalid-utf8", "over-4096-bytes"],
+)
+def test_tag_inventory_refuses_unrepresentable_tags(tmp_path, raw_tag):
+    root = tmp_path / "experiment"
+    root.mkdir()
+    _write(root / "e.tfevents", _records(_scalar_event(raw_tag, 0.5)))
+
+    assert _inventory(root) == {"status": "refused", "code": "TAG_UNREPRESENTABLE"}
+
+
+def test_tag_inventory_tag_refusal_survives_a_later_valid_record(tmp_path):
+    root = tmp_path / "experiment"
+    root.mkdir()
+    _write(
+        root / "e.tfevents",
+        _records(
+            _scalar_event(b"\xff", 0.5),
+            _scalar_event(b"loss", 1.0),
+        ),
+    )
+
+    assert _inventory(root) == {"status": "refused", "code": "TAG_UNREPRESENTABLE"}
+
+
+def test_tag_inventory_profile_failure_outranks_a_tag_failure(tmp_path):
+    root = tmp_path / "experiment"
+    root.mkdir()
+    _write(root / "a.tfevents", _records(_scalar_event(b"\xff", 0.5)))
+    _write(root / "z.tfevents", b"not an event file")
+
+    assert _inventory(root) == {"status": "refused", "code": "EVENT_PROFILE"}
+
+
+def test_tag_inventory_scan_limit(tmp_path, monkeypatch):
+    root = tmp_path / "experiment"
+    root.mkdir()
+    _write(root / "a.tfevents", _records(_scalar_event(b"loss", 0.5)))
+    _write(root / "notes.txt", b"notes\n")
+    monkeypatch.setattr(files_module, "MAX_SCAN_FILES", 1)
+
+    assert _inventory(root) == {"status": "refused", "code": "SCAN_LIMIT"}
+
+
+def test_tag_inventory_too_many_event_files_in_both_scandir_orders(
+    tmp_path, monkeypatch
+):
+    root = tmp_path / "experiment"
+    root.mkdir()
+    _write(root / "a.tfevents", _records(_scalar_event(b"a", 0.5)))
+    _write(root / "b.tfevents", _records(_scalar_event(b"b", 0.5)))
+    monkeypatch.setattr(adapter_module, "TAG_INVENTORY_MAX_EVENT_FILES", 1)
+    monkeypatch.setattr(adapter_module, "TAG_INVENTORY_MAX_EVENT_PATH_BYTES", 1)
+    real_scandir = os.scandir
+
+    for reverse in (False, True):
+        def ordering(path, _reverse=reverse):
+            yield from sorted(
+                real_scandir(path), key=lambda entry: entry.name, reverse=_reverse
+            )
+
+        monkeypatch.setattr(files_module.os, "scandir", ordering)
+        assert _inventory(root) == {
+            "status": "refused",
+            "code": "TOO_MANY_EVENT_FILES",
+        }
+
+
+def test_tag_inventory_event_path_limit_does_not_depend_on_retention(
+    tmp_path, monkeypatch
+):
+    root = tmp_path / "experiment"
+    root.mkdir()
+    _write(root / "a.tfevents", _records(_scalar_event(b"a", 0.5)))
+    _write(root / "b.tfevents", _records(_scalar_event(b"b", 0.5)))
+    monkeypatch.setattr(adapter_module, "TAG_INVENTORY_MAX_EVENT_PATH_BYTES", 1)
+
+    assert _inventory(root) == {"status": "refused", "code": "EVENT_PATH_LIMIT"}
+
+
+def test_tag_inventory_entry_limit_precedes_the_tag_byte_scan_limit(
+    tmp_path, monkeypatch
+):
+    root = tmp_path / "experiment"
+    root.mkdir()
+    _write(root / "e.tfevents", _records(_scalar_event(b"loss", 0.5)))
+    monkeypatch.setattr(adapter_module, "TAG_INVENTORY_MAX_ENTRIES", 0)
+    monkeypatch.setattr(adapter_module, "TAG_INVENTORY_MAX_SCANNED_TAG_BYTES", 0)
+
+    assert _inventory(root) == {"status": "refused", "code": "ENTRY_LIMIT"}
+
+
+def test_tag_inventory_tag_byte_scan_limit(tmp_path, monkeypatch):
+    root = tmp_path / "experiment"
+    root.mkdir()
+    _write(root / "e.tfevents", _records(_scalar_event(b"loss", 0.5)))
+    monkeypatch.setattr(adapter_module, "TAG_INVENTORY_MAX_SCANNED_TAG_BYTES", 3)
+
+    assert _inventory(root) == {
+        "status": "refused",
+        "code": "TAG_BYTE_SCAN_LIMIT",
+    }
+
+
+def test_tag_inventory_row_limit_precedes_the_retained_byte_limit(
+    tmp_path, monkeypatch
+):
+    root = tmp_path / "experiment"
+    root.mkdir()
+    _write(
+        root / "e.tfevents",
+        _records(_scalar_event(b"a", 0.5), _scalar_event(b"b", 0.5)),
+    )
+    monkeypatch.setattr(adapter_module, "MAX_RESULTS", 1)
+    monkeypatch.setattr(adapter_module, "MAX_TAG_BYTES", 1)
+
+    assert _inventory(root) == {"status": "refused", "code": "ROW_LIMIT"}
+
+
+def test_tag_inventory_retained_byte_limit(tmp_path, monkeypatch):
+    root = tmp_path / "experiment"
+    root.mkdir()
+    _write(
+        root / "e.tfevents",
+        _records(_scalar_event(b"a", 0.5), _scalar_event(b"bb", 0.5)),
+    )
+    monkeypatch.setattr(adapter_module, "MAX_TAG_BYTES", 2)
+
+    assert _inventory(root) == {"status": "refused", "code": "RETAINED_BYTE_LIMIT"}
+
+
+def test_tag_inventory_file_over_cap_precedes_the_total_read_cap(
+    tmp_path, monkeypatch
+):
+    root = tmp_path / "experiment"
+    root.mkdir()
+    _write(root / "e.tfevents", _records(_scalar_event(b"loss", 0.5)))
+    monkeypatch.setattr(adapter_module, "TENSORBOARD_MAX_FILE_BYTES", 4)
+    monkeypatch.setattr(adapter_module, "TAG_INVENTORY_MAX_TOTAL_READ_BYTES", 2)
+
+    assert _inventory(root) == {"status": "refused", "code": "FILE_OVER_CAP"}
+
+
+def test_tag_inventory_total_read_over_cap(tmp_path, monkeypatch):
+    root = tmp_path / "experiment"
+    root.mkdir()
+    _write(root / "e.tfevents", _records(_scalar_event(b"loss", 0.5)))
+    monkeypatch.setattr(adapter_module, "TAG_INVENTORY_MAX_TOTAL_READ_BYTES", 4)
+
+    assert _inventory(root) == {
+        "status": "refused",
+        "code": "TOTAL_READ_OVER_CAP",
+    }
+
+
+def test_tag_inventory_refuses_a_missing_scan_helper_without_walking(
+    tmp_path, monkeypatch
+):
+    root = tmp_path / "experiment"
+    root.mkdir()
+    _write(root / "e.tfevents", _records(_scalar_event(b"loss", 0.5)))
+    walked = {"called": False}
+    real_scandir = os.scandir
+
+    def sentinel(path):
+        walked["called"] = True
+        return real_scandir(path)
+
+    monkeypatch.setattr(files_module.os, "scandir", sentinel)
+    monkeypatch.delattr(files_module, "iter_scan_files")
+
+    assert _inventory(root) == {
+        "status": "refused",
+        "code": "ADAPTER_INCOMPATIBLE",
+    }
+    assert walked["called"] is False
+
+
+def test_tag_inventory_refuses_a_non_callable_scan_helper_without_walking(
+    tmp_path, monkeypatch
+):
+    root = tmp_path / "experiment"
+    root.mkdir()
+    _write(root / "e.tfevents", _records(_scalar_event(b"loss", 0.5)))
+    walked = {"called": False}
+    real_scandir = os.scandir
+
+    def sentinel(path):
+        walked["called"] = True
+        return real_scandir(path)
+
+    monkeypatch.setattr(files_module.os, "scandir", sentinel)
+    monkeypatch.setattr(files_module, "iter_scan_files", None)
+
+    assert _inventory(root) == {
+        "status": "refused",
+        "code": "ADAPTER_INCOMPATIBLE",
+    }
+    assert walked["called"] is False
+
+
+def test_tag_inventory_refuses_an_incompatible_read_signature_without_walking(
+    tmp_path, monkeypatch
+):
+    root = tmp_path / "experiment"
+    root.mkdir()
+    _write(root / "e.tfevents", _records(_scalar_event(b"loss", 0.5)))
+    walked = {"called": False}
+    real_scandir = os.scandir
+
+    def sentinel(path):
+        walked["called"] = True
+        return real_scandir(path)
+
+    def read_scan_parts(root, parts):
+        raise AssertionError("the incompatible helper was called")
+
+    monkeypatch.setattr(files_module.os, "scandir", sentinel)
+    monkeypatch.setattr(files_module, "_read_scan_parts", read_scan_parts)
+
+    assert _inventory(root) == {
+        "status": "refused",
+        "code": "ADAPTER_INCOMPATIBLE",
+    }
+    assert walked["called"] is False
+
+
+def test_tag_inventory_method_never_writes(tmp_path):
+    source = (
+        PACKAGE / "src" / "runevidence_tensorboard" / "adapter.py"
+    ).read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    methods = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef) and node.name == "_tag_inventory"
+    ]
+    assert len(methods) == 1
+    called: set[str] = set()
+    for node in ast.walk(methods[0]):
+        if not isinstance(node, ast.Call):
+            continue
+        if isinstance(node.func, ast.Name):
+            called.add(node.func.id)
+        elif isinstance(node.func, ast.Attribute):
+            called.add(node.func.attr)
+    forbidden = {
+        "open",
+        "save_manifest",
+        "save_raw",
+        "remove",
+        "unlink",
+        "replace",
+        "rename",
+        "mkdir",
+        "write",
+        "write_text",
+        "write_bytes",
+    }
+    assert called.isdisjoint(forbidden)
+    assert not any("lock" in name.lower() for name in called)
+
+    root = tmp_path / "empty"
+    root.mkdir()
+    assert _inventory(root) == {"status": "refused", "code": "NO_FILES"}
+    assert list(root.iterdir()) == []

@@ -54,7 +54,7 @@ from .edit import EditError, glob_match, plan_add, plan_refresh, plan_rehash, se
 from .manifest import (LoadedManifest, ManifestLoadError, load_manifest, load_raw,
                        parse_manifest_source, resolve_manifest_path, save_manifest,
                        save_raw)
-from . import authoring, capture
+from . import adapter_tags, authoring, capture
 from .conditions_authoring import FIELDS as CONDITIONS_FIELDS, ConditionsError, author_conditions
 from .migrate import TARGET_VERSIONS, MigrationError, migrate_manifest
 from .models import (
@@ -2964,6 +2964,11 @@ def cmd_adapters(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def cmd_adapter_tags(args: argparse.Namespace) -> int:
+    """List the scalar tags under PATH; read-only, and nothing is written."""
+    return adapter_tags.run(args.path, args.adapter, as_json=args.json)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="runevidence",
@@ -3444,6 +3449,24 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("adapters", help="list installed adapters")
     p.add_argument("--json", action="store_true", help="machine-readable adapter list")
     p.set_defaults(func=cmd_adapters)
+
+    p = sub.add_parser(
+        "adapter-tags",
+        help=(
+            "read-only: list scalar tags with entry counts and init --tags patterns; "
+            f"never writes a {MANIFEST_FILENAME}; does not assess claim validity"
+        ),
+        description=(
+            "List the distinct supported scalar tags in a folder with their entry "
+            "counts and a literal init --tags pattern for each. This is a read-only "
+            "inventory: it lists scalar tags only, never writes a manifest, and does "
+            "not assess claim validity."
+        ),
+    )
+    p.add_argument("path", type=Path, metavar="PATH", help="folder to scan for event files")
+    p.add_argument("--adapter", required=True, help="installed adapter name (no default)")
+    p.add_argument("--json", action="store_true", help="one machine-readable document")
+    p.set_defaults(func=cmd_adapter_tags)
     return parser
 
 
@@ -3528,6 +3551,29 @@ def _conditions_main(raw: list[str]) -> int:
     return args.func(args)
 
 
+def _adapter_tags_main(raw: list[str]) -> int:
+    """Sanitized argument boundary for recognized adapter-tags invocations.
+
+    Mirrors ``_migrate_main``: ``--json`` comes from the raw argv so a grammar
+    failure still emits the requested document kind, and parser diagnostics are
+    captured and discarded. A recognized failure yields exactly the fixed
+    INVALID_ARGUMENTS document or text, never a diagnostic or a submitted
+    token. ``--help`` keeps its normal stdout behavior and exit code 0.
+    """
+    as_json = "--json" in raw
+    parser = build_parser()
+    captured = io.StringIO()
+    try:
+        with redirect_stderr(captured):
+            args = parser.parse_args(raw)
+    except SystemExit as exc:
+        code = int(exc.code or 0)
+        if code == 0:
+            return 0
+        return adapter_tags.refuse("INVALID_ARGUMENTS", as_json=as_json)
+    return args.func(args)
+
+
 def _broken_pipe() -> int:
     """Leave quietly when the reader closes the pipe.
 
@@ -3571,6 +3617,8 @@ def _main(argv: Optional[Sequence[str]] = None) -> int:
         return _migrate_main(raw)
     if raw and raw[0] == "conditions":
         return _conditions_main(raw)
+    if raw and raw[0] == "adapter-tags":
+        return _adapter_tags_main(raw)
     parser = build_parser()
     try:
         args = parser.parse_args(argv)
