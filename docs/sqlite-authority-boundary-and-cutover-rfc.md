@@ -178,3 +178,26 @@ evidence boundary, the inventories and the non-atomic boundaries above still app
 shadow promotion, public activation of any private `_experimental_*` module or a new writer.
 The two `db-import` routes remain the only SQLite-to-authority writers, both bounded by the
 rule above.
+
+## Dated note - 2026-11-29: standing authority decision
+
+The document as reviewed for this decision, including the 2026-11-29 addendum above, hashed
+to `4a27d89ecaa18bef0bd0faafb7c536866801849ff8c78f47a82d4f130a924dd0` before this note;
+this note is a later append. On that basis the standing
+decision is recorded: JSON manifests and workspace documents remain the sole production
+authority. The private SQLite modules remain a disposable synthetic shadow. The seven public
+`db-*` routes are derived caches: five read-only, and the two bounded `db-import` routes, which
+may create a new destination and may replace an existing one only by re-canonicalizing content
+that matches both the recorded source hash and the validated destination. No new writer route
+or authority-writer class is introduced.
+
+The S3P3P7 hold remains in force verbatim, with every dependent gate unchanged: directory and
+JSON writer restrictions, S4 authorization, the historical preservation qualifications and the
+test-execution restrictions. This note does not list, narrow or replace what the hold covers.
+
+No cutover-checklist item is discharged. No cutover, migration, dual-write, shadow promotion or
+public activation of any private module is authorized. "Canonical" names which document
+production validation reads; it is not a claim that JSON writing is atomic, durable or
+ACL-preserving. Any future authority change requires a new gate and a replacement hold at least
+as broad. This document is the single record of the authority decision; the existing-writer
+rollback decision is unchanged.
