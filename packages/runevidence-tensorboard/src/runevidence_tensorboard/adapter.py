@@ -39,6 +39,7 @@ manifest returned partially.
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import os
 from collections import Counter
@@ -127,6 +128,13 @@ MAX_TAG_BYTES = 16 * 1024 * 1024
 MAX_TEXT_BYTES = 16 * 1024 * 1024
 MAX_STRING_VALUE_BYTES = 65_536
 MAX_HISTOGRAM_BYTES = 16 * 1024 * 1024
+
+#: Bounds for one read-only scalar tag inventory (adapter-tags RFC section 3.5).
+TAG_INVENTORY_MAX_EVENT_FILES = 1_024
+TAG_INVENTORY_MAX_EVENT_PATH_BYTES = 16 * 1024 * 1024
+TAG_INVENTORY_MAX_TOTAL_READ_BYTES = 512 * 1024 * 1024
+TAG_INVENTORY_MAX_ENTRIES = 2_000_000
+TAG_INVENTORY_MAX_SCANNED_TAG_BYTES = 64 * 1024 * 1024
 
 PROFILE_MESSAGE = (
     "the event file does not satisfy the strict TensorBoard profile; nothing was written"
@@ -435,6 +443,179 @@ class TensorboardAdapter(Adapter):
             evidence=[],
         )
 
+    def _tag_inventory(self, root: Path) -> dict:
+        """List the distinct supported scalar tags under ``root`` with counts.
+
+        A bounded, read-only inventory that never builds a result or a manifest
+        and never writes: it returns either ``{"status": "ok", "rows":
+        [[tag_bytes, count], ...], "event_files": n}`` or ``{"status":
+        "refused", "code": code}``. Rows are unordered; core sorts and owns every
+        public total and text. Every failure is a refusal, never an exception.
+        """
+        try:
+            from runevidence.checks import files as files_module
+
+            scan_files = files_module.iter_scan_files
+            read_scan_parts = files_module._read_scan_parts
+            if not callable(scan_files) or not callable(read_scan_parts):
+                return _tag_inventory_refused("ADAPTER_INCOMPATIBLE")
+            inspect.signature(scan_files).bind(
+                root, max_entries=files_module.MAX_SCAN_FILES
+            )
+            inspect.signature(read_scan_parts).bind(
+                root,
+                None,
+                cap=TENSORBOARD_MAX_FILE_BYTES,
+                total_cap=TAG_INVENTORY_MAX_TOTAL_READ_BYTES,
+                read_so_far=0,
+            )
+        except (ImportError, AttributeError, TypeError, ValueError):
+            return _tag_inventory_refused("ADAPTER_INCOMPATIBLE")
+
+        discovery_failures: dict[int, str] = {}
+        has_file = False
+        seen_event_paths = 0
+        seen_event_bytes = 0
+        retained: list[bytes] = []
+
+        try:
+            walker = scan_files(root, max_entries=files_module.MAX_SCAN_FILES)
+        except (ImportError, AttributeError, TypeError, ValueError):
+            return _tag_inventory_refused("ADAPTER_INCOMPATIBLE")
+
+        while True:
+            try:
+                rel = next(walker)
+            except StopIteration:
+                break
+            except ScanLimitError:
+                discovery_failures.setdefault(1, "SCAN_LIMIT")
+                break
+            except (ImportError, AttributeError, TypeError, ValueError):
+                return _tag_inventory_refused("ADAPTER_INCOMPATIBLE")
+            try:
+                encoded = rel.encode("utf-8")
+            except UnicodeEncodeError:
+                discovery_failures.setdefault(2, "PATH_UNREPRESENTABLE")
+                continue
+            except (AttributeError, TypeError):
+                return _tag_inventory_refused("ADAPTER_INCOMPATIBLE")
+            if not is_own_file(rel):
+                has_file = True
+            if _tensorboard_path_matches(rel):
+                seen_event_paths += 1
+                seen_event_bytes = min(
+                    seen_event_bytes + len(encoded),
+                    TAG_INVENTORY_MAX_EVENT_PATH_BYTES + 1,
+                )
+                if seen_event_paths > TAG_INVENTORY_MAX_EVENT_FILES:
+                    discovery_failures.setdefault(3, "TOO_MANY_EVENT_FILES")
+                if seen_event_bytes > TAG_INVENTORY_MAX_EVENT_PATH_BYTES:
+                    discovery_failures.setdefault(4, "EVENT_PATH_LIMIT")
+                if 3 not in discovery_failures and 4 not in discovery_failures:
+                    retained.append(encoded)
+
+        if discovery_failures:
+            return _tag_inventory_refused(
+                discovery_failures[min(discovery_failures)]
+            )
+        if not has_file:
+            return _tag_inventory_refused("NO_FILES")
+
+        retained.sort()
+        event_paths = [path.decode("utf-8") for path in retained]
+        try:
+            _refuse_paths(event_paths, event_paths)
+        except AdapterError as exc:
+            if str(exc) == BACKSLASH_MESSAGE:
+                return _tag_inventory_refused("EVENT_PATH_BACKSLASH")
+            return _tag_inventory_refused("PATH_UNREPRESENTABLE")
+
+        profile_code: str | None = None
+        tag_code: str | None = None
+        cap_code: str | None = None
+        rows: dict[bytes, int] = {}
+        entries = 0
+        scanned_tag_bytes = 0
+        retained_bytes = 0
+        read_so_far = 0
+
+        for rel in event_paths:
+            try:
+                read_state, data, size = read_scan_parts(
+                    root,
+                    _parts_for(root, rel),
+                    cap=TENSORBOARD_MAX_FILE_BYTES,
+                    total_cap=TAG_INVENTORY_MAX_TOTAL_READ_BYTES,
+                    read_so_far=read_so_far,
+                )
+                read_so_far += size
+            except (ImportError, AttributeError, TypeError, ValueError):
+                return _tag_inventory_refused("ADAPTER_INCOMPATIBLE")
+            if read_state == "over-cap":
+                profile_code = profile_code or "FILE_OVER_CAP"
+                break
+            if read_state == "over-total":
+                cap_code = cap_code or "TOTAL_READ_OVER_CAP"
+                break
+            if read_state != "ok":
+                profile_code = profile_code or "EVENT_PROFILE"
+                break
+            if data is None:
+                return _tag_inventory_refused("ADAPTER_INCOMPATIBLE")
+
+            stopped = False
+            try:
+                for record in iter_supported_scalars(data):
+                    tag: bytes | None = record.tag
+                    try:
+                        _decoded_tag(record.tag)
+                    except AdapterError:
+                        tag = None
+                        tag_code = tag_code or "TAG_UNREPRESENTABLE"
+                    entries += 1
+                    scanned_tag_bytes += len(record.tag)
+                    if entries > TAG_INVENTORY_MAX_ENTRIES:
+                        cap_code = cap_code or "ENTRY_LIMIT"
+                        stopped = True
+                        break
+                    if scanned_tag_bytes > TAG_INVENTORY_MAX_SCANNED_TAG_BYTES:
+                        cap_code = cap_code or "TAG_BYTE_SCAN_LIMIT"
+                        stopped = True
+                        break
+                    if tag is None:
+                        continue
+                    if tag in rows:
+                        rows[tag] += 1
+                        continue
+                    if len(rows) + 1 > MAX_RESULTS:
+                        cap_code = cap_code or "ROW_LIMIT"
+                        stopped = True
+                        break
+                    if retained_bytes + len(tag) > MAX_TAG_BYTES:
+                        cap_code = cap_code or "RETAINED_BYTE_LIMIT"
+                        stopped = True
+                        break
+                    rows[tag] = 1
+                    retained_bytes += len(tag)
+            except EventFileError:
+                profile_code = profile_code or "EVENT_PROFILE"
+                break
+            if stopped:
+                break
+
+        if profile_code is not None:
+            return _tag_inventory_refused(profile_code)
+        if tag_code is not None:
+            return _tag_inventory_refused(tag_code)
+        if cap_code is not None:
+            return _tag_inventory_refused(cap_code)
+        return {
+            "status": "ok",
+            "rows": [[tag, count] for tag, count in rows.items()],
+            "event_files": len(event_paths),
+        }
+
 
 @dataclass
 class _Budget:
@@ -538,6 +719,12 @@ class _State:
             return
         error = self.failures[min(self.failures)]
         raise error
+
+
+def _tag_inventory_refused(code: str) -> dict:
+    """A tag inventory refusal: one code and nothing else."""
+
+    return {"status": "refused", "code": code}
 
 
 def _refuse_paths(paths: list[str], event_paths: list[str]) -> None:

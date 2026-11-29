@@ -169,6 +169,14 @@ HISTORICAL_26_ROUTE_CLI_HASH = frozenset({
     "5bea330eec0e94eb77f76931ea1bd06b0e081252c420d76732131c770f8c31e3",  # LF
     "315523ecc6d0ef7472fbca3b3621ca8589fe6a9f5f29c5a5be6ab2d6f6a64428",  # CRLF
 })
+# Exact reviewed 38-route CLI bytes in LF and CRLF checkout forms: the surface
+# before the read-only adapter-tags route. HISTORICAL RECORD for that snapshot
+# only; never accepted as the current pin.
+HISTORICAL_38_ROUTE_CLI_HASH = frozenset({
+    # artifact remove --with-results (2026-11-18): 38-route surface.
+    "70ea61c70dbb7b14a57be24fd328e7ded22d238166ed15ccd8e81c9bc4280a96",  # LF
+    "90ca3c6a8ab3665c46c1c78382b6dacc0d6af17480c988b11a78305ad58fb22c",  # CRLF
+})
 HISTORICAL_READER_HASHES = (
     # Capture (2026-11-16): the 30-route reader assertion was updated for capture.
     # Historical only; superseded by READER_HASH.
@@ -193,6 +201,8 @@ HISTORICAL_READER_HASHES = (
     # Slice C phase 4a (2026-11-14): the schema 0.4 dispatcher wiring updates
     # this reader test's import assertion; superseded by the current pin.
     "b08c530cb51befc74d23a049f46a4d22a924fbb146233086408b5d5642d9c9a1",
+    # The 38-route reader assertion, superseded by the adapter-tags addition.
+    "a7364fbdf4470c4f04a218b50e57961221a141f2baa5115c00069cf8c44e7285",
 )
 HISTORICAL_READER_DIGEST_23 = (
     "cb614ec86203f3845fb54e0c1f92f5f2af0d0e3ea1b294d77392b49284e0dde3"
@@ -205,20 +215,21 @@ HISTORICAL_READER_DIGEST_23 = (
 # pin is an exact byte SHA-256. Nothing is normalized during checking. Static
 # != plugin safety.
 CLI_HASH = frozenset({
-    # artifact remove --with-results (2026-11-18): 38-route surface.
-    "70ea61c70dbb7b14a57be24fd328e7ded22d238166ed15ccd8e81c9bc4280a96",  # LF
-    "90ca3c6a8ab3665c46c1c78382b6dacc0d6af17480c988b11a78305ad58fb22c",  # CRLF
+    # adapter-tags read-only route (2026-11-29): 39-route surface.
+    "5d05f3c80f3967876438087d213e63bc9d2bfea7d8e45c1a570bc4a7e6d2e835",  # LF
+    "f59f4b0575920db2d8e63ec3ba029c363108cf78d42b8451d8fd145c562e0bb5",  # CRLF
 })
 # PC3R2 corrected loader plus the PC4, Stage 2b, Stage 3d-2c1 and Stage 3d-3
 # route-set reconciliations.
 # Exactly one LF digest string: never a collection, no CRLF or historical alternative.
-READER_HASH = "a7364fbdf4470c4f04a218b50e57961221a141f2baa5115c00069cf8c44e7285"
+READER_HASH = "ee55e8524c11f50089148f419c0938ba7e363925b2637019f04acbf94151ad5a"
 # Exact registration order. Any missing, extra, duplicated or reordered route fails.
 ROUTES = ("validate", "validate-batch", "inspect", "compare", "comparability", "assess", "leaderboard", "stats", "matrix", "run", "db-export", "db-check", "db-query", "db-import", "runs", "claim",
           "lineage", "impact", "coverage", "coverage-gate", "fingerprint", "fingerprint-compare",
           "coverage-diff", "review-diff", "impact-diff", "review-gate",
           "result", "evidence", "artifact", "relationship",
-          "init", "migrate", "conditions", "capture", "rehash", "add", "schema", "adapters")
+          "init", "migrate", "conditions", "capture", "rehash", "add", "schema", "adapters",
+          "adapter-tags")
 PRIVATE_ROUTE_MARKERS = ("experimental", "sqlite", "stage", "shadow", "witness")
 
 
@@ -240,6 +251,7 @@ def source(path, *, source_kind):
     historical = (HISTORICAL_26_ROUTE_CLI_HASH
                   | HISTORICAL_25_ROUTE_CLI_HASH | HISTORICAL_24_ROUTE_CLI_HASH
                   | HISTORICAL_23_ROUTE_CLI_HASH | HISTORICAL_22_ROUTE_CLI_HASH
+                  | HISTORICAL_38_ROUTE_CLI_HASH
                   | {HISTORICAL_SEVEN_ROUTE_CLI_HASH, *HISTORICAL_READER_HASHES})
     assert accepted.isdisjoint(historical), "historical digest offered as a current pin"
     data = (ROOT / path).read_bytes()
@@ -272,14 +284,14 @@ def test_pinned_parser_structure():
 
 def test_current_contract_preserves_historical_baselines():
     # Constant-only: records how the current contract relates to preserved history.
-    assert len(ROUTES) == len(set(ROUTES)) == 38
+    assert len(ROUTES) == len(set(ROUTES)) == 39
     assert set(HISTORICAL_SEVEN_ROUTES) <= set(ROUTES)
     assert [r for r in HISTORICAL_24_ROUTES if r != "comparability"] == list(HISTORICAL_23_ROUTES)
     assert [r for r in HISTORICAL_24_ROUTES if r not in ("validate-batch", "comparability")] == list(HISTORICAL_22_ROUTES)
     assert [r for r in HISTORICAL_25_ROUTES if r != "migrate"] == list(HISTORICAL_24_ROUTES)
-    assert [r for r in ROUTES if r not in ("migrate", "conditions", "assess", "result", "evidence", "artifact", "stats", "db-export", "db-check", "db-query", "db-import", "runs", "relationship", "capture")] == list(HISTORICAL_24_ROUTES)
+    assert [r for r in ROUTES if r not in ("migrate", "conditions", "assess", "result", "evidence", "artifact", "stats", "db-export", "db-check", "db-query", "db-import", "runs", "relationship", "capture", "adapter-tags")] == list(HISTORICAL_24_ROUTES)
     assert [r for r in HISTORICAL_25_ROUTES if r not in ("validate-batch", "comparability", "migrate")] == list(HISTORICAL_22_ROUTES)
-    assert [r for r in ROUTES if r not in ("conditions", "assess", "result", "evidence", "artifact", "stats", "db-export", "db-check", "db-query", "db-import", "runs", "relationship", "capture")] == list(HISTORICAL_25_ROUTES)
+    assert [r for r in ROUTES if r not in ("conditions", "assess", "result", "evidence", "artifact", "stats", "db-export", "db-check", "db-query", "db-import", "runs", "relationship", "capture", "adapter-tags")] == list(HISTORICAL_25_ROUTES)
     assert ROUTES[ROUTES.index("validate") + 1] == "validate-batch"
     assert ROUTES[ROUTES.index("compare") + 1] == "comparability"
     assert ROUTES[ROUTES.index("init") + 1] == "migrate"
@@ -288,6 +300,7 @@ def test_current_contract_preserves_historical_baselines():
     assert CLI_HASH.isdisjoint(HISTORICAL_26_ROUTE_CLI_HASH
                                | HISTORICAL_25_ROUTE_CLI_HASH | HISTORICAL_24_ROUTE_CLI_HASH
                                | HISTORICAL_23_ROUTE_CLI_HASH | HISTORICAL_22_ROUTE_CLI_HASH
+                               | HISTORICAL_38_ROUTE_CLI_HASH
                                | {HISTORICAL_SEVEN_ROUTE_CLI_HASH})
     assert type(READER_HASH) is str
     assert HISTORICAL_READER_DIGEST_23 in HISTORICAL_READER_HASHES
