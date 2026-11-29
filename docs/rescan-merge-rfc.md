@@ -37,7 +37,7 @@ writes. Out of scope: renamed files, invalid manifests, version migration, works
   the adapter emits.
 - **Established**: fixed at creation: artifact `path`, result `id`, and the references implied by them.
 - **Authored**: written by a person through `result`, `run`, `artifact`, `evidence` or `relationship`
-  (`src/runevidence/authoring.py:101-118`, `121-152`, `262-271`, `310-322`), or supplied at creation then editable.
+  (`src/runevidence/authoring.py:101-118`, `121-152`, `262-271`, `325-371`), or supplied at creation then editable.
 
 The merge writes only observed fields, adds entries only for observations with no key, and preserves every
 established and authored field verbatim.
@@ -141,8 +141,9 @@ adapter.discover(root)  then  adapter.extract(root, discovery, project_id=..., p
 ```
 
 The include flags are the init flags with the same names and capability checks (`cli.py:1347-1462`,
-`cli.py:3258-3340`). Passing the manifest's project id and name keeps the extraction's ids and names identical to
-the earlier `init`; the extracted project is otherwise discarded.
+`cli.py:3258-3340`). The manifest's project id and name are passed so the project identity is unchanged and the
+collision set matches (`adapter.py:282`, `439`); extraction ids do not depend on them: run, artifact and result ids
+derive from relative paths and hashes (`adapter.py:756-788`). The extracted project is otherwise discarded.
 
 Preflight, before discovery or extraction:
 
@@ -448,7 +449,7 @@ user guide and the report's `Next:` line (`cli.py:1976`); ids and values appear 
 | Module | Change | Reason |
 | --- | --- | --- |
 | `src/runevidence/rescan.py` (new) | pure plan/apply: classify, compare, build document and report | one testable core, no I/O |
-| `src/runevidence/cli.py` | `cmd_rescan` and parser, `rescan` appended last in the subparser block; reuse `_writer_lock`, `_load_or_report`, `_edit_error`; factor backup generation out of `_backup_existing`; `init` gains `--accept-loss` only | no duplicate lock, backup or error paths |
+| `src/runevidence/cli.py` | `cmd_rescan` and parser, `rescan` appended last in the subparser block; reuse `_writer_lock`, `_edit_error`, `save_raw` and the backup generation factored out of `_backup_existing`; load through rescan's own one-line refusal, not `_load_or_report`, whose multi-line finding report does not match 7.2; `init` gains `--accept-loss` only | no duplicate lock, backup or write path; the load refusal stays one line |
 | `src/runevidence/adapters/base.py` | `supports_rescan_merge = False`; `schema_for_flags` returning `None` | explicit, defaulted capability |
 | TensorBoard adapter | both members; `schema_for_flags` shared with `extract` | first merge-capable adapter; one version rule, not two |
 | `src/runevidence/authoring.py` | public `cited_by(raw, target)` over `_citations`, plus the relationship index form | same citation rule as `result remove` (`authoring.py:310-322`, `325-371`) |
