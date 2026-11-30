@@ -231,6 +231,14 @@ HISTORICAL_READER_DIGEST_23 = (
 # pin is an exact byte SHA-256. Nothing is normalized during checking. Static
 # != plugin safety.
 CLI_HASH = frozenset({
+    # private-directory containment (2026-11-30): 40-route surface.
+    "a71a38933b61e0e7108952b4c1314e0dfe3023013010528d2bc82a1ba283547a",  # LF
+    "2f8b07695f29f298ce3e7d5b2b26985fb5300d4873216b411e76b26a0d9cdc69",  # CRLF
+})
+# Exact reviewed 40-route CLI bytes before the private-directory containment
+# change to the database import suffix rule. HISTORICAL RECORD for that
+# snapshot only; never accepted as the current pin.
+HISTORICAL_40_ROUTE_PRE_CONTAINMENT_CLI_HASH = frozenset({
     # rescan recovery text (2026-11-30): 40-route surface.
     "146cd74a62fce7e8a385f122eb4d68cdfe8bfe50d161cf6ffeadb6c61a2daadb",  # LF
     "9097e02a639986b2e8fde0401e6f9558ff3eeedeed8f0ee37afde28249108da3",  # CRLF
@@ -327,6 +335,7 @@ def source(path, *, source_kind):
                   | HISTORICAL_40_ROUTE_PRE_FINGERPRINT_V2_CLI_HASH
                   | HISTORICAL_40_ROUTE_PRE_EXPORT_TARGET_CLI_HASH
                   | HISTORICAL_40_ROUTE_PRE_RESCAN_RECOVERY_CLI_HASH
+                  | HISTORICAL_40_ROUTE_PRE_CONTAINMENT_CLI_HASH
                   | {HISTORICAL_SEVEN_ROUTE_CLI_HASH, *HISTORICAL_READER_HASHES})
     assert accepted.isdisjoint(historical), "historical digest offered as a current pin"
     data = (ROOT / path).read_bytes()
@@ -381,6 +390,7 @@ def test_current_contract_preserves_historical_baselines():
                                | HISTORICAL_40_ROUTE_PRE_FINGERPRINT_V2_CLI_HASH
                                | HISTORICAL_40_ROUTE_PRE_EXPORT_TARGET_CLI_HASH
                                | HISTORICAL_40_ROUTE_PRE_RESCAN_RECOVERY_CLI_HASH
+                               | HISTORICAL_40_ROUTE_PRE_CONTAINMENT_CLI_HASH
                                | {HISTORICAL_SEVEN_ROUTE_CLI_HASH})
     assert type(READER_HASH) is str
     assert HISTORICAL_READER_DIGEST_23 in HISTORICAL_READER_HASHES
