@@ -13,10 +13,10 @@ re-measured at delivery.
 ## 1. Problem and measured evidence
 
 `_resolve_members` (`src/runevidence/workspace.py:387-418`) compares every
-ordered pair of members to refuse a member nested inside another. Both paths in
-a pair are resolved inside the pair loop (`:411`, `:415`), so the work grows
-with the square of the member count; at the 10,000-member cap (`MAX_MEMBERS`,
-`:31`) that is 100,000,000 ordered pairs.
+ordered pair of members to refuse a member nested inside another. The inner path
+is resolved once per ordered pair at `:415` and the outer path once per outer
+iteration at `:411`, so the total is quadratic in the member count; at the
+10,000-member cap (`MAX_MEMBERS`, `:30`) that is about 100,000,000 ordered pairs.
 
 Measured with the delivered `load_workspace` on one Linux host (Ubuntu 24.04,
 4 vCPU, CPython 3.12):
@@ -40,8 +40,9 @@ fails on `test_v3_load` at its 240 s operation deadline: this host needs 90.151 
 at 2,000 members, so a runner 2.7x slower crosses the bound.
 
 The 10,000-member figure is arithmetic, not a measured run. Extrapolating 4x per
-doubling gives `90.151 * 25 = 2,253.8 s`, about 37 minutes; the recorded 78.3 s
-gives `78.3 * 25 = 1,957.5 s`, both over the 10-minute child allowance.
+doubling gives 2,253.8 s from this host (`90.151 * 25`) and 1,957.5 s from the
+recorded 78.3 s (`78.3 * 25`). The opt-in vector's 2,700 s operation deadline is
+a bound, not a measurement, and the run remains opt-in.
 
 ## 2. Current algorithm and exact semantics
 
@@ -87,8 +88,10 @@ walk per member:
 ```python
 resolved: list[Path] = []
 for member in document.members:                 # first loop, unchanged
-    folder = _member_folder(root, member)       # then manifest, inode, alias checks
-    resolved.append(folder.resolve())           # captured from :402
+    folder = _member_folder(root, member)       # then manifest and inode checks
+    folder_real = folder.resolve()              # the existing :402 call
+    normalized = folder_real.as_posix()         # ... existing alias check ...
+    resolved.append(folder_real)
 index_of = {path: index for index, path in enumerate(resolved)}
 best = None
 for inner_index, inner_path in enumerate(resolved):
@@ -103,6 +106,10 @@ if best is not None:
     outer = document.members[best[0]]
     raise WorkspaceError(f"member {document.members[best[1]].id!r} is nested inside member {outer.id!r}")
 ```
+
+No new resolve is added: `folder_real` is the object `:402` already computes,
+the alias check runs on `normalized` exactly as delivered, and the total stays
+`3N`.
 
 The index uses the same `Path` objects the delivered comparison builds, so a map
 hit is the same predicate as `outer_path in inner_path.parents`. The ancestor
@@ -127,10 +134,15 @@ has no parents, so it is never an inner, but it is a parent of every other
 member and is selected as outer where the delivered loop selects it.
 
 Case handling is unchanged: the alias check keeps its `casefold`, and the
-containment comparison keeps raw resolved `Path` equality and hashing. The two
-could disagree only on a character with equal `.lower()` and different
-`.casefold()`, and none exists among the 1,114,112 code points. Duplicates that
-would collide in the index cannot reach it.
+containment comparison keeps raw resolved `Path` equality and hashing. On a
+case-insensitive filesystem a case-only alias is refused by the existing alias
+check before the index is built. On a case-sensitive filesystem, this host
+included, a case-only alias loads two distinct folders, and the fixture matched
+there. The optional test in section 6 is skipped where the filesystem is
+case-sensitive, so the casefold refusal itself was not exercised on this host.
+The two forms could disagree only on a character with equal `.lower()` and
+different `.casefold()`, and none exists among the 1,114,112 code points.
+Duplicates that would collide in the index cannot reach it.
 
 The only behavioural difference is that a folder changed between the first loop
 and the scan is observed once instead of repeatedly. The delivered second
@@ -191,8 +203,11 @@ delta over a reset `VmHWM`, a different method from the wall times in section 1.
   `lstat` walk and the manifest's `O_NOFOLLOW` walk still refuse a folder that
   changes after its checks. No mitigation is warranted; one would reintroduce a
   per-member resolve.
-- **Case-insensitive filesystems.** Not measured on this host. A case-only alias
-  is still refused by the existing alias check; the skipped test covers it.
+- **Case-insensitive filesystems.** Not measured on this host. On such a
+  filesystem a case-only alias is refused by the existing alias check before the
+  index is built; on this case-sensitive host the fixture loaded two distinct
+  folders and matched. The optional test is skipped where the filesystem is
+  case-sensitive, so the casefold refusal was not exercised here.
 - **Windows path semantics.** `Path.parents` includes the drive root and
   `Path.resolve()` canonicalises existing components, so the index keys are the
   delivered objects. Not measured here; Windows CI covers it.
