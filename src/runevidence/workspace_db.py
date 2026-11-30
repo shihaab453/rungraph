@@ -16,6 +16,19 @@ from pathlib import Path
 from typing import Any
 
 from .db_export import FORMAT as MANIFEST_EXPORT_FORMAT
+from .db_export import (
+    EXPORT_APPEARED,
+    EXPORT_AUTHORITY,
+    EXPORT_CHANGED,
+    EXPORT_NOT_REGULAR,
+    EXPORT_UNPROVEN,
+    EXPORT_UNREADABLE,
+    NoAbsenceClaim,
+    _guard_export_target,
+    _publish_existing,
+    _publish_new,
+    _recheck_target,
+)
 from .db_import import (
     CACHE_UNREADABLE,
     COMPARE_FAILED,
@@ -92,7 +105,8 @@ def _refuse_export_target(output: Path, loaded: LoadedWorkspace) -> None:
 def export_workspace(loaded: LoadedWorkspace, output: Path, *, force: bool = False) -> dict[str, Any]:
     output = Path(output)
     _refuse_export_target(output, loaded)
-    if os.path.lexists(output) and not force:
+    identity = _guard_export_target(output)
+    if identity.existed and not force:
         raise ValueError(f"{output} already exists; use --force to replace it")
     output.parent.mkdir(parents=True, exist_ok=True)
     staging = output.with_name(f".{output.name}.tmp-{os.getpid()}")
@@ -137,8 +151,19 @@ def export_workspace(loaded: LoadedWorkspace, output: Path, *, force: bool = Fal
         finally:
             connection.close()
         with staging.open("rb+") as handle:
+            info = os.fstat(handle.fileno())
+            staging_identity = (
+                info.st_dev,
+                info.st_ino,
+                info.st_size,
+                info.st_mtime_ns,
+            )
             os.fsync(handle.fileno())
-        os.replace(staging, output)
+        if identity.existed:
+            _recheck_target(output, identity)
+            _publish_existing(staging, output, staging_identity)
+        else:
+            _publish_new(staging, output, staging_identity, identity)
     finally:
         try:
             staging.unlink()

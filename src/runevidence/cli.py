@@ -83,7 +83,13 @@ from .run_compare import ComparisonError, compare_runs, format_comparison
 from .run_leaderboard import LeaderboardError, rank_runs, format_leaderboard
 from .run_matrix import MatrixError, metric_matrix, format_metric_matrix
 from .run_stats import format_stats, stats_manifest
-from .db_export import EXPORT_WRITE_FAILED, check_sqlite, export_sqlite, query_sqlite
+from .db_export import (
+    EXPORT_WRITE_FAILED,
+    NoAbsenceClaim,
+    check_sqlite,
+    export_sqlite,
+    query_sqlite,
+)
 from .db_import import (
     CACHE_UNREADABLE,
     COMPARE_FAILED,
@@ -589,12 +595,19 @@ def cmd_run(args: argparse.Namespace) -> int:
 
 
 def cmd_db_export(args: argparse.Namespace) -> int:
-    """Export one validated manifest as a derived SQLite query cache."""
+    """Export one validated manifest as a derived SQLite query cache.
+
+    Refuses, with exit 2 and no write, an output that is an authority document
+    or cannot be ruled out as one, an output that is not a regular file, and an
+    output that cannot be read.
+    """
     loaded = _load_or_report(args.path, args.json)
     if loaded is None:
         return EXIT_INVALID
     try:
         data = export_sqlite(loaded, args.output, force=args.force)
+    except NoAbsenceClaim as exc:
+        return _db_export_unproven(args, str(exc))
     except UnicodeError:
         return _db_export_failure(args, EXPORT_WRITE_FAILED)
     except ValueError as exc:
@@ -607,6 +620,15 @@ def cmd_db_export(args: argparse.Namespace) -> int:
         print(f"Wrote {data['path']} ({data['counts']['runs']} runs, {data['counts']['results']} results).")
         print("JSON remains the authority; this database is a derived query cache.")
     return EXIT_OK
+
+
+def _db_export_unproven(args: argparse.Namespace, message: str) -> int:
+    """Rows 8, 9 and 12: printed without the absence suffix."""
+    if args.json:
+        print(json.dumps({"ok": False, "exit_code": EXIT_INVALID, "error": message}, indent=2))
+    else:
+        print(f"ERROR: {message}")
+    return EXIT_INVALID
 
 
 def _db_export_failure(args: argparse.Namespace, message: str) -> int:
@@ -4196,8 +4218,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("db-export", help="export a validated manifest to a derived SQLite cache")
     p.add_argument("path", type=Path, help=f"experiment folder or {MANIFEST_FILENAME} file")
-    p.add_argument("--output", type=Path, required=True, help="SQLite file to write")
-    p.add_argument("--force", action="store_true", help="replace an existing output file")
+    p.add_argument("--output", type=Path, required=True, help="SQLite file to write; refuses an authority, non-regular or unreadable target")
+    p.add_argument("--force", action="store_true", help="replace an existing non-authority file")
     p.add_argument("--json", action="store_true", help="machine-readable summary")
     p.set_defaults(func=cmd_db_export)
 
