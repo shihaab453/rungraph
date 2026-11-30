@@ -406,15 +406,34 @@ def _resolve_members(root: Path, document: Workspace) -> dict[str, LoadedMember]
             raise WorkspaceError(f"members {paths[normalized]!r} and {member.id!r} resolve to the same folder")
         paths[normalized] = member.id
         loaded[member.id] = LoadedMember(member=member, folder=folder, manifest_path=manifest_path)
-    # A member nested inside another member is refused.
-    for outer in document.members:
-        outer_path = (root / outer.path).resolve()
-        for inner in document.members:
-            if inner is outer:
-                continue
-            inner_path = (root / inner.path).resolve()
-            if inner_path != outer_path and outer_path in inner_path.parents:
-                raise WorkspaceError(f"member {inner.id!r} is nested inside member {outer.id!r}")
+    # A member nested inside another member is refused. The outer declared
+    # first is checked in declaration order, then the resolved map covers the
+    # remaining outers.
+    members = document.members
+    resolved: list[Path] = []
+    if members:
+        resolved.append((root / members[0].path).resolve())
+        for index in range(1, len(members)):
+            path = (root / members[index].path).resolve()
+            resolved.append(path)
+            if path != resolved[0] and resolved[0] in path.parents:
+                raise WorkspaceError(
+                    f"member {members[index].id!r} is nested inside member {members[0].id!r}"
+                )
+    index_of: dict[Path, int] = {}
+    for index, path in enumerate(resolved):
+        index_of.setdefault(path, index)
+    best = None
+    for inner_index, inner_path in enumerate(resolved):
+        for parent in inner_path.parents:
+            outer_index = index_of.get(parent)
+            if outer_index is not None and outer_index != inner_index and outer_index > 0:
+                if best is None or (outer_index, inner_index) < best:
+                    best = (outer_index, inner_index)
+    if best is not None:
+        raise WorkspaceError(
+            f"member {members[best[1]].id!r} is nested inside member {members[best[0]].id!r}"
+        )
     return loaded
 
 

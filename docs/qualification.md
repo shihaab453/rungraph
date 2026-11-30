@@ -39,13 +39,14 @@ platform bounds, F3 and B6, listed under Limitations.
 
 ## Verification evidence
 
-- **Full suite**: 6,878 passed, 138 skipped on Python 3.12; the default suite deselects the 19
-  `scale` nodes. The last Python 3.10 run with pydantic 2.6.4 recorded 6,778 passed, 146 skipped.
+- **Full suite**: 7,269 passed, 156 skipped on Python 3.12; the default suite deselects the 23
+  `scale` nodes. The last Python 3.10 run with pydantic 2.6.4 recorded 7,266 passed, 159 skipped.
 - **Scale and memory (advisory)**: `tests/test_scale_memory.py` measures peak additional resident
   memory and wall time for an exact 128 MiB TensorBoard snapshot, its 128 MiB + 1 refusal, an exact
   50 MiB CSV snapshot and its +1 refusal, 10,000 TensorBoard results, a 16 MiB workspace document
-  with 10,000 claims, and a 2,000-member workspace load; every vector asserts at most 300 MiB and,
-  where the input dominates, 2.5 times the input. `docs/scale-measurement.md` records the method,
+  with 10,000 claims, a 2,000-member workspace load and an opt-in 10,000-member load; every
+  vector asserts at most 300 MiB and, where the input dominates, 2.5 times the input.
+  `docs/scale-measurement.md` records the method,
   its Linux-only limit and the budgets (F4 acceptance: `docs/product-completion.md:129`). The
   vectors run in the separate advisory `scale memory` job, not in the default suite.
 - **Monorepo CI**: Ubuntu and Windows × Python 3.10 and 3.14, plus minimum dependencies on
