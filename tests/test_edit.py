@@ -11,7 +11,6 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from conftest import DEEP_JSON_PARSES
 from runevidence.adapters import Summary
 from runevidence.checks import run_checks
 from runevidence.cli import main
@@ -431,36 +430,76 @@ def test_rehash_volatile_marks_and_no_volatile_restores_the_digest(experiment, c
     assert "hash-mismatch" in codes(experiment)
 
 
-def test_rehash_leaves_a_value_alone_when_the_locator_is_gone(experiment, capsys):
-    (experiment / "runs" / "tuned" / "metrics.json").write_bytes(b'{"renamed": {"acc": 0.5}}\n')
+UNREADABLE_JSON_VALUE = (
+    "rehash cannot accept new bytes for 'tuned-metrics': its JSON locator does not "
+    "resolve to a single scalar."
+)
 
-    assert main(["rehash", str(experiment), "tuned-metrics"]) == 0
+
+def test_rehash_refuses_an_unparseable_json_source(experiment, capsys):
+    metrics = experiment / "runs" / "tuned" / "metrics.json"
+    before = (experiment / MANIFEST).read_bytes()
+    metrics.write_bytes(b'{"eval": {"split": "test", "accuracy": 0.75')
+
+    assert main(["rehash", str(experiment), "tuned-metrics"]) == 2
     out = capsys.readouterr().out
 
-    assert "NOTE tuned-accuracy: /eval/accuracy is not in runs/tuned/metrics.json any more" in out
+    assert UNREADABLE_JSON_VALUE in out
+    assert "value left as is" not in out
+    assert (experiment / MANIFEST).read_bytes() == before
     assert read_doc(experiment)["results"][1]["value"] == 1.0
-    assert "result-unverifiable" in codes(experiment)
+    assert main(["validate", str(experiment)]) == 1
+
+
+def test_rehash_refuses_when_the_locator_is_gone(experiment, capsys):
+    metrics = experiment / "runs" / "tuned" / "metrics.json"
+    before = (experiment / MANIFEST).read_bytes()
+    metrics.write_bytes(b'{"renamed": {"acc": 0.5}}\n')
+
+    assert main(["rehash", str(experiment), "tuned-metrics"]) == 2
+    out = capsys.readouterr().out
+
+    assert UNREADABLE_JSON_VALUE in out
+    assert "value left as is" not in out
+    assert (experiment / MANIFEST).read_bytes() == before
+    assert read_doc(experiment)["results"][1]["value"] == 1.0
+    assert "hash-mismatch" in codes(experiment)
+
+
+def test_rehash_refuses_a_non_scalar_json_value(experiment, capsys):
+    metrics = experiment / "runs" / "tuned" / "metrics.json"
+    before = (experiment / MANIFEST).read_bytes()
+    metrics.write_bytes(
+        b'{"eval": {"split": "test", "accuracy": {"score": 0.75}, "f1": 0.7}}\n'
+    )
+
+    assert main(["rehash", str(experiment), "tuned-metrics"]) == 2
+    out = capsys.readouterr().out
+
+    assert UNREADABLE_JSON_VALUE in out
+    assert "value left as is" not in out
+    assert (experiment / MANIFEST).read_bytes() == before
+    assert read_doc(experiment)["results"][1]["value"] == 1.0
 
 
 @pytest.mark.parametrize(
     "token", ["\u00b2", "01", "9" * 5000], ids=["superscript-two", "zero-padded", "5000-digits"]
 )
-def test_rehash_leaves_a_value_alone_when_a_list_index_is_malformed(experiment, capsys, token):
+def test_rehash_refuses_when_a_list_index_is_malformed(experiment, capsys, token):
     locator = "/eval/scores/" + token
     doc = read_doc(experiment)
     doc["results"][1]["locator"] = locator
     write_doc(experiment, doc)
     new_metrics = b'{"eval": {"scores": [0.25, 0.5]}}\n'
     (experiment / "runs" / "tuned" / "metrics.json").write_bytes(new_metrics)
+    before = (experiment / MANIFEST).read_bytes()
 
-    assert main(["rehash", str(experiment), "tuned-metrics"]) == 0
+    assert main(["rehash", str(experiment), "tuned-metrics"]) == 2
     out = capsys.readouterr().out
 
-    assert f"NOTE tuned-accuracy: {locator} is not in runs/tuned/metrics.json any more; value left as is" in out
-    after = read_doc(experiment)
-    assert after["results"][1]["value"] == 1.0
-    assert artifact(after, "tuned-metrics")["size_bytes"] == len(new_metrics)
-    assert codes(experiment) == ["result-unverifiable"]
+    assert UNREADABLE_JSON_VALUE in out
+    assert (experiment / MANIFEST).read_bytes() == before
+    assert read_doc(experiment)["results"][1]["value"] == 1.0
 
 
 def test_hash_mismatch_hint_names_the_rehash_command(experiment):
@@ -1014,25 +1053,22 @@ def test_add_generated_ids_do_not_collide(experiment, monkeypatch, capsys):
     assert len(ids) == len(set(ids))
 
 
-def test_rehash_deeply_nested_metrics_does_not_crash(experiment, capsys):
-    """Re-reading a locator from deep JSON is a note, not RecursionError."""
+def test_rehash_refuses_deeply_nested_metrics_without_crashing(experiment, capsys):
+    """A deep document is refused as an unresolvable locator, never a crash."""
+    before = (experiment / MANIFEST).read_bytes()
     deep = "[" * 20000 + "0" + "]" * 20000
     (experiment / "runs" / "tuned" / "metrics.json").write_text(deep, encoding="utf-8")
 
     code = main(["rehash", str(experiment), "runs/tuned/metrics.json"])
     out = capsys.readouterr().out
 
-    assert code == 0, out
+    assert code == 2, out
+    assert UNREADABLE_JSON_VALUE in out
+    assert "Traceback" not in out
+    assert (experiment / MANIFEST).read_bytes() == before
     document = read_doc(experiment)
     result = next(r for r in document["results"] if r["id"] == "tuned-accuracy")
     assert result["value"] == 1.0
-    if DEEP_JSON_PARSES:
-        # 3.14 parses the deep document, so the pointer is simply not there.
-        assert "could not parse" not in out
-        assert "/eval/accuracy is not in runs/tuned/metrics.json any more" in out
-    else:
-        assert "could not parse" in out
-    assert "Traceback" not in out
 
 
 def test_add_on_a_0_2_manifest_preserves_first_class_fields(experiment, monkeypatch):

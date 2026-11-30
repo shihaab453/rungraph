@@ -956,10 +956,23 @@ def _set_volatile(entry: dict) -> dict:
     return out
 
 
+def _unreadable_json_value(artifact_id: str) -> EditError:
+    """A JSON source whose recorded value cannot be re-read is a false pass."""
+    return EditError(
+        f"rehash cannot accept new bytes for {artifact_id!r}: its JSON locator does "
+        "not resolve to a single scalar. Restore the original file, or re-run the "
+        "adapter into a new folder and reconcile the result; replacing this manifest "
+        "with a fresh scan would discard authored values and locators."
+    )
+
+
 def _reread_values(loaded: LoadedManifest, raw: dict, artifact_ids: set[str], plan: RehashPlan) -> None:
     """Results read from a re-recorded file take the value now in the file.
+
     Without this, accepting a new metrics file would still fail on its old
-    numbers."""
+    numbers. A file that cannot be parsed, a pointer that is gone and a value
+    that is not a single scalar all leave the recorded value decoupled from
+    the new digest, so each is refused instead of accepted with a note."""
     manifest = loaded.manifest
     by_id = {a.id: a for a in manifest.artifacts}
     docs: dict[str, Any] = {}
@@ -980,15 +993,12 @@ def _reread_values(loaded: LoadedManifest, raw: dict, artifact_ids: set[str], pl
                 docs[art.id] = exc
         doc = docs[art.id]
         if isinstance(doc, Exception):
-            plan.notes.append(f"{res.id}: could not parse {art.path} as JSON ({doc}); value left as is")
-            continue
+            raise _unreadable_json_value(art.id)
         actual = resolve_pointer(doc, res.locator)
         if actual is _MISSING:
-            plan.notes.append(f"{res.id}: {res.locator} is not in {art.path} any more; value left as is")
-            continue
+            raise _unreadable_json_value(art.id)
         if isinstance(actual, (dict, list)):
-            plan.notes.append(f"{res.id}: {res.locator} in {art.path} is not a single value; value left as is")
-            continue
+            raise _unreadable_json_value(art.id)
         if not values_match(res.value, actual):
             j = _entry_index(raw["results"], res.id, "result")
             raw["results"][j]["value"] = actual
