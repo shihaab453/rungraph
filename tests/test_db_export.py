@@ -769,10 +769,22 @@ def test_export_refuses_a_wrapped_recursion_error(tmp_path: Path, capsys, monkey
     _refusal(capsys, output, force=True, text=db_export.EXPORT_AUTHORITY, suffix=True)
 
 
-def test_export_refuses_a_near_limit_document_with_the_real_reader(tmp_path: Path, capsys):
+def test_export_classifies_a_near_limit_document_by_the_real_reader(tmp_path: Path, capsys):
     output = tmp_path / "payload.json"
-    output.write_bytes(b'{"a":' * 20000 + b"1" + b"}" * 20000)
-    _refusal(capsys, output, force=True, text=db_export.EXPORT_AUTHORITY, suffix=True)
+    payload = b'{"a":' * 20000 + b"1" + b"}" * 20000
+    output.write_bytes(payload)
+    # A parser that accepts this nesting makes the bytes an invalid non-document,
+    # which is replaceable under --force. An actual RecursionError is authority.
+    try:
+        json.loads(payload)
+    except RecursionError:
+        _refusal(capsys, output, force=True, text=db_export.EXPORT_AUTHORITY, suffix=True)
+    else:
+        code = _run(output, force=True)
+        capsys.readouterr()
+        assert code == 0
+        assert output.read_bytes()[:16] == b"SQLite format 3\x00"
+        _no_staging(output)
 
 
 # ---------------------------------------------------------------------------
