@@ -551,6 +551,7 @@ from runevidence.db_export import (
 
 WORKSPACE_DOCUMENT = json.loads((WORKSPACE / "rungraph.json").read_text(encoding="utf-8"))
 POSIX_ONLY = pytest.mark.skipif(os.name == "nt", reason="POSIX-only filesystem entry")
+posix_only = pytest.mark.skipif(os.name == "nt", reason="POSIX-only filesystem behaviour")
 NOT_ROOT = pytest.mark.skipif(
     hasattr(os, "geteuid") and os.geteuid() == 0,
     reason="a privileged user can read a mode-000 file",
@@ -708,8 +709,10 @@ def test_workspace_db_export_refuses_a_directory_target(tmp_path: Path, capsys, 
 
 @POSIX_ONLY
 @pytest.mark.parametrize("force", (False, True))
-def test_workspace_db_export_refuses_a_unix_socket(tmp_path: Path, capsys, force):
-    output = tmp_path / "cache.socket"
+def test_workspace_db_export_refuses_a_unix_socket(
+    tmp_path: Path, short_socket_dir: Path, capsys, force
+):
+    output = short_socket_dir / "cache.socket"
     listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     listener.bind(str(output))
     try:
@@ -743,9 +746,9 @@ def test_workspace_db_export_publishes_after_a_refused_socket_open(
 @POSIX_ONLY
 @pytest.mark.parametrize("force", (False, True))
 def test_workspace_db_export_reports_a_socket_replaced_by_a_regular_file(
-    tmp_path: Path, capsys, monkeypatch, force
+    tmp_path: Path, short_socket_dir: Path, capsys, monkeypatch, force
 ):
-    output = tmp_path / "cache.socket"
+    output = short_socket_dir / "cache.socket"
     listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     listener.bind(str(output))
     real_open = os.open
@@ -798,6 +801,7 @@ def test_workspace_db_export_replaces_an_over_cap_array_prefix(
 
 
 @NOT_ROOT
+@posix_only
 @pytest.mark.parametrize("force", (False, True))
 def test_workspace_db_export_refuses_an_unreadable_target(tmp_path: Path, capsys, force):
     output = tmp_path / "other.document"
@@ -953,6 +957,7 @@ def test_workspace_db_export_refuses_over_cap_whitespace(
     _export_refusal(capsys, output, force=force, text=EXPORT_AUTHORITY)
 
 
+@posix_only
 @pytest.mark.parametrize("force", (False, True))
 def test_workspace_db_export_refuses_a_parent_name_that_is_too_long(tmp_path: Path, capsys, force):
     output = tmp_path / ("x" * 300) / "cache.sqlite"

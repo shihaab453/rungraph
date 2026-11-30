@@ -5,6 +5,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -217,6 +218,23 @@ def remove_dir_link(link: Path) -> None:
         link.unlink()
     except FileNotFoundError:
         pass
+
+
+@pytest.fixture
+def short_socket_dir():
+    """A directory short enough for an AF_UNIX socket path.
+
+    ``tmp_path`` can exceed the platform's ``sun_path`` limit (104 bytes on
+    macOS, 108 on Linux), and ``bind`` then fails with ``ENAMETOOLONG`` before
+    the test reaches the code under test. This directory is deliberately short
+    and is removed even when the test fails.
+    """
+    base = Path("/tmp") if Path("/tmp").is_dir() else Path(tempfile.gettempdir())
+    path = Path(tempfile.mkdtemp(prefix="rv-sock-", dir=base))
+    try:
+        yield path
+    finally:
+        shutil.rmtree(path, ignore_errors=True)
 
 
 @pytest.fixture
