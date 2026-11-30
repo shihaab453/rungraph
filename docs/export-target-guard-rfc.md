@@ -1,14 +1,14 @@
 # Export target guard: refuse to replace an existing authority document
 
-Status: DESIGN PROPOSAL, v4. Nothing is implemented by this document. It is based on source review of `main` at `65da4f353b0375bd6430f46430867198e9683175` (`65da4f3`). No route, test or writer was executed. v1 (`e57d828`), v2 (`4250ee9`) and v3 (`8e726b8`) were reviewed; v4 folds every revision item and changes no other decision. The **S3P3P7 PERSISTENCE SAFETY HOLD remains in force**.
+Status: DESIGN PROPOSAL, v5. Nothing is implemented by this document. It is based on source review of `main` at `65da4f353b0375bd6430f46430867198e9683175` (`65da4f3`). No route, test or writer was executed. v1 (`e57d828`), v2 (`4250ee9`), v3 (`8e726b8`) and v4 (`46df4a4`) were reviewed; v5 folds every revision item and changes no other decision. The **S3P3P7 PERSISTENCE SAFETY HOLD remains in force**.
 
-## 0. Changes in v4
+## 0. Changes in v5
 
-1. **Publish outcome table.** The route records `staging_identity` from `fstat(staging_fd)` before the close and calls `_publish_new(staging, output, staging_identity, target_identity)`. Every outcome of `os.link` and the following `os.lstat(output)` is one row, including a link that creates the entry and then raises and an `lstat` failure that cannot be resolved; the latter is row 12, `PublishUncertain` (4.3).
-2. **Read and memory.** The read loop and the parse/validation share one failure boundary, so `MemoryError` in the buffer, the decode or the validators becomes authority (row 6) instead of a traceback. The step 7 loop is pinned by a one-byte-at-a-time reader spy that classifies the full document (3.2, 8).
-3. **Compatibility.** The list leads with the motivating case, a loadable manifest or workspace at a non-canonical name now row 6, adds the special-file-without-`--force` move from row 10 to row 5, and records the suppressed text-mode suffix on `PublishUncertain`. "Exhaustive" now covers the main refusal (6.1).
-4. **Tests.** A module-local `_link` seam, link-then-raise `EEXIST` / `EIO`, a symlink to staging, an `lstat` error on a new path, the Windows `EINVAL`, FUSE `ENOSYS` and macOS `ENOTSUP` fallbacks, a one-byte reader spy, a loadable non-canonical manifest, parent `ENOTDIR` / `ENAMETOOLONG`, a character device, and a no-doubling assertion for row 8 (8).
-5. **Minors.** The over-cap prefix is 16 + 4096 = 4112 bytes, publish uses `os.lstat` throughout, the fsync anchors are `db_export.py:145-146` and `workspace_db.py:140-141`, the pin anchor is `:359`, the vacuous NFD residual is removed, the appendix's "fixed constant" sentence and the eleven-versus-twelve row wording are corrected, the helper signature carries the staging identity, the `backup_generation` agreement test is added, and the new-path recheck error rows are reconciled (3.2, 3.4, 4.3, 7, 8, Appendix A).
+1. **Publish is a total disk-state machine.** The fallback errno set is gone. `_publish_new` calls `os.link`, then always `os.lstat(output)`, and branches on the entry actually present: staging identity is success, a different entry is row 8 or row 12 depending on whether the link raised, and absence falls through to a recheck and `os.replace` whose result is verified the same way. Every combination, including a link that returns but leaves nothing, has one outcome (4.3).
+2. **Existing-path publish is verified too.** `_publish_existing` applies the same post-`os.replace` verification: matching identity is success, absence is row 11, and a different entry or an `lstat` error is `PublishUncertain`. An `lstat` `OSError` other than `FileNotFoundError` at the existing-target recheck is row 12, never a fall-through to replace (4.3).
+3. **Compatibility is exhaustive.** Over-cap `{` or whitespace files, canonical-name and `.bak` non-cache files, read-time `OSError` and `MemoryError`, the late-symlink race and the `PublishUncertain` envelope are named. Because every link errno now falls through to disk state, no filesystem that `os.replace` served before stops working; the fallback's recheck-to-replace window is the named residual (6.1, 4.3).
+4. **Tests and seams.** `_link`, `_lstat` and `_replace` are declared module seams. Cases cover a link that returns a different entry, a link that creates then raises with a match, five link-denial errnos, a replace that succeeds then raises, a replace that leaves nothing, a second-recheck entry, an existing-target `lstat` error, `MemoryError` at three stages, the over-cap first-byte cases, the JSON envelope and the single row-8 suffix (8).
+5. **Minors.** The success path requires the identity; the `backup_generation` / `is_own_file` agreement is stated correctly (the base name returns `None`); item 12 describes the v4-to-v5 confirmation step; the Windows directory test expects row 7; row 11's condition is corrected; the init writer is anchored at `cli.py:3847-3877`; the workspace format alias is fixed; the `lstat` and `replace` seams are named; and the appendix inserts rows 5 through 10 and replaces `:231` with rows 11 and 12 (3.4, 4.3, 5, 6.1, 7, 8, Appendix A).
 
 Carried forward unchanged: the problem, the shared classifier, the single refusal-text family, exit 2, and the non-goals.
 
@@ -40,7 +40,7 @@ An **authority document** is bytes that one of the project's own strict readers 
 - **Manifest.** `parse_manifest_source` (`src/runevidence/manifest.py:406-452`) must accept. It decodes with `_unique_object`, `_nonfinite_constant` and `_finite_float` (`:412-417`), resolves the non-finite markers (`:417`), then calls `validate_manifest` (`:321-347`), which dispatches 0.4 through 0.11 and otherwise uses the base `Manifest` (`extra="forbid"`, `src/runevidence/models.py:490`). The non-finite rule is not "reject all": a marker is permitted exactly at `results[<int>]["value"]` and rejected at every other path (`src/runevidence/manifest.py:254-277`). Accepted content covers 0.1 through 0.11; a document declaring `0.12` or later is rejected at `/schema_version` (2.3).
 - **Workspace.** The strict decode plus `Workspace.model_validate` from `load_workspace` must accept (`src/runevidence/workspace.py:421-437`): `json.loads` with `_no_duplicate_keys` and `_no_constants` (`:431-433`), then `Workspace.model_validate` (`:434-435`, model at `:222-231`, `extra="forbid"` at `:83-84`). The classifier deliberately stops before the 16 MiB admission test and before `_resolve_members`, so size and member folders on disk are irrelevant.
 
-Canonical names are `runevidence.json` (`src/runevidence/models.py:95`) and `rungraph.json` (`src/runevidence/workspace.py:26`). `init --force` writes `runevidence.json.bak`, `.bak.2`, `.bak.3` and so on, never deleting them (`src/runevidence/models.py:96-115`); the guard applies the same generation grammar to `rungraph.json`.
+Canonical names are `runevidence.json` (`src/runevidence/models.py:95`) and `rungraph.json` (`src/runevidence/workspace.py:26`). `init --force` writes `runevidence.json.bak`, `.bak.2`, `.bak.3` and so on, never deleting them (`src/runevidence/cli.py:3847-3877`); the name grammar and its reservation are in `src/runevidence/models.py:96-115`. The guard applies the same generation grammar to `rungraph.json`.
 
 The class is content based, so a renamed document is protected. A canonical name is protected even when the content is damaged, which is the name backstop in 3.4. An existing SQLite cache is not authority: every cache this project writes starts with the SQLite header, and no document writer emits it.
 
@@ -84,7 +84,7 @@ One private guard in `src/runevidence/db_export.py`, called by both routes (`wor
 6. **Over cap.** If `info.st_size > MAX_AUTHORITY_BYTES`, read up to `PREFIX_BYTES = 4096` more bytes from the same descriptor, so the prefix is the 16 header bytes plus at most 4096, 4112 in total, and classify on that prefix alone. Whitespace means JSON's four bytes, `0x20`, `0x09`, `0x0A` and `0x0D`. No non-whitespace byte means inconclusive and therefore authority; a first non-whitespace byte of `{` means authority; any other first non-whitespace byte means non-authority. If the prefix read reaches EOF while `fstat` reported a larger size, re-read `fstat`: when the new size is at most the cap, continue step 7 from the current offset with the bytes already read.
 7. **Under cap.** Read on from the same descriptor in a loop until `os.read` returns `b""` or the total reaches `MAX_AUTHORITY_BYTES + 1`; a short read is never treated as the whole file, and a reader that returns one byte per call must still reach EOF and classify the full document. If the total exceeds the cap, apply the step 6 first-byte rule to those bytes. Otherwise close and call `parse_manifest_source(output, data)` with the bytes: the helper takes bytes and decodes UTF-8 internally (`src/runevidence/manifest.py:406-417`), so the guard does not pre-decode. Success means authority.
 8. **Workspace.** On manifest failure, run `json.loads(data.decode("utf-8"), object_pairs_hook=_no_duplicate_keys, parse_constant=_no_constants)` and `Workspace.model_validate(raw)`, both imported from `src/runevidence/workspace.py`, with no `_resolve_members` and no `MAX_WORKSPACE_BYTES` admission test. Success means authority.
-9. **Failure class.** The buffer extension, the UTF-8 decode, the JSON parse and both validators run inside one `try` in `_classify_authority`. Only `ManifestLoadError`, `WorkspaceError`, `ValueError` and `RecursionError` mean "not a loadable document"; `WorkspaceError` and pydantic's `ValidationError` are `ValueError` subclasses, and the workspace strict decode raises `UnicodeDecodeError` / `JSONDecodeError`, also `ValueError`. Every other exception, including `MemoryError` raised while appending a read chunk or while decoding, means authority (row 6) and never escapes as a traceback. The classifier deliberately does not copy `load_workspace`'s blanket `except Exception` (`src/runevidence/workspace.py:436-437`), which would turn an allocation failure into "invalid document"; here the same exception class means the opposite because the guard fails closed.
+9. **Failure class.** The buffer extension, the read loop, the UTF-8 decode, the JSON parse and both validators run inside one `try` in `_classify_authority`. Only `ManifestLoadError`, `WorkspaceError`, `ValueError` and `RecursionError` mean "not a loadable document"; `WorkspaceError` and pydantic's `ValidationError` are `ValueError` subclasses, and the workspace strict decode raises `UnicodeDecodeError` / `JSONDecodeError`, also `ValueError`. Every other exception, including `MemoryError` raised while appending a read chunk or while decoding and any `OSError` the read loop raises after the open, means authority (row 6) and never escapes as a traceback. The classifier deliberately does not copy `load_workspace`'s blanket `except Exception` (`src/runevidence/workspace.py:436-437`), which would turn an allocation failure into "invalid document"; here the same exception class means the opposite because the guard fails closed.
 
 The descriptor is closed in a `finally` on every path, including the over-cap and name-backstop returns.
 
@@ -100,7 +100,7 @@ Manifests have no reader bound (`parse_manifest_source` reads what it is given),
 
 1. Casefold unconditionally, then strip trailing `" "` and `"."`, which Windows ignores in a final component and which the guard applies on every platform for consistency. The fold does not depend on the platform: `os.path.normcase` is an identity function in `posixpath`, so the delivered `_is_case_insensitive()` test (`src/runevidence/workspace.py:60-61`) is false on macOS, whose default APFS is case-insensitive, and v2's conditional fold never ran there.
 2. Compare with each canonical name, casefolded the same way.
-3. Accept the same generation grammar as `_BACKUP_RE` (`src/runevidence/models.py:100-108`): `BASE`, `BASE.bak`, `BASE.bak.N` for `N` a positive integer with no leading zero. `backup_generation` covers only `runevidence.json`; the guard uses one shared helper for both bases, and a test asserts the two agree for `runevidence.json`, including the generation-1 case where the suffix is absent.
+3. Accept the same generation grammar as `_BACKUP_RE` (`src/runevidence/models.py:100-108`): `BASE`, `BASE.bak`, `BASE.bak.N` for `N` a positive integer with no leading zero. `backup_generation` (`:103-108`) returns `None` for the base name and a number for each generation; `is_own_file` (`:111-115`) is true for the base name or any generation. The guard's helper returns true for both, so its name test agrees with `is_own_file` on the base name and with `backup_generation` on every `.bak` name, and a test asserts both for `runevidence.json`, including generation 1 where the suffix is absent.
 
 The unconditional fold has one cost on a case-sensitive filesystem: `RUNEVIDENCE.JSON` and `runevidence.json.` are distinct names that would not collide with the canonical path, yet they now get the authority text. The refusal is harmless: no bytes are written or lost, and the same bytes under a canonical name would be refused anyway. Accepting that over-refusal buys one backstop that behaves identically on case-sensitive Linux, case-insensitive macOS and Windows, instead of one that silently disappears on macOS. `_is_case_insensitive()` remains where member resolution uses it (`src/runevidence/workspace.py:390`); the guard does not call it.
 
@@ -127,7 +127,11 @@ def _guard_export_target(output: Path) -> TargetIdentity:  # raises rows 5-7
 def _recheck_target(output: Path, identity: TargetIdentity) -> None:  # raises rows 8, 9, 12
 def _publish_new(staging: Path, output: Path, staging_identity: tuple[int, int],
                  identity: TargetIdentity) -> None:  # raises rows 8, 11, 12
+def _publish_existing(staging: Path, output: Path,
+                      staging_identity: tuple[int, int]) -> None:  # raises rows 11, 12
 def _link(staging: Path, output: Path) -> None:  # module-local os.link seam
+def _lstat(path: Path) -> os.stat_result:  # module-local os.lstat seam
+def _replace(staging: Path, output: Path) -> None:  # module-local os.replace seam
 def _before_publish_new() -> None:  # module-local no-op injection point
 
 class PublishUncertain(ValueError):  # carries row 12's constant only
@@ -136,7 +140,7 @@ def _is_authority_name(name: str) -> bool:
 def _classify_authority(fd: int, info: os.stat_result) -> bool:
 ```
 
-The guard returns a record for `existed=False` and for a classified regular file, and raises for rows 5 through 7. There is no "verdict" flag a caller could ignore: the only way past the guard is a normal return. `_classify_authority` is the read-and-parse half (steps 5 through 9), separated so the new-path test can patch it to raise and prove it is not called. `_publish_new` is the exclusive publish half (4.3), `_link` is the one seam a test patches to simulate a link that raises after creating the entry, and `_before_publish_new` is the hook the appeared-entry test uses after the recheck. Both export functions call the guard in place of their `lexists` test and hand the record to the publish step: `existed=False` goes to `_publish_new` with the staging identity, and `existed=True` goes to `_recheck_target` then `os.replace`.
+The guard returns a record for `existed=False` and for a classified regular file, and raises for rows 5 through 7. There is no "verdict" flag a caller could ignore: the only way past the guard is a normal return. `_classify_authority` is the read-and-parse half (steps 5 through 9), separated so the new-path test can patch it to raise and prove it is not called. `_publish_new` and `_publish_existing` are the two publish halves (4.3). `_link`, `_lstat` and `_replace` are the three seams a test patches to simulate a link that creates then raises, an `lstat` that cannot see the entry, and a replace that succeeds then raises; `_before_publish_new` is the hook the appeared-entry test uses after the recheck. Both export functions call the guard in place of their `lexists` test and hand the record to publish: `existed=False` goes to `_publish_new` with the staging identity, and `existed=True` goes to `_recheck_target` then `_publish_existing` with the same identity.
 
 ## 4. Order, precedence and the race
 
@@ -151,13 +155,13 @@ It runs before `output.parent.mkdir` (`db_export.py:58`, `workspace_db.py:97`) a
 
 ### 4.2 Precedence
 
-1. **Symlink.** The existing final-component check runs first and keeps its text. On POSIX a symlink that appears later is refused by the `O_NOFOLLOW` open (unreadable text). On Windows `O_NOFOLLOW` is 0, so that link is followed and its target classified; a non-authority target is then seen as a type change at the recheck (row 9). Both are races, not the delivered check.
+1. **Symlink.** The existing final-component check runs first and keeps its text. On POSIX a link that is present when the guard opens is refused by `O_NOFOLLOW` (unreadable text); a link that appears after the open is a type change at the recheck (row 9). On Windows `O_NOFOLLOW` is 0, so a link is followed and its target classified; a non-authority target is then seen as a type change at the recheck (row 9). All are races, not the delivered check.
 2. **Loaded input.** The loaded input is authority by definition, so the input guard runs first and keeps `over the input manifest`, `over the input workspace document` and `over an input member manifest`.
 3. **Type before name and before the no-force refusal.** A directory named `runevidence.json` gets the not-regular text, because it cannot be a document. A special file without `--force` also gets row 5 rather than the generic existing-path text.
 4. **Name before content.** A canonical name is refused without a read; the matrix therefore gives the authority text to a canonical name even when the bytes are SQLite.
 5. **Unreadable before the generic refusal.** The guard opens before the no-force check, so an unreadable existing target gets the unreadable text with or without `--force`.
 6. **Authority before the generic refusal.** Without `--force` an authority target prints the authority text, not `<path> already exists; use --force to replace it`, because `--force` cannot authorize it.
-7. **A new path is unaffected.** `FileNotFoundError` returns `existed=False` and the export proceeds as today, creating parents.
+7. **A new path is unaffected by the refusal.** `FileNotFoundError` returns `existed=False` and the export proceeds to stage and publish, creating parents.
 8. **An existing non-authority file is unchanged in outcome.** Replaced with `--force`, generic refusal without.
 
 Parent-path failures are decided at the same open: a parent component that is a file (`ENOTDIR`) is treated as absent, so the delivered `mkdir` failure still prints row 11; `EACCES`, `ENAMETOOLONG` and a parent `ELOOP` raise at the open and become row 7 before any staging exists.
@@ -172,34 +176,34 @@ The guard classifies one object and publish creates or replaces a path entry lat
 | `existed=False`, `lstat` succeeds | appeared | row 8 |
 | `existed=False`, `lstat` raises any other `OSError` | absence can no longer be proved | row 12 |
 | `existed=True`, `lstat` raises `FileNotFoundError` | vanished | row 9 |
+| `existed=True`, `lstat` raises any other `OSError` | the target state can no longer be proved | row 12 |
 | `existed=True`, not `S_ISREG` | replaced by another type | row 9 |
 | `existed=True`, `(dev, ino, size, mtime_ns)` differs | replaced or edited | row 9 |
-| `existed=True`, tuple equal | unchanged | `os.replace` |
+| `existed=True`, tuple equal | unchanged | `_publish_existing` |
 
-`os.lstat`, not `os.stat`, on this recheck and on every publish check, so a link is seen as a link. This recheck is O(1): one `lstat` and four integer comparisons, no read and no parse. For `existed=False`, `NotADirectoryError` joins `FileNotFoundError` as "no entry": both describe the same absent target under a parent that is not a directory, and the pre-staging `ENOTDIR` case never reaches this recheck because `mkdir` fails first. Any other `lstat` error on a new path is row 12, because absence cannot be proved and the guard must not claim a write outcome; the same error inside publish is row 12 for the same reason, so the two sites agree. v1 rejected the recheck because it would "double the read and validation cost"; that premise is false and is withdrawn. The residual is a write that preserves inode, size and nanosecond mtime inside one timestamp tick, which no path-based check can see.
+`os.lstat`, not `os.stat`, on this recheck and on every publish check, so a link is seen as a link. This recheck is O(1): one `lstat` and four integer comparisons, no read and no parse. For `existed=False`, `NotADirectoryError` joins `FileNotFoundError` as "no entry": both describe the same absent target under a parent that is not a directory, and the pre-staging `ENOTDIR` case never reaches this recheck because `mkdir` fails first. An `OSError` other than `FileNotFoundError` on an existing target is row 12 and never falls through to `os.replace`: the guard cannot prove the entry it classified is still there. v1 rejected the recheck because it would "double the read and validation cost"; that premise is false and is withdrawn. The residual is a write that preserves inode, size and nanosecond mtime inside one timestamp tick, which no path-based check can see.
 
-**New path publish.** The route fsyncs staging (`db_export.py:145`, `workspace_db.py:140`) and, before the close, records `staging_identity = (os.fstat(handle.fileno()).st_dev, .st_ino)` once from the open staging descriptor. It calls `_publish_new(staging, output, staging_identity, target_identity)`, which runs in order:
+**Publish is a disk-state machine, not an errno list.** Both publish helpers take `staging_identity = (st_dev, st_ino)`, recorded by the route from the open staging descriptor before its close (`db_export.py:145`, `workspace_db.py:140`), and confirm success from `_lstat(output)`, never from a call's return. There is no fallback errno set. Every link refusal, whatever its errno, is resolved by reading what is actually at the path, so a filesystem that cannot hard-link still publishes by replace exactly as it does today.
+
+**New path.** `_publish_new(staging, output, staging_identity, target_identity)` runs in order:
 
 1. Re-run the absence recheck from `target_identity`, then call the module-local no-op `_before_publish_new()`.
-2. `_link(staging, output)`, a module-local wrapper around `os.link`.
-3. A raised link error is resolved by `os.lstat(output)` according to the table. A link that returns needs no `lstat`: the return already proves the entry.
+2. `_link(staging, output)` and record whether it raised.
+3. Always `_lstat(output)` and branch, whatever the link did:
+   - (a) a regular file with `(st_dev, st_ino)` equal to `staging_identity`: published, exit 0; the route's `finally` unlinks staging, now a second name of the published inode.
+   - (b) any other entry, including a symlink to staging: if the link returned, `PublishUncertain`, because a successful link cannot leave an unrelated entry there and our entry may have been created and lost; if the link raised, row 8, because an unrelated entry is present and our bytes are not.
+   - (c) absent: if the link returned, `PublishUncertain`, because a successful link cannot leave the path empty; if the link raised, the second absence recheck. An entry found then is row 8, and an `lstat` error at that recheck is `PublishUncertain`. If it is still absent, `_replace(staging, output)` and then `_lstat` again: a match is exit 0, absence is row 11 with the suffix, and a different entry or an `lstat` error is `PublishUncertain`. A replace that raises is verified by the same `lstat`: the output, never the pre-replace check, decides.
+   - (d) any `lstat` error: `PublishUncertain`.
 
-| `os.link` | `os.lstat(output)` | Outcome |
-| --- | --- | --- |
-| returns | not run | published, exit 0; the route's existing `finally` unlinks staging, now a second name of the published inode |
-| raises | succeeds with a regular file whose `(st_dev, st_ino)` equals `staging_identity` | published, exit 0; the link took effect before the error, as when `EEXIST` or `EIO` is raised after the entry is created |
-| raises | succeeds with anything else: another inode, a symlink (including one to staging), a directory or a special file | row 8; our bytes are not at that path; staging is unlinked |
-| raises | raises `FileNotFoundError`, link errno in `{EPERM, EOPNOTSUPP, ENOTSUP, EXDEV, EINVAL, ENOSYS}` | absence recheck, then `os.replace`; the recheck-to-replace window is the recorded residual; a replace failure is row 11 with `Nothing was written.` |
-| raises | raises `FileNotFoundError`, any other link errno | row 12 |
-| raises | raises any other `OSError` | row 12 |
+**Existing path.** `_publish_existing` runs `_replace(staging, output)` and applies the same post-attempt verification: a matching regular output is exit 0; absence, whether the replace raised or returned, is row 11 with the suffix; a different entry or an `lstat` error is `PublishUncertain`. A success claim is never taken from the call.
 
-`ENOTSUP` and `EOPNOTSUPP` can be the same value; the set is a set. The set is the whole fallback: `EPERM` is Windows' cross-volume or privilege refusal, `EINVAL` covers a filesystem that rejects hard links, `ENOSYS` is FUSE without link support, `ENOTSUP` is macOS. An errno outside it does not mean the filesystem lacks links, so it is not guessed at.
+The recheck-to-replace window is the one remaining gap on the fallback: an entry that appears between the second absence recheck and `os.replace` is replaced, because `os.replace` has no content predicate. It is named here and accepted; the identity recheck does not narrow it.
 
-**Rows 8, 11 and 12.** Row 8 is raised as a plain `ValueError` whose text carries no absence claim, so the delivered `Nothing was written.` suffix supplies it exactly once. Row 11 keeps that suffix and is used only where nothing reached the path: staging or fsync failure, or the fallback `os.replace` failing on a path the recheck proved absent. Row 12 raises a module-local `PublishUncertain` (a `ValueError` subclass carrying only row 12's constant); `src/runevidence/cli.py:600-601` handles it before its generic `ValueError` branch and prints row 12 without the suffix (`:616`), so the combined output asserts nothing about the disk. `src/runevidence/rungraph_cli.py:563-564` needs no change because `_error` prints only the envelope. A successful publish is still not a durability claim and does not touch the hold.
+**Rows 8, 11 and 12.** Row 8 is raised as a plain `ValueError` whose text carries no absence claim, so the delivered `Nothing was written.` suffix supplies it exactly once. Row 11 keeps that suffix and is used only where nothing reached the path: staging or fsync failure, or a replace that left no entry, whether it raised or returned. Row 12 raises a module-local `PublishUncertain` (a `ValueError` subclass carrying only row 12's constant); `src/runevidence/cli.py:600-601` handles it before its generic `ValueError` branch and prints row 12 without the suffix (`:616`), so the combined output asserts nothing about the disk. `src/runevidence/rungraph_cli.py:563-564` needs no change because `_error` prints only the envelope. In `--json` mode the manifest route prints `{"ok": false, "exit_code": 2, "error": <row 12>}` and the workspace route prints the `rungraph-error` envelope; both carry the same constant and no suffix. A successful publish is still not a durability claim and does not touch the hold.
 
 ## 5. Refusal texts
 
-All export texts live in `src/runevidence/db_export.py`; `workspace_db.py` imports them, as it already imports `FORMAT`. Rows 1 through 9, 11 and 12 are fixed and value-free: they interpolate no path, name, size, hash or content, and exit 2 through the handlers in `src/runevidence/cli.py:591-617` and `src/runevidence/rungraph_cli.py:552-567`. Row 10 keeps its delivered `<path>` interpolation.
+All export texts live in `src/runevidence/db_export.py`; `workspace_db.py` imports them, as it already imports the manifest format constant under the alias `MANIFEST_EXPORT_FORMAT` (`workspace_db.py:18`) while defining its own `FORMAT` (`:44`). Rows 1 through 9, 11 and 12 are fixed and value-free: they interpolate no path, name, size, hash or content, and exit 2 through the handlers in `src/runevidence/cli.py:591-617` and `src/runevidence/rungraph_cli.py:552-567`. Row 10 keeps its delivered `<path>` interpolation.
 
 | # | Condition | Text | Route | Status |
 | --- | --- | --- | --- | --- |
@@ -213,10 +217,10 @@ All export texts live in `src/runevidence/db_export.py`; `workspace_db.py` impor
 | 8 | entry appeared after a new-path classification | `db-export: the output path appeared after the export started.` | both | new |
 | 9 | entry vanished, changed type or changed identity | `db-export: the output target changed before replacement; nothing was replaced.` | both | new |
 | 10 | existing non-authority file without `--force` | `<path> already exists; use --force to replace it` | both | unchanged |
-| 11 | staging, replace or fsync failed on a path proved absent | `db-export: the cache could not be written.` | both | unchanged text |
-| 12 | link or `lstat` left the publish outcome unproven | `db-export: could not confirm the cache was published; inspect the output.` | both | new |
+| 11 | staging or fsync failed, or a replace left the output absent | `db-export: the cache could not be written.` | both | unchanged text |
+| 12 | a link, replace or `lstat` left the publish outcome unproven | `db-export: could not confirm the cache was published; inspect the output.` | both | new |
 
-Rows 8 and 9 mirror the import texts (`src/runevidence/db_import.py:54-59`) without reusing the `db-import` prefix. Row 8 drops the import text's own "nothing was written" clause so that the CLI suffix appears once, not twice. No existing text changes and no flag is added; the only code change touching a delivered text is the one suppressed suffix described in 4.3. Rows 11 and 12 split the old ambiguous row: row 11 is used only where the guard proved the path absent, row 12 where it could not. Neither is ever a raw traceback. The generic row 10 keeps its path interpolation, which is the delivered carve-out for this refusal.
+Rows 8 and 9 mirror the import texts (`src/runevidence/db_import.py:54-59`) without reusing the `db-import` prefix. Row 8 drops the import text's own "nothing was written" clause so that the CLI suffix appears once, not twice. No existing text changes and no flag is added; the only code change touching a delivered text is the one suppressed suffix described in 4.3. Row 12 is a `PublishUncertain`; in `--json` mode the manifest route prints `{"ok": false, "exit_code": 2, "error": <row 12>}` and the workspace route prints its `rungraph-error` envelope, with no suffix in either mode. Rows 11 and 12 split the old ambiguous row: row 11 is used only where the guard proved the path absent or found it still absent after the attempt, row 12 where it could not be proved. Neither is ever a raw traceback. The generic row 10 keeps its path interpolation, which is the delivered carve-out for this refusal.
 
 ## 6. Compatibility and matrix
 
@@ -227,15 +231,18 @@ Rows 8 and 9 mirror the import texts (`src/runevidence/db_import.py:54-59`) with
 3. **An existing unreadable target is now refused.** Today `--force` replaces a mode-000 cache because the route never opens it; now the guard opens it, `EACCES` yields row 7, and the bytes survive. With no `--force` the same target also moves from the generic text to row 7.
 4. **A no-force existing target pays a bounded read and parse.** Today the route answers from `lexists`; now it opens, type-checks, possibly reads up to 128 MiB and parses before printing the generic refusal. The cost exists only for an existing target, and it is what makes row 6 precede row 10.
 5. **Windows directory targets** reach row 7 instead of row 5, because `os.open` refuses to open a directory on Windows; the outcome is still a fixed-text refusal with no write.
-6. **A cache at a canonical name is now refused.** It was replaceable with `--force`; the name backstop makes it row 6, as it does for a SQLite file at a `.bak` generation. The unconditional fold also refuses a case-distinct or trailing-dot spelling on a case-sensitive filesystem (3.4). This is the admitted false positive in 3.5.
+6. **A canonical name or `.bak` generation is refused whatever the bytes.** A cache, a damaged document or any other non-cache file at the canonical name or a generation was replaceable with `--force`; the name backstop makes it row 6. The unconditional fold also refuses a case-distinct or trailing-dot spelling on a case-sensitive filesystem (3.4). This is the admitted false positive in 3.5.
 7. **An overwrite of an existing non-authority file now rechecks identity before `os.replace`.** Normal single-process behavior is unchanged; a concurrent edit is refused with row 9 instead of overwritten.
 8. **A new-path export no longer overwrites an entry that appears after classification.** Today `os.replace` replaces that entry silently; now the recheck and the identity comparison produce row 8, and the appeared bytes survive.
 9. **A workspace document over 16 MiB, or with a member path that cannot resolve, is now authority.** The classifier stops before the size admission and before `_resolve_members`, so a document `load_workspace` would refuse for size or member resolution is row 6; today `--force` replaces it.
 10. **The three parent-path errors are now selected before staging.** `ENOTDIR` selects row 11 through the absent path, so its delivered write-failure text is unchanged; `ENAMETOOLONG` and `EACCES` select row 7; a parent `ELOOP` is the same row 7 move. Today all three reach the generic write failure after `mkdir` or staging.
-11. **An unproven publish gets new text and no absence claim.** Where the link result and the follow-up `lstat` cannot be reconciled, row 12 replaces the delivered row 11 text, exits 2 and suppresses the text-mode `Nothing was written.` suffix; today that path silently replaces the entry. Row 8's text likewise no longer repeats the suffix's claim.
-12. **A link that raises after creating the entry now reports success.** The staging-identity comparison turns a racy `EEXIST` or `EIO` into exit 0 with the cache at the output, instead of the delivered row 11 failure. No bytes are lost either way; the exit code and text change.
+11. **An unproven publish gets new text and no absence claim.** Where the disk state cannot be reconciled with `staging_identity`, row 12 replaces the delivered row 11 text, exits 2 and suppresses the text-mode `Nothing was written.` suffix; `--json` prints the route envelope and the same constant. Today that path silently replaces the entry. Row 8's text likewise no longer repeats the suffix's claim.
+12. **A publish is confirmed from disk, not from the call's return.** v4 treated a successful `os.link` as proof and skipped `lstat`; v5 always re-`lstat`s and requires `staging_identity`, so a link that returns but leaves a different entry or none is row 12, not exit 0. Relative to `main`, whose `os.replace` reports success from the call alone, this is the new confirmation step; the new-path link itself is item 8.
+13. **An over-cap non-authority file that starts with `{` or is all JSON whitespace is now row 6.** The guard cannot prove non-authority from the bounded prefix, so it refuses; today `--force` replaces it. A first non-whitespace byte other than `{` stays replaceable.
+14. **A read-time `OSError` or `MemoryError` on a non-canonical file is now row 6.** The read loop and the parse share one failure boundary and fail closed; today the target is never read and is replaced.
+15. **A symlink that appears after the guard classified the target is refused.** On POSIX a link present at the open gives row 7 through `O_NOFOLLOW`; a link that appears later is a type change at the recheck, row 9. On Windows the link is followed and classified, so an authority target gives row 6 and any other target gives row 9 at the recheck. Today a later link is silently replaced by `os.replace`.
 
-The list is exhaustive in the strong sense: every user-visible difference from `main` on these two routes, including the main refusal in item 1 and the changed exit code in item 12, is one of these twelve items. A difference not listed here is a defect in this list, not an unrecorded decision.
+The list is exhaustive in the strong sense: every user-visible difference from `main` on these two routes, including the main refusal in item 1 and the new confirmation step in item 12, is one of these fifteen items. A difference not listed here is a defect in this list, not an unrecorded decision. v4's errno allowlist is gone: every link failure is resolved from disk state, so no filesystem that `os.replace` served on `main` acquires a new failure. The only new residual is the fallback's recheck-to-replace window named in 4.3.
 
 ### 6.2 Matrix
 
@@ -243,7 +250,7 @@ Rows are exhaustive for the stated entry types; anything else reaches the existi
 
 | Existing target | `--force` absent | `--force` present |
 | --- | --- | --- |
-| No entry (new path) | published via `os.link`, or via recheck-then-`os.replace` on the fallback set; a link that raises after creating the entry is still published | same |
+| No entry (new path) | linked, then `_lstat` must show `staging_identity`; any link errno falls back to recheck-then-`os.replace`, and the replace is verified the same way | same |
 | Loadable manifest, any name, including non-canonical | row 6 | row 6 |
 | Loadable workspace document, any name, including non-canonical | row 6 | row 6 |
 | Workspace over 16 MiB, or a member path that cannot resolve | row 6 | row 6 |
@@ -264,10 +271,17 @@ Rows are exhaustive for the stated entry types; anything else reaches the existi
 | Parent component is a file (`ENOTDIR`) | row 11 via the absent path | row 11 via the absent path |
 | Declared future-schema non-canonical manifest, including 0.12 with no new field | row 10 | replaced |
 | Corrupt non-canonical file, including a hard link to one | row 10 | replaced |
-| Entry appeared at recheck, or the link returned a non-staging entry, including a symlink to staging | row 8 | row 8 |
+| Entry appeared at recheck, or the link raised and a non-staging entry is present, including a symlink to staging | row 8 | row 8 |
+| Link returned success but `_lstat` shows a different entry or no entry | row 12 | row 12 |
+| Link raised, the second absence recheck found an entry | row 8 | row 8 |
+| Fallback `os.replace` returned or raised but left `staging_identity` at the output | exit 0 | exit 0 |
+| Fallback `os.replace` left no entry (raised or returned) | row 11, with `Nothing was written.` | same |
+| Existing target absent after `_publish_existing` | row 11, with `Nothing was written.` | same |
+| Existing-target `lstat` error, or a replace left a different entry | row 12 | row 12 |
 | Entry vanished or changed identity during export | row 9 | row 9 |
-| New-path `lstat` error, or link errno outside the fallback set | row 12 | row 12 |
-| Fallback `os.replace` failed on a path proved absent | row 11, with `Nothing was written.` | same |
+| New-path `lstat` error, or a link return that does not verify as `staging_identity` | row 12 | row 12 |
+| Read-time `OSError` or `MemoryError`, non-canonical | row 6 | row 6 |
+| Symlink appearing after classification | row 7 (POSIX at open) or row 9 (recheck) | same |
 
 ## 7. Documentation and delivered-doc amendments
 
@@ -283,14 +297,14 @@ The README rows and the guide bullet also state the no-force cost: an existing t
 Delivered docs whose refusal set is currently closed:
 
 - `docs/sqlite-authority-boundary-and-cutover-rfc.md:119,123`: append to both cache-builder rows "It also refuses an output that is an authority document or cannot be ruled out as one, an output that is not a regular file, and an output that cannot be read", pointing at section 5 here as the single text list.
-- `docs/sqlite-surface-reconciliation-rfc.md:225-233`: add rows 5 through 12 after line 230, with row 10 keeping its delivered path interpolation and marked as the carve-out; restate the `db-export` write row so an open-time `OSError` maps to row 7 while staging, link, replace and fsync failures map to rows 11 and 12; replace the directory/FIFO implication that they fail at staging.
+- `docs/sqlite-surface-reconciliation-rfc.md:225-233`: insert rows 5 through 10 after line 230 and replace the write row at `:231` with rows 11 and 12, twelve export rows in total, with row 10 keeping its delivered path interpolation and marked as the carve-out; the open-time `OSError` maps to row 7, while staging, link, replace and fsync failures map to rows 11 and 12. Replace the directory/FIFO implication that they fail at staging.
 - Both docs gain one append-only dated note naming this RFC, the closed set and the preserved CLI pair. The earlier citation (`sqlite-authority-boundary-and-cutover-rfc.md:1-5`) is corrected to `:7`, and the `:119` / `:123` citation is exact.
 
 Pins: the `cli.py` help edit changes its bytes, so `CLI_HASH` (`tests/test_experimental_cli_parser_contract.py:233-237`) is recomputed as an LF/CRLF pair. The current pair `d59e726e9f325a35b9c4c6ecc3ecceda42b77194d18a0a05b82f55b166a6194d` (LF) and `e2eba4c7d2a4d78222c6641dab19f15bbb99b34fb2a39a928c4f1da9dcd89082` (CRLF) is preserved: it is added as `HISTORICAL_40_ROUTE_PRE_EXPORT_TARGET_CLI_HASH` and joined to the `historical` union expression at `:307-314`, the same pair is added to the current-pin disjointness assertion at `:359-366`, and the pair is recorded in the dated note that each of the two delivered docs gains. Both places therefore name history, never a current pin. `rungraph_cli.py` is not pinned. If the help wording changes again, the pair moves in the same edit.
 
 ## 8. Tests
 
-All cases live in `tests/test_db_export.py` and `tests/test_workspace_db.py`. Every document fixture uses a **non-canonical** name (`payload.json`, `other.document`, `alias.sqlite`) so the name backstop does not short-circuit the content path; one canonical-name case is kept per kind for the backstop itself. Every refusal asserts the exact text, exit 2, unchanged bytes at the target and no `.NAME.tmp-*` left. The table has 40 rows: rows 1 through 39 are new or extended, and row 40 names the delivered cases that must not change.
+All cases live in `tests/test_db_export.py` and `tests/test_workspace_db.py`. Every document fixture uses a **non-canonical** name (`payload.json`, `other.document`, `alias.sqlite`) so the name backstop does not short-circuit the content path; one canonical-name case is kept per kind for the backstop itself. Every refusal asserts the exact text, exit 2, unchanged bytes at the target and no `.NAME.tmp-*` left. The table has 48 rows: rows 1 through 47 are new or extended, and row 48 names the delivered cases that must not change.
 
 | Case | Route | Expectation |
 | --- | --- | --- |
@@ -303,7 +317,7 @@ All cases live in `tests/test_db_export.py` and `tests/test_workspace_db.py`. Ev
 | `runevidence.json.bak`, `.bak.2`, `rungraph.json.bak`, `.bak.3`, corrupt bytes | both | row 6 |
 | Hard link to an unrelated authority document | both | row 6; original inode `nlink` and bytes unchanged |
 | Hard link to a corrupt non-canonical file | both | replaced; the other link keeps the corrupt bytes (pins the 3.5 false negative) |
-| Directory | both | row 5; directory still exists and is empty of staging files |
+| Directory | both | row 5 on POSIX, row 7 on Windows; directory still exists and is empty of staging files |
 | Character device (`os.openpty` slave, POSIX only) | both | row 5; pins the type check before the no-force row |
 | POSIX FIFO (`os.mkfifo`, skipped on Windows) | both | row 5; run in a child process with a 30 s timeout to prove no hang |
 | Unix socket (POSIX only) | both | row 5; exercises the `ENXIO` / `EOPNOTSUPP` and `lstat` branch |
@@ -328,21 +342,29 @@ All cases live in `tests/test_db_export.py` and `tests/test_workspace_db.py`. Ev
 | Hook creates a symlink to staging at the output | both | row 8, never exit 0; the `lstat` type check rejects the link |
 | `_link` seam creates the output, then raises `EEXIST` | both | exit 0; `lstat` matches `staging_identity`; cache at the output |
 | `_link` seam creates the output, then raises `EIO` | both | exit 0; same identity path, not row 12 |
-| Simulated unsupported errno: `EINVAL` (Windows), `ENOSYS` (FUSE), `ENOTSUP` (macOS) | both | replaced via recheck-then-`os.replace`, one case per errno |
-| New-path `lstat` raises `OSError(EIO)` | both | row 12; no `Nothing was written.` in text mode |
-| Fallback `os.replace` fails on an absent path | both | row 11, text mode ends with one `Nothing was written.` |
+| Link raises `EPERM`, `EXDEV`, `EACCES`, `EMLINK` or `ENOSYS` with the output absent | both | replaced via recheck-then-`os.replace`, one case per errno; the disk state, not the errno, selects the branch |
+| New-path `_lstat` raises `OSError(EIO)` | both | row 12; no `Nothing was written.` in text mode |
+| Fallback `_replace` leaves no entry (raises or returns) | both | row 11, text mode ends with one `Nothing was written.` |
 | Row 8 text, text mode | both | the phrase appears once; the suffix does not double it |
-| `_is_authority_name` and `backup_generation` agree | n/a | same result for `runevidence.json`, `.bak` and `.bak.N`, including generation 1 |
+| `_link` returns success but `_lstat` shows a different inode, another type or no entry | both | `PublishUncertain`, row 12; suffix suppressed |
+| Link raises and the second absence recheck finds an entry | both | row 8; the appeared bytes survive |
+| Existing-target `_lstat` raises `EACCES` / `EIO` at the recheck | both | `PublishUncertain`, row 12; never falls through to replace |
+| `MemoryError` injected in the read loop, the decode and the parse | both | row 6 in each; no traceback |
+| `PublishUncertain` in `--json` mode | both | exit 2; manifest `{"ok": false, ...}` envelope, workspace `rungraph-error` envelope; no suffix |
+| Existing path: `_replace` succeeds then raises, output matches `staging_identity` | both | exit 0, cache at the output |
+| Existing path: `_replace` raises and the output is absent | both | row 11, text mode ends with one `Nothing was written.` |
+| New path: `_replace` succeeds then raises, output matches `staging_identity` | both | exit 0, not row 12 |
+| `_is_authority_name` agrees with `is_own_file` and `backup_generation` | n/a | true for the base name and each `.bak` generation; `backup_generation` is `None` for the base name, and generation 1 has no suffix |
 | Loaded input, member, symlink, hard link | both | existing tests unchanged: `test_db_export.py:44-89`, `test_workspace_db.py:439-497` |
 
-The identity-change test wraps `_recheck_target`, so the injection lands exactly at the documented instant. The appeared-entry test patches the module-local `_before_publish_new()` to create the entry after the recheck, so the real `os.link` runs and raises `FileExistsError`; patching `_publish_new` itself would skip that branch. The link-after-create tests patch `_link` to call the real `os.link` and then raise, so the identity comparison, not the errno, decides. No test replaces `db_export.os.replace`, which would mutate the process-global `os` module that `workspace_db`, `db_import` and every other caller share.
+The identity-change test wraps `_recheck_target`, so the injection lands exactly at the documented instant. The appeared-entry test patches the module-local `_before_publish_new()` to create the entry after the recheck, so the real `os.link` runs and raises `FileExistsError`; patching `_publish_new` itself would skip that branch. The link-after-create tests patch `_link` to call the real `os.link` and then raise, so the identity comparison, not the errno, decides. The second-recheck case patches `_link` to raise and `_lstat` to report absence once and then an unrelated entry, so the real fallback branch runs. The seam tests patch `_link`, `_lstat` and `_replace`; no test replaces `db_export.os.replace`, which would mutate the process-global `os` module that `workspace_db`, `db_import` and every other caller share.
 
 ## 9. Verification plan
 
 1. Focused: the two test files under the repository's capped command form.
 2. Full suite on Python 3.12: `PYTHONPATH=src:packages/runevidence-tensorboard/src .venv/bin/python -m pytest -q`.
 3. Full suite on Python 3.10 with pydantic 2.6, the recorded minimum.
-4. Mutation probes, each failing a named test: remove the guard; move it before the input guard; move it after the existence check; drop `O_NONBLOCK`; drop the `S_ISREG` check; map `ENXIO` to unreadable; accept SQLite after a manifest parse; read the header after the full file; stop the read loop at the first short read; flip the over-cap branch to allow; treat all-whitespace as non-authority; remove the `.bak` grammar; make the fold conditional again; skip the recheck; skip the staging-identity comparison; drop one errno from the fallback set; use `os.replace` for a new path; print `Nothing was written.` after row 12; double the absence claim on row 8; change a text.
+4. Mutation probes, each failing a named test: remove the guard; move it before the input guard; move it after the existence check; drop `O_NONBLOCK`; drop the `S_ISREG` check; map `ENXIO` to unreadable; accept SQLite after a manifest parse; read the header after the full file; stop the read loop at the first short read; flip the over-cap branch to allow; treat all-whitespace as non-authority; remove the `.bak` grammar; make the fold conditional again; skip the recheck; trust a link return without the `lstat`; treat an existing-target `lstat` error as unchanged; accept an absent output after a replace; skip the post-replace verification; use `os.replace` for a new path; print `Nothing was written.` after row 12; double the absence claim on row 8; change a text.
 5. CLI pin refresh and both historical-union assertions.
 6. Docs-contract test after the README and guide edits.
 7. Packaging is not re-run; no dependency changes.
@@ -350,7 +372,7 @@ The identity-change test wraps `_recheck_target`, so the injection lands exactly
 ## 10. Decisions requested
 
 1. Admit the target guard on both `db-export` routes with the twelve texts in 5 and exit 2.
-2. Adopt the open/type/identity guard in 3.2 and 4.3, including the link publish, the staging-identity comparison, the named fallback set, row 12 and the one suppressed text-mode suffix.
+2. Adopt the open/type/identity guard in 3.2 and 4.3, including the total disk-state publish machine, the always-`lstat` identity requirement, both publish verifications, row 12 and the one suppressed text-mode suffix.
 3. Accept 2.3, 3.4 and 3.5 as the false-positive and false-negative set.
 4. Confirm 6.1 as the exhaustive behavior change list and 7 as the full documentation scope.
 
@@ -373,4 +395,4 @@ No implementation may start until this decision is recorded.
 - `:123` gains the same clause after the workspace and member clauses.
 - One append-only dated note after the table points at section 5 of this RFC as the closed text list and records the preserved CLI pair `d59e726e...` / `e2eba4c7...`. The set is no longer the four delivered rows (1 through 4); it is the twelve rows in 5.
 
-`docs/sqlite-surface-reconciliation-rfc.md`, export table after `:230`: insert eight rows, rows 5 through 12 verbatim from 5, for the non-regular target, the authority target, the unreadable target, the appeared entry, the changed entry, the path-bearing generic no-force text, the proved-absent write failure and the unproven publish. That brings the table to the same twelve rows as section 5; section 8's suite is 40 cases. Split the current write row at `:231`: an open-time `OSError` maps to row 7, while staging, link, replace and fsync failures map to rows 11 and 12. Replace any wording that implies a directory or FIFO fails at staging. The symlink row keeps its "file, missing path or itself" wording. Rows 1 through 9, 11 and 12 are fixed constants and the route does not echo exception text for them; row 10 is the one path-bearing text. The `runevidence` handler's `str(exc)` branch (`src/runevidence/cli.py:601`) therefore receives only the guard's own constants, never a path, a size or a name from this guard.
+`docs/sqlite-surface-reconciliation-rfc.md`, export table after `:230`: insert six rows, rows 5 through 10 verbatim from 5, for the non-regular target, the authority target, the unreadable target, the appeared entry, the changed entry and the path-bearing generic no-force text; then replace the current write row at `:231` with rows 11 and 12 for the proved-absent write failure and the unproven publish. That brings the table to the same twelve rows as section 5; section 8's suite is 48 cases. The open-time `OSError` maps to row 7, while staging, link, replace and fsync failures map to rows 11 and 12. Replace any wording that implies a directory or FIFO fails at staging. The symlink row keeps its "file, missing path or itself" wording. Rows 1 through 9, 11 and 12 are fixed constants and the route does not echo exception text for them; row 10 is the one path-bearing text. The `runevidence` handler's `str(exc)` branch (`src/runevidence/cli.py:601`) therefore receives only the guard's own constants, never a path, a size or a name from this guard.
