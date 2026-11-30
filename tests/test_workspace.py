@@ -133,6 +133,239 @@ def test_a_nested_member_is_refused(tmp_path: Path):
         load_workspace(tmp_path)
 
 
+def test_the_earliest_declared_outer_wins(tmp_path: Path):
+    for name in ("w", "x", "y", "y/z", "x/z"):
+        make_manifest(tmp_path / name)
+    write_workspace(
+        tmp_path,
+        members=[
+            {"id": "m0", "path": "w"},
+            {"id": "m1", "path": "x"},
+            {"id": "m2", "path": "y"},
+            {"id": "m3", "path": "y/z"},
+            {"id": "m4", "path": "x/z"},
+        ],
+    )
+    with pytest.raises(WorkspaceError, match="member 'm4' is nested inside member 'm1'"):
+        load_workspace(tmp_path)
+
+
+def test_a_member_nested_in_two_members_names_the_earlier_outer(tmp_path: Path):
+    for name in ("a/b/c", "a/b", "a"):
+        make_manifest(tmp_path / name)
+    write_workspace(
+        tmp_path,
+        members=[
+            {"id": "m0", "path": "a/b/c"},
+            {"id": "m1", "path": "a/b"},
+            {"id": "m2", "path": "a"},
+        ],
+    )
+    with pytest.raises(WorkspaceError, match="member 'm0' is nested inside member 'm1'"):
+        load_workspace(tmp_path)
+
+
+def test_the_immediate_parent_declared_last_still_names_the_earlier_outer(tmp_path: Path):
+    for name in ("a/b/c", "a", "a/b"):
+        make_manifest(tmp_path / name)
+    write_workspace(
+        tmp_path,
+        members=[
+            {"id": "m0", "path": "a/b/c"},
+            {"id": "m1", "path": "a"},
+            {"id": "m2", "path": "a/b"},
+        ],
+    )
+    with pytest.raises(WorkspaceError, match="member 'm0' is nested inside member 'm1'"):
+        load_workspace(tmp_path)
+
+
+def test_the_scan_does_not_stop_at_the_nearest_ancestor(tmp_path: Path):
+    for name in ("z", "a", "a/b/c", "a/b"):
+        make_manifest(tmp_path / name)
+    write_workspace(
+        tmp_path,
+        members=[
+            {"id": "m0", "path": "z"},
+            {"id": "m1", "path": "a"},
+            {"id": "m2", "path": "a/b/c"},
+            {"id": "m3", "path": "a/b"},
+        ],
+    )
+    with pytest.raises(WorkspaceError, match="member 'm2' is nested inside member 'm1'"):
+        load_workspace(tmp_path)
+
+
+def test_the_earliest_inner_wins_for_a_shared_outer(tmp_path: Path):
+    for name in ("a/c", "a/b", "a"):
+        make_manifest(tmp_path / name)
+    write_workspace(
+        tmp_path,
+        members=[
+            {"id": "m0", "path": "a/c"},
+            {"id": "m1", "path": "a/b"},
+            {"id": "m2", "path": "a"},
+        ],
+    )
+    with pytest.raises(WorkspaceError, match="member 'm0' is nested inside member 'm2'"):
+        load_workspace(tmp_path)
+
+
+def test_a_root_member_contains_a_later_member(tmp_path: Path):
+    make_manifest(tmp_path)
+    make_manifest(tmp_path / "x")
+    write_workspace(
+        tmp_path,
+        members=[{"id": "m0", "path": "."}, {"id": "m1", "path": "x"}],
+    )
+    with pytest.raises(WorkspaceError, match="member 'm1' is nested inside member 'm0'"):
+        load_workspace(tmp_path)
+
+
+def test_a_root_member_declared_last_is_nested_in_the_earlier_member(tmp_path: Path):
+    make_manifest(tmp_path)
+    make_manifest(tmp_path / "x")
+    write_workspace(
+        tmp_path,
+        members=[{"id": "m0", "path": "x"}, {"id": "m1", "path": "."}],
+    )
+    with pytest.raises(WorkspaceError, match="member 'm0' is nested inside member 'm1'"):
+        load_workspace(tmp_path)
+
+
+def test_a_lone_root_member_loads(tmp_path: Path):
+    make_manifest(tmp_path)
+    write_workspace(tmp_path, members=[{"id": "m0", "path": "."}])
+    loaded = load_workspace(tmp_path)
+    assert loaded.members["m0"].manifest is not None
+
+
+def test_two_manifests_at_one_folder_are_refused_with_the_folder_text(tmp_path: Path):
+    make_manifest(tmp_path / "a")
+    (tmp_path / "a" / "one.json").write_text(MANIFEST, encoding="utf-8")
+    (tmp_path / "a" / "two.json").write_text(MANIFEST, encoding="utf-8")
+    write_workspace(
+        tmp_path,
+        members=[
+            {"id": "m0", "path": "a", "manifest": "one.json"},
+            {"id": "m1", "path": "a", "manifest": "two.json"},
+        ],
+    )
+    with pytest.raises(WorkspaceError, match="members 'm0' and 'm1' resolve to the same folder"):
+        load_workspace(tmp_path)
+
+
+def test_a_trailing_slash_does_not_evade_the_scan(tmp_path: Path):
+    make_manifest(tmp_path / "a")
+    make_manifest(tmp_path / "a" / "b")
+    write_workspace(
+        tmp_path,
+        members=[{"id": "m0", "path": "a/"}, {"id": "m1", "path": "a/b"}],
+    )
+    with pytest.raises(WorkspaceError, match="member 'm1' is nested inside member 'm0'"):
+        load_workspace(tmp_path)
+
+
+def test_the_nesting_scan_resolves_each_member_once(tmp_path: Path, monkeypatch):
+    from runevidence.workspace import Workspace, _resolve_members
+
+    root = tmp_path / "root"
+    root.mkdir()
+    for index in range(40):
+        make_manifest(root / f"m{index}")
+
+    def document(count: int) -> Workspace:
+        return Workspace.model_validate(
+            {
+                "format": "rungraph-workspace",
+                "version": "0.1",
+                "id": "flat",
+                "name": "Flat",
+                "members": [
+                    {"id": f"m{index}", "path": f"m{index}"} for index in range(count)
+                ],
+            }
+        )
+
+    original = Path.resolve
+    calls = {"count": 0}
+
+    def counted(self, *args, **kwargs):
+        calls["count"] += 1
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", counted)
+
+    def count(members: int) -> int:
+        calls["count"] = 0
+        _resolve_members(root, document(members))
+        return calls["count"]
+
+    ten = count(10)
+    twenty = count(20)
+    forty = count(40)
+    assert ten == 40
+    assert ten < 100
+    assert forty <= 2 * twenty + 4
+    assert twenty < 20 * 20
+
+
+def test_a_case_only_alias_is_refused_when_the_alias_check_is_active(
+    tmp_path: Path, monkeypatch
+):
+    import runevidence.workspace as workspace_module
+
+    make_manifest(tmp_path / "a")
+    alias = tmp_path / "A"
+    try:
+        alias.mkdir()
+    except FileExistsError:
+        pytest.skip("host filesystem is case-insensitive: a and A share one folder")
+    if os.path.samefile(tmp_path / "a", alias):
+        pytest.skip("host filesystem is case-insensitive: a and A share one folder")
+    (tmp_path / "a" / "one.json").write_text(MANIFEST, encoding="utf-8")
+    (alias / "two.json").write_text(MANIFEST, encoding="utf-8")
+    write_workspace(
+        tmp_path,
+        members=[
+            {"id": "m0", "path": "a", "manifest": "one.json"},
+            {"id": "m1", "path": "A", "manifest": "two.json"},
+        ],
+    )
+    monkeypatch.setattr(workspace_module, "_is_case_insensitive", lambda: True)
+    with pytest.raises(WorkspaceError, match="members 'm0' and 'm1' resolve to the same folder"):
+        load_workspace(tmp_path)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows drive-prefixed spelling only")
+def test_a_windows_drive_prefixed_member_loads_with_the_relative_one(tmp_path: Path):
+    drive = tmp_path.drive
+    if len(drive) != 2 or drive[1] != ":":
+        pytest.skip("workspace root is not on a two-character drive")
+    make_manifest(tmp_path / "probe_a")
+    make_manifest(tmp_path / "probe_a" / "y")
+    write_workspace(
+        tmp_path,
+        members=[
+            {"id": "m0", "path": f"{drive}/probe_a"},
+            {"id": "m1", "path": "probe_a/y"},
+        ],
+    )
+    loaded = load_workspace(tmp_path)
+    assert set(loaded.members) == {"m0", "m1"}
+    assert all(member.error is None for member in loaded.members.values())
+
+
+@pytest.mark.skip(
+    reason=(
+        "the İ/i equality collision is impossible: 'İ'.lower() is not 'i' and "
+        "lower-equality implies casefold-equality"
+    )
+)
+def test_a_windows_casefold_collision_fixture_is_impossible():
+    raise AssertionError("unreachable: the fixture cannot be built on any platform")
+
+
 @pytest.mark.skipif(os.name == "nt", reason="POSIX symlink semantics")
 def test_a_symlinked_manifest_is_refused(tmp_path: Path):
     make_manifest(tmp_path / "a")
