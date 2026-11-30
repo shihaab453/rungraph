@@ -228,7 +228,43 @@ Export and wrapper conditions, same exit code:
 | `rungraph db-export` output resolves to the loaded workspace document | `db-export: refusing to write the cache over the input workspace document.` |
 | `rungraph db-export` output resolves to a loaded member manifest | `db-export: refusing to write the cache over an input member manifest.` |
 | `--output` whose final component is a symlink, whether it points to a file, to a missing path or to itself | `db-export: refusing to write the cache to a symlink.` |
-| `sqlite3.Error`, or an `OSError` from the write, publish or a symlink loop (`ELOOP`), in either export handler (`runevidence` already catches these classes but echoes `str(exc)`; `rungraph` does not catch `sqlite3.Error`) | `db-export: the cache could not be written.` |
+| `--output` exists and is not a regular file: an openable directory or FIFO on POSIX, a character or block device that opens, or a Unix socket whose follow-up `lstat` still shows a non-regular entry. This is decided at the type check, before any staging file is created | `db-export: refusing to write the cache to a target that is not a regular file.` |
+| `--output` is, or is name- or content-classified as, an authority document: a canonical name or `.bak` generation, or a manifest or workspace document that the real loaders accept, under the 128 MiB bound | `db-export: refusing to replace an existing authority document.` |
+| `--output` cannot be read or classified: `EACCES`, `ENAMETOOLONG`, a parent loop, a directory the open refuses, a device whose open is refused, or a socket follow-up that finds a regular replacement or raises another `OSError` | `db-export: refusing to replace an output that cannot be read.` |
+| An entry appeared at the pre-publish recheck, or the new-path link raised `EEXIST` and the post-link check or second absence recheck found a different entry | `db-export: the output path appeared after the export started.` |
+| The target vanished, changed type or changed identity before replacement | `db-export: the output target changed before replacement; nothing was replaced.` |
+| An existing non-authority regular file without `--force`. The route still interpolates the path here, the one path-bearing export text | `<path> already exists; use --force to replace it` |
+| Parent `mkdir`, staging write or fsync failed, before any publish attempt: the delivered write text, with the delivered absence suffix on the `runevidence` text route | `db-export: the cache could not be written.` |
+| A link, replace or `lstat` left the publish outcome unproven | `db-export: could not confirm the cache was published; inspect the output.` |
+
+The twelve export rows are fixed, value-free constants except row 10, which keeps its delivered
+`<path>` interpolation as the one carve-out. The `runevidence` text route appends
+`Nothing was written.` to rows 1 through 7, 10 and 11; rows 8, 9 and 12 are printed without it,
+because row 8 is shown only for an entry the guard did not publish and cannot prove was not
+written, row 9 already says `nothing was replaced`, and row 12's outcome is unproven. `rungraph`
+prints the `rungraph-error` envelope in every case and never appends the suffix. The mapping is
+exact: an open-time `OSError` is the unreadable row, except a direct `FileNotFoundError` or
+`NotADirectoryError`, which are absence and take the new-path publish, and except an `ENXIO` or
+`EOPNOTSUPP` refusal, which the follow-up `lstat` decides as the not-regular row for a non-regular
+entry, absence for `FileNotFoundError`, and the unreadable row for a regular replacement or for
+any other result or failure, including `EACCES` or `EIO`. A parent `mkdir`, staging write or fsync
+failure is the write row. A link outcome is exit 0 on a strong or weak identity match, the
+appeared row when `EEXIST` leaves a different entry, and the unproven-publish row otherwise,
+except that an `EEXIST` whose entry is absent at both checks falls into the fallback `os.replace`
+and is exit 0 on a verified replace or the unproven-publish row otherwise. A non-`EEXIST` link
+failure whose post-link check is absent goes to the second recheck: a different entry there is
+the unproven-publish row with no replace call, a match is exit 0, and only continued absence
+falls through to `os.replace`. A returned link whose post-link `lstat` raises
+`NotADirectoryError` is the unproven-publish row, with no second recheck and no fallback. A
+directory or FIFO is now decided at the type check, before staging, not at the write.
+
+Dated note, 2026-11-30: these twelve export rows are the closed text list in section 5 of
+`docs/export-target-guard-rfc.md`. The authority decision is at
+`docs/sqlite-authority-boundary-and-cutover-rfc.md:7` and the standing decision is recorded at
+`:187`. The preserved `src/runevidence/cli.py` pin pair is
+`d59e726e9f325a35b9c4c6ecc3ecceda42b77194d18a0a05b82f55b166a6194d` (LF) and
+`e2eba4c7d2a4d78222c6641dab19f15bbb99b34fb2a39a928c4f1da9dcd89082` (CRLF), recorded as history
+while the current pair reflects the narrowed route help text.
 | `sqlite3.Error` or `OSError` backstop in either import handler | `db-import: cache could not be read.` |
 | `KeyError` backstop in either import handler | `db-import: cache is missing required data.` |
 

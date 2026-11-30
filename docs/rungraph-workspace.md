@@ -126,10 +126,13 @@ cycles are reported per strongly connected component with a bounded example list
   report as a shareable Markdown document. `--directory-artifacts` opts into
   directory checks and is stated in the header when absent; `--strict` makes warnings fail.
 - `db-export` writes a derived SQLite cache of the workspace, members, claims, claim references
-  and relationships to `--output`; `--force` replaces an existing file and `--json` prints a
-  summary. It refuses an output that resolves to the workspace document or to any loaded member
-  manifest, and an output whose final component is a symbolic link. JSON remains the authority;
-  the cache is never read for validation.
+  and relationships to `--output`; `--json` prints a summary. It creates a new path. It refuses
+  an output that resolves to the workspace document or to any loaded member manifest, an output
+  whose final component is a symbolic link, an output that is an authority document or cannot be
+  ruled out as one, an output that is not a regular file, and an output that cannot be read. An
+  existing target is opened and may be read and parsed before the generic `already exists`
+  refusal, so `--force` replaces only a readable, non-authority regular file. JSON remains the
+  authority; the cache is never read for validation.
 - `db-check` compares a workspace SQLite cache with the current document and exits `1` on
   drift; `--db` names the cache and `--json` prints the comparison. A missing cache is an error
   envelope with exit `2`. `db-import` rebuilds a validated `rungraph.json` from a cache to
