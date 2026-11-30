@@ -528,3 +528,504 @@ def test_workspace_db_uri_metacharacters(tmp_path: Path, capsys, name):
     assert data["counts"]["members"] == 2
     if "#" in name:
         assert decoy.read_bytes() == b"not sqlite"
+
+
+# ---------------------------------------------------------------------------
+# Export target guard on the workspace route
+# ---------------------------------------------------------------------------
+
+import errno
+import socket
+import stat
+from types import SimpleNamespace
+
+from runevidence.db_export import (
+    EXPORT_APPEARED,
+    EXPORT_AUTHORITY,
+    EXPORT_CHANGED,
+    EXPORT_NOT_REGULAR,
+    EXPORT_UNPROVEN,
+    EXPORT_UNREADABLE,
+    EXPORT_WRITE_FAILED,
+)
+
+WORKSPACE_DOCUMENT = json.loads((WORKSPACE / "rungraph.json").read_text(encoding="utf-8"))
+POSIX_ONLY = pytest.mark.skipif(os.name == "nt", reason="POSIX-only filesystem entry")
+NOT_ROOT = pytest.mark.skipif(
+    hasattr(os, "geteuid") and os.geteuid() == 0,
+    reason="a privileged user can read a mode-000 file",
+)
+
+
+def _export_run(output: Path, *, force: bool = False, root: Path = WORKSPACE) -> int:
+    argv = ["db-export", str(root), "--output", str(output)]
+    if force:
+        argv.append("--force")
+    return main(argv)
+
+
+def _export_refusal(capsys, output: Path, *, force: bool, text: str, root: Path = WORKSPACE) -> dict:
+    code = _export_run(output, force=force, root=root)
+    data = json.loads(capsys.readouterr().out)
+    assert code == 2
+    assert data["format"] == "rungraph-error"
+    assert data["command"] == "db-export"
+    assert data["exit_code"] == 2
+    assert data["error"] == {"code": "workspace", "message": text}
+    try:
+        leftovers = list(output.parent.glob(f".{output.name}.tmp-*"))
+    except OSError:
+        leftovers = []
+    assert not leftovers
+    return data
+
+
+def _workspace_json(path: Path, document: dict) -> Path:
+    path.write_text(json.dumps(document), encoding="utf-8")
+    return path
+
+
+def _guard_stat(
+    *, mode: int = stat.S_IFREG, device: int = 1, inode: int = 1, size: int = 0, mtime_ns: int = 0
+) -> SimpleNamespace:
+    return SimpleNamespace(
+        st_mode=mode, st_dev=device, st_ino=inode, st_size=size, st_mtime_ns=mtime_ns
+    )
+
+
+def _guard_sequence_lstat(monkeypatch, plan: list) -> list:
+    real = workspace_db._lstat if hasattr(workspace_db, "_lstat") else None
+    from runevidence import db_export
+
+    real = db_export._lstat
+    calls: list[Path] = []
+
+    def fake(path):
+        calls.append(path)
+        index = len(calls) - 1
+        if index < len(plan):
+            step = plan[index]
+            if isinstance(step, BaseException):
+                raise step
+            if callable(step):
+                return step(path)
+            if step is not None:
+                return step
+        return real(path)
+
+    monkeypatch.setattr(db_export, "_lstat", fake)
+    return calls
+
+
+def _guard_after_first_lstat(monkeypatch, transform) -> list:
+    from runevidence import db_export
+
+    real = db_export._lstat
+    calls: list[Path] = []
+
+    def fake(path):
+        calls.append(path)
+        info = real(path)
+        if len(calls) == 1:
+            return info
+        return transform(info)
+
+    monkeypatch.setattr(db_export, "_lstat", fake)
+    return calls
+
+
+@pytest.mark.parametrize("force", (False, True))
+def test_workspace_db_export_refuses_a_loadable_manifest_target(tmp_path: Path, capsys, force):
+    manifest = Path("examples/generic-experiment/runevidence.json")
+    output = tmp_path / "payload.json"
+    output.write_bytes(manifest.read_bytes())
+    before = output.read_bytes()
+    _export_refusal(capsys, output, force=force, text=EXPORT_AUTHORITY)
+    assert output.read_bytes() == before
+
+
+@pytest.mark.parametrize("force", (False, True))
+def test_workspace_db_export_refuses_a_loadable_workspace_target(tmp_path: Path, capsys, force):
+    output = _workspace_json(tmp_path / "other.document", WORKSPACE_DOCUMENT)
+    before = output.read_bytes()
+    _export_refusal(capsys, output, force=force, text=EXPORT_AUTHORITY)
+    assert output.read_bytes() == before
+
+
+@pytest.mark.parametrize("force", (False, True))
+def test_workspace_db_export_refuses_a_workspace_over_sixteen_mebibytes(
+    tmp_path: Path, capsys, force
+):
+    document = dict(WORKSPACE_DOCUMENT)
+    document["description"] = "x" * (16 * 1024 * 1024 + 1)
+    document["members"] = [{"id": "absent", "path": "absent"}]
+    output = _workspace_json(tmp_path / "other.document", document)
+    assert output.stat().st_size > 16 * 1024 * 1024
+    _export_refusal(capsys, output, force=force, text=EXPORT_AUTHORITY)
+
+
+@pytest.mark.parametrize("force", (False, True))
+def test_workspace_db_export_refuses_a_member_path_that_cannot_resolve(
+    tmp_path: Path, capsys, force
+):
+    document = dict(WORKSPACE_DOCUMENT)
+    document["members"] = [{"id": "absent", "path": "absent"}]
+    output = _workspace_json(tmp_path / "other.document", document)
+    _export_refusal(capsys, output, force=force, text=EXPORT_AUTHORITY)
+
+
+@pytest.mark.parametrize("force", (False, True))
+def test_workspace_db_export_replaces_a_future_version_document(tmp_path: Path, capsys, force):
+    document = dict(WORKSPACE_DOCUMENT)
+    document["version"] = "0.2"
+    output = _workspace_json(tmp_path / "other.document", document)
+    if force:
+        assert _export_run(output, force=True) == 0
+        capsys.readouterr()
+        assert output.read_bytes().startswith(b"SQLite format 3\x00")
+    else:
+        _export_refusal(
+            capsys, output, force=False, text=f"{output} already exists; use --force to replace it"
+        )
+
+
+@pytest.mark.parametrize("force", (False, True))
+def test_workspace_db_export_refuses_a_canonical_generation_name(tmp_path: Path, capsys, force):
+    output = tmp_path / "rungraph.json.bak.3"
+    output.write_bytes(b"damaged")
+    _export_refusal(capsys, output, force=force, text=EXPORT_AUTHORITY)
+    assert output.read_bytes() == b"damaged"
+
+
+@pytest.mark.parametrize("force", (False, True))
+def test_workspace_db_export_refuses_a_directory_target(tmp_path: Path, capsys, force):
+    output = tmp_path / "cache.sqlite"
+    output.mkdir()
+    text = EXPORT_NOT_REGULAR if os.name != "nt" else EXPORT_UNREADABLE
+    _export_refusal(capsys, output, force=force, text=text)
+    assert output.is_dir()
+
+
+@POSIX_ONLY
+@pytest.mark.parametrize("force", (False, True))
+def test_workspace_db_export_refuses_a_unix_socket(tmp_path: Path, capsys, force):
+    output = tmp_path / "cache.socket"
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    listener.bind(str(output))
+    try:
+        _export_refusal(capsys, output, force=force, text=EXPORT_NOT_REGULAR)
+    finally:
+        listener.close()
+
+
+@POSIX_ONLY
+@pytest.mark.parametrize("error_number", (errno.ENXIO, errno.EOPNOTSUPP))
+def test_workspace_db_export_publishes_after_a_refused_socket_open(
+    tmp_path: Path, capsys, monkeypatch, error_number
+):
+    from runevidence import db_export
+
+    output = tmp_path / "cache.sqlite"
+    real_open = os.open
+    target = os.fspath(output)
+
+    def fake_open(path, flags, *args, **kwargs):
+        if os.fspath(path) == target:
+            raise OSError(error_number, "refused")
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", fake_open)
+    assert _export_run(output) == 0
+    capsys.readouterr()
+    assert output.read_bytes().startswith(b"SQLite format 3\x00")
+
+
+@POSIX_ONLY
+@pytest.mark.parametrize("force", (False, True))
+def test_workspace_db_export_reports_a_socket_replaced_by_a_regular_file(
+    tmp_path: Path, capsys, monkeypatch, force
+):
+    output = tmp_path / "cache.socket"
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    listener.bind(str(output))
+    real_open = os.open
+    target = os.fspath(output)
+
+    def fake_open(path, flags, *args, **kwargs):
+        if os.fspath(path) == target:
+            os.unlink(target)
+            Path(target).write_bytes(b"replacement")
+            raise OSError(errno.ENXIO, "refused")
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", fake_open)
+    try:
+        _export_refusal(capsys, output, force=force, text=EXPORT_UNREADABLE)
+    finally:
+        listener.close()
+    assert output.read_bytes() == b"replacement"
+
+
+@pytest.mark.parametrize("force", (False, True))
+def test_workspace_db_export_refuses_an_over_cap_object_prefix(
+    tmp_path: Path, capsys, monkeypatch, force
+):
+    from runevidence import db_export
+
+    output = tmp_path / "other.document"
+    output.write_bytes(b"{" + b" " * 199)
+    monkeypatch.setattr(db_export, "MAX_AUTHORITY_BYTES", 64)
+    _export_refusal(capsys, output, force=force, text=EXPORT_AUTHORITY)
+
+
+@pytest.mark.parametrize("force", (False, True))
+def test_workspace_db_export_replaces_an_over_cap_array_prefix(
+    tmp_path: Path, capsys, monkeypatch, force
+):
+    from runevidence import db_export
+
+    output = tmp_path / "other.document"
+    output.write_bytes(b" " * 100 + b"[" + b" " * 99)
+    monkeypatch.setattr(db_export, "MAX_AUTHORITY_BYTES", 64)
+    if force:
+        assert _export_run(output, force=True) == 0
+        capsys.readouterr()
+        assert output.read_bytes().startswith(b"SQLite format 3\x00")
+    else:
+        _export_refusal(
+            capsys, output, force=False, text=f"{output} already exists; use --force to replace it"
+        )
+
+
+@NOT_ROOT
+@pytest.mark.parametrize("force", (False, True))
+def test_workspace_db_export_refuses_an_unreadable_target(tmp_path: Path, capsys, force):
+    output = tmp_path / "other.document"
+    output.write_bytes(b"secret")
+    output.chmod(0o000)
+    try:
+        _export_refusal(capsys, output, force=force, text=EXPORT_UNREADABLE)
+    finally:
+        output.chmod(0o600)
+    assert output.read_bytes() == b"secret"
+
+
+@pytest.mark.parametrize("force", (False, True))
+def test_workspace_db_export_reports_a_parent_that_is_a_file(tmp_path: Path, capsys, force):
+    blocker = tmp_path / "blocker"
+    blocker.write_bytes(b"not a directory")
+    output = blocker / "cache.sqlite"
+    _export_refusal(capsys, output, force=force, text=EXPORT_WRITE_FAILED)
+    assert blocker.read_bytes() == b"not a directory"
+
+
+def test_workspace_db_export_reports_an_entry_that_appears(tmp_path: Path, capsys, monkeypatch):
+    from runevidence import db_export
+
+    output = tmp_path / "cache.sqlite"
+    monkeypatch.setattr(db_export, "_before_publish_new", lambda: output.write_bytes(b"appeared"))
+    _export_refusal(capsys, output, force=False, text=EXPORT_APPEARED)
+    assert output.read_bytes() == b"appeared"
+
+
+def test_workspace_db_export_reports_a_changed_target(tmp_path: Path, capsys, monkeypatch):
+    from runevidence import db_export
+
+    output = tmp_path / "cache.sqlite"
+    output.write_bytes(b"target-bytes")
+    real = workspace_db._recheck_target
+
+    def recheck(path, identity):
+        path.write_bytes(b"edited while exporting")
+        real(path, identity)
+
+    monkeypatch.setattr(workspace_db, "_recheck_target", recheck)
+    _export_refusal(capsys, output, force=True, text=EXPORT_CHANGED)
+    assert output.read_bytes() == b"edited while exporting"
+
+
+def test_workspace_db_export_reports_an_unproven_publish(tmp_path: Path, capsys, monkeypatch):
+    from runevidence import db_export
+
+    output = tmp_path / "cache.sqlite"
+    real_link = db_export._link
+
+    def link(staging, target):
+        real_link(staging, target)
+        target.unlink()
+        os.symlink(staging, target)
+
+    monkeypatch.setattr(db_export, "_link", link)
+    _export_refusal(capsys, output, force=False, text=EXPORT_UNPROVEN)
+    assert os.path.islink(output)
+
+
+def test_workspace_db_export_reports_a_recheck_lstat_error(tmp_path: Path, capsys, monkeypatch):
+    from runevidence import db_export
+
+    output = tmp_path / "cache.sqlite"
+    output.write_bytes(b"target-bytes")
+    monkeypatch.setattr(
+        db_export, "_lstat", lambda path: (_ for _ in ()).throw(OSError(errno.EIO, "recheck failed"))
+    )
+    _export_refusal(capsys, output, force=True, text=EXPORT_UNPROVEN)
+    assert output.read_bytes() == b"target-bytes"
+
+
+def test_workspace_db_export_reports_a_returned_link_with_no_entry(
+    tmp_path: Path, capsys, monkeypatch
+):
+    from runevidence import db_export
+
+    output = tmp_path / "cache.sqlite"
+    monkeypatch.setattr(db_export, "_link", lambda *args: None)
+    _export_refusal(capsys, output, force=False, text=EXPORT_UNPROVEN)
+
+
+def test_workspace_db_export_accepts_a_weak_identity_match(tmp_path: Path, capsys, monkeypatch):
+    output = tmp_path / "cache.sqlite"
+    _guard_after_first_lstat(
+        monkeypatch,
+        lambda info: _guard_stat(
+            device=0, inode=0, size=info.st_size, mtime_ns=info.st_mtime_ns
+        ),
+    )
+    assert _export_run(output) == 0
+    capsys.readouterr()
+    assert output.read_bytes().startswith(b"SQLite format 3\x00")
+
+
+def test_workspace_db_export_reports_a_size_mismatch_on_a_new_path(
+    tmp_path: Path, capsys, monkeypatch
+):
+    output = tmp_path / "cache.sqlite"
+    _guard_after_first_lstat(
+        monkeypatch,
+        lambda info: _guard_stat(
+            device=0, inode=0, size=info.st_size + 1, mtime_ns=info.st_mtime_ns
+        ),
+    )
+    _export_refusal(capsys, output, force=False, text=EXPORT_UNPROVEN)
+
+
+def test_workspace_db_export_accepts_a_matching_existing_replace(
+    tmp_path: Path, capsys
+):
+    output = tmp_path / "cache.sqlite"
+    output.write_bytes(b"old-bytes")
+    assert _export_run(output, force=True) == 0
+    capsys.readouterr()
+    assert output.read_bytes().startswith(b"SQLite format 3\x00")
+
+
+def test_workspace_db_export_reports_a_vanished_target_at_the_recheck(
+    tmp_path: Path, capsys, monkeypatch
+):
+    from runevidence import db_export
+
+    output = tmp_path / "cache.sqlite"
+    output.write_bytes(b"target-bytes")
+    _guard_sequence_lstat(
+        monkeypatch, [FileNotFoundError(errno.ENOENT, "gone")]
+    )
+    _export_refusal(capsys, output, force=True, text=EXPORT_CHANGED)
+    assert output.read_bytes() == b"target-bytes"
+
+
+@pytest.mark.parametrize("force", (False, True))
+def test_workspace_db_export_refuses_a_canonical_directory(tmp_path: Path, capsys, force):
+    output = tmp_path / "rungraph.json"
+    output.mkdir()
+    text = EXPORT_NOT_REGULAR if os.name != "nt" else EXPORT_UNREADABLE
+    _export_refusal(capsys, output, force=force, text=text)
+    assert output.is_dir()
+
+
+@pytest.mark.parametrize("force", (False, True))
+def test_workspace_db_export_refuses_over_cap_whitespace(
+    tmp_path: Path, capsys, monkeypatch, force
+):
+    from runevidence import db_export
+
+    output = tmp_path / "other.document"
+    output.write_bytes(b" " * 200)
+    monkeypatch.setattr(db_export, "MAX_AUTHORITY_BYTES", 64)
+    _export_refusal(capsys, output, force=force, text=EXPORT_AUTHORITY)
+
+
+@pytest.mark.parametrize("force", (False, True))
+def test_workspace_db_export_refuses_a_parent_name_that_is_too_long(tmp_path: Path, capsys, force):
+    output = tmp_path / ("x" * 300) / "cache.sqlite"
+    _export_refusal(capsys, output, force=force, text=EXPORT_UNREADABLE)
+
+
+@POSIX_ONLY
+@pytest.mark.parametrize("force", (False, True))
+def test_workspace_db_export_refuses_a_symlink_loop_in_a_parent(tmp_path: Path, capsys, force):
+    loop = tmp_path / "loop"
+    os.symlink("loop", loop)
+    output = loop / "cache.sqlite"
+    _export_refusal(capsys, output, force=force, text=EXPORT_UNREADABLE)
+    assert os.path.islink(loop)
+
+
+def test_workspace_db_export_reads_only_the_header_of_a_sqlite_cache(
+    tmp_path: Path, capsys, monkeypatch
+):
+    from runevidence import db_export
+
+    output = tmp_path / "cache.sqlite"
+    output.write_bytes(b"SQLite format 3\x00" + b"\x00" * 100)
+    real = db_export._read
+    calls: list[int] = []
+
+    def spy(fd, count):
+        calls.append(count)
+        return real(fd, count)
+
+    monkeypatch.setattr(db_export, "_read", spy)
+    monkeypatch.setattr(
+        db_export,
+        "parse_manifest_source",
+        lambda *args: pytest.fail("the header decides before any parse"),
+    )
+    assert _export_run(output, force=True) == 0
+    assert calls == [16]
+
+
+def test_workspace_db_export_classifies_a_document_read_one_byte_at_a_time(
+    tmp_path: Path, capsys, monkeypatch
+):
+    from runevidence import db_export
+
+    output = _workspace_json(tmp_path / "other.document", WORKSPACE_DOCUMENT)
+    real = db_export._read
+
+    def one_byte(fd, count):
+        return real(fd, 1)
+
+    monkeypatch.setattr(db_export, "_read", one_byte)
+    _export_refusal(capsys, output, force=True, text=EXPORT_AUTHORITY)
+
+
+def test_workspace_db_export_replaces_a_hard_link_to_a_corrupt_file(tmp_path: Path, capsys):
+    document = tmp_path / "other.document"
+    document.write_bytes(b"corrupt, not a document")
+    output = tmp_path / "alias.sqlite"
+    os.link(document, output)
+    assert _export_run(output, force=True) == 0
+    capsys.readouterr()
+    assert output.read_bytes().startswith(b"SQLite format 3\x00")
+    assert document.read_bytes() == b"corrupt, not a document"
+
+
+@POSIX_ONLY
+@pytest.mark.parametrize("force", (False, True))
+def test_workspace_db_export_refuses_a_character_device(tmp_path: Path, capsys, force):
+    master, slave = os.openpty()
+    try:
+        output = Path(os.ttyname(slave))
+        _export_refusal(capsys, output, force=force, text=EXPORT_NOT_REGULAR)
+    finally:
+        os.close(master)
+        os.close(slave)
