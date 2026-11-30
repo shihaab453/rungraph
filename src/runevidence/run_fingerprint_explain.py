@@ -14,6 +14,20 @@ from .models import Manifest
 from .run_fingerprint import (
     FingerprintError, _FIELDS, _frozen_v1, _guard_future_fields, _relations_v1,
 )
+from .run_fingerprint_v2 import explain_v2_difference
+
+
+def _semantic_format(manifest: Manifest) -> str:
+    """Read the stored version and select the format, format-first."""
+    stored = getattr(manifest, "__dict__", None)
+    version = stored.get("schema_version") if isinstance(stored, dict) else None
+    if type(version) is not str:
+        raise FingerprintError("fingerprint requires a manifest schema_version string")
+    if version == "0.1":
+        return "recorded-manifest-v1"
+    if version == "0.2":
+        return "recorded-manifest-v2"
+    raise FingerprintError("fingerprint v1 explanation only accepts schema 0.1")
 
 
 def _records(manifest: Manifest) -> dict[str, tuple[str, dict[str, Any]]]:
@@ -93,6 +107,30 @@ def explain_fingerprint_difference(before: Manifest, after: Manifest) -> dict[st
 
 
 
+def explain_manifest_difference(before: Manifest, after: Manifest, *,
+                                before_source_size: int | None = None,
+                                after_source_size: int | None = None) -> dict[str, Any]:
+    """Explain either format from the exact bodies that its digest hashes.
+
+    Format resolution comes first: each operand's stored version is read under
+    the root guard, an unsupported version keeps the delivered v1 text, and a
+    dispatchable mixed pair is refused before any projection.
+    """
+    previous_format = _semantic_format(before)
+    current_format = _semantic_format(after)
+    if previous_format != current_format:
+        raise FingerprintError(
+            "fingerprint explanation requires the same semantic format for both manifests"
+        )
+    if previous_format == "recorded-manifest-v1":
+        return explain_fingerprint_difference(before, after)
+    return explain_v2_difference(
+        before, after,
+        before_source_size=before_source_size,
+        after_source_size=after_source_size,
+    )
+
+
 def redact_fingerprint_explanation(report: dict[str, Any], *, show_notes: bool = False) -> dict[str, Any]:
     """Return a presentation copy; never modify the complete internal comparison.
 
@@ -128,7 +166,10 @@ def format_fingerprint_explanation(report: dict[str, Any]) -> str:
     header = (f"Recorded change explanation: {s['object_changes']} object(s), "
               f"{s['relationship_changes']} typed relationship(s).")
     if not s["object_changes"] and not s["relationship_changes"]:
-        return header + "\nNo recorded v1 changes."
+        sentence = ("No recorded v2 changes."
+                    if report.get("semantic_format") == "recorded-manifest-v2"
+                    else "No recorded v1 changes.")
+        return header + "\n" + sentence
     lines = [header]
     budget = 8192
     total_rows = len(report["objects"]) + len(report["relationships"])

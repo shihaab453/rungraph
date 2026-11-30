@@ -533,6 +533,12 @@ class ScaleFixtures:
         path.write_text(json.dumps(spec), encoding="utf-8")
         return path
 
+    def scratch_root(self, name: str) -> Path:
+        """An empty root the child fills during its measured prepare phase."""
+        root = self.roots / name
+        root.mkdir(parents=True, exist_ok=True)
+        return root
+
 
 @pytest.fixture(scope="session")
 def scale_fixtures(tmp_path_factory: pytest.TempPathFactory) -> ScaleFixtures:
@@ -723,6 +729,156 @@ def _prepare_contract_sleep(spec: dict[str, Any]) -> Plan:
     return Plan(operation, lambda result: dict(result))
 
 
+# --- fingerprint 0.2 vectors -------------------------------------------------
+
+
+def _fingerprint_document(count: int, *, change_index: int | None = None) -> dict[str, Any]:
+    results = [
+        {
+            "id": f"r{index}",
+            "run_id": "run",
+            "name": f"metric{index}",
+            "value": 0.5 if index != change_index else 0.75,
+        }
+        for index in range(count)
+    ]
+    return {
+        "schema_version": "0.2",
+        "project": {"id": "p", "name": "P"},
+        "runs": [{"id": "run"}],
+        "results": results,
+    }
+
+
+def _write_fingerprint_manifest(folder: Path, count: int, *,
+                                change_index: int | None = None) -> None:
+    folder.mkdir(parents=True, exist_ok=True)
+    document = _fingerprint_document(count, change_index=change_index)
+    (folder / "runevidence.json").write_text(
+        json.dumps(document, separators=(",", ":")), encoding="utf-8"
+    )
+
+
+def _prepare_fingerprint(spec: dict[str, Any]) -> Plan:
+    from runevidence.run_fingerprint import manifest_fingerprint
+
+    root = Path(spec["root"])
+    count = int(spec["results"])
+    _write_fingerprint_manifest(root, count)
+    loaded = load_manifest(root)
+    source_size = len(loaded.source_bytes)
+
+    def operation() -> dict[str, Any]:
+        return manifest_fingerprint(
+            loaded.manifest, manifest_path=str(loaded.path), source_size=source_size
+        )
+
+    def describe(result: dict[str, Any]) -> dict[str, Any]:
+        fingerprint = result["fingerprint"]
+        return {
+            "digest": fingerprint["digest"],
+            "objects": fingerprint["objects"],
+            "relationships": fingerprint["relationships"],
+            "semantic_format": fingerprint["semantic_format"],
+            "source_bytes": source_size,
+        }
+
+    return Plan(operation, describe)
+
+
+def _prepare_fingerprint_compare(spec: dict[str, Any]) -> Plan:
+    from runevidence.run_fingerprint import manifest_fingerprint
+
+    root = Path(spec["root"])
+    count = int(spec["results"])
+    _write_fingerprint_manifest(root, count)
+    loaded = load_manifest(root)
+    source_size = len(loaded.source_bytes)
+
+    def operation() -> tuple[dict[str, Any], dict[str, Any]]:
+        before = manifest_fingerprint(
+            loaded.manifest, manifest_path=str(loaded.path), source_size=source_size
+        )
+        after = manifest_fingerprint(
+            loaded.manifest, manifest_path=str(loaded.path), source_size=source_size
+        )
+        return before, after
+
+    def describe(result: tuple[dict[str, Any], dict[str, Any]]) -> dict[str, Any]:
+        before, after = result
+        return {
+            "before_digest": before["fingerprint"]["digest"],
+            "after_digest": after["fingerprint"]["digest"],
+            "matched": before["fingerprint"]["digest"] == after["fingerprint"]["digest"],
+            "objects": before["fingerprint"]["objects"],
+            "source_bytes": source_size,
+        }
+
+    return Plan(operation, describe)
+
+
+def _prepare_fingerprint_depth(spec: dict[str, Any]) -> Plan:
+    from runevidence.run_fingerprint import manifest_fingerprint
+
+    root = Path(spec["root"])
+    root.mkdir(parents=True, exist_ok=True)
+    value: Any = "leaf"
+    for _ in range(int(spec.get("depth", 480))):
+        value = {"k": value}
+    document = {
+        "schema_version": "0.2",
+        "project": {"id": "p", "name": "P"},
+        "runs": [{"id": "run", "conditions": {"environment": value}}],
+    }
+    raw = json.dumps(document, separators=(",", ":")).encode("utf-8")
+    path = root / "runevidence.json"
+    path.write_bytes(raw)
+    loaded = load_manifest(root)
+
+    def operation() -> dict[str, Any]:
+        return manifest_fingerprint(
+            loaded.manifest, manifest_path=str(loaded.path),
+            source_size=len(loaded.source_bytes),
+        )
+
+    return Plan(operation, lambda result: {
+        "digest": result["fingerprint"]["digest"],
+        "objects": result["fingerprint"]["objects"],
+        "source_bytes": len(loaded.source_bytes),
+    })
+
+
+def _prepare_explain(spec: dict[str, Any]) -> Plan:
+    from runevidence.run_fingerprint_explain import explain_manifest_difference
+
+    root = Path(spec["root"])
+    count = int(spec["results"])
+    before_root = root / "before"
+    after_root = root / "after"
+    _write_fingerprint_manifest(before_root, count, change_index=count // 2)
+    _write_fingerprint_manifest(after_root, count, change_index=count // 2 + 1)
+    before = load_manifest(before_root)
+    after = load_manifest(after_root)
+    before_size = len(before.source_bytes)
+    after_size = len(after.source_bytes)
+
+    def operation() -> dict[str, Any]:
+        return explain_manifest_difference(
+            before.manifest, after.manifest,
+            before_source_size=before_size, after_source_size=after_size,
+        )
+
+    def describe(report: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "semantic_format": report.get("semantic_format"),
+            "object_changes": report["summary"]["object_changes"],
+            "relationship_changes": report["summary"]["relationship_changes"],
+            "source_bytes": before_size + after_size,
+        }
+
+    return Plan(operation, describe)
+
+
 _PREPARE: dict[str, Callable[[dict[str, Any]], Plan]] = {
     "v1_check": _prepare_v1_check,
     "v1_adapter": _prepare_v1_adapter,
@@ -736,6 +892,10 @@ _PREPARE: dict[str, Callable[[dict[str, Any]], Plan]] = {
     "v3_claims": _prepare_workspace_claims,
     "v4_tags": _prepare_tag_inventory,
     "contract_sleep": _prepare_contract_sleep,
+    "fingerprint_500k": _prepare_fingerprint,
+    "fingerprint_195k_compare": _prepare_fingerprint_compare,
+    "fingerprint_depth_480": _prepare_fingerprint_depth,
+    "explain_100k": _prepare_explain,
 }
 
 

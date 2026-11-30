@@ -408,12 +408,17 @@ below accepts `--json` unless noted, and exits `2` on a load or usage failure.
 | `runevidence impact PATH --id OBJECT_ID` | Find claims potentially affected by one recorded object, with the dependency path. |
 | `runevidence coverage PATH` | Review structural claim support, contradictions and provenance gaps (`--only-flagged`). |
 | `runevidence coverage-gate PATH [--flag NAME]...` | CI gate on selected structural coverage flags (`--flag` is repeatable; default: any flag); exit `1` when a selected flag is present. |
-| `runevidence fingerprint PATH` | Hash normalized recorded assertions (not artifact contents). |
-| `runevidence fingerprint-compare A B [--explain] [--show-notes]` | Check recorded semantic equality of two manifests; exit `0` same, `1` different, `2` invalid. `--explain` lists the deterministic changes; `--show-notes` includes raw relationship notes and requires `--explain`. |
+| `runevidence fingerprint PATH [--expect SHA256]` | Hash normalized recorded assertions (not artifact contents); schema 0.1 uses `recorded-manifest-v1` and schema 0.2 uses `recorded-manifest-v2`. |
+| `runevidence fingerprint-compare A B [--explain] [--show-notes]` | Check recorded semantic equality of two manifests of the same fingerprint format; exit `0` same, `1` different, `2` invalid. `--explain` lists the deterministic changes; `--show-notes` includes raw relationship notes and requires `--explain`. |
 | `runevidence coverage-diff A B [--only-regressions]` | Compare structural claim review flags between two recorded manifests; `--only-regressions` shows new flags on surviving or newly added claims. |
 | `runevidence review-diff A B [--only-new-flags]` | Unify recorded claim impact and structural flag changes for review; `--only-new-flags` shows candidates introducing structural flags. |
 | `runevidence impact-diff A B` | Compare recorded snapshots and list the claims that need review. |
 | `runevidence review-gate A B [--policy new-flags\|new-flags-or-removals\|any-review]` | CI policy gate over recorded review changes; exit `1` when policy is violated. The default policy is `new-flags`. |
+
+Fingerprint formats are frozen per schema: see
+[docs/fingerprint-formats.md](docs/fingerprint-formats.md) for both algorithms,
+the exact grammar, presence tags, caps, the stability contract and migration
+notes.
 
 ### Workspace commands
 

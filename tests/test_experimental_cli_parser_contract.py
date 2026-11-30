@@ -231,10 +231,9 @@ HISTORICAL_READER_DIGEST_23 = (
 # pin is an exact byte SHA-256. Nothing is normalized during checking. Static
 # != plugin safety.
 CLI_HASH = frozenset({
-    # bounded database import authority and export target guard (2026-11-29):
-    # 40-route surface.
-    "9d4df7e4f5a5d05b577cfebab18dc55fc5d9d4631c9c9cfab9e98e1b3ae46520",  # LF
-    "fc685be18128a8e32dbacba16ce50385d5c1ded68a072c8e42b95da9e8833de0",  # CRLF
+    # schema 0.2 fingerprint help text (2026-11-30): 40-route surface.
+    "d59e726e9f325a35b9c4c6ecc3ecceda42b77194d18a0a05b82f55b166a6194d",  # LF
+    "e2eba4c7d2a4d78222c6641dab19f15bbb99b34fb2a39a928c4f1da9dcd89082",  # CRLF
 })
 # PC3R2 corrected loader plus the PC4, Stage 2b, Stage 3d-2c1 and Stage 3d-3
 # route-set reconciliations.
@@ -280,6 +279,13 @@ HISTORICAL_40_ROUTE_PRE_DB_GUARD_CLI_HASH = frozenset({
     "c306edbda5bf08acf252d7ea5eb9d35d851b1d998761157300943a0c689a53c8",  # LF
     "0893eceb7bbe5ceff677856cb2ddfa35515cc9a4a74b20a23e29faa54f025522",  # CRLF
 })
+# Exact reviewed 40-route CLI bytes before the schema 0.2 fingerprint help
+# text: the bounded database import and export guards. HISTORICAL RECORD for
+# that snapshot only; never accepted as the current pin.
+HISTORICAL_40_ROUTE_PRE_FINGERPRINT_V2_CLI_HASH = frozenset({
+    "9d4df7e4f5a5d05b577cfebab18dc55fc5d9d4631c9c9cfab9e98e1b3ae46520",  # LF
+    "fc685be18128a8e32dbacba16ce50385d5c1ded68a072c8e42b95da9e8833de0",  # CRLF
+})
 PRIVATE_ROUTE_MARKERS = ("experimental", "sqlite", "stage", "shadow", "witness")
 
 
@@ -304,6 +310,7 @@ def source(path, *, source_kind):
                   | HISTORICAL_38_ROUTE_CLI_HASH | HISTORICAL_39_ROUTE_CLI_HASH
                   | HISTORICAL_40_ROUTE_CLI_HASH
                   | HISTORICAL_40_ROUTE_PRE_DB_GUARD_CLI_HASH
+                  | HISTORICAL_40_ROUTE_PRE_FINGERPRINT_V2_CLI_HASH
                   | {HISTORICAL_SEVEN_ROUTE_CLI_HASH, *HISTORICAL_READER_HASHES})
     assert accepted.isdisjoint(historical), "historical digest offered as a current pin"
     data = (ROOT / path).read_bytes()
@@ -355,6 +362,7 @@ def test_current_contract_preserves_historical_baselines():
                                | HISTORICAL_38_ROUTE_CLI_HASH | HISTORICAL_39_ROUTE_CLI_HASH
                                | HISTORICAL_40_ROUTE_CLI_HASH
                                | HISTORICAL_40_ROUTE_PRE_DB_GUARD_CLI_HASH
+                               | HISTORICAL_40_ROUTE_PRE_FINGERPRINT_V2_CLI_HASH
                                | {HISTORICAL_SEVEN_ROUTE_CLI_HASH})
     assert type(READER_HASH) is str
     assert HISTORICAL_READER_DIGEST_23 in HISTORICAL_READER_HASHES

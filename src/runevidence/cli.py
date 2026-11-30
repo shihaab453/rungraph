@@ -105,7 +105,7 @@ from .run_review_diff import ReviewDiffError, compare_claim_review, format_claim
 from .run_review_gate import ReviewGateError, evaluate_review_gate, format_review_gate
 from .run_coverage_gate import CoverageGateError, evaluate_coverage_gate, format_coverage_gate
 from .run_fingerprint import FingerprintError, manifest_fingerprint, format_fingerprint
-from .run_fingerprint_explain import (explain_fingerprint_difference, format_fingerprint_explanation,
+from .run_fingerprint_explain import (explain_manifest_difference, format_fingerprint_explanation,
                                       redact_fingerprint_explanation)
 
 
@@ -128,6 +128,12 @@ def _validation_summary_data(report: Report, exit_code: int) -> dict:
 
 def _validation_summary_json(report: Report, exit_code: int) -> str:
     return json.dumps(_validation_summary_data(report, exit_code), indent=2)
+
+
+def _loaded_source_size(loaded) -> int | None:
+    """The exact parsed snapshot size when the loaded record provides it."""
+    raw = getattr(loaded, "source_bytes", None)
+    return len(raw) if isinstance(raw, (bytes, bytearray)) else None
 
 
 def _load_or_report(target: Path, as_json: bool, redact_manifest_path: bool = False,
@@ -794,7 +800,7 @@ def cmd_coverage_gate(args: argparse.Namespace) -> int:
 
 
 def cmd_fingerprint(args: argparse.Namespace) -> int:
-    """Hash recorded manifest meaning; optionally check a pinned v1 digest for CI."""
+    """Hash recorded manifest meaning; optionally check a pinned digest for CI."""
     # Reject malformed pins before attempting manifest I/O. SHA spelling is the
     # complete 64-hex digest, with no whitespace, prefix, or truncation.
     expected = args.expect
@@ -811,7 +817,10 @@ def cmd_fingerprint(args: argparse.Namespace) -> int:
     if loaded is None:
         return EXIT_INVALID
     try:
-        data = manifest_fingerprint(loaded.manifest, manifest_path=str(loaded.path))
+        data = manifest_fingerprint(
+            loaded.manifest, manifest_path=str(loaded.path),
+            source_size=_loaded_source_size(loaded),
+        )
     except FingerprintError as exc:
         if args.json:
             print(json.dumps({"ok": False, "exit_code": EXIT_INVALID, "error": str(exc)}, indent=2))
@@ -847,7 +856,8 @@ def cmd_fingerprint_compare(args: argparse.Namespace) -> int:
     """CI-check recorded semantic equality across two valid manifest snapshots.
 
     This is not artifact integrity or scientific validation. Both manifests
-    must be independently schema-loadable and unambiguous under fingerprint v1.
+    must be independently schema-loadable and unambiguous under the frozen
+    fingerprint format for their recorded version.
     """
     if args.show_notes and not args.explain:
         message = "--show-notes requires --explain and may reveal sensitive relationship annotations"
@@ -863,8 +873,14 @@ def cmd_fingerprint_compare(args: argparse.Namespace) -> int:
     if after is None:
         return EXIT_INVALID
     try:
-        first = manifest_fingerprint(before.manifest, manifest_path=str(before.path))
-        second = manifest_fingerprint(after.manifest, manifest_path=str(after.path))
+        first = manifest_fingerprint(
+            before.manifest, manifest_path=str(before.path),
+            source_size=_loaded_source_size(before),
+        )
+        second = manifest_fingerprint(
+            after.manifest, manifest_path=str(after.path),
+            source_size=_loaded_source_size(after),
+        )
     except FingerprintError as exc:
         if args.json:
             print(json.dumps({"ok": False, "exit_code": EXIT_INVALID, "error": str(exc)}, indent=2))
@@ -883,20 +899,27 @@ def cmd_fingerprint_compare(args: argparse.Namespace) -> int:
         return EXIT_INVALID
     matched = hmac.compare_digest(a["digest"], b["digest"])
     code = EXIT_OK if matched else 1
+    is_v2 = a["semantic_format"] == "recorded-manifest-v2"
     explanation = None
     if args.explain:
         try:
-            explanation = explain_fingerprint_difference(before.manifest, after.manifest)
+            explanation = explain_manifest_difference(
+                before.manifest, after.manifest,
+                before_source_size=_loaded_source_size(before),
+                after_source_size=_loaded_source_size(after),
+            )
         except FingerprintError as exc:
             if args.json:
                 print(json.dumps({"ok": False, "exit_code": EXIT_INVALID, "error": str(exc)}, indent=2))
             else:
                 print(f"ERROR: {exc}")
             return EXIT_INVALID
-        # Structural comparison must explain every observed v1 mismatch.
+        # Structural comparison must explain every observed mismatch.
         changed = bool(explanation["summary"]["object_changes"] or explanation["summary"]["relationship_changes"])
         if changed == matched:
-            message = "fingerprint v1 equality and its structural explanation disagree"
+            message = ("fingerprint v2 equality and its structural explanation disagree"
+                       if is_v2 else
+                       "fingerprint v1 equality and its structural explanation disagree")
             if args.json:
                 print(json.dumps({"ok": False, "exit_code": EXIT_INVALID, "error": message}, indent=2))
             else:
@@ -905,9 +928,14 @@ def cmd_fingerprint_compare(args: argparse.Namespace) -> int:
         # Apply privacy policy only after structural agreement is established;
         # redaction never participates in fingerprint or equality decisions.
         explanation = redact_fingerprint_explanation(explanation, show_notes=args.show_notes)
-    note = ("Equality of recorded manifest assertions under the same fingerprint v1 format only. "
-            "No artifact contents were checked, and this is not scientific validation. "
-            "Run 'runevidence validate' separately.")
+    if is_v2:
+        note = ("Equality of recorded manifest assertions under the same fingerprint v2 format only. "
+                "No artifact contents were checked, and this is not scientific validation. "
+                "Run 'runevidence validate' separately.")
+    else:
+        note = ("Equality of recorded manifest assertions under the same fingerprint v1 format only. "
+                "No artifact contents were checked, and this is not scientific validation. "
+                "Run 'runevidence validate' separately.")
     if args.explain:
         note += (" Raw relationship notes explicitly exposed by --show-notes; treat output as sensitive."
                  if args.show_notes else
@@ -4236,7 +4264,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("fingerprint", help="hash normalized recorded assertions (not artifact contents)")
     p.add_argument("path", type=Path, help=f"experiment folder or {MANIFEST_FILENAME} file")
     p.add_argument("--json", action="store_true", help="complete machine-readable manifest fingerprint")
-    p.add_argument("--expect", metavar="SHA256", help="CI check against an exact 64-hex recorded v1 fingerprint (0 match, 1 mismatch, 2 invalid)")
+    p.add_argument("--expect", metavar="SHA256", help="CI check against an exact 64-hex recorded fingerprint (0 match, 1 mismatch, 2 invalid)")
     p.set_defaults(func=cmd_fingerprint)
 
     p = sub.add_parser("fingerprint-compare", help="CI-check recorded semantic equality across two manifests (0 same, 1 different, 2 invalid)")
