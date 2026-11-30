@@ -154,6 +154,14 @@ def _display_value(value: Any, *, text: bool) -> str:
 def format_metric_matrix(data: dict[str, Any]) -> str:
     """Render each run and its cells on separate, control-safe text lines."""
     summary = data["summary"]
+    # A selected metric with no recorded value renders every cell as
+    # ``(missing)``, which reads like data loss. Say what happened instead,
+    # matching ``stats`` for the same selection.
+    all_missing = bool(data["runs"] and data["metrics"]) and all(
+        cell["status"] == "missing"
+        for row in data["runs"]
+        for cell in row["values"]
+    )
     lines = [
         f"Manifest: {_shown(data['manifest'])}",
         f"Metric matrix: {summary['runs']} runs x {summary['metrics']} metrics",
@@ -162,18 +170,22 @@ def format_metric_matrix(data: dict[str, Any]) -> str:
         lines.append("No runs selected.")
     elif not data["metrics"]:
         lines.append("No recorded metrics for the selected runs.")
-    for row in data["runs"]:
-        lines.append(f"  {row['run_id']} ({_shown(row['run_name'])}):")
-        for cell in row["values"]:
-            if cell["status"] == "recorded":
-                value = _display_value(
-                    cell["value"], text=cell.get("text", False)
-                )
-            else:
-                value = f"({cell['status']})"
-            lines.append(f"    {_shown(cell['metric'])}: {value}")
-    lines.append(
-        f"Missing cells: {summary['missing_cells']}. Nonfinite cells: {summary['nonfinite_cells']}."
-    )
+    elif all_missing:
+        names = ", ".join(_shown(name) for name in data["metrics"])
+        lines.append(f"No recorded metrics for {names}.")
+    if not all_missing:
+        for row in data["runs"]:
+            lines.append(f"  {row['run_id']} ({_shown(row['run_name'])}):")
+            for cell in row["values"]:
+                if cell["status"] == "recorded":
+                    value = _display_value(
+                        cell["value"], text=cell.get("text", False)
+                    )
+                else:
+                    value = f"({cell['status']})"
+                lines.append(f"    {_shown(cell['metric'])}: {value}")
+        lines.append(
+            f"Missing cells: {summary['missing_cells']}. Nonfinite cells: {summary['nonfinite_cells']}."
+        )
     lines.append("Recorded values only. Run 'runevidence validate' separately to check artifact evidence.")
     return "\n".join(lines)

@@ -1298,11 +1298,13 @@ rungraph init path/to/project --id study --name "Study"
 rungraph validate path/to/project
 rungraph report path/to/project
 rungraph runs path/to/project
-rungraph impact path/to/project --from artifact:exp-a#test-data
+rungraph impact path/to/project --from artifact:prov-experiments-a#test-data
 rungraph compare path/to/project --metric accuracy
 ```
 
-`rungraph.json` names the members and may carry cross-member claims and relationships. A member's
+`rungraph.json` names the members and may carry cross-member claims and relationships. `discover`
+and `init` derive each member ID from its path and print it, so a member at `experiments/a` is
+`prov-experiments-a` and the example above uses that ID. A member's
 optional `manifest` filename is used for loading, checking, graphing and comparison, and member
 folders may not be symlinked or resolve outside the workspace. A member that cannot be re-read,
 or whose manifest changed after it loaded, is an error, not a silent pass: every claim that

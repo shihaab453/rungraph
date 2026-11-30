@@ -15,7 +15,15 @@ from conftest import is_junction, make_dir_link, remove_dir_link
 from runevidence.checks import run_checks
 from runevidence.cli import main
 from runevidence.findings import Code, Severity
-from runevidence.manifest import load_manifest
+from runevidence.manifest import dump_manifest, load_manifest
+from runevidence.models import (
+    Artifact,
+    Manifest05,
+    Project,
+    Result05,
+    Run,
+    TensorboardLocator,
+)
 
 MANIFEST = "runevidence.json"
 
@@ -52,6 +60,47 @@ def test_missing_file_is_an_error(experiment):
     assert finding.severity is Severity.error
     assert finding.subject == "test-data"
     assert "'data/test.csv' does not exist" in finding.message
+
+
+def test_missing_generic_file_has_no_rescan_recovery_hint(experiment):
+    (experiment / "data" / "test.csv").unlink()
+
+    finding = only(check(experiment), Code.missing_file)
+
+    assert finding.hint is None
+
+
+def test_missing_tensorboard_artifact_names_the_rescan_recovery(tmp_path):
+    root = tmp_path / "lab"
+    root.mkdir()
+    manifest = Manifest05(
+        schema_version="0.5",
+        project=Project(id="proj", name="Proj"),
+        runs=[Run(id="run", name="Run")],
+        artifacts=[Artifact(id="tb-art", path="logs/events.out.tfevents.1")],
+        results=[
+            Result05(
+                id="tb-res",
+                run_id="run",
+                name="loss @ 1",
+                value=1.0,
+                artifact_id="tb-art",
+                locator=TensorboardLocator(
+                    kind="tensorboard", tag="loss", step=1, occurrence=0
+                ),
+            )
+        ],
+    )
+    (root / MANIFEST).write_text(
+        dump_manifest(manifest), encoding="utf-8", newline="\n"
+    )
+
+    finding = only(check(root), Code.missing_file)
+
+    assert finding.subject == "tb-art"
+    assert "rescan" in finding.hint
+    assert "evidence edit" in finding.hint
+    assert "artifact remove --with-results" in finding.hint
 
 
 def test_path_pointing_at_a_directory_is_not_a_file(experiment):

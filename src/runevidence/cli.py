@@ -1344,7 +1344,8 @@ RESCAN_TEXTS = {
         "an artifact changed and one of its results was not compared; nothing was written"
     ),
     rescan_core.CONFLICT: (
-        "a recorded value no longer matches the folder; nothing was written"
+        "a recorded value no longer matches the folder; nothing was written; "
+        "use --accept-values to accept the observed values"
     ),
     rescan_core.CITED_PRUNE: (
         "a result that is no longer observed is cited; nothing was written"
@@ -1744,6 +1745,14 @@ def _rescan_text(
     for item in report.skipped:
         lines.append(f"  - {item['path']}: not a regular file (skipped)")
 
+    if report.orphaned or report.not_found:
+        lines.append(
+            "Next: if a file was renamed, retarget any claim that cites the old "
+            "result with evidence edit, then remove the old artifact with "
+            "artifact remove --with-results. If it was deleted, remove the old "
+            "artifact the same way."
+        )
+
     return "\n".join(lines)
 
 
@@ -2088,6 +2097,8 @@ def _rescan_under_lock(args: argparse.Namespace, manifest_path) -> int:
             print(_rescan_text(
                 loaded, adapter_name, schema_version, plan, no_op=not writes
             ))
+            if writes:
+                _print_claims_reminder(plan.report.claims_at_risk)
             print("Dry run: nothing was written.")
         else:
             _rescan_print_json(_rescan_envelope(
@@ -2182,6 +2193,7 @@ def _rescan_under_lock(args: argparse.Namespace, manifest_path) -> int:
 
     if not args.json:
         print(_rescan_text(loaded, adapter_name, schema_version, plan, no_op=False))
+        _print_claims_reminder(plan.report.claims_at_risk)
         print(f"Wrote {out}\nNext: runevidence validate {args.path}")
     else:
         _rescan_print_json(_rescan_envelope(
@@ -3649,6 +3661,12 @@ def _refresh_targets(targets: list[str]) -> list[str] | None:
     return parsed
 
 
+def _print_claims_reminder(claims: Sequence[str]) -> None:
+    """One reminder shared by every route that rewrites recorded values."""
+    if claims:
+        print(f"Re-read these claims; they rest on what changed: {', '.join(claims)}")
+
+
 def _cmd_refresh_locators(args: argparse.Namespace) -> int:
     if args.all:
         print("ERROR: --refresh-locators requires explicit artifact targets; --all is not accepted")
@@ -3708,7 +3726,7 @@ def _refresh_under_lock(
     for note in plan.notes:
         print(f"  NOTE {note}")
     if plan.claims:
-        print(f"Re-read these claims; they rest on what changed: {', '.join(plan.claims)}")
+        _print_claims_reminder(plan.claims)
     if plan.kinds:
         total = sum(plan.kinds.values())
         detail = ", ".join(f"{count} {kind}" for kind, count in plan.kinds.items())
@@ -3799,7 +3817,7 @@ def _rehash_under_lock(args: argparse.Namespace, manifest_path) -> int:
         + (f" ({unchanged} already up to date)" if unchanged else "")
     )
     if plan.claims:
-        print(f"Re-read these claims; they rest on what changed: {', '.join(plan.claims)}")
+        _print_claims_reminder(plan.claims)
     if changed or plan.values:
         return _finish_edit(args, raw, loaded, summary)
     print(summary)
