@@ -416,3 +416,84 @@ def test_the_reset_helper_is_the_one_every_vector_and_the_self_test_use():
         vectors._probe_reset_proof
     )
     assert "clear_refs" not in Path(vectors.__file__).read_text(encoding="utf-8")
+
+
+# --- fingerprint 0.2 vectors -------------------------------------------------
+
+FINGERPRINT_PEAK_MB = 2_500.0
+EXPLAIN_PEAK_MB = 1_250.0
+
+
+def _assert_bound_report(report: dict, *, peak_mb: float, wall_s: float) -> None:
+    assert harness.REPORT_KEYS <= set(report), sorted(report)
+    assert report["outcome"] == "ok", report
+    assert report["reset_gap_kb"] <= harness.RESET_TOLERANCE_KB, report
+    assert report["peak_kb"] <= peak_mb * 1024.0, report
+    assert report["seconds"] <= wall_s, report
+    assert report["nproc"] >= 1
+    assert report["mem_total_kb"] > 0
+
+
+def test_fingerprint_500k(scale_fixtures):
+    report = _measure(
+        scale_fixtures,
+        "fingerprint-500k",
+        scale_fixtures.scratch_root("fingerprint-500k"),
+        vector="fingerprint_500k",
+        prepare_budget_s=300,
+        operation_deadline_s=180,
+        extra={"results": 500_000},
+    )
+    _assert_bound_report(report, peak_mb=FINGERPRINT_PEAK_MB, wall_s=180)
+    facts = report["facts"]
+    assert facts["semantic_format"] == "recorded-manifest-v2"
+    assert facts["objects"] == 500_002
+    assert len(facts["digest"]) == 64
+
+
+def test_fingerprint_195k_compare(scale_fixtures):
+    report = _measure(
+        scale_fixtures,
+        "fingerprint-195k-compare",
+        scale_fixtures.scratch_root("fingerprint-195k"),
+        vector="fingerprint_195k_compare",
+        prepare_budget_s=180,
+        operation_deadline_s=120,
+        extra={"results": 195_000},
+    )
+    _assert_bound_report(report, peak_mb=FINGERPRINT_PEAK_MB, wall_s=120)
+    facts = report["facts"]
+    assert facts["matched"] is True
+    assert facts["before_digest"] == facts["after_digest"]
+    assert facts["objects"] == 195_002
+
+
+def test_fingerprint_depth_480(scale_fixtures):
+    report = _measure(
+        scale_fixtures,
+        "fingerprint-depth-480",
+        scale_fixtures.scratch_root("fingerprint-depth"),
+        vector="fingerprint_depth_480",
+        prepare_budget_s=60,
+        operation_deadline_s=30,
+        extra={"depth": 480},
+    )
+    _assert_bound_report(report, peak_mb=FINGERPRINT_PEAK_MB, wall_s=30)
+    assert len(report["facts"]["digest"]) == 64
+
+
+def test_explain_100k(scale_fixtures):
+    report = _measure(
+        scale_fixtures,
+        "explain-100k",
+        scale_fixtures.scratch_root("explain-100k"),
+        vector="explain_100k",
+        prepare_budget_s=240,
+        operation_deadline_s=180,
+        extra={"results": 100_000},
+    )
+    _assert_bound_report(report, peak_mb=EXPLAIN_PEAK_MB, wall_s=180)
+    facts = report["facts"]
+    assert facts["semantic_format"] == "recorded-manifest-v2"
+    assert facts["object_changes"] == 2
+    assert facts["relationship_changes"] == 0

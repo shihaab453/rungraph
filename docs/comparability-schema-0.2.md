@@ -211,8 +211,9 @@ from the moved file. A manifest whose raw JSON does not parse keeps the older
 backup-then-regenerate path. Because `init` regenerates from disk, treat
 migrated 0.2 manifests as hand-authored for `artifact.dataset_id` and
 `result.metric_definition`; `run.conditions` can be authored with the
-`conditions` command or by hand. The legacy fingerprint path continues to
-reject 0.2 unless a separate design changes it.
+`conditions` command or by hand. Schema 0.1 fingerprints use
+`recorded-manifest-v1`; schema 0.2 fingerprints use `recorded-manifest-v2`
+(see `docs/fingerprint-formats.md`).
 
 ### Authoring conditions
 

@@ -134,6 +134,24 @@ def test_readme_names_every_workspace_route():
         assert f"rungraph {route}" in README, f"rungraph {route} is missing from the README"
 
 
+def test_fingerprint_formats_page_is_linked_and_documents_both_routes():
+    page = REPO / "docs" / "fingerprint-formats.md"
+    assert page.exists(), "the fingerprint formats page is missing"
+    assert "docs/fingerprint-formats.md" in README, (
+        "docs/fingerprint-formats.md is not linked from README.md"
+    )
+    text = page.read_text(encoding="utf-8")
+    for needle in (
+        "runevidence fingerprint",
+        "runevidence fingerprint-compare",
+        "--expect",
+        "--explain",
+        "--show-notes",
+        "--json",
+    ):
+        assert needle in text, f"the fingerprint formats page does not name {needle}"
+
+
 def test_every_public_route_flag_is_named_in_the_reference():
     import argparse
 

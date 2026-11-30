@@ -123,7 +123,7 @@ def test_future_relationship_default_ignored_nondefault_rejected():
 
 def test_future_schema_version_never_silently_uses_v1():
     m = document()
-    m = m.model_copy(update={"schema_version": "0.2"})
+    m = m.model_copy(update={"schema_version": "0.3"})
     with pytest.raises(FingerprintError, match="schema 0.1"):
         digest(m)
 

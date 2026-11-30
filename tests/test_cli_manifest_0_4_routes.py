@@ -1,10 +1,10 @@
 """One schema 0.4 load smoke per manifest-reading CLI route (slice C phase 4b).
 
 Each manifest-reading route must accept a valid 0.4 manifest through the
-dispatcher instead of failing the load (exit 2). ``fingerprint-compare`` is the
-documented exception: fingerprint v1 still refuses every schema other than 0.1
-through ``manifest_fingerprint``'s guard, so an otherwise valid 0.4 manifest is
-a refusal, not a crash. The 26-route parser surface is unchanged.
+dispatcher instead of failing the load (exit 2). ``fingerprint-compare`` keeps
+the schema 0.4 refusal because the fingerprint dispatcher accepts 0.1 and 0.2
+only, so an otherwise valid 0.4 manifest is a refusal, not a crash. The
+26-route parser surface is unchanged.
 """
 
 from __future__ import annotations
@@ -16,7 +16,7 @@ import pytest
 
 from runevidence.cli import main
 from runevidence.manifest import dump_manifest
-from runevidence.models import Manifest04
+from runevidence.models import Manifest, Manifest04
 
 CSV_DATA = b"metric,val_rmse\nx,0.5\n"
 HEADER = "val_rmse"
@@ -135,3 +135,22 @@ def test_fingerprint_compare_refuses_04_through_the_01_guard(tmp_path, capsys):
         == "fingerprint v1 only accepts manifest schema 0.1; "
         "explicit version decision required"
     )
+
+
+def test_fingerprint_accepts_schema_0_2(tmp_path, capsys):
+    folder = tmp_path / "fingerprint-0-2"
+    folder.mkdir()
+    (folder / "runevidence.json").write_text(
+        dump_manifest(Manifest.model_validate({
+            "schema_version": "0.2",
+            "project": {"id": "p", "name": "P"},
+            "runs": [{"id": "r", "conditions": {"evaluation_split": "train"}}],
+        })),
+        encoding="utf-8",
+        newline="\n",
+    )
+    code, output = call(["fingerprint", str(folder), "--json"], capsys)
+    assert code == 0
+    payload = json.loads(output)
+    assert payload["fingerprint"]["semantic_format"] == "recorded-manifest-v2"
+    assert len(payload["fingerprint"]["digest"]) == 64

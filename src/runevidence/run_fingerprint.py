@@ -129,12 +129,27 @@ def _relations_v1(manifest: Manifest) -> list[tuple[str, str, str, str | None]]:
     return sorted(keys, key=lambda r: (r[0], r[1], r[2], r[3] is not None, r[3] if r[3] is not None else ""))
 
 
-def manifest_fingerprint(manifest: Manifest, *, manifest_path: str) -> dict[str, Any]:
-    """Fingerprint v1 recorded assertions with frozen current-model semantics.
+def manifest_fingerprint(manifest: Manifest, *, manifest_path: str,
+                         source_size: int | None = None) -> dict[str, Any]:
+    """Fingerprint recorded assertions with the frozen format for the version.
 
-    This ABI fingerprints the *loaded representation* under schema 0.1,
-    not original bytes, artifact files, or actual scientific reproducibility.
+    Schema 0.1 uses ``recorded-manifest-v1``; schema 0.2 uses
+    ``recorded-manifest-v2``. ``source_size`` is the parsed snapshot size, used
+    only by v2 for its admission envelope. Any other version keeps the
+    delivered v1 refusal.
+
+    This ABI fingerprints the *loaded representation*, not original bytes,
+    artifact files, or actual scientific reproducibility.
     """
+    stored = getattr(manifest, "__dict__", None)
+    version = stored.get("schema_version") if isinstance(stored, dict) else None
+    if type(version) is not str:
+        raise FingerprintError("fingerprint requires a manifest schema_version string")
+    if version == "0.2":
+        from .run_fingerprint_v2 import manifest_fingerprint_v2
+        return manifest_fingerprint_v2(
+            manifest, manifest_path=manifest_path, source_size=source_size
+        )
     try:
         _guard_future_fields(manifest, "manifest")
         if manifest.schema_version != _SCHEMA_VERSION:
