@@ -116,13 +116,22 @@ registered in `src/runevidence/cli.py` with handlers in `export_sqlite`, `check_
 
 | Route | Class | Establishes authority | Writes an authoritative document |
 | --- | --- | --- | --- |
-| `runevidence db-export` | Derived cache builder | No | No. It refuses an output that resolves to the loaded manifest and an output whose final component is a symlink. |
+| `runevidence db-export` | Derived cache builder | No | No. It refuses an output that resolves to the loaded manifest and an output whose final component is a symlink. It also refuses an output that is an authority document or cannot be ruled out as one, an output that is not a regular file, and an output that cannot be read. |
 | `runevidence db-check` | Derived comparator | No. A pass reports cache agreement only. | No |
 | `runevidence db-query` | Derived query | No. It never reads JSON. | No |
 | `runevidence db-import` | Bounded SQLite-to-JSON writer | No | Yes, bounded by the rule below. An existing destination can only be re-canonicalized. |
-| `rungraph db-export` | Derived cache builder | No | No. It refuses an output that resolves to the workspace document or to any loaded member manifest, and an output whose final component is a symlink. |
+| `rungraph db-export` | Derived cache builder | No | No. It refuses an output that resolves to the workspace document or to any loaded member manifest, and an output whose final component is a symlink. It also refuses an output that is an authority document or cannot be ruled out as one, an output that is not a regular file, and an output that cannot be read. |
 | `rungraph db-check` | Derived comparator | No | No |
 | `rungraph db-import` | Bounded SQLite-to-workspace-document writer | No | Yes, bounded by the rule below. |
+
+Dated note, 2026-11-30: both cache-builder rows above name the export target guard. The
+authority decision is at `docs/sqlite-authority-boundary-and-cutover-rfc.md:7` and the standing
+decision is recorded at `:187`. Section 5 of `docs/export-target-guard-rfc.md` is the closed list
+of the twelve refusal texts for the two `db-export` routes; it replaces the earlier four-row
+refusal set. The two cache builders keep exit code 2 and add no flag. The preserved
+`src/runevidence/cli.py` pin pair is `d59e726e9f325a35b9c4c6ecc3ecceda42b77194d18a0a05b82f55b166a6194d`
+(LF) and `e2eba4c7d2a4d78222c6641dab19f15bbb99b34fb2a39a928c4f1da9dcd89082` (CRLF), recorded as
+history while the current pair reflects the narrowed route help text.
 
 **Authority.** The JSON manifest or the workspace document remains the sole authority. Every
 derived route is a disposable cache over that document. No derived route is an authority

@@ -37,6 +37,7 @@ from .workspace_consumers import (
 )
 from .workspace_db import (
     EXPORT_WRITE_FAILED,
+    NoAbsenceClaim,
     check_workspace,
     export_workspace,
     import_workspace,
@@ -550,6 +551,7 @@ def cmd_matrix(args: argparse.Namespace) -> int:
 
 
 def cmd_db_export(args: argparse.Namespace) -> int:
+    """Export a workspace to a derived SQLite cache; rows 8, 9 and 12 print the envelope only."""
     try:
         loaded = load_workspace(Path(args.root))
     except WorkspaceError as exc:
@@ -558,6 +560,8 @@ def cmd_db_export(args: argparse.Namespace) -> int:
         return _error("db-export", "workspace", EXPORT_WRITE_FAILED)
     try:
         data = export_workspace(loaded, args.output, force=args.force)
+    except NoAbsenceClaim as exc:
+        return _error("db-export", "workspace", str(exc))
     except UnicodeError:
         return _error("db-export", "workspace", EXPORT_WRITE_FAILED)
     except ValueError as exc:
@@ -831,7 +835,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("db-export", help="export a workspace to a derived SQLite cache")
     p.add_argument("root", nargs="?", default=".")
     p.add_argument("--output", type=Path, required=True)
-    p.add_argument("--force", action="store_true")
+    p.add_argument("--force", action="store_true", help="replace an existing non-authority file")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_db_export)
 

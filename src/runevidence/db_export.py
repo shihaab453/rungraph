@@ -7,20 +7,373 @@ changes a manifest or artifact.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
+import re
 import sqlite3
+import stat
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .manifest import LoadedManifest
+from .manifest import LoadedManifest, ManifestLoadError, parse_manifest_source
+from .models import MANIFEST_FILENAME, _BACKUP_RE
+from .workspace import (
+    WORKSPACE_FILENAME,
+    Workspace,
+    WorkspaceError,
+    _no_constants,
+    _no_duplicate_keys,
+)
 
 FORMAT = "runevidence-db-export-v1"
 
 EXPORT_SYMLINK = "db-export: refusing to write the cache to a symlink."
 EXPORT_MANIFEST = "db-export: refusing to write the cache over the input manifest."
+EXPORT_NOT_REGULAR = "db-export: refusing to write the cache to a target that is not a regular file."
+EXPORT_AUTHORITY = "db-export: refusing to replace an existing authority document."
+EXPORT_UNREADABLE = "db-export: refusing to replace an output that cannot be read."
+EXPORT_APPEARED = "db-export: the output path appeared after the export started."
+EXPORT_CHANGED = "db-export: the output target changed before replacement; nothing was replaced."
 EXPORT_WRITE_FAILED = "db-export: the cache could not be written."
+EXPORT_UNPROVEN = "db-export: could not confirm the cache was published; inspect the output."
+
+# The largest target the guard reads before it stops proving non-authority: 128
+# MiB, the same per-file bound the TensorBoard checks apply. It limits bytes
+# read from the target, not peak memory, which decode and validation multiply.
+MAX_AUTHORITY_BYTES = 128 * 1024 * 1024
+# The prefix read after an over-cap header: the 16 header bytes plus this many.
+PREFIX_BYTES = 4096
+SQLITE_HEADER = b"SQLite format 3\x00"
+_JSON_WHITESPACE = frozenset(b" \t\n\r")
+_RECURSION_LINK_BOUND = 32
+
+
+class NoAbsenceClaim(ValueError):
+    """A publish refusal whose run cannot claim that nothing was written.
+
+    Rows 8, 9 and 12 are printed without the ``Nothing was written.`` suffix.
+    """
+
+
+@dataclass(frozen=True)
+class TargetIdentity:
+    """What the guard observed at the output path, before any publish attempt."""
+
+    existed: bool
+    device: int | None = None
+    inode: int | None = None
+    size: int | None = None
+    mtime_ns: int | None = None
+
+
+def _read(fd: int, count: int) -> bytes:
+    """Module-local ``os.read`` seam so a test can fail a read mid-document."""
+    return os.read(fd, count)
+
+
+def _link(staging: Path, output: Path) -> None:
+    """Module-local ``os.link`` seam for the new-path publish."""
+    os.link(staging, output)
+
+
+def _lstat(path: Path) -> os.stat_result:
+    """Module-local ``os.lstat`` seam; a link is always seen as a link."""
+    return os.lstat(path)
+
+
+def _replace(staging: Path, output: Path) -> None:
+    """Module-local ``os.replace`` seam."""
+    os.replace(staging, output)
+
+
+def _before_publish_new() -> None:
+    """No-op injection point between the new-path recheck and the link."""
+
+
+def _is_recursion_failure(exc: BaseException) -> bool:
+    """True when a reader's exception chain contains a ``RecursionError``.
+
+    The walk is bounded both by a visited set and by a link count, so a cyclic
+    chain cannot hang the guard.
+    """
+    seen: set[int] = set()
+    pending: list[BaseException] = [exc]
+    links = 0
+    while pending and links <= _RECURSION_LINK_BOUND:
+        current = pending.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        if isinstance(current, RecursionError):
+            return True
+        for link in (current.__cause__, current.__context__):
+            if link is not None:
+                pending.append(link)
+        links += 1
+    return False
+
+
+def _authority_key(name: str) -> str:
+    """Fold case and strip the trailing spaces and dots Windows ignores."""
+    return name.casefold().rstrip(" .")
+
+
+_WORKSPACE_AUTHORITY_RE = re.compile(
+    r"^" + re.escape(_authority_key(WORKSPACE_FILENAME)) + r"(?:\.bak(?:\.[1-9][0-9]*)?)?$"
+)
+
+
+def _is_authority_name(name: str) -> bool:
+    """True for a canonical name or an ``init --force`` backup generation."""
+    folded = _authority_key(name)
+    if folded == _authority_key(MANIFEST_FILENAME):
+        return True
+    if _BACKUP_RE.match(folded) is not None:
+        return True
+    return _WORKSPACE_AUTHORITY_RE.match(folded) is not None
+
+
+def _prefix_is_authority(prefix: bytes) -> bool:
+    """Step 6 of the RFC: only a leading ``{`` or no non-whitespace byte."""
+    for byte in prefix:
+        if byte in _JSON_WHITESPACE:
+            continue
+        return byte == 0x7B
+    return True
+
+
+def _read_upto(fd: int, buffer: bytearray, limit: int) -> bool:
+    """Append reads until ``limit``; True when EOF arrived first."""
+    while len(buffer) < limit:
+        chunk = _read(fd, limit - len(buffer))
+        if not chunk:
+            return True
+        buffer.extend(chunk)
+    return False
+
+
+def _read_to_eof_or_cap(fd: int, buffer: bytearray) -> None:
+    """Read until EOF or one byte past the cap, never trusting a short read."""
+    while len(buffer) <= MAX_AUTHORITY_BYTES:
+        chunk = _read(fd, MAX_AUTHORITY_BYTES + 1 - len(buffer))
+        if not chunk:
+            return
+        buffer.extend(chunk)
+
+
+def _classify_authority(fd: int, output: Path, info: os.stat_result) -> bool:
+    """True when the opened bytes are an authority document or cannot be ruled out.
+
+    Every step from the header read onward shares one failure boundary: only a
+    reader's "not a document" answer is non-authority, so a read error, an
+    allocation failure or a recursion failure fails closed.
+    """
+    try:
+        data = bytearray()
+        _read_upto(fd, data, 16)
+        if bytes(data) == SQLITE_HEADER:
+            return False
+        if info.st_size > MAX_AUTHORITY_BYTES:
+            reached_eof = _read_upto(fd, data, 16 + PREFIX_BYTES)
+            if not reached_eof:
+                return _prefix_is_authority(bytes(data))
+            fresh = os.fstat(fd)
+            if fresh.st_size > MAX_AUTHORITY_BYTES:
+                return _prefix_is_authority(bytes(data))
+        _read_to_eof_or_cap(fd, data)
+        if len(data) > MAX_AUTHORITY_BYTES:
+            return _prefix_is_authority(bytes(data))
+        payload = bytes(data)
+        try:
+            parse_manifest_source(output, payload)
+            return True
+        except ManifestLoadError as exc:
+            if _is_recursion_failure(exc):
+                return True
+        raw = json.loads(
+            payload.decode("utf-8"),
+            object_pairs_hook=_no_duplicate_keys,
+            parse_constant=_no_constants,
+        )
+        Workspace.model_validate(raw)
+        return True
+    except (MemoryError, RecursionError):
+        return True
+    except (ManifestLoadError, WorkspaceError, ValueError) as exc:
+        return _is_recursion_failure(exc)
+    except Exception:
+        return True
+
+
+def _classify_socket_followup(output: Path) -> TargetIdentity:
+    """Decide a refused ``ENXIO`` / ``EOPNOTSUPP`` open from one ``lstat``."""
+    try:
+        info = _lstat(output)
+    except FileNotFoundError:
+        return TargetIdentity(existed=False)
+    except OSError:
+        raise ValueError(EXPORT_UNREADABLE) from None
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError(EXPORT_NOT_REGULAR)
+    raise ValueError(EXPORT_UNREADABLE)
+
+
+def _guard_export_target(output: Path) -> TargetIdentity:
+    """Open the output once and refuse rows 5, 6 and 7; else record identity."""
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_NOCTTY", 0)
+    )
+    refused_device = getattr(errno, "ENXIO", None)
+    unsupported = getattr(errno, "EOPNOTSUPP", None)
+    try:
+        fd = os.open(output, flags)
+    except FileNotFoundError:
+        return TargetIdentity(existed=False)
+    except NotADirectoryError:
+        return TargetIdentity(existed=False)
+    except OSError as exc:
+        if (
+            refused_device is not None and exc.errno == refused_device
+        ) or (
+            unsupported is not None and exc.errno == unsupported
+        ):
+            return _classify_socket_followup(output)
+        raise ValueError(EXPORT_UNREADABLE) from None
+    try:
+        try:
+            info = os.fstat(fd)
+        except OSError:
+            raise ValueError(EXPORT_UNREADABLE) from None
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError(EXPORT_NOT_REGULAR)
+        identity = TargetIdentity(
+            existed=True,
+            device=info.st_dev,
+            inode=info.st_ino,
+            size=info.st_size,
+            mtime_ns=info.st_mtime_ns,
+        )
+        if _is_authority_name(output.name):
+            raise ValueError(EXPORT_AUTHORITY)
+        if _classify_authority(fd, output, info):
+            raise ValueError(EXPORT_AUTHORITY)
+        return identity
+    finally:
+        os.close(fd)
+
+
+def _same_identity(actual: os.stat_result, identity: TargetIdentity) -> bool:
+    return (
+        actual.st_dev == identity.device
+        and actual.st_ino == identity.inode
+        and actual.st_size == identity.size
+        and actual.st_mtime_ns == identity.mtime_ns
+    )
+
+
+def _recheck_target(output: Path, identity: TargetIdentity) -> None:
+    """Rows 8, 9 and 12 decided from one ``lstat`` immediately before publish."""
+    try:
+        info = _lstat(output)
+    except (FileNotFoundError, NotADirectoryError) as exc:
+        if not identity.existed:
+            return
+        if isinstance(exc, FileNotFoundError):
+            raise NoAbsenceClaim(EXPORT_CHANGED) from None
+        raise NoAbsenceClaim(EXPORT_UNPROVEN) from None
+    except OSError:
+        raise NoAbsenceClaim(EXPORT_UNPROVEN) from None
+    if not identity.existed:
+        raise NoAbsenceClaim(EXPORT_APPEARED) from None
+    if not stat.S_ISREG(info.st_mode) or not _same_identity(info, identity):
+        raise NoAbsenceClaim(EXPORT_CHANGED) from None
+
+
+def _matches_staging(
+    actual: os.stat_result, staging_identity: tuple[int, int, int, int]
+) -> bool:
+    """The ordered strong/weak match: a known difference is never ignored."""
+    if not stat.S_ISREG(actual.st_mode):
+        return False
+    device, inode, size, mtime_ns = staging_identity
+    if device != 0 and actual.st_dev != 0 and device != actual.st_dev:
+        return False
+    if inode != 0 and actual.st_ino != 0 and inode != actual.st_ino:
+        return False
+    return actual.st_size == size and actual.st_mtime_ns == mtime_ns
+
+
+def _publish_existing(
+    staging: Path, output: Path, staging_identity: tuple[int, int, int, int]
+) -> None:
+    """Replace an existing target; success is read from the disk, not the call."""
+    try:
+        _replace(staging, output)
+    except OSError:
+        pass
+    try:
+        info = _lstat(output)
+    except OSError:
+        raise NoAbsenceClaim(EXPORT_UNPROVEN) from None
+    if not _matches_staging(info, staging_identity):
+        raise NoAbsenceClaim(EXPORT_UNPROVEN) from None
+
+
+def _publish_new_fallback(
+    staging: Path, output: Path, staging_identity: tuple[int, int, int, int], existed_error: bool
+) -> None:
+    """The second absence recheck, then the fallback replace."""
+    try:
+        info = _lstat(output)
+    except (FileNotFoundError, NotADirectoryError):
+        info = None
+    except OSError:
+        raise NoAbsenceClaim(EXPORT_UNPROVEN) from None
+    if info is not None:
+        if _matches_staging(info, staging_identity):
+            return
+        raise NoAbsenceClaim(EXPORT_APPEARED if existed_error else EXPORT_UNPROVEN) from None
+    _publish_existing(staging, output, staging_identity)
+
+
+def _publish_new(
+    staging: Path,
+    output: Path,
+    staging_identity: tuple[int, int, int, int],
+    identity: TargetIdentity,
+) -> None:
+    """Link a new path and confirm the published entry from the disk."""
+    _recheck_target(output, identity)
+    _before_publish_new()
+    raised = False
+    already_existed = False
+    try:
+        _link(staging, output)
+    except OSError as exc:
+        raised = True
+        already_existed = isinstance(exc, FileExistsError) or exc.errno == errno.EEXIST
+    try:
+        info = _lstat(output)
+    except (FileNotFoundError, NotADirectoryError):
+        if not raised:
+            raise NoAbsenceClaim(EXPORT_UNPROVEN) from None
+        _publish_new_fallback(staging, output, staging_identity, already_existed)
+        return
+    except OSError:
+        raise NoAbsenceClaim(EXPORT_UNPROVEN) from None
+    if _matches_staging(info, staging_identity):
+        return
+    if raised and already_existed:
+        raise NoAbsenceClaim(EXPORT_APPEARED) from None
+    raise NoAbsenceClaim(EXPORT_UNPROVEN) from None
 
 SCHEMA = """
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -53,7 +406,8 @@ def export_sqlite(loaded: LoadedManifest, output: Path, *, force: bool = False) 
         raise ValueError(EXPORT_SYMLINK)
     if _same_path(output, loaded.path):
         raise ValueError(EXPORT_MANIFEST)
-    if os.path.lexists(output) and not force:
+    identity = _guard_export_target(output)
+    if identity.existed and not force:
         raise ValueError(f"{output} already exists; use --force to replace it")
     output.parent.mkdir(parents=True, exist_ok=True)
     staging = output.with_name(f".{output.name}.tmp-{os.getpid()}")
@@ -142,8 +496,19 @@ def export_sqlite(loaded: LoadedManifest, output: Path, *, force: bool = False) 
         finally:
             connection.close()
         with staging.open("rb+") as handle:
+            info = os.fstat(handle.fileno())
+            staging_identity = (
+                info.st_dev,
+                info.st_ino,
+                info.st_size,
+                info.st_mtime_ns,
+            )
             os.fsync(handle.fileno())
-        os.replace(staging, output)
+        if identity.existed:
+            _recheck_target(output, identity)
+            _publish_existing(staging, output, staging_identity)
+        else:
+            _publish_new(staging, output, staging_identity, identity)
     finally:
         try:
             staging.unlink()
