@@ -346,9 +346,9 @@ def test_db_import_refuses_a_destination_changed_during_the_backup(tmp_path: Pat
     _target_copy(source, target)
     original = db_import._write_backup
 
-    def changed(output, before):
-        backup = original(output, before)
-        output.write_bytes(before + b"\n")
+    def changed(stage, before):
+        backup = original(stage, before)
+        target.write_bytes(before + b"\n")
         return backup
 
     monkeypatch.setattr(db_import, "_write_backup", changed)
@@ -369,16 +369,11 @@ def test_db_import_refuses_a_backup_that_does_not_match(tmp_path: Path, capsys, 
     target = tmp_path / "target.json"
     _export(source.parent, database, capsys)
     _target_copy(source, target)
-    original = db_import._write_backup
 
-    def raced(output, before):
-        output.write_bytes(before + b"x")
-        try:
-            return original(output, before)
-        finally:
-            output.write_bytes(before)
+    def corrupt(stage):
+        (stage.path / "backup.bak").write_bytes(b"not the destination bytes")
 
-    monkeypatch.setattr(db_import, "_write_backup", raced)
+    monkeypatch.setattr(db_import, "_before_private_backup_readback", corrupt)
     code, data = _import(database, target, capsys, force=True)
     assert code == 2
     assert data["error"] == (
@@ -394,14 +389,11 @@ def test_db_import_reports_an_unreadable_backup(tmp_path: Path, capsys, monkeypa
     target = tmp_path / "target.json"
     _export(source.parent, database, capsys)
     _target_copy(source, target)
-    real_read_bytes = Path.read_bytes
 
-    def read_bytes(path):
-        if path.name.startswith(target.name + ".bak"):
-            raise OSError("backup is unreadable")
-        return real_read_bytes(path)
+    def unreadable(fd, limit):
+        raise OSError("backup is unreadable")
 
-    monkeypatch.setattr(Path, "read_bytes", read_bytes)
+    monkeypatch.setattr(db_import, "_read_exact", unreadable)
     code, data = _import(database, target, capsys, force=True)
     assert code == 2
     assert data["error"] == (
@@ -417,15 +409,11 @@ def test_db_import_refuses_a_truncated_backup(tmp_path: Path, capsys, monkeypatc
     target = tmp_path / "target.json"
     _export(source.parent, database, capsys)
     _target_copy(source, target)
-    real_read_bytes = Path.read_bytes
 
-    def read_bytes(path):
-        data = real_read_bytes(path)
-        if path.name.startswith(target.name + ".bak"):
-            return data[:5]
-        return data
+    def truncated(fd, limit):
+        return b"short"
 
-    monkeypatch.setattr(Path, "read_bytes", read_bytes)
+    monkeypatch.setattr(db_import, "_read_exact", truncated)
     code, data = _import(database, target, capsys, force=True)
     assert code == 2
     assert data["error"] == (

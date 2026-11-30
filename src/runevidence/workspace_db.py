@@ -433,7 +433,7 @@ def import_workspace(database: Path, output: Path, *, force: bool = False) -> di
     try:
         staging_identity = _write_staged_payload(stage, payload)
         if existed and before is not None:
-            backup = _write_backup(output, before)
+            backup = _write_backup(stage, before)
             _final_reread(output, before)
         _publish_imported(stage, output, staging_identity, existed=existed and before is not None)
     finally:

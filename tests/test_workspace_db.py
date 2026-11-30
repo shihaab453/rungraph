@@ -384,9 +384,9 @@ def test_workspace_db_import_refuses_a_destination_changed_during_the_backup(
     target.write_bytes(document.read_bytes())
     original = workspace_db._write_backup
 
-    def changed(path, before):
-        backup = original(path, before)
-        path.write_bytes(before + b"\n")
+    def changed(stage, before):
+        backup = original(stage, before)
+        target.write_bytes(before + b"\n")
         return backup
 
     monkeypatch.setattr(workspace_db, "_write_backup", changed)

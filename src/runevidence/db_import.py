@@ -17,7 +17,7 @@ import stat
 from datetime import date, datetime, time
 from enum import Enum
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 from pydantic import BaseModel, ValidationError
 
@@ -25,12 +25,16 @@ from .db_export import FORMAT as MANIFEST_EXPORT_FORMAT
 from .db_export import (
     _PrivateStage,
     _cleanup_stage,
+    _exclusive_flags,
     _private_stage,
+    _read_exact,
     _stage_close,
     _stage_create_entry,
     _stage_fsync,
+    _stage_lseek,
     _stage_lstat,
     _stage_name_lstat,
+    _stage_open,
     _stage_path,
     _stage_write,
     _write_all,
@@ -496,44 +500,119 @@ def _publish_imported(
             raise ValueError(WRITE_FAILED) from None
         else:
             raise ValueError(DESTINATION_APPEARED) from None
-        try:
-            _link(staging, output)
-        except OSError:
-            raise PublicationUncertain(PUBLICATION_UNCERTAIN) from None
+        _publish(staging, output)
     _confirm_published(output, staging_identity)
 
 
-def _write_backup(output: Path, before: bytes) -> Path:
-    candidate: Path | None = None
+def _before_backup_source_check(stage: _PrivateStage) -> None:
+    """No-op injection point between the private readback and the source lstat."""
+
+
+def _before_private_backup_readback(stage: _PrivateStage) -> None:
+    """No-op injection point between the private write and its readback."""
+
+
+def _before_backup_create(attempt: Path) -> None:
+    """No-op injection point between the generation walk and the create."""
+
+
+def _before_published_backup_readback(attempt: Path) -> None:
+    """No-op injection point between the published write and its readback."""
+
+
+def _before_backup_name_check(attempt: Path) -> None:
+    """No-op injection point between the published readback and the name check."""
+
+
+def _fail_backup(stage: _PrivateStage | None, text: str, *, backed_up: bool) -> NoReturn:
+    if stage is not None:
+        stage.owned = False
+    if backed_up:
+        raise BackedUp(text) from None
+    raise ValueError(text) from None
+
+
+def _backup_generation(output: Path) -> Path:
+    generation = 1
+    while True:
+        suffix = ".bak" if generation == 1 else f".bak.{generation}"
+        attempt = output.with_name(output.name + suffix)
+        if not os.path.lexists(attempt):
+            return attempt
+        generation += 1
+
+
+def _write_backup(stage: _PrivateStage, before: bytes) -> Path:
+    """Build and verify a private copy, then publish it by exclusive copy."""
     try:
-        data = output.read_bytes()
-        generation = 1
-        while True:
-            suffix = ".bak" if generation == 1 else f".bak.{generation}"
-            attempt = output.with_name(output.name + suffix)
-            if not attempt.exists():
-                break
-            generation += 1
-        with attempt.open("xb") as handle:
-            candidate = attempt
-            handle.write(data)
-            handle.flush()
-            os.fsync(handle.fileno())
-        readback = candidate.read_bytes()
+        private_fd = _stage_create_entry(stage, "backup.bak", 0o666)
     except OSError:
-        if candidate is not None:
-            try:
-                candidate.unlink()
-            except OSError:
-                pass
-        raise ValueError(BACKUP_FAILED) from None
-    if readback != before:
+        _fail_backup(stage, BACKUP_FAILED, backed_up=False)
+    try:
         try:
-            candidate.unlink()
+            _write_all(private_fd, before)
+            _stage_fsync(private_fd)
+            info = os.fstat(private_fd)
+            _stage_lseek(private_fd, 0, os.SEEK_SET)
+            _before_private_backup_readback(stage)
+            readback = _read_exact(private_fd, len(before))
+        except OSError:
+            _fail_backup(stage, BACKUP_FAILED, backed_up=False)
+    finally:
+        try:
+            _stage_close(private_fd)
         except OSError:
             pass
-        raise ValueError(BACKUP_MISMATCH)
-    return candidate
+    if readback != before:
+        _fail_backup(stage, BACKUP_MISMATCH, backed_up=False)
+    _before_backup_source_check(stage)
+    try:
+        source_info = _stage_name_lstat(stage, "backup.bak")
+    except OSError:
+        _fail_backup(stage, BACKUP_FAILED, backed_up=False)
+    if not stat.S_ISREG(source_info.st_mode):
+        _fail_backup(stage, BACKUP_FAILED, backed_up=False)
+    if source_info.st_dev == 0 or source_info.st_ino == 0:
+        _fail_backup(stage, BACKUP_FAILED, backed_up=False)
+    if (source_info.st_dev, source_info.st_ino) != (info.st_dev, info.st_ino):
+        _fail_backup(stage, BACKUP_FAILED, backed_up=False)
+    attempt = _backup_generation(stage.output)
+    _before_backup_create(attempt)
+    try:
+        copy_fd = _stage_open(attempt, _exclusive_flags(), 0o666)
+    except OSError:
+        _fail_backup(None, BACKUP_FAILED, backed_up=True)
+    try:
+        try:
+            copy_info = os.fstat(copy_fd)
+            _write_all(copy_fd, before)
+            _stage_fsync(copy_fd)
+            _stage_lseek(copy_fd, 0, os.SEEK_SET)
+            _before_published_backup_readback(attempt)
+            published = _read_exact(copy_fd, len(before))
+        except OSError:
+            _fail_backup(None, BACKUP_FAILED, backed_up=True)
+    finally:
+        try:
+            _stage_close(copy_fd)
+        except OSError:
+            pass
+    if published != before:
+        _fail_backup(None, BACKUP_MISMATCH, backed_up=True)
+    _before_backup_name_check(attempt)
+    try:
+        name_info = _stage_lstat(attempt)
+    except OSError:
+        _fail_backup(None, BACKUP_FAILED, backed_up=True)
+    if not stat.S_ISREG(name_info.st_mode):
+        _fail_backup(None, BACKUP_FAILED, backed_up=True)
+    if copy_info.st_dev == 0 or copy_info.st_ino == 0:
+        _fail_backup(None, BACKUP_FAILED, backed_up=True)
+    if name_info.st_dev == 0 or name_info.st_ino == 0:
+        _fail_backup(None, BACKUP_FAILED, backed_up=True)
+    if (name_info.st_dev, name_info.st_ino) != (copy_info.st_dev, copy_info.st_ino):
+        _fail_backup(None, BACKUP_FAILED, backed_up=True)
+    return attempt
 
 
 def _publish(staging: Path, output: Path) -> None:
@@ -594,7 +673,7 @@ def import_sqlite(database: Path, output: Path, *, force: bool = False) -> dict[
     try:
         staging_identity = _write_staged_payload(stage, payload)
         if existed and before is not None:
-            backup = _write_backup(output, before)
+            backup = _write_backup(stage, before)
             _final_reread(output, before)
         _publish_imported(stage, output, staging_identity, existed=existed and before is not None)
     finally:

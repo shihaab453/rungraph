@@ -120,6 +120,7 @@ class _PrivateStage:
         self.path = path
         self.fd = fd
         self.identity = identity
+        self.output: Path | None = None
         self.owned = True
         self.creation: tuple[int, int] | None = None
 
@@ -231,6 +232,7 @@ def _private_stage(output: Path, write_text: str) -> _PrivateStage:
     except OSError:
         raise ValueError(write_text) from None
     stage = _PrivateStage(Path(raw), None, (0, 0))
+    stage.output = output
     try:
         if os.name == "nt":
             info = _stage_lstat(stage.path)
