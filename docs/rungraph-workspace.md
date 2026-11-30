@@ -23,7 +23,7 @@ rungraph validate path/to/project
 rungraph report path/to/project
 rungraph runs path/to/project
 rungraph graph path/to/project
-rungraph impact path/to/project --from artifact:exp-a#test-data
+rungraph impact path/to/project --from artifact:prov-experiments-a#test-data
 rungraph compare path/to/project --metric accuracy
 rungraph matrix path/to/project
 rungraph leaderboard path/to/project --metric accuracy --direction max
@@ -37,6 +37,11 @@ one canonical document through an atomic replace, and only then reports success.
 `--force` leaves the previous document intact; the backup is a byte copy, so a write failure
 cannot lose it. `compare` takes an optional `--run MEMBER#RUN` to restrict the metric rows to
 one run, and `leaderboard --top N` limits the ranking (default 10).
+
+`discover` and `init` derive each member ID from the member path and print it. A member at
+`experiments/a` becomes `prov-experiments-a`, so the `impact` example above uses that
+generated ID. The hand-written `exp-a` spellings in the document example below show the
+shape; rename a generated member with `rungraph member rename` if a shorter ID is wanted.
 
 ## The document
 

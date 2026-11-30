@@ -108,6 +108,15 @@ def test_workspace_guide_names_every_shipped_route():
     assert "rungraph-workspace.md" in README, "the README does not link the workspace guide"
 
 
+def test_workspace_guide_impact_example_uses_generated_member_ids():
+    guide = (REPO / "docs" / "rungraph-workspace.md").read_text(encoding="utf-8")
+
+    assert "artifact:prov-" in guide
+    assert "artifact:exp-a#test-data" not in guide
+    assert "artifact:prov-" in README
+    assert "artifact:exp-a#test-data" not in README
+
+
 def test_readme_names_every_public_cli_route():
     import argparse
 
