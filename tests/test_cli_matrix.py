@@ -61,6 +61,31 @@ def test_explicit_run_and_metric_order_and_absent_metric(tmp_path, capsys):
     assert doc["summary"]["missing_cells"] == 3
 
 
+def test_absent_metric_text_agrees_with_stats(tmp_path, capsys):
+    root, _ = _root(tmp_path, _manifest())
+
+    code = main(["matrix", str(root), "--metric", "not_collected"])
+    text = capsys.readouterr().out
+
+    assert code == 0
+    assert 'No recorded metrics for "not_collected".' in text
+    assert "(missing)" not in text
+    assert "Missing cells" not in text
+
+
+def test_absent_metric_json_is_unchanged(tmp_path, capsys):
+    root, _ = _root(tmp_path, _manifest())
+
+    code, doc = _call(root, capsys, "--metric", "not_collected")
+
+    assert code == 0
+    assert doc["metrics"] == ["not_collected"]
+    assert doc["runs"][0]["values"] == [
+        {"metric": "not_collected", "status": "missing"}
+    ]
+    assert doc["summary"]["missing_cells"] == 2
+
+
 def test_unknown_and_duplicate_selection_refused(tmp_path, capsys):
     root, _ = _root(tmp_path, _manifest())
     for extra, phrase in (
