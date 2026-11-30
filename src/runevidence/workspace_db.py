@@ -47,10 +47,12 @@ from .db_import import (
     CacheReadError,
     DocumentComparisonError,
     InvalidDestinationError,
+    _classify_destination,
     _cleanup_stage,
     _final_reread,
     _private_stage,
     _publish_imported,
+    _read_before,
     _write_backup,
     _write_staged_payload,
     documents_equal,
@@ -326,13 +328,6 @@ def _verifiable_hash(meta: dict[str, str]) -> str | None:
     return recorded
 
 
-def _read_before(output: Path) -> bytes:
-    try:
-        return output.read_bytes()
-    except OSError:
-        raise InvalidDestinationError(DESTINATION_MISSING) from None
-
-
 def _strict_document(path: Path, data: bytes) -> Workspace:
     try:
         if len(data) > MAX_WORKSPACE_BYTES:
@@ -369,7 +364,7 @@ def _serialize(document: Workspace) -> bytes:
 
 def import_workspace(database: Path, output: Path, *, force: bool = False) -> dict[str, Any]:
     database, output = Path(database), Path(output)
-    existed = output.exists()
+    existed = _classify_destination(output)
     if not database.is_file():
         raise ValueError("database-not-found")
     if existed and not force:

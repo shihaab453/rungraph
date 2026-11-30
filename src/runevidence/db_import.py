@@ -320,10 +320,94 @@ def _verifiable_hash(meta: dict[str, str], key: str) -> str | None:
 
 
 def _read_before(output: Path) -> bytes:
+    """Read the destination through one descriptor with fixed refusals."""
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_NOCTTY", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
     try:
-        return output.read_bytes()
+        fd = os.open(output, flags)
+    except OSError:
+        _classify_open_failure(output)
+    try:
+        try:
+            info = os.fstat(fd)
+        except OSError:
+            raise InvalidDestinationError(DESTINATION_MISSING) from None
+        if not stat.S_ISREG(info.st_mode):
+            raise InvalidDestinationError(NOT_REGULAR)
+        if info.st_dev == 0 or info.st_ino == 0:
+            raise InvalidDestinationError(DESTINATION_MISSING)
+        try:
+            path_info = _destination_lstat(output)
+        except (FileNotFoundError, NotADirectoryError):
+            raise InvalidDestinationError(DESTINATION_MISSING) from None
+        except OSError:
+            raise InvalidDestinationError(DESTINATION_MISSING) from None
+        if path_info.st_dev == 0 or path_info.st_ino == 0:
+            raise InvalidDestinationError(DESTINATION_MISSING)
+        if not stat.S_ISREG(path_info.st_mode):
+            raise InvalidDestinationError(NOT_REGULAR)
+        if (path_info.st_dev, path_info.st_ino) != (info.st_dev, info.st_ino):
+            raise InvalidDestinationError(NOT_REGULAR)
+        data = bytearray()
+        try:
+            while True:
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    break
+                data.extend(chunk)
+        except OSError:
+            _classify_read_failure(output)
+        return bytes(data)
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def _classify_open_failure(output: Path) -> NoReturn:
+    """One ``lstat`` decides an open failure before a descriptor exists."""
+    try:
+        info = _destination_lstat(output)
+    except (FileNotFoundError, NotADirectoryError):
+        raise InvalidDestinationError(DESTINATION_MISSING) from None
     except OSError:
         raise InvalidDestinationError(DESTINATION_MISSING) from None
+    if not stat.S_ISREG(info.st_mode):
+        raise InvalidDestinationError(NOT_REGULAR)
+    raise InvalidDestinationError(DESTINATION_MISSING)
+
+
+def _classify_read_failure(output: Path) -> NoReturn:
+    """One ``lstat`` decides a read error after the open."""
+    try:
+        info = _destination_lstat(output)
+    except (FileNotFoundError, NotADirectoryError):
+        raise InvalidDestinationError(DESTINATION_MISSING) from None
+    except OSError:
+        raise InvalidDestinationError(DESTINATION_MISSING) from None
+    if not stat.S_ISREG(info.st_mode):
+        raise InvalidDestinationError(NOT_REGULAR)
+    raise InvalidDestinationError(DESTINATION_MISSING)
+
+
+def _classify_destination(output: Path) -> bool:
+    """Observe the destination once; a present non-regular entry is refused."""
+    try:
+        info = _destination_lstat(output)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        raise InvalidDestinationError(DESTINATION_MISSING) from None
+    if not stat.S_ISREG(info.st_mode):
+        raise InvalidDestinationError(NOT_REGULAR)
+    return True
 
 
 def _strict_destination(path: Path, before: bytes) -> Any:
@@ -624,7 +708,7 @@ def _publish(staging: Path, output: Path) -> None:
 
 def import_sqlite(database: Path, output: Path, *, force: bool = False) -> dict[str, Any]:
     database, output = Path(database), Path(output)
-    existed = output.exists()
+    existed = _classify_destination(output)
     if not database.is_file():
         raise ValueError("database-not-found")
     if existed and not force:
