@@ -24,10 +24,17 @@ from .db_export import (
     EXPORT_UNPROVEN,
     EXPORT_UNREADABLE,
     NoAbsenceClaim,
+    _cleanup_stage,
+    _connect_staging,
+    _export_create_stage,
+    _export_preconnect,
+    _export_verify_built,
     _guard_export_target,
+    _private_stage,
     _publish_existing,
     _publish_new,
     _recheck_target,
+    _stage_path,
 )
 from .db_import import (
     CACHE_UNREADABLE,
@@ -113,11 +120,11 @@ def export_workspace(loaded: LoadedWorkspace, output: Path, *, force: bool = Fal
     if identity.existed and not force:
         raise ValueError(f"{output} already exists; use --force to replace it")
     output.parent.mkdir(parents=True, exist_ok=True)
-    staging = output.with_name(f".{output.name}.tmp-{os.getpid()}")
+    stage = _private_stage(output, EXPORT_WRITE_FAILED)
     try:
-        if staging.exists():
-            staging.unlink()
-        connection = sqlite3.connect(staging)
+        _export_create_stage(stage)
+        _export_preconnect(stage)
+        connection = _connect_staging(_stage_path(stage, "stage.db"))
         try:
             connection.executescript(SCHEMA)
             digest = hashlib.sha256(loaded.path.read_bytes()).hexdigest()
@@ -154,25 +161,18 @@ def export_workspace(loaded: LoadedWorkspace, output: Path, *, force: bool = Fal
             connection.commit()
         finally:
             connection.close()
-        with staging.open("rb+") as handle:
-            info = os.fstat(handle.fileno())
-            staging_identity = (
-                info.st_dev,
-                info.st_ino,
-                info.st_size,
-                info.st_mtime_ns,
-            )
-            os.fsync(handle.fileno())
+        staging_identity = _export_verify_built(stage)
         if identity.existed:
             _recheck_target(output, identity)
-            _publish_existing(staging, output, staging_identity)
+            _publish_existing(
+                _stage_path(stage, "stage.db"), output, staging_identity, private=stage
+            )
         else:
-            _publish_new(staging, output, staging_identity, identity)
+            _publish_new(
+                _stage_path(stage, "stage.db"), output, staging_identity, identity, private=stage
+            )
     finally:
-        try:
-            staging.unlink()
-        except OSError:
-            pass
+        _cleanup_stage(stage)
     return {
         "format": FORMAT, "version": "0.1", "path": str(output),
         "workspace_sha256": digest,

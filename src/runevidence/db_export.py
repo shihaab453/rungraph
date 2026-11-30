@@ -571,10 +571,157 @@ def _matches_staging(
     return actual.st_size == size and actual.st_mtime_ns == mtime_ns
 
 
+def _export_create_stage(stage: _PrivateStage) -> None:
+    """Create the export database once inside the private directory."""
+    try:
+        fd = _stage_create_entry(stage, "stage.db", 0o644)
+    except OSError:
+        stage.owned = False
+        raise ValueError(EXPORT_WRITE_FAILED) from None
+    try:
+        try:
+            info = _stage_fstat(fd)
+        except OSError:
+            stage.owned = False
+            raise NoAbsenceClaim(EXPORT_STAGING) from None
+    finally:
+        try:
+            _stage_close(fd)
+        except OSError:
+            pass
+    if not stat.S_ISREG(info.st_mode) or info.st_dev == 0 or info.st_ino == 0:
+        stage.owned = False
+        raise NoAbsenceClaim(EXPORT_STAGING)
+    stage.creation = (info.st_dev, info.st_ino)
+
+
+def _export_preconnect(stage: _PrivateStage) -> None:
+    """Prove the created entry immediately before ``sqlite3.connect``."""
+    try:
+        info = _stage_name_lstat(stage, "stage.db")
+    except OSError:
+        stage.owned = False
+        raise NoAbsenceClaim(EXPORT_STAGING) from None
+    if not stat.S_ISREG(info.st_mode):
+        stage.owned = False
+        raise NoAbsenceClaim(EXPORT_STAGING)
+    if info.st_dev == 0 or info.st_ino == 0:
+        stage.owned = False
+        raise NoAbsenceClaim(EXPORT_STAGING)
+    if stage.creation is None or (info.st_dev, info.st_ino) != stage.creation:
+        stage.owned = False
+        raise NoAbsenceClaim(EXPORT_STAGING)
+
+
+def _export_verify_built(stage: _PrivateStage) -> tuple[int, int, int, int]:
+    """Verify the built database and return its post-close four-field identity."""
+    staging_path = _stage_path(stage, "stage.db")
+    flags = (
+        os.O_RDWR
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    try:
+        fd = _stage_open(staging_path, flags)
+    except OSError:
+        stage.owned = False
+        raise NoAbsenceClaim(EXPORT_STAGING) from None
+    try:
+        try:
+            _stage_fsync(fd)
+            info = _stage_fstat(fd)
+        except OSError:
+            stage.owned = False
+            raise NoAbsenceClaim(EXPORT_STAGING) from None
+        if not stat.S_ISREG(info.st_mode):
+            stage.owned = False
+            raise NoAbsenceClaim(EXPORT_STAGING)
+        try:
+            path_info = _stage_lstat(staging_path)
+        except OSError:
+            stage.owned = False
+            raise NoAbsenceClaim(EXPORT_STAGING) from None
+        if not stat.S_ISREG(path_info.st_mode):
+            stage.owned = False
+            raise NoAbsenceClaim(EXPORT_STAGING)
+        if stage.creation is None:
+            stage.owned = False
+            raise NoAbsenceClaim(EXPORT_STAGING)
+        if (info.st_dev, info.st_ino) != stage.creation:
+            stage.owned = False
+            raise NoAbsenceClaim(EXPORT_STAGING)
+        if (path_info.st_dev, path_info.st_ino) != stage.creation:
+            stage.owned = False
+            raise NoAbsenceClaim(EXPORT_STAGING)
+    finally:
+        try:
+            _stage_close(fd)
+        except OSError:
+            pass
+    try:
+        final = _stage_lstat(staging_path)
+    except OSError:
+        stage.owned = False
+        raise NoAbsenceClaim(EXPORT_STAGING) from None
+    if not stat.S_ISREG(final.st_mode):
+        stage.owned = False
+        raise NoAbsenceClaim(EXPORT_STAGING)
+    if final.st_dev == 0 or final.st_ino == 0:
+        stage.owned = False
+        raise NoAbsenceClaim(EXPORT_STAGING)
+    if (final.st_dev, final.st_ino) != stage.creation:
+        stage.owned = False
+        raise NoAbsenceClaim(EXPORT_STAGING)
+    return (final.st_dev, final.st_ino, final.st_size, final.st_mtime_ns)
+
+
+def _recheck_private_staging(
+    private: _PrivateStage, staging_identity: tuple[int, int, int, int]
+) -> None:
+    """Re-prove the directory and the staging entry immediately before publish."""
+    try:
+        if private.fd is not None:
+            dir_info = _stage_fstat(private.fd)
+        else:
+            dir_info = _stage_lstat(private.path)
+    except OSError:
+        private.owned = False
+        raise NoAbsenceClaim(EXPORT_STAGING) from None
+    if (dir_info.st_dev, dir_info.st_ino) != private.identity:
+        private.owned = False
+        raise NoAbsenceClaim(EXPORT_STAGING)
+    try:
+        info = _stage_name_lstat(private, "stage.db")
+    except OSError:
+        private.owned = False
+        raise NoAbsenceClaim(EXPORT_STAGING) from None
+    if not stat.S_ISREG(info.st_mode):
+        private.owned = False
+        raise NoAbsenceClaim(EXPORT_STAGING)
+    if info.st_dev == 0 or info.st_ino == 0:
+        private.owned = False
+        raise NoAbsenceClaim(EXPORT_STAGING)
+    if private.creation is None or (info.st_dev, info.st_ino) != private.creation:
+        private.owned = False
+        raise NoAbsenceClaim(EXPORT_STAGING)
+    if (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns) != staging_identity:
+        private.owned = False
+        raise NoAbsenceClaim(EXPORT_STAGING)
+
+
+def _connect_staging(path: Path) -> sqlite3.Connection:
+    """Module-local ``sqlite3.connect`` seam for the pre-connect swap row."""
+    return sqlite3.connect(path)
+
+
 def _publish_existing(
-    staging: Path, output: Path, staging_identity: tuple[int, int, int, int]
+    staging: Path, output: Path, staging_identity: tuple[int, int, int, int],
+    *, private: _PrivateStage | None = None,
 ) -> None:
     """Replace an existing target; success is read from the disk, not the call."""
+    if private is not None:
+        _recheck_private_staging(private, staging_identity)
     try:
         _replace(staging, output)
     except OSError:
@@ -588,7 +735,8 @@ def _publish_existing(
 
 
 def _publish_new_fallback(
-    staging: Path, output: Path, staging_identity: tuple[int, int, int, int], existed_error: bool
+    staging: Path, output: Path, staging_identity: tuple[int, int, int, int], existed_error: bool,
+    *, private: _PrivateStage | None = None,
 ) -> None:
     """The second absence recheck, then the fallback replace."""
     try:
@@ -601,7 +749,7 @@ def _publish_new_fallback(
         if _matches_staging(info, staging_identity):
             return
         raise NoAbsenceClaim(EXPORT_APPEARED if existed_error else EXPORT_UNPROVEN) from None
-    _publish_existing(staging, output, staging_identity)
+    _publish_existing(staging, output, staging_identity, private=private)
 
 
 def _publish_new(
@@ -609,9 +757,13 @@ def _publish_new(
     output: Path,
     staging_identity: tuple[int, int, int, int],
     identity: TargetIdentity,
+    *,
+    private: _PrivateStage | None = None,
 ) -> None:
     """Link a new path and confirm the published entry from the disk."""
     _recheck_target(output, identity)
+    if private is not None:
+        _recheck_private_staging(private, staging_identity)
     _before_publish_new()
     raised = False
     already_existed = False
@@ -625,7 +777,7 @@ def _publish_new(
     except (FileNotFoundError, NotADirectoryError):
         if not raised:
             raise NoAbsenceClaim(EXPORT_UNPROVEN) from None
-        _publish_new_fallback(staging, output, staging_identity, already_existed)
+        _publish_new_fallback(staging, output, staging_identity, already_existed, private=private)
         return
     except OSError:
         raise NoAbsenceClaim(EXPORT_UNPROVEN) from None
@@ -670,11 +822,11 @@ def export_sqlite(loaded: LoadedManifest, output: Path, *, force: bool = False) 
     if identity.existed and not force:
         raise ValueError(f"{output} already exists; use --force to replace it")
     output.parent.mkdir(parents=True, exist_ok=True)
-    staging = output.with_name(f".{output.name}.tmp-{os.getpid()}")
+    stage = _private_stage(output, EXPORT_WRITE_FAILED)
     try:
-        if staging.exists():
-            staging.unlink()
-        connection = sqlite3.connect(staging)
+        _export_create_stage(stage)
+        _export_preconnect(stage)
+        connection = _connect_staging(_stage_path(stage, "stage.db"))
         try:
             connection.executescript(SCHEMA)
             manifest = loaded.manifest
@@ -755,25 +907,18 @@ def export_sqlite(loaded: LoadedManifest, output: Path, *, force: bool = False) 
             connection.commit()
         finally:
             connection.close()
-        with staging.open("rb+") as handle:
-            info = os.fstat(handle.fileno())
-            staging_identity = (
-                info.st_dev,
-                info.st_ino,
-                info.st_size,
-                info.st_mtime_ns,
-            )
-            os.fsync(handle.fileno())
+        staging_identity = _export_verify_built(stage)
         if identity.existed:
             _recheck_target(output, identity)
-            _publish_existing(staging, output, staging_identity)
+            _publish_existing(
+                _stage_path(stage, "stage.db"), output, staging_identity, private=stage
+            )
         else:
-            _publish_new(staging, output, staging_identity, identity)
+            _publish_new(
+                _stage_path(stage, "stage.db"), output, staging_identity, identity, private=stage
+            )
     finally:
-        try:
-            staging.unlink()
-        except OSError:
-            pass
+        _cleanup_stage(stage)
     return {
         "format": FORMAT,
         "version": "0.1",
