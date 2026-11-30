@@ -396,7 +396,8 @@ def test_workspace_db_import_refuses_a_destination_changed_during_the_backup(
         "db-import: destination changed before replacement; nothing was replaced."
     )
     assert target.read_bytes() == document.read_bytes() + b"\n"
-    assert not target.with_name(target.name + ".bak").exists()
+    backup = target.with_name(target.name + ".bak")
+    assert backup.read_bytes() == document.read_bytes()
 
 
 def test_workspace_db_import_reports_a_vanished_destination(tmp_path: Path, capsys, monkeypatch):

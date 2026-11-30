@@ -358,7 +358,8 @@ def test_db_import_refuses_a_destination_changed_during_the_backup(tmp_path: Pat
         "db-import: destination changed before replacement; nothing was replaced."
     )
     assert target.read_bytes() == source.read_bytes() + b"\n"
-    assert not target.with_name(target.name + ".bak").exists()
+    backup = target.with_name(target.name + ".bak")
+    assert backup.read_bytes() == source.read_bytes()
     assert not list(tmp_path.glob(".target.json*"))
 
 

@@ -13,6 +13,7 @@ import json
 import math
 import os
 import sqlite3
+import stat
 from datetime import date, datetime, time
 from enum import Enum
 from pathlib import Path
@@ -21,6 +22,19 @@ from typing import Any
 from pydantic import BaseModel, ValidationError
 
 from .db_export import FORMAT as MANIFEST_EXPORT_FORMAT
+from .db_export import (
+    _PrivateStage,
+    _cleanup_stage,
+    _private_stage,
+    _stage_close,
+    _stage_create_entry,
+    _stage_fsync,
+    _stage_lstat,
+    _stage_name_lstat,
+    _stage_path,
+    _stage_write,
+    _write_all,
+)
 from .manifest import (
     ManifestLoadError,
     _NONFINITE_FLOATS,
@@ -65,6 +79,12 @@ BACKUP_MISMATCH = (
 )
 WRITE_FAILED = "db-import: could not write the destination."
 MISSING_DATA = "db-import: cache is missing required data."
+STAGING_UNVERIFIED = "db-import: the staging file could not be verified."
+NOT_REGULAR = "db-import: destination is not a regular file."
+PUBLICATION_UNCERTAIN = (
+    "db-import: could not confirm the destination was published; "
+    "inspect the destination and any backup."
+)
 
 MANIFEST_SCHEMA_VERSIONS = frozenset((SCHEMA_VERSION, *TARGET_VERSIONS))
 _HEX_DIGITS = frozenset("0123456789abcdef")
@@ -76,6 +96,14 @@ class CacheReadError(ValueError):
 
 class InvalidDestinationError(ValueError):
     """The destination bytes are missing, unreadable or not a valid manifest."""
+
+
+class PublicationUncertain(ValueError):
+    """A publish call ran and the destination could not be proven afterwards."""
+
+
+class BackedUp(ValueError):
+    """An import refusal after a ``.bak`` may already be on disk."""
 
 
 class DocumentComparisonError(ValueError):
@@ -317,6 +345,164 @@ def _serialize(manifest: Any) -> bytes:
         raise DocumentComparisonError(COMPARE_FAILED) from None
 
 
+def _destination_lstat(path: Path) -> os.stat_result:
+    """Module-local ``os.lstat`` seam for every destination observation."""
+    return os.lstat(path)
+
+
+def _link(staging: Path, output: Path) -> None:
+    """Module-local ``os.link`` seam for the new-path publish."""
+    os.link(staging, output)
+
+
+def _replace(staging: Path, output: Path) -> None:
+    """Module-local ``os.replace`` seam for the existing-path publish."""
+    os.replace(staging, output)
+
+
+def _stage_failure_owned(stage: _PrivateStage, fd: int) -> None:
+    """Decide the ownership flag after a write or fsync failure."""
+    try:
+        info = os.fstat(fd)
+        pair = (info.st_dev, info.st_ino)
+        if pair[0] == 0 or pair[1] == 0:
+            stage.owned = False
+            return
+        path_info = _stage_name_lstat(stage, "payload.json")
+        if not stat.S_ISREG(path_info.st_mode):
+            stage.owned = False
+            return
+        if (path_info.st_dev, path_info.st_ino) != pair:
+            stage.owned = False
+    except OSError:
+        stage.owned = False
+
+
+def _write_staged_payload(stage: _PrivateStage, payload: bytes) -> tuple[int, int, int, int]:
+    """Write the import payload and prove the entry the run created."""
+    try:
+        fd = _stage_create_entry(stage, "payload.json", 0o666)
+    except OSError:
+        stage.owned = False
+        raise ValueError(WRITE_FAILED) from None
+    try:
+        try:
+            _write_all(fd, payload)
+            _stage_fsync(fd)
+            info = os.fstat(fd)
+        except OSError:
+            _stage_failure_owned(stage, fd)
+            raise ValueError(WRITE_FAILED) from None
+    finally:
+        try:
+            _stage_close(fd)
+        except OSError:
+            pass
+    if not stat.S_ISREG(info.st_mode) or info.st_dev == 0 or info.st_ino == 0:
+        stage.owned = False
+        raise ValueError(STAGING_UNVERIFIED)
+    creation = (info.st_dev, info.st_ino)
+    try:
+        path_info = _stage_name_lstat(stage, "payload.json")
+    except OSError:
+        stage.owned = False
+        raise ValueError(STAGING_UNVERIFIED) from None
+    if not stat.S_ISREG(path_info.st_mode):
+        stage.owned = False
+        raise ValueError(STAGING_UNVERIFIED)
+    if path_info.st_dev == 0 or path_info.st_ino == 0:
+        stage.owned = False
+        raise ValueError(STAGING_UNVERIFIED)
+    if (path_info.st_dev, path_info.st_ino) != creation:
+        stage.owned = False
+        raise ValueError(STAGING_UNVERIFIED)
+    return (
+        path_info.st_dev,
+        path_info.st_ino,
+        path_info.st_size,
+        path_info.st_mtime_ns,
+    )
+
+
+def _require_staging(
+    stage: _PrivateStage,
+    staging_identity: tuple[int, int, int, int],
+    *,
+    backed_up: bool,
+) -> None:
+    """Re-prove the staged entry immediately before the publish call."""
+    try:
+        info = _stage_name_lstat(stage, "payload.json")
+    except OSError:
+        stage.owned = False
+        raise (BackedUp(STAGING_UNVERIFIED) if backed_up else ValueError(STAGING_UNVERIFIED)) from None
+    if (
+        not stat.S_ISREG(info.st_mode)
+        or info.st_dev == 0
+        or info.st_ino == 0
+        or (info.st_dev, info.st_ino) != (staging_identity[0], staging_identity[1])
+        or (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns) != staging_identity
+    ):
+        stage.owned = False
+        raise (BackedUp(STAGING_UNVERIFIED) if backed_up else ValueError(STAGING_UNVERIFIED))
+    if stage.creation is None:
+        stage.creation = (staging_identity[0], staging_identity[1])
+
+
+def _confirm_published(output: Path, staging_identity: tuple[int, int, int, int]) -> None:
+    """Success only on a four-field match read from the disk after the call."""
+    try:
+        info = _destination_lstat(output)
+    except OSError:
+        raise PublicationUncertain(PUBLICATION_UNCERTAIN) from None
+    if not stat.S_ISREG(info.st_mode):
+        raise PublicationUncertain(PUBLICATION_UNCERTAIN)
+    if (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns) != staging_identity:
+        raise PublicationUncertain(PUBLICATION_UNCERTAIN)
+
+
+def _final_reread(output: Path, before: bytes) -> None:
+    """The final pre-publish read; every refusal here no longer claims absence."""
+    try:
+        current = _read_before(output)
+    except InvalidDestinationError as exc:
+        raise BackedUp(str(exc)) from None
+    if current != before:
+        raise BackedUp(DESTINATION_CHANGED)
+
+
+def _publish_imported(
+    stage: _PrivateStage,
+    output: Path,
+    staging_identity: tuple[int, int, int, int],
+    *,
+    existed: bool,
+) -> None:
+    """Publish and confirm; uncertainty never claims that nothing was written."""
+    staging = _stage_path(stage, "payload.json")
+    if existed:
+        _require_staging(stage, staging_identity, backed_up=True)
+        try:
+            _replace(staging, output)
+        except OSError:
+            pass
+    else:
+        _require_staging(stage, staging_identity, backed_up=False)
+        try:
+            _destination_lstat(output)
+        except (FileNotFoundError, NotADirectoryError):
+            pass
+        except OSError:
+            raise ValueError(WRITE_FAILED) from None
+        else:
+            raise ValueError(DESTINATION_APPEARED) from None
+        try:
+            _link(staging, output)
+        except OSError:
+            raise PublicationUncertain(PUBLICATION_UNCERTAIN) from None
+    _confirm_published(output, staging_identity)
+
+
 def _write_backup(output: Path, before: bytes) -> Path:
     candidate: Path | None = None
     try:
@@ -352,11 +538,9 @@ def _write_backup(output: Path, before: bytes) -> Path:
 
 def _publish(staging: Path, output: Path) -> None:
     try:
-        os.link(staging, output)
-    except FileExistsError:
-        raise ValueError(DESTINATION_APPEARED) from None
+        _link(staging, output)
     except OSError:
-        raise ValueError(WRITE_FAILED) from None
+        raise PublicationUncertain(PUBLICATION_UNCERTAIN) from None
 
 
 def import_sqlite(database: Path, output: Path, *, force: bool = False) -> dict[str, Any]:
@@ -405,38 +589,16 @@ def import_sqlite(database: Path, output: Path, *, force: bool = False) -> dict[
         except (ManifestLoadError, ValidationError, RecursionError, ValueError):
             raise DocumentComparisonError(COMPARE_FAILED) from None
         _compare_documents(manifest, round_trip)
-    staging = output.with_name(f".{output.name}.tmp-{os.getpid()}")
     backup: Path | None = None
-    published = False
+    stage = _private_stage(output, WRITE_FAILED)
     try:
-        try:
-            staging.write_bytes(payload)
-            with staging.open("rb+") as handle:
-                os.fsync(handle.fileno())
-        except OSError:
-            raise ValueError(WRITE_FAILED) from None
+        staging_identity = _write_staged_payload(stage, payload)
         if existed and before is not None:
             backup = _write_backup(output, before)
-            current = _read_before(output)
-            if current != before:
-                raise ValueError(DESTINATION_CHANGED)
-            try:
-                os.replace(staging, output)
-            except OSError:
-                raise ValueError(WRITE_FAILED) from None
-        else:
-            _publish(staging, output)
-        published = True
+            _final_reread(output, before)
+        _publish_imported(stage, output, staging_identity, existed=existed and before is not None)
     finally:
-        try:
-            staging.unlink()
-        except OSError:
-            pass
-        if backup is not None and not published:
-            try:
-                backup.unlink()
-            except OSError:
-                pass
+        _cleanup_stage(stage)
     result = {
         "format": FORMAT, "version": "0.1", "path": str(output),
         "schema_version": manifest.schema_version,

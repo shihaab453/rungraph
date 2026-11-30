@@ -40,8 +40,12 @@ from .db_import import (
     CacheReadError,
     DocumentComparisonError,
     InvalidDestinationError,
-    _publish,
+    _cleanup_stage,
+    _final_reread,
+    _private_stage,
+    _publish_imported,
     _write_backup,
+    _write_staged_payload,
     documents_equal,
 )
 from .workspace import (
@@ -424,38 +428,16 @@ def import_workspace(database: Path, output: Path, *, force: bool = False) -> di
             raise DocumentComparisonError(COMPARE_FAILED) from None
         if not matched:
             raise ValueError(CONTENT_MISMATCH)
-    staging = output.with_name(f".{output.name}.tmp-{os.getpid()}")
     backup: Path | None = None
-    published = False
+    stage = _private_stage(output, WRITE_FAILED)
     try:
-        try:
-            staging.write_bytes(payload)
-            with staging.open("rb+") as handle:
-                os.fsync(handle.fileno())
-        except OSError:
-            raise ValueError(WRITE_FAILED) from None
+        staging_identity = _write_staged_payload(stage, payload)
         if existed and before is not None:
             backup = _write_backup(output, before)
-            current = _read_before(output)
-            if current != before:
-                raise ValueError(DESTINATION_CHANGED)
-            try:
-                os.replace(staging, output)
-            except OSError:
-                raise ValueError(WRITE_FAILED) from None
-        else:
-            _publish(staging, output)
-        published = True
+            _final_reread(output, before)
+        _publish_imported(stage, output, staging_identity, existed=existed and before is not None)
     finally:
-        try:
-            staging.unlink()
-        except OSError:
-            pass
-        if backup is not None and not published:
-            try:
-                backup.unlink()
-            except OSError:
-                pass
+        _cleanup_stage(stage)
     result = {"format": "rungraph-db-import-v1", "version": "0.1", "path": str(output),
               "workspace_sha256": hashlib.sha256(payload).hexdigest(),
               "counts": {"members": len(workspace.members), "claims": len(workspace.claims),
