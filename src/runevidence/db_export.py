@@ -14,6 +14,7 @@ import os
 import re
 import sqlite3
 import stat
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -39,6 +40,10 @@ EXPORT_APPEARED = "db-export: the output path appeared after the export started.
 EXPORT_CHANGED = "db-export: the output target changed before replacement; nothing was replaced."
 EXPORT_WRITE_FAILED = "db-export: the cache could not be written."
 EXPORT_UNPROVEN = "db-export: could not confirm the cache was published; inspect the output."
+EXPORT_STAGING = (
+    "db-export: the staging file changed or could not be verified; "
+    "inspect it before retrying."
+)
 
 # The largest target the guard reads before it stops proving non-authority: 128
 # MiB, the same per-file bound the TensorBoard checks apply. It limits bytes
@@ -91,6 +96,259 @@ def _replace(staging: Path, output: Path) -> None:
 
 def _before_publish_new() -> None:
     """No-op injection point between the new-path recheck and the link."""
+
+
+_STAGE_PREFIX = ".runevidence-stage-"
+_KNOWN_STAGE_NAMES = (
+    "stage.db",
+    "stage.db-journal",
+    "stage.db-wal",
+    "stage.db-shm",
+    "payload.json",
+    "backup.bak",
+)
+
+
+class _PrivateDirRefused(Exception):
+    """A private directory failed its identity, uid or exact-mode check."""
+
+
+class _PrivateStage:
+    """The private staging directory a run created and still owns."""
+
+    def __init__(self, path: Path, fd: int | None, identity: tuple[int, int]) -> None:
+        self.path = path
+        self.fd = fd
+        self.identity = identity
+        self.owned = True
+        self.creation: tuple[int, int] | None = None
+
+
+def _stage_mkdtemp(directory: Path) -> str:
+    """Module-local ``tempfile.mkdtemp`` seam for the pre-open swap rows."""
+    return tempfile.mkdtemp(prefix=_STAGE_PREFIX, dir=directory)
+
+
+def _stage_open(target: Any, flags: int, mode: int = 0o777, *, dir_fd: int | None = None) -> int:
+    """Module-local ``os.open`` seam for the directory and every private entry."""
+    if dir_fd is None:
+        return os.open(target, flags, mode)
+    return os.open(target, flags, mode, dir_fd=dir_fd)
+
+
+def _stage_fstat(fd: int) -> os.stat_result:
+    """Module-local ``os.fstat`` seam for directory and file identities."""
+    return os.fstat(fd)
+
+
+def _stage_lstat(target: Any, *, dir_fd: int | None = None) -> os.stat_result:
+    """Module-local ``os.lstat`` seam for directory and file identities."""
+    if dir_fd is None:
+        return os.lstat(target)
+    return os.lstat(target, dir_fd=dir_fd)
+
+
+def _stage_unlink(target: Any, *, dir_fd: int | None = None) -> None:
+    """Module-local ``os.unlink`` seam for the cleanup names."""
+    if dir_fd is None:
+        os.unlink(target)
+    else:
+        os.unlink(target, dir_fd=dir_fd)
+
+
+def _stage_rmdir(path: Path) -> None:
+    """Module-local ``os.rmdir`` seam so a test can count directory removals."""
+    os.rmdir(path)
+
+
+def _stage_close(fd: int) -> None:
+    """Module-local ``os.close`` seam so a test can order a close and a text."""
+    os.close(fd)
+
+
+def _stage_fsync(fd: int) -> None:
+    """Module-local ``os.fsync`` seam."""
+    os.fsync(fd)
+
+
+def _stage_read(fd: int, count: int) -> bytes:
+    """Module-local ``os.read`` seam for the staged and backup readbacks."""
+    return os.read(fd, count)
+
+
+def _stage_write(fd: int, data: bytes) -> int:
+    """Module-local ``os.write`` seam for the staged and backup writes."""
+    return os.write(fd, data)
+
+
+def _stage_lseek(fd: int, offset: int, whence: int) -> int:
+    """Module-local ``os.lseek`` seam for every readback seek."""
+    return os.lseek(fd, offset, whence)
+
+
+def _before_cleanup(stage: _PrivateStage) -> None:
+    """No-op injection point after the run and before the cleanup checks."""
+
+
+def _private_dir_flags() -> int:
+    return (
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+
+
+def _exclusive_flags() -> int:
+    return (
+        os.O_RDWR
+        | os.O_CREAT
+        | os.O_EXCL
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+
+
+def _check_private_dir(info: os.stat_result) -> None:
+    """Require a directory with a non-zero device and inode pair."""
+    if not stat.S_ISDIR(info.st_mode):
+        raise _PrivateDirRefused
+    if info.st_dev == 0 or info.st_ino == 0:
+        raise _PrivateDirRefused
+
+
+def _private_stage(output: Path, write_text: str) -> _PrivateStage:
+    """Create and identify one private staging directory.
+
+    The directory is requested at ``0o700`` and identified by a non-zero device
+    and inode pair. On POSIX the descriptor, the effective uid and the exact
+    owner bits are also required. Any failure is the route's write text and the
+    path is left untouched: no ``rmdir`` runs on an unproven directory.
+    """
+    try:
+        raw = _stage_mkdtemp(output.parent)
+    except OSError:
+        raise ValueError(write_text) from None
+    stage = _PrivateStage(Path(raw), None, (0, 0))
+    try:
+        if os.name == "nt":
+            info = _stage_lstat(stage.path)
+            _check_private_dir(info)
+            stage.identity = (info.st_dev, info.st_ino)
+        else:
+            fd = _stage_open(stage.path, _private_dir_flags())
+            stage.fd = fd
+            info = _stage_fstat(fd)
+            _check_private_dir(info)
+            if info.st_uid != os.geteuid():
+                raise _PrivateDirRefused
+            if (info.st_mode & 0o777) != 0o700:
+                raise _PrivateDirRefused
+            path_info = _stage_lstat(stage.path)
+            _check_private_dir(path_info)
+            if (path_info.st_dev, path_info.st_ino) != (info.st_dev, info.st_ino):
+                raise _PrivateDirRefused
+            stage.identity = (info.st_dev, info.st_ino)
+    except (OSError, _PrivateDirRefused):
+        if stage.fd is not None:
+            fd = stage.fd
+            stage.fd = None
+            try:
+                _stage_close(fd)
+            except OSError:
+                pass
+        raise ValueError(write_text) from None
+    return stage
+
+
+def _stage_path(stage: _PrivateStage, name: str) -> Path:
+    return stage.path / name
+
+
+def _stage_create_entry(stage: _PrivateStage, name: str, mode: int) -> int:
+    """Create one fresh entry inside the private directory, exclusively."""
+    flags = _exclusive_flags()
+    if stage.fd is None:
+        return _stage_open(_stage_path(stage, name), flags, mode)
+    return _stage_open(name, flags, mode, dir_fd=stage.fd)
+
+
+def _stage_name_lstat(stage: _PrivateStage, name: str) -> os.stat_result:
+    if stage.fd is None:
+        return _stage_lstat(_stage_path(stage, name))
+    return _stage_lstat(name, dir_fd=stage.fd)
+
+
+def _stage_name_unlink(stage: _PrivateStage, name: str) -> None:
+    if stage.fd is None:
+        _stage_unlink(_stage_path(stage, name))
+    else:
+        _stage_unlink(name, dir_fd=stage.fd)
+
+
+def _write_all(fd: int, data: bytes) -> None:
+    """Write every byte through one descriptor, never trusting a short write."""
+    view = memoryview(data)
+    while view:
+        written = _stage_write(fd, view)
+        if written <= 0:
+            raise OSError(errno.EIO, "short write")
+        view = view[written:]
+
+
+def _read_exact(fd: int, limit: int) -> bytes:
+    """Read up to ``limit`` bytes from the current offset; a short read is short."""
+    data = bytearray()
+    while len(data) < limit:
+        chunk = _stage_read(fd, limit - len(data))
+        if not chunk:
+            break
+        data.extend(chunk)
+    return bytes(data)
+
+
+def _cleanup_stage(stage: _PrivateStage | None) -> None:
+    """Remove the private directory only when its identity is still proven.
+
+    Cleanup never raises: every step catches its own ``OSError``, including
+    ``ENOTEMPTY``, and the decided outcome is untouched.
+    """
+    if stage is None:
+        return
+    try:
+        _before_cleanup(stage)
+    except Exception:
+        pass
+    owned = stage.owned
+    if owned:
+        try:
+            if stage.fd is not None:
+                info = _stage_fstat(stage.fd)
+            else:
+                info = _stage_lstat(stage.path)
+            if (info.st_dev, info.st_ino) != stage.identity:
+                owned = False
+        except OSError:
+            owned = False
+    if owned:
+        for name in _KNOWN_STAGE_NAMES:
+            try:
+                _stage_name_unlink(stage, name)
+            except OSError:
+                pass
+    if stage.fd is not None:
+        fd = stage.fd
+        stage.fd = None
+        try:
+            _stage_close(fd)
+        except OSError:
+            pass
+    if owned:
+        try:
+            _stage_rmdir(stage.path)
+        except OSError:
+            pass
 
 
 def _is_recursion_failure(exc: BaseException) -> bool:
