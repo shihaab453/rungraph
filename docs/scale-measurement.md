@@ -285,16 +285,16 @@ the 300 MiB bound because the cap sets their peak.
 | V2-tb-refuse | 128 MiB + 1, wrong digest | `run_checks` | 1.8 | 0.1 | 180 | 90 | 300 MiB | 60 s |
 | V2-csv-accept | 50 MiB CSV, one cell | `run_checks` | 100.2 | 0.6 | 120 | 60 | 300 MiB, 2.5x | 60 s |
 | V2-csv-refuse | 50 MiB + 1 CSV | `run_checks` | 51.9 | 0.1 | 120 | 60 | 300 MiB | 60 s |
-| V3-load | 2,000 real members | `load_workspace` | 9.1 | 78.3 | 240 | 240 | 300 MiB | 240 s |
+| V3-load | 2,000 real members | `load_workspace` | 9.3 | 0.3 | 240 | 240 | 300 MiB | 240 s |
 | V3-members | 2,000 real members | `run_member_checks` | 0.4 | 0.07 | 300 | 60 | 300 MiB | 60 s |
 | V3-doc-load | 16 MiB doc, 10,000 claims | `load_workspace` | 59.0 | 0.1 | 120 | 60 | 300 MiB | 60 s |
 | V3-claims | same document | graph, checks, claims | 1.9 | 0.1 | 120 | 60 | 300 MiB | 60 s |
 | V4 | 128 MiB, 10,000 tags | `_tag_inventory` | 256.0 | 6.2 | 180 | 90 | 300 MiB, 2.5x | 60 s |
-| V3-load-cap (opt-in) | 10,000 real members | `load_workspace` | not measured | not measured | 600 | 2,700 | 300 MiB | none |
+| V3-load-cap (opt-in) | 10,000 real members | `load_workspace` | 44.1 | 1.8 | 600 | 2,700 | 300 MiB | none |
 
-The measured columns come from one Linux host on CPython 3.12. `not measured`
-for V3-load-cap means no recorded number, not no assertion: it checks its peak
-and its member evidence.
+The measured columns come from one Linux host on CPython 3.12. The
+V3-load-cap row is the opt-in 10,000-member run; it still checks its peak and
+its member evidence.
 
 The child allowance of a vector is derived, not a separate column:
 `prep + 10 + op + 30`. For example V3-load is `240 + 10 + 240 + 30 = 520 s`
@@ -330,7 +330,7 @@ own preparation budget.
 | Inventory event files, path bytes, total read, entries, scanned bytes | none | not measured |
 | Core adapter-tags envelope (10,000 rows, 16 MiB distinct) | none | V4 skips the core envelope; not measured |
 | Workspace document (16 MiB) | V3-doc-load | measured at cap |
-| Workspace members (10,000) | V3-load, V3-members, V3-load-cap, tightened-limit case | 2,000 measured in CI; cap branch covered at `MAX_MEMBERS = 2`; 10,000 opt-in |
+| Workspace members (10,000) | V3-load, V3-members, V3-load-cap, tightened-limit case | measured at 2,000 in CI and at 10,000 opt-in; cap branch covered at `MAX_MEMBERS = 2` |
 | Workspace claims (10,000) | V3-claims | measured at cap |
 | Workspace relationships and refs | none | not measured |
 | Scan depth, folders, files | none | not measured |
@@ -392,12 +392,15 @@ the test matrix.
 
 ## 9. Known observations
 
-These are recorded, not fixed here.
+These are recorded here.
 
-- **Quadratic member load (F-S1).** `_resolve_members` compares every member
-  with every other: 4.9 s at 500 members, 19.4 s at 1,000 and 78.3 s at 2,000,
-  about 4x per doubling. A quadratic extrapolation puts 10,000 at roughly 33
-  minutes; that is arithmetic, not a measured 10,000-member run.
+- **Member load (F-S1).** Fixed. `_resolve_members` compared every member with
+  every other member, `N^2` resolves, at 4.9 s for 500 members, 19.4 s for 1,000
+  and 78.3 s for 2,000 in this harness, about 4x per doubling. A two-phase scan
+  now resolves member 0 against each later member in declaration order, then
+  looks up the remaining outers in a map of resolved paths, so each member is
+  resolved once. V3-load measures 0.3 s at 2,000 members, a margin of about
+  239.7 s to the 240 s bound. The opt-in V3-load-cap measures 1.8 s at 10,000.
 - **Two-copy reads (F-S2).** The scan reader allocates a `bytearray` and then
   copies to `bytes`; V4 measures 2.00x at 256.0 MiB on the 128 MiB file and
   V2-csv measures 2.00x at 100.2 MiB on its 50 MiB file.
