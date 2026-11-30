@@ -53,6 +53,16 @@ REFRESHABLE_LOCATOR_TYPES = (
     TensorboardTf2HistogramLocator,
 )
 
+#: What to do when a structured, rescan-readable artifact is gone. Renaming an
+#: event file leaves the old artifact behind, so the route out is to merge the
+#: new file, move any citation to it, and remove the old artifact.
+RESCAN_RECOVERY_HINT = (
+    "If this file was renamed, run rescan to add the new file, retarget any "
+    "claim that cites the old result with evidence edit, then remove the old "
+    "artifact with artifact remove --with-results. If it was deleted, remove "
+    "the old artifact the same way."
+)
+
 # Folders never treated as experiment content when scanning for hints or
 # untracked files.
 IGNORED_DIRS = {".git", ".hg", ".svn", "__pycache__", ".venv", "venv", ".ipynb_checkpoints"}
@@ -889,7 +899,13 @@ def _absolute_path_finding(art: Artifact, raw: str, relocated: Optional[str]) ->
 
 
 def _prepare_target(
-    art: Artifact, root: Path, index: _TreeIndex, out: FileCheckResult, *, targeted: bool
+    art: Artifact,
+    root: Path,
+    index: _TreeIndex,
+    out: FileCheckResult,
+    *,
+    targeted: bool,
+    rescan_readdable: bool = False,
 ) -> Optional[Path]:
     """Path/reference checks shared by legacy and snapshot file checks.
 
@@ -1058,7 +1074,11 @@ def _prepare_target(
         name = PurePosixPath(norm).name
         candidates = [c for c in index.find_moved(name, art) if c != norm] if name else []
         hint = None
-        if candidates:
+        if rescan_readdable:
+            # A structured, rescan-readable artifact can be replaced by the
+            # merge route; say so instead of leaving a permanent dead end.
+            hint = RESCAN_RECOVERY_HINT
+        elif candidates:
             shown = ", ".join(repr(c) for c in candidates[:3])
             if art.sha256 and not art.volatile:
                 hint = f"An identical file (same sha256) exists at {shown}. Was it moved?"
@@ -1272,6 +1292,7 @@ def check_artifact(
     tensorboard_raised: bool = False,
     structured: bool = False,
     refreshable: bool = False,
+    rescan_readdable: bool = False,
 ) -> TargetCheck:
     """The one artifact-level check. ``targeted`` chooses the protected
     snapshot instead of a streaming hash; every other rule is identical.
@@ -1280,8 +1301,12 @@ def check_artifact(
     fstat sizing/race rules. It is set only when a kind-eligible 0.5
     tensorboard locator targets this artifact. ``structured`` means a recorded
     value reads this artifact through an object locator, so rehash cannot
-    accept its bytes."""
-    target = _prepare_target(art, root, index, out, targeted=targeted)
+    accept its bytes. ``rescan_readdable`` means a TensorBoard locator reads
+    it, so a missing file gets the recovery route rescan can complete."""
+    target = _prepare_target(
+        art, root, index, out, targeted=targeted,
+        rescan_readdable=rescan_readdable,
+    )
     if target is None:
         return TargetCheck(art.id, "reference-failed")
 
@@ -1828,6 +1853,14 @@ def check_files(
         for result in loaded.manifest.results
         if result.locator is not None and type(result.locator) is not str
     }
+    # Rescan can replace an artifact that a TensorBoard locator reads, so a
+    # missing one can name the merge route. Other structured locators (JSON,
+    # JSONL, CSV cells) cannot be re-added this way and keep no hint.
+    rescan_readdable_ids = {
+        result.artifact_id
+        for result in loaded.manifest.results
+        if isinstance(result.locator, REFRESHABLE_LOCATOR_TYPES)
+    }
     refreshable_ids: set[str] = set()
     if loaded.manifest.schema_version in (
         SCHEMA_VERSION_0_5,
@@ -1871,6 +1904,7 @@ def check_files(
                 tensorboard_raised=targeted and art.id in tensorboard_snapshot_ids,
                 structured=art.id in structured_ids,
                 refreshable=art.id in refreshable_ids,
+                rescan_readdable=art.id in rescan_readdable_ids,
             )
         if targeted and on_targeted is not None:
             on_targeted(art, state, out)

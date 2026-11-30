@@ -508,7 +508,8 @@ def test_changed_value_refuses_then_accepts(tmp_path):
 
     assert (code, out) == (
         2,
-        "ERROR: a recorded value no longer matches the folder; nothing was written\n",
+        "ERROR: a recorded value no longer matches the folder; nothing was "
+        "written; use --accept-values to accept the observed values\n",
     )
     assert manifest(root).read_bytes() == before
     assert backups(root) == []
@@ -519,6 +520,67 @@ def test_changed_value_refuses_then_accepts(tmp_path):
     assert "! tb-res-" in out and "recorded 1.0, observed 2.0 (accepted)" in out
     assert result_by_tag(document(root), "loss")["value"] == 2.0
     assert main(["validate", str(root)]) == 0
+
+
+def test_accept_values_prints_the_claim_reminder(tmp_path):
+    root = initialized(tmp_path)
+    doc = document(root)
+    add_claim(doc, "final-loss", result_by_tag(doc, "loss")["id"])
+    save(root, doc)
+    write(root, "logs/events.out.tfevents.1", events((b"loss", 2.0, 1)))
+
+    code, out = run(root, "--accept-values")
+
+    assert code == 0, out
+    assert (
+        "Re-read these claims; they rest on what changed: final-loss\n" in out
+    )
+
+
+def test_renamed_file_reports_the_recovery_route(tmp_path):
+    root = initialized(tmp_path)
+    (root / "logs/events.out.tfevents.1").rename(
+        root / "logs/events.out.tfevents.1.renamed"
+    )
+
+    code, out = run(root)
+
+    assert code == 0, out
+    assert "1 not found" in out
+    assert "Next: if a file was renamed" in out
+    assert "evidence edit" in out
+    assert "artifact remove --with-results" in out
+
+
+def test_deleted_file_reports_the_recovery_route(tmp_path):
+    root = initialized(tmp_path)
+    (root / "logs/events.out.tfevents.1").unlink()
+
+    code, out = run(root)
+
+    assert code == 0, out
+    assert "1 not found" in out
+    assert "If it was deleted, remove the old artifact the same way" in out
+
+
+def test_recovery_route_is_text_only(tmp_path):
+    root = initialized(tmp_path)
+    (root / "logs/events.out.tfevents.1").rename(
+        root / "logs/events.out.tfevents.1.renamed"
+    )
+
+    code, out = run(root, "--json")
+
+    assert code == 0
+    data = json.loads(out)
+    assert set(data) == {
+        "format", "version", "ok", "exit_code", "dry_run", "manifest",
+        "adapter", "schema_version", "wrote", "backup", "counts", "added",
+        "unchanged", "changed_conflict", "changed_digest_conflict",
+        "changed_type_conflict", "pruned", "stale", "refused_cited",
+        "out_of_scope", "orphaned", "not_found", "authored_preserved",
+        "skipped", "metrics", "claims_at_risk", "notes",
+    }
 
 
 def test_changed_digest_refuses_then_accepts(tmp_path):
