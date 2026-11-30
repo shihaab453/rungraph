@@ -11,7 +11,9 @@ from __future__ import annotations
 import re
 from typing import Iterable, Optional
 
-STEP_NAME = re.compile(r"^(?P<base>.+) @ (?P<step>-?\d+)(?: #\d+)?$")
+STEP_NAME = re.compile(
+    r"^(?P<base>.+) @ (?P<step>-?\d+)(?: \[.*\])?(?: #[0-9A-Fa-f]+)?$"
+)
 
 
 def split_step_name(name: str) -> tuple[str, Optional[int]]:

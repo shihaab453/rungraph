@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import math
-import re
 from typing import Any, Optional
 
 from pydantic import BaseModel
 
 from .findings import Severity
+from .metric_steps import split_step_name
 from .models import Manifest
 from .workspace import LoadedWorkspace
 from .workspace_graph import ClaimState, Graph, claim_support_closure, node_id
@@ -200,16 +200,6 @@ def _json_value(value: Any) -> Any:
     return json_value(value)
 
 
-_STEP_NAME = re.compile(r"^(?P<base>.+) @ (?P<step>-?\d+)(?: #\d+)?$")
-
-
-def _step_name(name: str) -> tuple[str, Optional[int]]:
-    match = _STEP_NAME.fullmatch(name)
-    if match is None:
-        return name, None
-    return match.group("base"), int(match.group("step"))
-
-
 def _latest_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Keep the highest ``<name> @ <step>`` value per member, run and base name.
 
@@ -219,7 +209,7 @@ def _latest_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """
     grouped: dict[tuple[str, str, str], list[tuple[Optional[int], dict[str, Any]]]] = {}
     for row in rows:
-        base, step = _step_name(row["name"])
+        base, step = split_step_name(row["name"])
         grouped.setdefault((row["member"], row["run"], base), []).append((step, row))
     keep: set[tuple[str, str, str, str]] = set()
     for (member, run, base), items in grouped.items():
@@ -233,7 +223,7 @@ def _latest_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
             keep.add((member, run, base, row["result"]))
     selected: list[dict[str, Any]] = []
     for row in rows:
-        base, step = _step_name(row["name"])
+        base, step = split_step_name(row["name"])
         if (row["member"], row["run"], base, row["result"]) not in keep:
             continue
         latest = dict(row)
