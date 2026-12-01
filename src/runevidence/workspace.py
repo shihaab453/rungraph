@@ -521,9 +521,15 @@ ERROR_SLOT_BYTES = 9
 ERROR_JSON_TOKEN_BYTES = 64
 PAIR_INDEX_BYTES = 4
 PAIR_INDEX_OVERALLOC = 1.06
-# An empty ``array('i')`` object is 80 B on CPython 3.12 (the RFC measured a
-# 64 B container); the model follows the implementation it actually allocates.
-BUCKET_BYTES = 80
+# RFC section 5.1 charges 64 B per outer bucket, an empty array object on the
+# measurement build. CPython 3.12 allocates an 80 B empty ``array('i')``, a
+# 16 B data block for the first item (96 B for a one-entry bucket) and an 8 B
+# outer-list slot, so the implementation charges 96 B per outer. The outer-list
+# slot and its overallocation come from the per-bucket surplus. This is an RFC
+# erratum for the docs unit, not a cap change: the 5,000-bucket shape measures
+# 965,176 B against 981,200 B charged, and the 19,999-entry row measures
+# 1,857,040 B against 2,004,796 B charged.
+BUCKET_BYTES = 96
 COUNT_METADATA_BYTES = 640
 
 NESTED_PREFIX = "nested manifest: "
@@ -1041,7 +1047,8 @@ def _pair_buckets(index: _PathIndex) -> list[array]:
 
     A list of Python ``int`` objects is 8 bytes of slot plus a 28-byte int
     per pair, far above the 4 P model. ``array('i')`` stores one 4-byte slot
-    per pair, matching the charge in ``_preflight``.
+    per pair, and ``_preflight`` charges 96 B for each array object, the
+    small-array data minimum and the outer-list slot (see ``BUCKET_BYTES``).
     """
     buckets: list[array] = [array("i") for _ in range(index.n)]
     for inner in range(index.n):

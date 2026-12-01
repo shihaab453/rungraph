@@ -744,6 +744,14 @@ def test_count_metadata_is_released_before_the_pair_index():
     assert section.index("del hits") < section.index("pair_index =")
 
 
+def _pair_index_charge(pairs: int, buckets: int) -> float:
+    return PAIR_INDEX_OVERALLOC * PAIR_INDEX_BYTES * pairs + BUCKET_BYTES * buckets
+
+
+def _pair_index_storage(buckets: list[array]) -> int:
+    return sum(sys.getsizeof(bucket) for bucket in buckets) + sys.getsizeof(buckets)
+
+
 def test_pair_buckets_use_packed_array_storage():
     """A 19,999-entry bucket must fit the 4 P model, not a list of ints."""
     index = flat_index(20_000)
@@ -752,15 +760,39 @@ def test_pair_buckets_use_packed_array_storage():
     assert all(isinstance(bucket, array) for bucket in buckets)
     assert buckets[0].itemsize == PAIR_INDEX_BYTES
     assert len(buckets[0]) == 19_999
-    bucket_charge = PAIR_INDEX_OVERALLOC * PAIR_INDEX_BYTES * 19_999 + BUCKET_BYTES
+    bucket_charge = _pair_index_charge(19_999, 1)
     assert sys.getsizeof(buckets[0]) <= bucket_charge
-    total_charge = (
-        PAIR_INDEX_OVERALLOC * PAIR_INDEX_BYTES * 19_999 + BUCKET_BYTES * 20_000
-    )
-    assert sum(sys.getsizeof(bucket) for bucket in buckets) <= total_charge
+    # The outer list is part of the index, not an uncharged wrapper.
+    assert _pair_index_storage(buckets) <= _pair_index_charge(19_999, 20_000)
     # The old list-of-lists shape is far above the charge this test guards.
     list_storage = sys.getsizeof([0] * 19_999)
     assert list_storage > bucket_charge
+
+
+def test_pair_index_bounds_five_thousand_small_buckets():
+    """5,000 one-entry buckets over 10,000 keys must fit the model.
+
+    The 80 B term charged for each array object left this shape over the model:
+    880,000 B of arrays plus an 85,176 B outer list, 965,176 B in all, against
+    821,200 B. The 96 B term covers the 80 B header, the 16 B small-array data
+    block and the outer-list slot, and the row charges 981,200 B.
+    """
+    index = _PathIndex(windows=False)
+    order = 0
+    for number in range(5_000):
+        parent = f"p{number:04d}"
+        child = f"{parent}/c"
+        assert index.insert(PurePosixPath("/" + parent), parent, order)
+        order += 1
+        assert index.insert(PurePosixPath("/" + child), child, order)
+        order += 1
+    preflight = _preflight(index, [], [], "/")
+    assert (preflight.n, preflight.p) == (10_000, 5_000)
+    storage = _pair_index_storage(_pair_buckets(index))
+    charge = _pair_index_charge(preflight.p, preflight.n)
+    assert storage <= charge
+    # The old 80 B term did not cover this shape.
+    assert storage > PAIR_INDEX_OVERALLOC * PAIR_INDEX_BYTES * 5_000 + 80 * 10_000
 
 
 def test_hits_are_not_kept_after_the_count_pass():
