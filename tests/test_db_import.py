@@ -1429,6 +1429,40 @@ def test_new_path_link_raises_eexist_absent_output(tmp_path: Path, capsys, monke
     assert not target.exists()
 
 
+def test_import_private_dir_swapped_before_publish(tmp_path: Path, capsys, monkeypatch):
+    source = Path("examples/generic-experiment/runevidence.json")
+    database = tmp_path / "cache.sqlite"
+    target = tmp_path / "target.json"
+    _export(source.parent, database, capsys)
+    real = db_import._write_staged_payload
+    links: list = []
+
+    def swap(stage, payload):
+        identity = real(stage, payload)
+        (directory,) = _private_dirs(tmp_path)
+        directory.rename(tmp_path / "moved-stage")
+        directory.mkdir()
+        (directory / "payload.json").write_bytes(b"replacement payload")
+        return identity
+
+    monkeypatch.setattr(db_import, "_write_staged_payload", swap)
+    monkeypatch.setattr(db_import, "_link", lambda *args: links.append(args))
+    code, lines = _import_lines(database, target, capsys, force=False)
+    assert code == 2
+    assert lines == [
+        "ERROR: db-import: the staging file could not be verified.",
+        "Nothing was written.",
+    ]
+    assert links == []
+    assert not target.exists()
+    assert (tmp_path / "moved-stage" / "payload.json").exists()
+    (replacement,) = [
+        path for path in tmp_path.iterdir()
+        if path.is_dir() and path.name.startswith(".runevidence-stage-")
+    ]
+    assert replacement.joinpath("payload.json").read_bytes() == b"replacement payload"
+
+
 def test_import_new_path_staging_swap(tmp_path: Path, capsys, monkeypatch):
     source = Path("examples/generic-experiment/runevidence.json")
     database = tmp_path / "cache.sqlite"
