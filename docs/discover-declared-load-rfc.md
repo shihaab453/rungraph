@@ -239,20 +239,23 @@ The wrapper proves that removing the loop changes nothing for every route row, o
 
 The comparison against `11432aa` is a CI arm, not a local-only check. The workflow step and the test support ship in the implementation PR.
 
-CI materializes the pinned base at a fixed path, `$RUNNER_TEMP/rungraph-base`, before `pytest` runs:
+CI materializes the pinned base at the fixed path `${{ runner.temp }}/rungraph-base` before `pytest` runs. The step sets `shell: bash` so the path expression and quoting resolve the same on Linux, Windows and macOS, and it names the full 40-character commit ID because `git fetch` cannot resolve an abbreviated SHA on the remote:
 
-```
-git fetch --no-tags --depth=1 origin 11432aa
-git worktree add --detach "$RUNNER_TEMP/rungraph-base" 11432aa
+```yaml
+- name: Materialize the pinned base
+  shell: bash
+  run: |
+    git fetch --no-tags --depth=1 origin 11432aae12882ccb180493e77601bd75a656127b
+    git worktree add --detach "${{ runner.temp }}/rungraph-base" 11432aae12882ccb180493e77601bd75a656127b
 ```
 
-The default `actions/checkout` history does not contain `11432aa`, so the explicit fetch is the step that makes the base available; `--depth=1` of the pinned commit is enough. The remote is public, so the fetch needs no stored credential and `persist-credentials: false` stays as it is. If materialization fails the job fails: no skips, no fallback to `HEAD`, no silent downgrade to the wrapper arm. The test reads one variable, `RUNEVIDENCE_DIFF_BASE`; the job exports it as `${{ runner.temp }}/rungraph-base` for the pytest step, and a local run sets the same variable to a checkout of the base commit.
+The default `actions/checkout` history does not contain `11432aae12882ccb180493e77601bd75a656127b`, so the explicit fetch is the step that makes the base available; `--depth=1` of the pinned commit is enough. The remote is public, so the fetch needs no stored credential and `persist-credentials: false` stays as it is. A failed fetch or a `HEAD` mismatch fails the job with no fallback: no skips, no silent downgrade to the wrapper arm. The test reads one variable, `RUNEVIDENCE_DIFF_BASE`; the job exports it as `${{ runner.temp }}/rungraph-base`, the same path the worktree was materialized at, for the pytest step, and a local run sets the same variable to a checkout of the base commit.
 
 Each side is one subprocess at the same absolute fixture path. Base: `PYTHONPATH=<base>/src python -m runevidence.rungraph_cli <args>`. Head: `PYTHONPATH=<head>/src python -m runevidence.rungraph_cli <args>`. The subprocess `cwd` is outside both source trees, so neither side wins through `sys.path[0]`. The module has the `if __name__ == "__main__"` entry at the end of `rungraph_cli.py` and the console script `rungraph` maps to the same `main`, so this is exact.
 
 The arm compares raw stdout, raw stderr, exit code, written `rungraph.json` bytes and backup bytes. For `init` and `init --force` the fixture is built or restored between the two runs, because the first run writes the document and a `.bak`.
 
-The base stays pinned to `11432aa` even after `main` moves; the arm never follows `HEAD`. The test re-derives the base tree's commit with `git -C <base> rev-parse HEAD` and asserts it is `11432aa` before comparing, so a stale, moved or wrong worktree fails instead of passing. Dependencies are identical on both sides because the base is one docs-only commit behind the head, so the only difference in the compared trees is `src`.
+The base stays pinned to `11432aae12882ccb180493e77601bd75a656127b` even after `main` moves; the arm never follows `HEAD`. The test re-derives the base tree's commit with `git -C <base> rev-parse HEAD` and asserts it is `11432aae12882ccb180493e77601bd75a656127b` before comparing, so a stale, moved or wrong worktree fails instead of passing. Dependencies are identical on both sides because the base is one docs-only commit behind the head, so the only difference in the compared trees is `src`.
 
 Locally the same test runs with `RUNEVIDENCE_DIFF_BASE` pointing at a base worktree, and there is no separate Linux-only live diff. Unset locally, the base arm skips and the wrapper arm still runs. In CI the variable is set unconditionally by the materialization step, so a skipped base arm cannot go green there, and a set but invalid base path is a failure, not a skip.
 
