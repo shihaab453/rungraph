@@ -2075,6 +2075,50 @@ def test_private_dir_zero_pair_refused(tmp_path: Path, capsys, monkeypatch):
     assert not output.exists()
 
 
+@pytest.mark.skipif(
+    IS_WINDOWS,
+    reason=(
+        "POSIX-only: Windows identifies the directory by its name alone, so the "
+        "descriptor-versus-name compare this row neutralises does not exist"
+    ),
+)
+def test_private_dir_zero_pair_from_both_posix_observations(
+    tmp_path: Path, monkeypatch
+):
+    output = tmp_path / "cache.sqlite"
+    real_fstat = db_export._stage_fstat
+    real_lstat = db_export._stage_lstat
+
+    # Both observations report the same zero pair, so the descriptor-versus-path
+    # compare cannot refuse; only the explicit zero guard can.
+    def fstat(fd):
+        info = real_fstat(fd)
+        return SimpleNamespace(
+            st_mode=info.st_mode,
+            st_dev=0,
+            st_ino=0,
+            st_uid=info.st_uid,
+            st_size=info.st_size,
+            st_mtime_ns=info.st_mtime_ns,
+        )
+
+    def lstat(target, *, dir_fd=None):
+        info = real_lstat(target, dir_fd=dir_fd)
+        return SimpleNamespace(
+            st_mode=info.st_mode,
+            st_dev=0,
+            st_ino=0,
+            st_size=info.st_size,
+            st_mtime_ns=info.st_mtime_ns,
+        )
+
+    monkeypatch.setattr(db_export, "_stage_fstat", fstat)
+    monkeypatch.setattr(db_export, "_stage_lstat", lstat)
+    with pytest.raises(ValueError) as record:
+        db_export._private_stage(output, db_export.EXPORT_WRITE_FAILED)
+    assert str(record.value) == db_export.EXPORT_WRITE_FAILED
+
+
 @posix_only
 def test_export_preconnect_swap_leaves_referent(tmp_path: Path, capsys, monkeypatch):
     output = tmp_path / "cache.sqlite"
@@ -2607,6 +2651,36 @@ def test_export_makes_no_mode_call(tmp_path: Path, capsys, monkeypatch):
     assert output.read_bytes().startswith(b"SQLite format 3\x00")
     assert mode_calls == []
     assert _private_dirs(tmp_path) == []
+
+
+@pytest.mark.skipif(
+    IS_WINDOWS,
+    reason=(
+        "POSIX-only: on Windows the stage.db name lookup is by path, so a later "
+        "identity check refuses after the directory check is removed"
+    ),
+)
+def test_export_preconnect_directory_check_alone(tmp_path: Path):
+    output = tmp_path / "cache.sqlite"
+    moved = tmp_path / "moved-stage"
+    replacement = b"replacement stage"
+    stage = db_export._private_stage(output, db_export.EXPORT_WRITE_FAILED)
+    try:
+        db_export._export_create_stage(stage)
+        stage.path.rename(moved)
+        stage.path.mkdir()
+        (stage.path / "stage.db").write_bytes(replacement)
+        # No later observation runs here, so the directory-name proof is the
+        # only refusal. The descriptor still proves the moved directory and its
+        # stage.db, so removing the name check lets the helper return.
+        with pytest.raises(NoAbsenceClaim) as record:
+            db_export._export_preconnect(stage)
+        assert str(record.value) == db_export.EXPORT_STAGING
+        assert stage.owned is False
+        assert (moved / "stage.db").exists()
+        assert (stage.path / "stage.db").read_bytes() == replacement
+    finally:
+        db_export._cleanup_stage(stage)
 
 
 @posix_only
