@@ -805,6 +805,207 @@ class _PathIndex:
             parent = self.nodes[parent].parent
 
 
+@dataclass
+class _Preflight:
+    """The exact nesting preflight, including the post-refusal projection."""
+
+    p: int
+    n: int
+    m: int
+    c: int
+    v: int
+    hits: list[int]
+    trie_bytes: int
+    cache_bytes: int
+    member_bytes: int
+    count_bytes: int
+    error_bytes: int
+    chars: int
+    pair_index_bytes: float
+    text_bytes: float
+    json_bytes: float
+    init_bytes: float
+    predicted_mb: float
+    error_ref_bytes: int
+    text_ref_bytes: float
+    json_ref_bytes: float
+    init_ref_bytes: float
+    predicted_ref_mb: float
+
+
+def _members_bytes(members: list["DiscoveredMember"]) -> int:
+    total = (MEMBER_SLOT_BYTES + MEMBER_FIXED_BYTES) * len(members)
+    for item in members:
+        total += _internal(item.path) + _internal(item.id) + _internal(item.manifest)
+        if item.schema_version is not None:
+            total += _internal(item.schema_version)
+        if item.error is not None:
+            total += _internal(item.error)
+    return total
+
+
+def _preflight(
+    index: _PathIndex,
+    members: list["DiscoveredMember"],
+    earlier_errors: list[str],
+    root_text: str,
+) -> _Preflight:
+    """Count the nested pairs exactly and evaluate both payload states."""
+    n = index.n
+    m = len(members)
+    earlier_count = len(earlier_errors)
+    earlier_chars = 0
+    earlier_width = 1
+    earlier_escape = 0
+    earlier_internal = 0
+    for text in earlier_errors:
+        length = len(text)
+        width = _string_width(text)
+        earlier_chars += length
+        earlier_escape += _json_escape_length(text)
+        earlier_internal += _internal(text)
+        if width > earlier_width:
+            earlier_width = width
+
+    # Count pass. ``metadata`` is ``Q``: one repr string per distinct key plus
+    # the 640 B per-key term. It is released before the pair index is built.
+    metadata: list[tuple[int, int, int]] = []
+    count_bytes = COUNT_METADATA_BYTES * n
+    for slot in range(n):
+        path_repr = repr(index.paths[slot])
+        count_bytes += _internal(path_repr)
+        metadata.append(
+            (len(path_repr), _string_width(path_repr), _json_escape_length(path_repr))
+        )
+    p = 0
+    hits = [0] * n
+    chars = 0
+    escape_total = 0
+    nested_internal = 0
+    nested_width = 1
+    for slot in range(n):
+        inner_len, inner_width, inner_escape = metadata[slot]
+        for outer in index._ancestor_slots(slot):
+            outer_len, outer_width, outer_escape = metadata[outer]
+            p += 1
+            hits[outer] += 1
+            length = NESTED_FRAMING_BYTES + inner_len + outer_len
+            chars += length
+            escape_total += NESTED_FRAMING_BYTES + inner_escape + outer_escape
+            width = inner_width if inner_width > outer_width else outer_width
+            if width > nested_width:
+                nested_width = width
+            header = STRING_HEADER_ASCII if width == 1 else STRING_HEADER_WIDE
+            nested_internal += header + width * length
+    del metadata
+
+    # ``Q`` is released here, before the pair index and before any serializer
+    # copy, so the accepted peak is max(count phase, serialization phase).
+    pair_index = PAIR_INDEX_OVERALLOC * PAIR_INDEX_BYTES * p + BUCKET_BYTES * n
+
+    trie_bytes = index.trie_bytes
+    cache_bytes = index.cache_bytes
+    member_bytes = _members_bytes(members)
+    accepted_errors = earlier_count + p
+    error_bytes = (
+        ERROR_SLOT_BYTES * accepted_errors + earlier_internal + nested_internal
+    )
+    retained = trie_bytes + cache_bytes + member_bytes + error_bytes
+    count_phase = retained + count_bytes
+    text_bytes = max(count_phase, retained + pair_index + MIB)
+
+    nested_literal_total = 2 * p + escape_total
+    o_json = _discover_payload_length(
+        root_text, members, earlier_errors, p, nested_literal_total
+    )
+    json_bytes = max(
+        count_phase,
+        retained
+        + 2 * o_json
+        + MEMBER_JSON_TOKEN_BYTES * m
+        + ERROR_JSON_TOKEN_BYTES * accepted_errors,
+    )
+
+    join_chars = earlier_chars + chars + 2 * max(0, accepted_errors - 1)
+    join_width = max(1, earlier_width, nested_width) if accepted_errors else 1
+    join_header = STRING_HEADER_ASCII if join_width == 1 else STRING_HEADER_WIDE
+    join_bytes = join_header + join_width * join_chars
+    o_init = _init_envelope_length(
+        2 + earlier_escape + escape_total + 2 * max(0, accepted_errors - 1)
+    )
+    init_bytes = max(count_phase, retained + join_bytes + 2 * o_init)
+    predicted_mb = PROCESS_FLOOR_MB + PREFLIGHT_MARGIN * max(
+        text_bytes, json_bytes, init_bytes
+    ) / MIB
+
+    # The post-refusal projection: one 51-byte string in the nested block's
+    # place, e = earlier + 1, and the count-phase term kept.
+    refused_errors = earlier_count + 1
+    refusal_internal = _internal(NESTING_REFUSAL)
+    error_ref_bytes = (
+        ERROR_SLOT_BYTES * refused_errors + earlier_internal + refusal_internal
+    )
+    retained_ref = trie_bytes + cache_bytes + member_bytes + error_ref_bytes
+    text_ref_bytes = max(retained_ref + count_bytes, retained_ref)
+    o_json_ref = _discover_payload_length(
+        root_text,
+        members,
+        earlier_errors,
+        1,
+        _json_string_length(NESTING_REFUSAL),
+    )
+    json_ref_bytes = max(
+        retained_ref + count_bytes,
+        retained_ref
+        + 2 * o_json_ref
+        + MEMBER_JSON_TOKEN_BYTES * m
+        + ERROR_JSON_TOKEN_BYTES * refused_errors,
+    )
+    refusal_escape = _json_escape_length(NESTING_REFUSAL)
+    ref_join_chars = (
+        earlier_chars + len(NESTING_REFUSAL) + 2 * max(0, refused_errors - 1)
+    )
+    ref_join_width = max(1, earlier_width, _string_width(NESTING_REFUSAL))
+    ref_join_header = (
+        STRING_HEADER_ASCII if ref_join_width == 1 else STRING_HEADER_WIDE
+    )
+    ref_join_bytes = ref_join_header + ref_join_width * ref_join_chars
+    o_init_ref = _init_envelope_length(
+        2 + earlier_escape + refusal_escape + 2 * max(0, refused_errors - 1)
+    )
+    init_ref_bytes = max(
+        retained_ref + count_bytes, retained_ref + ref_join_bytes + 2 * o_init_ref
+    )
+    predicted_ref_mb = PROCESS_FLOOR_MB + PREFLIGHT_MARGIN * max(
+        text_ref_bytes, json_ref_bytes, init_ref_bytes
+    ) / MIB
+
+    return _Preflight(
+        p=p,
+        n=n,
+        m=m,
+        c=index.c,
+        v=index.v,
+        hits=hits,
+        trie_bytes=trie_bytes,
+        cache_bytes=cache_bytes,
+        member_bytes=member_bytes,
+        count_bytes=count_bytes,
+        error_bytes=error_bytes,
+        chars=chars,
+        pair_index_bytes=pair_index,
+        text_bytes=text_bytes,
+        json_bytes=json_bytes,
+        init_bytes=init_bytes,
+        predicted_mb=predicted_mb,
+        error_ref_bytes=error_ref_bytes,
+        text_ref_bytes=text_ref_bytes,
+        json_ref_bytes=json_ref_bytes,
+        init_ref_bytes=init_ref_bytes,
+        predicted_ref_mb=predicted_ref_mb,
+    )
+
+
 def _iter_manifest_folders(root: Path) -> list[Path]:
     found: list[Path] = []
     stack: list[tuple[Path, int]] = [(root, 0)]
@@ -923,14 +1124,18 @@ def discover(root: Path) -> Discovery:
             result.errors.append(f"duplicate manifest: {seen[key]!r} and {folder.relative_to(root).as_posix()!r}")
         else:
             seen[key] = folder.relative_to(root).as_posix()
-    # Nested member folders: the component trie enforces the construction cap
-    # before the delivered nesting loop runs.
+    # Nested member folders: the component trie and the exact preflight decide
+    # before the delivered emission loop runs.
     index = _PathIndex()
     for order, folder in enumerate(folders):
         relative = folder.relative_to(root).as_posix()
         if not index.insert(folder.resolve(), relative, order):
             result.errors.append(CONSTRUCTION_REFUSAL)
             return result
+    preflight = _preflight(index, result.members, result.errors, str(result.root))
+    if preflight.p and preflight.predicted_mb > NESTING_BUDGET_MB:
+        result.errors.append(NESTING_REFUSAL)
+        return result
     resolved = {folder.resolve(): folder for folder in folders}
     for outer in resolved:
         for inner in resolved:
