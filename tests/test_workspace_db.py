@@ -1197,3 +1197,59 @@ def test_workspace_db_export_private_dir_swap_before_publish(
     assert links == []
     assert not output.exists()
     assert (tmp_path / "moved-stage" / "stage.db").exists()
+
+
+@pytest.mark.parametrize("outcome", ("absent", "changed"))
+def test_workspace_db_import_raised_replace_uncertain_keeps_private_dir(
+    tmp_path: Path, capsys, monkeypatch, outcome
+):
+    from runevidence import db_import
+
+    output = tmp_path / "workspace.sqlite"
+    document = WORKSPACE / "rungraph.json"
+    target = tmp_path / "target.json"
+    _export(WORKSPACE, output, capsys)
+    target.write_bytes(document.read_bytes())
+    injected = b"injected bytes"
+
+    def replace(staging, path):
+        path.unlink()
+        if outcome == "changed":
+            path.write_bytes(injected)
+        raise OSError(errno.EIO, "input/output error")
+
+    monkeypatch.setattr(db_import, "_replace", replace)
+    code, data = _import(output, target, capsys, force=True)
+    assert code == 2
+    assert data["format"] == "rungraph-error"
+    assert data["exit_code"] == 2
+    assert data["error"] == {
+        "code": "workspace",
+        "message": db_import.PUBLICATION_UNCERTAIN,
+    }
+    assert target.with_name(target.name + ".bak").read_bytes() == document.read_bytes()
+    if outcome == "changed":
+        assert target.read_bytes() == injected
+    else:
+        assert not target.exists()
+    (directory,) = _private_dirs(tmp_path)
+    assert (directory / "payload.json").exists()
+
+
+def test_workspace_db_export_replace_raises_leaves_private_dir(
+    tmp_path: Path, capsys, monkeypatch
+):
+    from runevidence import db_export
+
+    output = tmp_path / "cache.sqlite"
+    output.write_bytes(b"old-bytes")
+
+    def replace(staging, target):
+        target.write_bytes(b"other bytes")
+        raise OSError(errno.EIO, "input/output error")
+
+    monkeypatch.setattr(db_export, "_replace", replace)
+    _export_refusal(capsys, output, force=True, text=EXPORT_UNPROVEN)
+    assert output.read_bytes() == b"other bytes"
+    (directory,) = _private_dirs(tmp_path)
+    assert (directory / "stage.db").exists()

@@ -2075,6 +2075,50 @@ def test_private_dir_zero_pair_refused(tmp_path: Path, capsys, monkeypatch):
     assert not output.exists()
 
 
+@pytest.mark.skipif(
+    IS_WINDOWS,
+    reason=(
+        "POSIX-only: Windows identifies the directory by its name alone, so the "
+        "descriptor-versus-name compare this row neutralises does not exist"
+    ),
+)
+def test_private_dir_zero_pair_from_both_posix_observations(
+    tmp_path: Path, monkeypatch
+):
+    output = tmp_path / "cache.sqlite"
+    real_fstat = db_export._stage_fstat
+    real_lstat = db_export._stage_lstat
+
+    # Both observations report the same zero pair, so the descriptor-versus-path
+    # compare cannot refuse; only the explicit zero guard can.
+    def fstat(fd):
+        info = real_fstat(fd)
+        return SimpleNamespace(
+            st_mode=info.st_mode,
+            st_dev=0,
+            st_ino=0,
+            st_uid=info.st_uid,
+            st_size=info.st_size,
+            st_mtime_ns=info.st_mtime_ns,
+        )
+
+    def lstat(target, *, dir_fd=None):
+        info = real_lstat(target, dir_fd=dir_fd)
+        return SimpleNamespace(
+            st_mode=info.st_mode,
+            st_dev=0,
+            st_ino=0,
+            st_size=info.st_size,
+            st_mtime_ns=info.st_mtime_ns,
+        )
+
+    monkeypatch.setattr(db_export, "_stage_fstat", fstat)
+    monkeypatch.setattr(db_export, "_stage_lstat", lstat)
+    with pytest.raises(ValueError) as record:
+        db_export._private_stage(output, db_export.EXPORT_WRITE_FAILED)
+    assert str(record.value) == db_export.EXPORT_WRITE_FAILED
+
+
 @posix_only
 def test_export_preconnect_swap_leaves_referent(tmp_path: Path, capsys, monkeypatch):
     output = tmp_path / "cache.sqlite"
@@ -2495,6 +2539,42 @@ def test_fallback_replace_then_failed_output_lstat_leaves_private_dir(
     assert (directory / "stage.db").exists()
 
 
+def test_fallback_replace_returns_a_divergent_entry_leaves_private_dir(
+    tmp_path: Path, capsys, monkeypatch
+):
+    output = tmp_path / "cache.sqlite"
+    real_lstat = db_export._lstat
+    replaced = {"done": False}
+
+    def link(staging, target):
+        raise FileExistsError(errno.EEXIST, "exists")
+
+    def replace(staging, target):
+        # The fallback replace returns normally; ownership must still be cleared
+        # because the link raised before it.
+        target.write_bytes(b"diverged bytes")
+        replaced["done"] = True
+
+    def lstat(path):
+        info = real_lstat(path)
+        if replaced["done"] and Path(path) == output:
+            return _stat(
+                device=info.st_dev,
+                inode=info.st_ino + 1,
+                size=info.st_size,
+                mtime_ns=info.st_mtime_ns,
+            )
+        return info
+
+    monkeypatch.setattr(db_export, "_link", link)
+    monkeypatch.setattr(db_export, "_replace", replace)
+    monkeypatch.setattr(db_export, "_lstat", lstat)
+    _refusal(capsys, output, force=False, text=db_export.EXPORT_UNPROVEN, suffix=False)
+    assert output.read_bytes() == b"diverged bytes"
+    (directory,) = _private_dirs(tmp_path)
+    assert (directory / "stage.db").exists()
+
+
 def test_new_path_raised_link_with_a_different_entry_leaves_private_dir(
     tmp_path: Path, capsys, monkeypatch
 ):
@@ -2541,6 +2621,66 @@ def test_export_directory_swapped_before_preconnect(tmp_path: Path, capsys, monk
     (directory,) = _private_dirs(tmp_path)
     assert (directory / "stage.db").read_bytes() == replacement_stage
     assert (moved / "stage.db").exists()
+
+
+def test_export_makes_no_mode_call(tmp_path: Path, capsys, monkeypatch):
+    output = tmp_path / "cache.sqlite"
+    mode_calls: list = []
+    real_chmod = os.chmod
+    real_fchmod = getattr(os, "fchmod", None)
+
+    # Windows has no os.fchmod, so the wrapper is installed with raising=False
+    # and records the call even where the real call cannot exist.
+    def chmod(path, mode, *args, **kwargs):
+        mode_calls.append((path, mode))
+        return real_chmod(path, mode, *args, **kwargs)
+
+    def fchmod(fd, mode):
+        mode_calls.append((fd, mode))
+        if real_fchmod is not None:
+            return real_fchmod(fd, mode)
+        return None
+
+    monkeypatch.setattr(os, "chmod", chmod)
+    monkeypatch.setattr(os, "fchmod", fchmod, raising=False)
+    assert _run(output) == 0
+    capsys.readouterr()
+    assert output.read_bytes().startswith(b"SQLite format 3\x00")
+    assert _run(output, force=True) == 0
+    capsys.readouterr()
+    assert output.read_bytes().startswith(b"SQLite format 3\x00")
+    assert mode_calls == []
+    assert _private_dirs(tmp_path) == []
+
+
+@pytest.mark.skipif(
+    IS_WINDOWS,
+    reason=(
+        "POSIX-only: on Windows the stage.db name lookup is by path, so a later "
+        "identity check refuses after the directory check is removed"
+    ),
+)
+def test_export_preconnect_directory_check_alone(tmp_path: Path):
+    output = tmp_path / "cache.sqlite"
+    moved = tmp_path / "moved-stage"
+    replacement = b"replacement stage"
+    stage = db_export._private_stage(output, db_export.EXPORT_WRITE_FAILED)
+    try:
+        db_export._export_create_stage(stage)
+        stage.path.rename(moved)
+        stage.path.mkdir()
+        (stage.path / "stage.db").write_bytes(replacement)
+        # No later observation runs here, so the directory-name proof is the
+        # only refusal. The descriptor still proves the moved directory and its
+        # stage.db, so removing the name check lets the helper return.
+        with pytest.raises(NoAbsenceClaim) as record:
+            db_export._export_preconnect(stage)
+        assert str(record.value) == db_export.EXPORT_STAGING
+        assert stage.owned is False
+        assert (moved / "stage.db").exists()
+        assert (stage.path / "stage.db").read_bytes() == replacement
+    finally:
+        db_export._cleanup_stage(stage)
 
 
 @posix_only
