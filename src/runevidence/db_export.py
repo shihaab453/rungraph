@@ -219,6 +219,20 @@ def _check_private_dir(info: os.stat_result) -> None:
         raise _PrivateDirRefused
 
 
+def _private_dir_matches(stage: _PrivateStage) -> bool:
+    """True only when the directory name still resolves to the recorded pair.
+
+    The descriptor proves the directory the run opened; this check proves the
+    name the publish and the cleanup resolve. A renamed directory with a
+    replacement at its name fails here even while the descriptor still matches.
+    """
+    try:
+        info = _stage_lstat(stage.path)
+    except OSError:
+        return False
+    return (info.st_dev, info.st_ino) == stage.identity
+
+
 def _private_stage(output: Path, write_text: str) -> _PrivateStage:
     """Create and identify one private staging directory.
 
@@ -598,6 +612,9 @@ def _export_create_stage(stage: _PrivateStage) -> None:
 
 def _export_preconnect(stage: _PrivateStage) -> None:
     """Prove the created entry immediately before ``sqlite3.connect``."""
+    if not _private_dir_matches(stage):
+        stage.owned = False
+        raise NoAbsenceClaim(EXPORT_STAGING)
     try:
         info = _stage_name_lstat(stage, "stage.db")
     except OSError:
@@ -681,6 +698,9 @@ def _recheck_private_staging(
     private: _PrivateStage, staging_identity: tuple[int, int, int, int]
 ) -> None:
     """Re-prove the directory and the staging entry immediately before publish."""
+    if not _private_dir_matches(private):
+        private.owned = False
+        raise NoAbsenceClaim(EXPORT_STAGING)
     try:
         if private.fd is not None:
             dir_info = _stage_fstat(private.fd)
@@ -723,15 +743,20 @@ def _publish_existing(
     """Replace an existing target; success is read from the disk, not the call."""
     if private is not None:
         _recheck_private_staging(private, staging_identity)
+    raised = False
     try:
         _replace(staging, output)
     except OSError:
-        pass
+        raised = True
     try:
         info = _lstat(output)
     except OSError:
+        if raised and private is not None:
+            private.owned = False
         raise NoAbsenceClaim(EXPORT_UNPROVEN) from None
     if not _matches_staging(info, staging_identity):
+        if raised and private is not None:
+            private.owned = False
         raise NoAbsenceClaim(EXPORT_UNPROVEN) from None
 
 
@@ -745,10 +770,14 @@ def _publish_new_fallback(
     except (FileNotFoundError, NotADirectoryError):
         info = None
     except OSError:
+        if private is not None:
+            private.owned = False
         raise NoAbsenceClaim(EXPORT_UNPROVEN) from None
     if info is not None:
         if _matches_staging(info, staging_identity):
             return
+        if private is not None:
+            private.owned = False
         raise NoAbsenceClaim(EXPORT_APPEARED if existed_error else EXPORT_UNPROVEN) from None
     _publish_existing(staging, output, staging_identity, private=private)
 
@@ -781,9 +810,13 @@ def _publish_new(
         _publish_new_fallback(staging, output, staging_identity, already_existed, private=private)
         return
     except OSError:
+        if raised and private is not None:
+            private.owned = False
         raise NoAbsenceClaim(EXPORT_UNPROVEN) from None
     if _matches_staging(info, staging_identity):
         return
+    if raised and private is not None:
+        private.owned = False
     if raised and already_existed:
         raise NoAbsenceClaim(EXPORT_APPEARED) from None
     raise NoAbsenceClaim(EXPORT_UNPROVEN) from None
