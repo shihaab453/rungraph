@@ -264,3 +264,7 @@ that is already above the cap.
 the per-member model that the full load builds. The other routes still load the full member set.
 This changes I/O and memory only: the output, the member list, the error order, the JSON and the
 exit codes are unchanged. No memory bound is claimed.
+
+`db-check` and `db-export` read the workspace document and resolve member paths, but they do not
+read member manifests. The cache bytes, the `db-check` payload, stdout, stderr and exit codes are
+unchanged. No memory bound is claimed.
