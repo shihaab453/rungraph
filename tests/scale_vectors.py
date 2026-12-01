@@ -16,12 +16,13 @@ allocate inside the window.
 from __future__ import annotations
 
 import hashlib
-import io
 import json
 import os
 import shutil
 import sys
+import tempfile
 import time
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
@@ -291,15 +292,17 @@ DISCOVER_CJK = "\u4e2d"
 DISCOVER_CHAIN_DEPTH = 9
 DISCOVER_CHAIN_COMPONENT = DISCOVER_CJK * 84  # 252 UTF-8 bytes, under the 255 limit
 DISCOVER_BOUNDARY_LEAVES = 700
+DISCOVER_BOUNDARY_REFUSED_LEAVES = 710
 
 
 def build_discover_boundary(root: Path, leaves: int = DISCOVER_BOUNDARY_LEAVES) -> None:
     """A synthetic boundary pair: a root key, a 9-deep CJK chain and leaves.
 
     The 84-CJK chain component and the 87-character leaf are an in-process
-    approximation of the RFC boundary fixture, not its measured
-    859-character leaf, so the row reproduces the accept/refuse split rather
-    than the exact 198.10 / 200.42 MiB numbers.
+    approximation of the RFC boundary fixture, not its measured 859-character
+    leaf, so the row reproduces the accept/refuse split rather than the exact
+    RFC predictions of 198.10 / 200.42 MiB (measured 167.65 / 177.48 and
+    170.06 / 179.28).
     """
     root.mkdir(parents=True, exist_ok=True)
     (root / "runevidence.json").write_text(
@@ -320,6 +323,11 @@ def build_discover_boundary(root: Path, leaves: int = DISCOVER_BOUNDARY_LEAVES) 
             json.dumps(_member_manifest(f"leaf-{leaf}"), sort_keys=True),
             encoding="utf-8",
         )
+
+
+def build_discover_boundary_refused(root: Path) -> None:
+    """The refused half of the boundary pair: 710 leaves, P = 7,145."""
+    build_discover_boundary(root, DISCOVER_BOUNDARY_REFUSED_LEAVES)
 
 
 def build_discover_fan(root: Path) -> None:
@@ -849,14 +857,34 @@ def _prepare_tag_inventory(spec: dict[str, Any]) -> Plan:
     return Plan(operation, describe)
 
 
-def _discover_earlier_errors(errors: list[str]) -> list[str]:
-    """The errors that precede the nested block, without the block itself."""
-    return [
-        error
-        for error in errors
-        if not error.startswith("nested manifest: ")
-        and error not in (NESTING_REFUSAL, CONSTRUCTION_REFUSAL)
-    ]
+def _discover_earlier_errors(
+    errors: list[str], members: list[Any]
+) -> list[str]:
+    """The errors that precede the nested block, reconstructed from members.
+
+    A member load error is ``f"{path}: {error}"``. A folder literally named
+    "nested manifest" would make such an error start with the nested prefix, so
+    the member-error multiset is checked before the prefix heuristic. That keeps
+    a real earlier error that a bare prefix filter would drop.
+    """
+    expected = Counter(
+        f"{item.path}: {item.error}" for item in members if item.error is not None
+    )
+    earlier: list[str] = []
+    for error in errors:
+        if error in (NESTING_REFUSAL, CONSTRUCTION_REFUSAL):
+            continue
+        if expected[error] > 0:
+            expected[error] -= 1
+            earlier.append(error)
+            continue
+        if error.startswith("duplicate manifest: "):
+            earlier.append(error)
+            continue
+        if error.startswith("nested manifest: "):
+            continue
+        earlier.append(error)
+    return earlier
 
 
 def _discover_index(root: Path, members: list[Any]) -> _PathIndex | None:
@@ -875,7 +903,7 @@ def _discover_facts(root: Path) -> dict[str, Any]:
     if index is None:
         return {"P": 0, "predicted_mb": None, "f0_mb": PROCESS_FLOOR_MB,
                 "refused": "construction"}
-    earlier = _discover_earlier_errors(result.errors)
+    earlier = _discover_earlier_errors(result.errors, result.members)
     preflight = _preflight(index, result.members, earlier, str(result.root))
     return {
         "P": preflight.p,
@@ -900,31 +928,49 @@ def _prepare_discover(spec: dict[str, Any]) -> Plan:
     else:
         arguments = ["discover", "--json", str(root)]
 
+    output_path: Path | None = None
+    if capture:
+        # Capture to a file, not a StringIO: the refused P=65 payload is more
+        # than 100 MiB of JSON, and holding it in memory inside the measured
+        # window would inflate the peak the row is meant to check.
+        fd, name = tempfile.mkstemp(
+            prefix=f"discover-{root.name}-{flow}-", suffix=".out", dir=root.parent
+        )
+        os.close(fd)
+        output_path = Path(name)
+
     def operation() -> Any:
         from runevidence.rungraph_cli import main
 
         saved = sys.stdout
-        sink = io.StringIO() if capture else open(os.devnull, "w", encoding="utf-8")
+        if capture:
+            sink = open(output_path, "w", encoding="utf-8")
+        else:
+            sink = open(os.devnull, "w", encoding="utf-8")
         sys.stdout = sink
         try:
             code = main(arguments)
         finally:
             sys.stdout = saved
+            sink.close()
         if capture:
-            return code, sink.getvalue()
-        sink.close()
+            return code, output_path
         return code
 
     def describe(result: Any) -> dict[str, Any]:
         if capture:
-            code, output = result
-            payload = json.loads(output)
+            code, path = result
             captured = dict(facts)
+            captured["output_bytes"] = path.stat().st_size
+            output = path.read_text(encoding="utf-8")
+            payload = json.loads(output)
             if isinstance(payload, dict):
                 if "errors" in payload:
                     captured["errors"] = payload["errors"]
+                    captured["error_count"] = len(payload["errors"])
                 if isinstance(payload.get("error"), dict):
                     captured["message"] = payload["error"].get("message")
+            path.unlink(missing_ok=True)
             return {**captured, "exit_code": code, "flow": flow}
         return {**facts, "exit_code": result, "flow": flow}
 
@@ -938,7 +984,7 @@ def _prepare_discover_reference(spec: dict[str, Any]) -> Plan:
     index = _discover_index(root, result.members)
     if index is None:
         raise AssertionError("the reference shape was construction-refused")
-    earlier = _discover_earlier_errors(result.errors)
+    earlier = _discover_earlier_errors(result.errors, result.members)
     preflight = _preflight(index, result.members, earlier, str(result.root))
     facts = {
         "P": preflight.p,
