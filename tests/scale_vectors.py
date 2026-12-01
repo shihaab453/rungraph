@@ -1399,10 +1399,15 @@ def _prepare_declared_discover(spec: dict[str, Any]) -> Plan:
     """
     root = Path(spec["root"]).resolve()
     flow = spec.get("flow", "json")
-    if flow == "text":
-        arguments = ["discover", str(root)]
-    else:
-        arguments = ["discover", "--json", str(root)]
+    # Only the JSON flow is a document the describe step can read. A text row
+    # would make the describe step json.loads plain text, so refuse it at
+    # prepare time instead of crashing after the measured run.
+    if flow != "json":
+        raise ValueError(
+            "declared_discover scale rows support flow='json' only, "
+            f"not {flow!r}"
+        )
+    arguments = ["discover", "--json", str(root)]
     before = root.parent
     fd, name = tempfile.mkstemp(
         prefix=f"declared-{root.name}-{flow}-", suffix=".out", dir=before

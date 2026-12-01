@@ -6,15 +6,20 @@ I/O counts, not memory.
 
 Two arms:
 
-* the pre-R wrapper arm runs the head CLI in two fresh child processes. One
-  child installs a wrapper over ``_load_workspace_core`` that calls the full
-  ``load_workspace`` (the pre-R behavior); the other does not. Raw stdout,
-  stderr, exit code, the written ``rungraph.json`` bytes and the ``.bak`` bytes
-  are compared. The wrapper is the loop-removal proof, not a base comparison.
-* the base-source arm runs the head CLI and a materialized ``11432aa``
-  worktree in separate child processes at the same absolute fixture path. It
-  is skipped when ``RUNEVIDENCE_DIFF_BASE`` is unset; CI sets it unconditionally
-  and a set but invalid path fails rather than skips.
+* the pre-R wrapper arm runs the head CLI in a fresh child process, with a
+  wrapper installed over ``_load_workspace_core`` that calls the full
+  ``load_workspace`` (the pre-R behavior). Raw stdout, stderr, exit code, the
+  written ``rungraph.json`` bytes and the ``.bak`` bytes are compared. The
+  wrapper is the loop-removal proof, not a base comparison.
+* the base-source arm runs a materialized ``11432aa`` worktree in a fresh
+  child process at the same absolute fixture path. It is skipped when
+  ``RUNEVIDENCE_DIFF_BASE`` is unset; CI sets it unconditionally and a set but
+  invalid path fails rather than skips.
+
+The head CLI itself runs once per scenario for the whole session. Both arms
+reuse those captured bytes and rebuild the fixture at that same absolute path
+before they spawn their child, so a writing row (``init`` and ``init --force``)
+still starts from the same prior state.
 
 Every row carries a ``rungraph.json`` unless it is explicitly a flat or empty
 control, because a tree without a document never calls the core.
@@ -186,6 +191,24 @@ def build_ignored_missing(root: Path) -> None:
         write_manifests=False,
     )
     (root / "node_modules" / "gone").mkdir(parents=True)
+
+
+def build_duplicate_manifest(root: Path) -> None:
+    """Two folders share one manifest inode, reached by the duplicate pass.
+
+    The workspace document declares only ``a``. ``b`` is scanned, so the
+    loader's same-manifest check does not fire first and the duplicate pass
+    emits ``duplicate manifest:`` for the pair.
+    """
+    root.mkdir(parents=True, exist_ok=True)
+    _write_manifest(root / "a", CLEAN)
+    _write_manifest(root / "b", CLEAN)
+    (root / "b" / "runevidence.json").unlink()
+    try:
+        os.link(root / "a" / "runevidence.json", root / "b" / "runevidence.json")
+    except OSError:
+        pytest.skip("hardlinks are unavailable on this filesystem")
+    _declared(root, [{"id": "a", "path": "a"}], write_manifests=False)
 
 
 def build_declared_scanned(root: Path) -> None:
@@ -427,6 +450,7 @@ SCENARIOS = (
     _s("discover-json-astral", ("discover", "--json", "{root}"), build_declared_astral),
     _s("discover-json-parity-faults", ("discover", "--json", "{root}"), build_parity_faults),
     _s("discover-json-declared-scanned-nested", ("discover", "--json", "{root}"), build_declared_scanned_nested),
+    _s("discover-json-duplicate-manifest", ("discover", "--json", "{root}"), build_duplicate_manifest),
     # Windows-only rows (the base-source arm runs them on the Windows leg)
     _s(
         "discover-json-windows-case-variant",
@@ -462,11 +486,20 @@ SCENARIOS = (
     _s("init-dry-run-json", ("init", "{root}", "--id", "study", "--name", "Study", "--dry-run", "--json"), build_declared_members),
     # init --force
     _s("init-force-prior", ("init", "{root}", "--id", "study", "--name", "Study", "--force"), build_declared),
+    _s("init-force-prior-json", ("init", "{root}", "--id", "study", "--name", "Study", "--force", "--json"), build_declared),
     _s("init-force-fresh", ("init", "{root}", "--id", "study", "--name", "Study", "--force"), build_flat),
     _s("init-force-discovery-error", ("init", "{root}", "--id", "study", "--name", "Study", "--force"), build_discovery_error_with_members),
     _s("init-force-loader-refusal", ("init", "{root}", "--id", "study", "--name", "Study", "--force"), build_ignored_missing),
     _s("init-force-empty", ("init", "{root}", "--id", "study", "--name", "Study", "--force"), build_empty),
 )
+
+
+def _scenario(name: str) -> Scenario:
+    for item in SCENARIOS:
+        if item.name == name:
+            return item
+    raise AssertionError(f"no scenario named {name!r}")
+
 
 WRAPPER_CHILD = r"""
 import json
@@ -628,15 +661,37 @@ def _report(result: tuple) -> str:
     )
 
 
+@pytest.fixture(scope="session")
+def head_for(tmp_path_factory):
+    """Run the head CLI once per scenario and return its raw bytes and root.
+
+    The pre-R wrapper arm and the base-source arm both compare against this one
+    run, so a scenario spawns three children instead of four. Each arm rebuilds
+    the fixture at the same absolute path before its child starts, which keeps
+    the writing rows independent and the paths in the output identical.
+    """
+    cache: dict[str, tuple[tuple, Path]] = {}
+
+    def run(scenario: Scenario):
+        if scenario.name not in cache:
+            directory = tmp_path_factory.mktemp(f"head-{scenario.name}")
+            root = directory / "fixture"
+            cwd = directory / "outside"
+            cwd.mkdir()
+            result = _one_run(scenario, root, cwd, REPO, wrapper="plain")
+            cache[scenario.name] = (result, root)
+        return cache[scenario.name]
+
+    return run
+
+
 @pytest.mark.parametrize("scenario", SCENARIOS, ids=[item.name for item in SCENARIOS])
-def test_pre_r_wrapper_matches_head_bytes(scenario: Scenario, tmp_path: Path):
+def test_pre_r_wrapper_matches_head_bytes(scenario: Scenario, head_for):
     """Removing the ``load_workspace`` member loop changes no outward byte."""
     if scenario.windows and os.name != "nt":
         pytest.skip("Windows-only row; the Windows leg runs it")
-    root = tmp_path / "fixture"
-    cwd = tmp_path / "outside"
-    cwd.mkdir()
-    head = _one_run(scenario, root, cwd, REPO, wrapper="plain")
+    head, root = head_for(scenario)
+    cwd = root.parent / "outside"
     wrapped = _one_run(scenario, root, cwd, REPO, wrapper="pre-r")
     assert _report(wrapped) == _report(head)
     assert wrapped[0].returncode == head[0].returncode
@@ -787,6 +842,39 @@ def test_init_force_prior_writes_and_backs_up(tmp_path: Path):
     assert written == (root / WORKSPACE_FILENAME).read_bytes()
 
 
+def test_init_force_prior_json_row(head_for, tmp_path: Path):
+    """``init --force --json`` reports the backup and the new bytes.
+
+    The head run is the session-shared one, so this row adds no child. The
+    pre-R wrapper arm and the base-source arm compare the same payload and the
+    same ``.bak`` bytes through the scenario grid.
+    """
+    scenario = _scenario("init-force-prior-json")
+    result, head_root = head_for(scenario)
+    completed, written, backups = result
+    assert completed.returncode == 0, completed.stderr
+    payload = json.loads(completed.stdout)
+    assert payload["written"] is True
+    assert isinstance(payload["backup"], str) and payload["backup"]
+    assert len(backups) == 1
+    name, backup_bytes = backups[0]
+    assert name == WORKSPACE_FILENAME + ".bak"
+
+    prior_root = tmp_path / "prior"
+    scenario.build(prior_root)
+    prior = (prior_root / WORKSPACE_FILENAME).read_bytes()
+    assert backup_bytes == prior
+
+    assert written is not None
+    assert written == (head_root / WORKSPACE_FILENAME).read_bytes()
+    assert written != prior
+    document = json.loads(written)
+    assert document["id"] == "study"
+    assert sorted(member["path"] for member in document["members"]) == [
+        f"member-{index:05d}" for index in range(12)
+    ]
+
+
 def test_pre_r_wrapper_really_runs_the_member_loop(tmp_path: Path, monkeypatch):
     """The wrapper arm is not vacuous: the wrapper calls the full loader."""
     import runevidence.workspace as module
@@ -817,7 +905,7 @@ def _base_root() -> Path:
 
 
 @pytest.mark.parametrize("scenario", SCENARIOS, ids=[item.name for item in SCENARIOS])
-def test_base_source_matches_head_bytes(scenario: Scenario, tmp_path: Path):
+def test_base_source_matches_head_bytes(scenario: Scenario, head_for):
     """The whole output is byte-identical to the pinned ``11432aa`` tree."""
     if scenario.windows and os.name != "nt":
         pytest.skip("Windows-only row; the Windows leg runs it")
@@ -835,10 +923,8 @@ def test_base_source_matches_head_bytes(scenario: Scenario, tmp_path: Path):
     base_src = (base / "src").resolve()
     assert head_src != base_src
 
-    root = tmp_path / "fixture"
-    cwd = tmp_path / "outside"
-    cwd.mkdir()
-    head = _one_run(scenario, root, cwd, REPO, wrapper="plain")
+    head, root = head_for(scenario)
+    cwd = root.parent / "outside"
     reference = _one_run(scenario, root, cwd, base, wrapper="plain")
     assert _report(reference) == _report(head)
 
@@ -1270,6 +1356,20 @@ def test_split_ignored_folder_row(tmp_path: Path):
     ]
     assert (absent / WORKSPACE_FILENAME).read_bytes() == before
     assert not list(absent.glob(WORKSPACE_FILENAME + ".bak*"))
+
+
+def test_duplicate_manifest_row_reports_the_first_error(tmp_path: Path):
+    """The duplicate pass emits its pair at the head of the error list.
+
+    The scenario grid runs this same fixture through the pre-R wrapper arm and
+    the ``11432aa`` base-source arm and compares raw bytes, so the text,
+    position and exit code are identical on all three builds.
+    """
+    root = tmp_path / "fixture"
+    build_duplicate_manifest(root)
+    result = discover(root)
+    assert result.exit_code == 2
+    assert result.errors == ["duplicate manifest: 'a' and 'b'"]
 
 
 def test_declared_plus_scanned_p_gt_zero_keeps_the_earlier_error_first(
