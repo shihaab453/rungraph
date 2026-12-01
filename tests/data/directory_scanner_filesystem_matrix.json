@@ -7,17 +7,17 @@
   "counts": {
     "errors": 0,
     "failed": 0,
-    "passed": 205,
-    "selected": 207,
+    "passed": 207,
+    "selected": 209,
     "skipped": 2
   },
   "format": "runevidence.directory-scanner-filesystem-matrix/v1",
   "fstype": "ext4",
-  "generated": "2026-11-12",
+  "generated": "2026-12-01",
   "hashes": {
     "rfc_sha256": "1920b272849279c8ce132145d6206ef44d5c333b2f54a2071fd11fcb399463b2",
     "scanner_sha256": "db86c9a5e9edb138f8064a49292de215494ee54143e143ad1cb5e9d1f003d512",
-    "tests_sha256": "04ec0c555aac2028d789897b51a3ace3a7839faf654a586bda73e21053167705",
+    "tests_sha256": "15501f78ad93c77c1c2c4627926be39be28b02d972806606589e402ee6d2a18a",
     "vectors_sha256": "cbdaf1e07db967f1083c8fa94cf1e293911a31f0a301e8e488ac874626b932f1"
   },
   "kernel": "6.8.0-117-generic",
@@ -28,7 +28,7 @@
     "No public CLI flag or route is added by S3a; default validate/inspect still report a directory record as not-a-file (S3b HOLD).",
     "No cross-platform byte-identical directory digest claim."
   ],
-  "matrix_payload_sha256": "3716819d6afcd07eec49e5cdba04c0523822037c041f888a70c788554b843bff",
+  "matrix_payload_sha256": "106ca2f108f4aaa53e5524ad21ecad68e1637f8fa9587739fe3c60f2701e725e",
   "milestone": "M41-SCANNER-S3A",
   "mount": {
     "fstype": "ext4",
@@ -57,6 +57,8 @@
     "tests/test_directory_scanner.py::test_native_member_changes_change_the_digest",
     "tests/test_directory_scanner.py::test_native_scan_does_not_modify_the_tree",
     "tests/test_directory_scanner.py::test_native_scanning_a_committed_fixture_leaves_it_untouched",
+    "tests/test_directory_scanner.py::test_non_ntfs_volume_probe_skips_only_non_ntfs_volumes",
+    "tests/test_directory_scanner.py::test_only_the_windows_non_ntfs_refusal_is_skipped",
     "tests/test_directory_scanner.py::test_native_root_problems",
     "tests/test_directory_scanner.py::test_native_wrong_case_root_is_refused",
     "tests/test_directory_scanner.py::test_native_disallowed_names_are_unsafe[parts0]",

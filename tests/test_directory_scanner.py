@@ -22,6 +22,7 @@ import stat
 import subprocess
 import sys
 import threading
+import types
 from dataclasses import asdict
 from pathlib import Path
 
@@ -158,6 +159,45 @@ def _release_root_gate_reason(path) -> str:
     except Exception as exc:  # noqa: BLE001 - a host gap skips, never errors setup
         return f"release root filesystem gate: {type(exc).__name__}: {exc}"
     return ""
+
+
+def _volume_filesystem(path) -> str:
+    """The Windows filesystem name of ``path``'s volume, or "" if unknown.
+
+    This mirrors the scanner's own check: its Windows backend refuses every
+    fixed volume whose filesystem is not NTFS (``GetVolumeInformationByHandleW``
+    on the held drive handle). Reading the name through ``GetVolumeInformationW``
+    lets the test skip deterministically, before the scanner refuses.
+    """
+    if sys.platform != "win32":
+        return ""
+    try:
+        import ctypes
+
+        drive = os.path.splitdrive(os.path.abspath(path))[0] + os.sep
+        name = ctypes.create_unicode_buffer(64)
+        if not ctypes.windll.kernel32.GetVolumeInformationW(
+            drive, None, 0, None, None, None, name, len(name)
+        ):
+            return ""
+    except Exception:  # noqa: BLE001 - a host probe must never fail the test
+        return ""
+    return name.value
+
+
+def _non_ntfs_volume_skip_reason(path) -> str:
+    filesystem = _volume_filesystem(path)
+    if filesystem and filesystem.upper() != "NTFS":
+        return (
+            f"the committed fixture's volume is {filesystem}, and the native scanner "
+            "only reads fixed NTFS volumes"
+        )
+    return ""
+
+
+def _is_non_ntfs_refusal(error: DirectoryScanError) -> bool:
+    """True only for the Windows backend's refusal of a non-NTFS volume."""
+    return error.reason == "unsupported-filesystem" and "not NTFS" in str(error)
 
 
 @pytest.fixture(autouse=True)
@@ -324,12 +364,61 @@ def test_native_scan_does_not_modify_the_tree(tmp_path):
 @native
 def test_native_scanning_a_committed_fixture_leaves_it_untouched():
     data = EXAMPLE / "data"
+    reason = _non_ntfs_volume_skip_reason(data)
+    if reason:
+        pytest.skip(reason)
     before = snapshot(data)
 
-    result = scan_directory(data)
+    try:
+        result = scan_directory(data)
+    except DirectoryScanError as exc:
+        if _is_non_ntfs_refusal(exc):
+            pytest.skip(str(exc))
+        raise
 
     assert snapshot(data) == before
     assert {r.path for r in result.records} == {p for p, *_ in before}
+
+
+def test_non_ntfs_volume_probe_skips_only_non_ntfs_volumes(monkeypatch):
+    import ctypes
+
+    class Kernel32:
+        def __init__(self, filesystem, ok=True):
+            self.filesystem = filesystem
+            self.ok = ok
+
+        def GetVolumeInformationW(self, drive, volume, volume_size, serial, max_component,
+                                   flags, fs_name, fs_name_size):
+            fs_name.value = self.filesystem
+            return 1 if self.ok else 0
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(ctypes, "windll", types.SimpleNamespace(kernel32=Kernel32("NTFS")), raising=False)
+    assert _non_ntfs_volume_skip_reason(Path("D:/a/rungraph/examples")) == ""
+
+    for filesystem in ("ReFS", "FAT32", "exFAT"):
+        monkeypatch.setattr(
+            ctypes, "windll", types.SimpleNamespace(kernel32=Kernel32(filesystem)), raising=False
+        )
+        assert filesystem in _non_ntfs_volume_skip_reason(Path("D:/a/rungraph/examples"))
+
+    monkeypatch.setattr(
+        ctypes, "windll", types.SimpleNamespace(kernel32=Kernel32("ReFS", ok=False)), raising=False
+    )
+    assert _non_ntfs_volume_skip_reason(Path("D:/a/rungraph/examples")) == ""
+
+
+def test_only_the_windows_non_ntfs_refusal_is_skipped():
+    assert _is_non_ntfs_refusal(
+        DirectoryScanError("unsupported-filesystem", "Cannot open 'D:\\\\data': D: uses ReFS, not NTFS")
+    )
+    # Another unsupported filesystem, or the same phrase under another reason,
+    # must still surface as a real failure rather than a skip.
+    assert not _is_non_ntfs_refusal(
+        DirectoryScanError("unsupported-filesystem", "Cannot resolve '/data' to a mount: nfs4")
+    )
+    assert not _is_non_ntfs_refusal(DirectoryScanError("unsafe", "D: uses ReFS, not NTFS"))
 
 
 # --- native: root ------------------------------------------------------------
