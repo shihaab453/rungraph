@@ -490,6 +490,319 @@ class Discovery:
         return 2 if self.errors else 0
 
 
+# --- discovery nesting preflight -------------------------------------------
+#
+# The nesting phase used to compare every ordered pair of resolved folders with
+# ``outer in inner.parents``: n(n-1) pair tests and one Path per ancestor. The
+# preflight below replaces the resolved dict with a component trie keyed from
+# the volume anchor, counts the nested pairs exactly, and refuses a payload
+# that cannot fit the output budget before any message or serializer copy is
+# allocated. See docs/discover-preflight-budget-rfc.md (v13).
+
+PROCESS_FLOOR_MB = 35.2
+NESTING_BUDGET_MB = 200.0
+PREFLIGHT_MARGIN = 1.20
+MIB = 1024 * 1024
+
+TRIE_NODE_BYTES = 73
+TRIE_EDGE_BYTES = 160
+TRIE_ANCHOR_BYTES = TRIE_NODE_BYTES + TRIE_EDGE_BYTES  # 233
+CONSTRUCTION_LIMIT_BYTES = 144_004_437
+
+STRING_HEADER_ASCII = 49
+STRING_HEADER_WIDE = 76
+
+MEMBER_SLOT_BYTES = 8
+MEMBER_FIXED_BYTES = 512
+MEMBER_JSON_TOKEN_BYTES = 896
+KEY_SLOT_BYTES = 8
+ERROR_SLOT_BYTES = 9
+ERROR_JSON_TOKEN_BYTES = 64
+PAIR_INDEX_BYTES = 4
+PAIR_INDEX_OVERALLOC = 1.06
+BUCKET_BYTES = 64
+COUNT_METADATA_BYTES = 640
+
+NESTED_PREFIX = "nested manifest: "
+NESTED_SEPARATOR = " is inside "
+NESTED_FRAMING_BYTES = len(NESTED_PREFIX) + len(NESTED_SEPARATOR)  # 28
+CONSTRUCTION_REFUSAL = "discovery path index exceeds the construction budget"
+NESTING_REFUSAL = "nested manifest output exceeds the discovery budget"
+
+
+def _string_width(text: str) -> int:
+    """The compact-``str`` width of one string: 1, 2 or 4 bytes per character."""
+    width = 1
+    for char in text:
+        code = ord(char)
+        if code > 0xFFFF:
+            return 4
+        if code > 0x7F:
+            width = 2
+    return width
+
+
+def _internal(text: str) -> int:
+    """The retained model size of one compact ``str`` (RFC section 5.1)."""
+    width = _string_width(text)
+    header = STRING_HEADER_ASCII if width == 1 else STRING_HEADER_WIDE
+    return header + width * len(text)
+
+
+def _json_char_length(char: str) -> int:
+    code = ord(char)
+    if code < 0x20:
+        return 2 if char in "\b\f\n\r\t" else 6
+    if code < 0x80:
+        return 2 if char in '"\\' else 1
+    if code <= 0xFFFF:
+        return 6
+    return 12
+
+
+def _json_escape_length(text: str) -> int:
+    """The ``ensure_ascii=True`` content length of one JSON string."""
+    return sum(_json_char_length(char) for char in text)
+
+
+def _json_string_length(text: str) -> int:
+    return 2 + _json_escape_length(text)
+
+
+def _json_dict_length(items: list[tuple[int, int]], level: int) -> int:
+    """The ``json.dumps(indent=2)`` length of a dict of item lengths."""
+    count = len(items)
+    if count == 0:
+        return 2
+    key_indent = 2 * (level + 1)
+    body = sum(key_indent + key_len + 2 + value_len for key_len, value_len in items)
+    return 1 + 1 + body + 2 * (count - 1) + 1 + 2 * level + 1
+
+
+def _json_list_length(count: int, total: int, level: int) -> int:
+    """The ``json.dumps(indent=2)`` length of a list of ``count`` item lengths."""
+    if count == 0:
+        return 2
+    item_indent = 2 * (level + 1)
+    return 1 + 1 + count * item_indent + total + 2 * (count - 1) + 1 + 2 * level + 1
+
+
+def _member_json_length(item: "DiscoveredMember") -> int:
+    fields = [
+        (_json_string_length("path"), _json_string_length(item.path)),
+        (_json_string_length("id"), _json_string_length(item.id)),
+        (_json_string_length("stable"), 4 if item.stable else 5),
+        (_json_string_length("loads"), 4 if item.loads else 5),
+        (
+            _json_string_length("schema_version"),
+            4 if item.schema_version is None else _json_string_length(item.schema_version),
+        ),
+        (_json_string_length("duplicate"), 4 if item.duplicate else 5),
+        (
+            _json_string_length("error"),
+            4 if item.error is None else _json_string_length(item.error),
+        ),
+        (_json_string_length("check"), 4),
+    ]
+    return _json_dict_length(fields, level=2)
+
+
+def _discover_payload_length(
+    root_text: str,
+    members: list["DiscoveredMember"],
+    earlier_errors: list[str],
+    nested_count: int,
+    nested_literal_total: int,
+) -> int:
+    """The exact length of ``json.dumps(payload, indent=2)`` for ``discover``."""
+    member_total = sum(_member_json_length(item) for item in members)
+    members_block = _json_list_length(len(members), member_total, level=1)
+    earlier_total = sum(_json_string_length(text) for text in earlier_errors)
+    error_count = len(earlier_errors) + nested_count
+    errors_block = _json_list_length(
+        error_count, earlier_total + nested_literal_total, level=1
+    )
+    exit_code = 2 if error_count else 0
+    fields = [
+        (_json_string_length("format"), _json_string_length("rungraph-discover")),
+        (_json_string_length("version"), _json_string_length("0.1")),
+        (_json_string_length("root"), _json_string_length(root_text)),
+        (_json_string_length("members"), members_block),
+        (_json_string_length("errors"), errors_block),
+        (_json_string_length("exit_code"), len(str(exit_code))),
+    ]
+    return _json_dict_length(fields, level=0)
+
+
+def _init_envelope_length(message_literal: int) -> int:
+    """The exact length of the ``_error("init", "discovery", message)`` envelope."""
+    inner = _json_dict_length(
+        [
+            (_json_string_length("code"), _json_string_length("discovery")),
+            (_json_string_length("message"), message_literal),
+        ],
+        level=1,
+    )
+    fields = [
+        (_json_string_length("format"), _json_string_length("rungraph-error")),
+        (_json_string_length("version"), _json_string_length("0.1")),
+        (_json_string_length("command"), _json_string_length("init")),
+        (_json_string_length("error"), inner),
+        (_json_string_length("exit_code"), 1),
+    ]
+    return _json_dict_length(fields, level=0)
+
+
+class _TrieNode:
+    """One distinct resolved component."""
+
+    __slots__ = ("parent", "children", "slot")
+
+    def __init__(self, parent: int) -> None:
+        self.parent = parent
+        self.children: dict[str, int] = {}
+        self.slot = -1
+
+
+def _component_key(part: str, windows: bool) -> str:
+    """The delivered ``Path`` key for one component.
+
+    On Windows the delivered comparison is ``component.lower()`` (``str.lower``)
+    through ``PurePath._str_normcase``: never ``ntpath.normcase`` and never
+    ``str.casefold``. POSIX and macOS compare the exact component.
+    """
+    return part.lower() if windows else part
+
+
+def _split_anchor(parts: tuple[str, ...], windows: bool) -> tuple[str, tuple[str, ...]]:
+    """Split a resolved path into its volume token and its components below it."""
+    first = parts[0]
+    if not windows:
+        return first, parts[1:]
+    # A drive token is ``C:`` (``parts[0]`` is ``C:\\``) and a UNC share is
+    # ``\\\\server\\share`` (``parts[0]`` carries the trailing separator).
+    return first.rstrip("\\"), parts[1:]
+
+
+class _PathIndex:
+    """The component trie, the key slot list and the construction guard."""
+
+    def __init__(self, *, windows: Optional[bool] = None) -> None:
+        self.windows = os.name == "nt" if windows is None else windows
+        self.nodes: list[_TrieNode] = []
+        self.slots: list[int] = []
+        self.paths: list[str] = []
+        self.folders: list[int] = []
+        self.trie_bytes = 0
+        self.cache_bytes = 0
+        self._anchor: Optional[str] = None
+        self._anchors: dict[str, int] = {}
+        self._multi = False
+        self._volumes = 0
+        self._components = 0
+
+    @property
+    def g_bytes(self) -> int:
+        return self.trie_bytes + self.cache_bytes
+
+    @property
+    def n(self) -> int:
+        return len(self.slots)
+
+    @property
+    def c(self) -> int:
+        return self._components
+
+    @property
+    def v(self) -> int:
+        return self._volumes
+
+    def _grow(self, amount: int, *, trie: bool) -> bool:
+        """Retain one write. The construction cap arrives in the next step."""
+        if trie:
+            self.trie_bytes += amount
+        else:
+            self.cache_bytes += amount
+        return True
+
+    def insert(self, resolved, relative_path: str, folder_index: int) -> bool:
+        """Insert one resolved folder path. Returns False at a refused write."""
+        anchor, components = _split_anchor(resolved.parts, self.windows)
+        node = self._anchor_node(anchor)
+        if node is None:
+            return False
+        for part in components:
+            key = _component_key(part, self.windows)
+            children = self.nodes[node].children
+            child = children.get(key)
+            if child is None:
+                if not self._grow(TRIE_ANCHOR_BYTES + _internal(key), trie=True):
+                    return False
+                child = len(self.nodes)
+                self.nodes.append(_TrieNode(node))
+                children[key] = child
+                self._components += 1
+            node = child
+        return self._record_key(node, relative_path, folder_index)
+
+    def _anchor_node(self, anchor: str) -> Optional[int]:
+        key = anchor.lower() if self.windows else anchor
+        if self._anchor is None:
+            if not self._grow(TRIE_NODE_BYTES + _internal(anchor), trie=True):
+                return None
+            self._anchor = key
+            self._anchors[key] = 0
+            self.nodes.append(_TrieNode(-1))
+            return 0
+        existing = self._anchors.get(key)
+        if existing is not None:
+            return existing
+        if not self._multi:
+            # Promote the folded volume root to an anchor under a synthetic
+            # root. The promotion is one anchor write minus its string: the
+            # 73 B synthetic root node and the 160 B edge to the promoted
+            # anchor. The anchor string token is unchanged.
+            if not self._grow(TRIE_ANCHOR_BYTES, trie=True):
+                return None
+            self._multi = True
+            self._volumes = 1
+        if not self._grow(TRIE_ANCHOR_BYTES + _internal(anchor), trie=True):
+            return None
+        index = len(self.nodes)
+        self.nodes.append(_TrieNode(-1))
+        self._anchors[key] = index
+        self._volumes += 1
+        return index
+
+    def _record_key(self, node: int, relative_path: str, folder_index: int) -> bool:
+        slot = self.nodes[node].slot
+        if slot < 0:
+            if not self._grow(KEY_SLOT_BYTES, trie=False):
+                return False
+            slot = len(self.slots)
+            self.nodes[node].slot = slot
+            self.slots.append(node)
+            self.paths.append(relative_path)
+            self.folders.append(folder_index)
+            return self._grow(_internal(relative_path), trie=False)
+        # A repeated resolved key keeps its first slot and takes the later
+        # folder as the survivor: dict last-value-wins with first-key order.
+        if not self._grow(_internal(relative_path) - _internal(self.paths[slot]), trie=False):
+            return False
+        self.paths[slot] = relative_path
+        self.folders[slot] = folder_index
+        return True
+
+    def _ancestor_slots(self, slot: int):
+        """Yield the key slots of the ancestor nodes, nearest first."""
+        parent = self.nodes[self.slots[slot]].parent
+        while parent >= 0:
+            other = self.nodes[parent].slot
+            if other >= 0:
+                yield other
+            parent = self.nodes[parent].parent
+
+
 def _iter_manifest_folders(root: Path) -> list[Path]:
     found: list[Path] = []
     stack: list[tuple[Path, int]] = [(root, 0)]
