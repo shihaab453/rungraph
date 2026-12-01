@@ -17,8 +17,10 @@ from .workspace import (
     WORKSPACE_FILENAME,
     WORKSPACE_FORMAT,
     WORKSPACE_VERSION,
+    LoadedWorkspace,
     Workspace,
     WorkspaceError,
+    _load_workspace_core,
     apply_patch,
     discover,
     load_workspace,
@@ -553,11 +555,12 @@ def cmd_matrix(args: argparse.Namespace) -> int:
 def cmd_db_export(args: argparse.Namespace) -> int:
     """Export a workspace to a derived SQLite cache; rows 8, 9 and 12 print the envelope only."""
     try:
-        loaded = load_workspace(Path(args.root))
+        root, path, document, members = _load_workspace_core(Path(args.root))
     except WorkspaceError as exc:
         return _error("db-export", "workspace", str(exc))
     except OSError:
         return _error("db-export", "workspace", EXPORT_WRITE_FAILED)
+    loaded = LoadedWorkspace(root=root, path=path, document=document, members=members)
     try:
         data = export_workspace(loaded, args.output, force=args.force)
     except NoAbsenceClaim as exc:
@@ -577,9 +580,10 @@ def cmd_db_export(args: argparse.Namespace) -> int:
 
 def cmd_db_check(args: argparse.Namespace) -> int:
     try:
-        loaded = load_workspace(Path(args.root))
+        root, path, document, members = _load_workspace_core(Path(args.root))
     except WorkspaceError as exc:
         return _error("db-check", "workspace", str(exc))
+    loaded = LoadedWorkspace(root=root, path=path, document=document, members=members)
     data = check_workspace(loaded, args.db)
     if data.get("error"):
         return _error("db-check", "workspace", data["error"])

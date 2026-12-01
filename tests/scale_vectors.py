@@ -483,6 +483,49 @@ def build_declared_heavy_padded(root: Path) -> None:
     build_declared_heavy(root, padded=True)
 
 
+def build_declared_small(root: Path) -> None:
+    """1,000 depth-1 members, each a minimal few-dozen-byte manifest.
+
+    The workspace document is the exact 38,087-byte HEAVY_DOCUMENT_BYTES
+    document, so only the member manifest size differs from the heavy rows.
+    """
+    root.mkdir(parents=True, exist_ok=True)
+    entries = []
+    for index in range(HEAVY_MEMBERS):
+        folder = root / f"member-{index:05d}"
+        folder.mkdir()
+        (folder / "runevidence.json").write_bytes(
+            json.dumps(
+                _member_manifest(f"m{index:05d}"),
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode("utf-8")
+        )
+        entries.append({"id": f"m{index:05d}", "path": f"member-{index:05d}"})
+    _write_declared_document(root, entries, HEAVY_DOCUMENT_BYTES)
+
+
+def build_declared_db_cache(root: Path, cache_path: Path) -> str:
+    """Build a db-check cache from the core, never from ``load_workspace``.
+
+    This runs in the parent, before the child starts, so the cache cannot
+    depend on a member loop having run. It returns the cache sha256 the child
+    row records.
+    """
+    from runevidence.workspace import LoadedWorkspace, _load_workspace_core
+    from runevidence.workspace_db import export_workspace
+
+    loaded_root, path, document, members = _load_workspace_core(Path(root))
+    loaded = LoadedWorkspace(
+        root=loaded_root, path=path, document=document, members=members
+    )
+    cache_path = Path(cache_path)
+    if cache_path.exists():
+        cache_path.unlink()
+    export_workspace(loaded, cache_path, force=True)
+    return hashlib.sha256(cache_path.read_bytes()).hexdigest()
+
+
 def _declared_document_row_bytes(pad: str) -> bytes:
     document = {
         "format": "rungraph-workspace",
@@ -1447,6 +1490,90 @@ def _prepare_declared_discover(spec: dict[str, Any]) -> Plan:
     return Plan(operation, describe)
 
 
+def _prepare_declared_db(spec: dict[str, Any]) -> Plan:
+    """One db-check or db-export row with a DB-specific counter set.
+
+    The child does not prepare anything: the parent already built the fixture
+    and, for db-check, the cache. The measured operation is the route's own
+    ``main`` call with stdout sent to a temporary sink.
+    """
+    from runevidence import manifest as manifest_module
+    from runevidence import workspace as workspace_module
+
+    root = Path(spec["root"]).resolve()
+    route = spec.get("route")
+    if route == "db-check":
+        arguments = [
+            "db-check",
+            str(root),
+            "--db",
+            str(Path(spec["db"])),
+            "--json",
+        ]
+    elif route == "db-export":
+        arguments = [
+            "db-export",
+            str(root),
+            "--output",
+            str(Path(spec["output"])),
+        ]
+    else:
+        raise ValueError(f"declared_db route must be db-check or db-export, not {route!r}")
+
+    counters = {"read_member_manifest": 0, "parse_manifest_source": 0}
+    real_read = workspace_module.read_member_manifest
+    real_parse = manifest_module.parse_manifest_source
+
+    def read_member_manifest(*args, **kwargs):
+        counters["read_member_manifest"] += 1
+        return real_read(*args, **kwargs)
+
+    def parse_manifest_source(*args, **kwargs):
+        counters["parse_manifest_source"] += 1
+        return real_parse(*args, **kwargs)
+
+    workspace_module.read_member_manifest = read_member_manifest
+    manifest_module.parse_manifest_source = parse_manifest_source
+
+    fd, name = tempfile.mkstemp(
+        prefix=f"declared-db-{root.name}-{route}-", suffix=".out", dir=root.parent
+    )
+    os.close(fd)
+    output_path = Path(name)
+
+    def operation() -> int:
+        from runevidence.rungraph_cli import main
+
+        saved = sys.stdout
+        sink = open(output_path, "w", encoding="utf-8")
+        sys.stdout = sink
+        try:
+            code = main(arguments)
+        finally:
+            sys.stdout = saved
+            sink.close()
+        return code
+
+    def describe(code: int) -> dict[str, Any]:
+        output_bytes = output_path.stat().st_size
+        output_path.unlink(missing_ok=True)
+        if route == "db-export":
+            Path(spec["output"]).unlink(missing_ok=True)
+        facts = {
+            "route": route,
+            "exit_code": code,
+            "read_member_manifest": counters["read_member_manifest"],
+            "parse_manifest_source": counters["parse_manifest_source"],
+            "output_bytes": output_bytes,
+            "source_root": imported_package_file(),
+        }
+        if spec.get("cache_sha256"):
+            facts["cache_sha256"] = spec["cache_sha256"]
+        return facts
+
+    return Plan(operation, describe)
+
+
 def _prepare_declared_probe(spec: dict[str, Any]) -> Plan:
     """One boundary sample inside the row's own load, after its own reset.
 
@@ -1554,6 +1681,7 @@ _PREPARE: dict[str, Callable[[dict[str, Any]], Plan]] = {
     "explain_100k": _prepare_explain,
     "declared_discover": _prepare_declared_discover,
     "declared_probe": _prepare_declared_probe,
+    "declared_db": _prepare_declared_db,
 }
 
 

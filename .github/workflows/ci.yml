@@ -28,13 +28,13 @@ jobs:
   test:
     name: pytest (${{ matrix.os }}, Python ${{ matrix.python-version }}, ${{ matrix.deps }} deps)
     runs-on: ${{ matrix.os }}
-    # Ten minutes had under a minute of headroom on the slowest measured
-    # Windows 3.10 runner: the declared-load differential adds about 126 s
-    # there. Sharing one head run per scenario removes a child and a fixture
-    # rebuild from each differential row, but the slow case still sits inside
-    # 60 s of the ten-minute cap, so the job gets twelve minutes. The module is
-    # inside its 180 s target; no scale or operation deadline changes.
-    timeout-minutes: 12
+    # Fifteen minutes covers the slowest recorded test leg plus the new
+    # differential module. The worst recorded leg was about 671 s at 5255dd4,
+    # the docs-only head f6e3713 took 644 s, and this module targets under
+    # 120 s on windows-latest: about 671 + 120 = 791 s against 900 s, about
+    # 109 s of headroom (docs/db-check-export-load-rfc.md sections 7.4, 7.5).
+    # No scale or operation deadline changes.
+    timeout-minutes: 15
     strategy:
       # Let every combination finish, so one failure does not hide another.
       fail-fast: false
@@ -106,9 +106,23 @@ jobs:
           git worktree add --detach "$base" 11432aae12882ccb180493e77601bd75a656127b
           test "$(git -C "$base" rev-parse HEAD)" = "11432aae12882ccb180493e77601bd75a656127b"
 
+      # The db-check and db-export differential arm compares the head against
+      # the pinned base in docs/db-check-export-load-rfc.md. It is a second,
+      # independent fetch and worktree; a failed fetch, worktree or HEAD check
+      # fails the job with no fallback.
+      - name: Materialize the pinned db base
+        shell: bash
+        run: |
+          set -euo pipefail
+          base="${{ runner.temp }}/rungraph-base-db"
+          git fetch --no-tags --depth=1 origin 194ebf470ef9d3a1489338d6f57b1f3581746661
+          git worktree add --detach "$base" 194ebf470ef9d3a1489338d6f57b1f3581746661
+          test "$(git -C "$base" rev-parse HEAD)" = "194ebf470ef9d3a1489338d6f57b1f3581746661"
+
       - name: Run tests
         env:
           RUNEVIDENCE_DIFF_BASE: ${{ runner.temp }}/rungraph-base
+          RUNEVIDENCE_DIFF_BASE_DB: ${{ runner.temp }}/rungraph-base-db
         run: python -m pytest
 
   # Advisory Linux scale and memory measurements. This is NOT a required
