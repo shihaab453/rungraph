@@ -19,6 +19,8 @@ import hashlib
 import json
 import os
 import shutil
+import sys
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -28,12 +30,22 @@ import pytest
 
 import scale_harness
 import tensorboard_builder as tb
+from discover_errors import discover_earlier_errors
 from runevidence.checks import run_checks
 from runevidence.checks import files as check_files
 from runevidence.manifest import dump_manifest, load_manifest
 from runevidence.models import Manifest05
 from runevidence.tensorboard_events import MAX_SUMMARY_BYTES
 from runevidence.workspace import WORKSPACE_FILENAME, load_workspace
+from runevidence.workspace import (
+    CONSTRUCTION_REFUSAL,
+    NESTING_REFUSAL,
+    PROCESS_FLOOR_MB,
+    _PathIndex,
+    _nested_messages,
+    _preflight,
+    discover,
+)
 from runevidence.workspace_graph import (
     build_graph,
     claim_states,
@@ -272,6 +284,121 @@ def _document_bytes(document: dict[str, Any]) -> bytes:
     return json.dumps(document, separators=(",", ":"), ensure_ascii=True).encode(
         "utf-8"
     )
+
+
+# --- discover fixtures -----------------------------------------------------
+
+DISCOVER_CJK = "\u4e2d"
+DISCOVER_CHAIN_DEPTH = 9
+DISCOVER_CHAIN_COMPONENT = DISCOVER_CJK * 84  # 252 UTF-8 bytes, under the 255 limit
+DISCOVER_BOUNDARY_LEAVES = 700
+DISCOVER_BOUNDARY_REFUSED_LEAVES = 710
+
+
+def build_discover_boundary(root: Path, leaves: int = DISCOVER_BOUNDARY_LEAVES) -> None:
+    """A synthetic boundary pair: a root key, a 9-deep CJK chain and leaves.
+
+    The 84-CJK chain component and the 87-character leaf are an in-process
+    approximation of the RFC boundary fixture, not its measured 859-character
+    leaf, so the row reproduces the accept/refuse split rather than the exact
+    RFC predictions of 198.10 / 200.42 MiB. The RFC's own measurements are
+    167.65 / 177.48 MiB for boundary-700 and 170.06 / 179.28 MiB for
+    boundary-710; the 710 row is uncapped in that record.
+    """
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "runevidence.json").write_text(
+        json.dumps(_member_manifest("root"), sort_keys=True), encoding="utf-8"
+    )
+    current = root
+    for depth in range(DISCOVER_CHAIN_DEPTH):
+        current = current / DISCOVER_CHAIN_COMPONENT
+        current.mkdir()
+        (current / "runevidence.json").write_text(
+            json.dumps(_member_manifest(f"chain-{depth}"), sort_keys=True),
+            encoding="utf-8",
+        )
+    for leaf in range(leaves):
+        folder = current / (DISCOVER_CJK * 84 + f"{leaf:03d}")
+        folder.mkdir()
+        (folder / "runevidence.json").write_text(
+            json.dumps(_member_manifest(f"leaf-{leaf}"), sort_keys=True),
+            encoding="utf-8",
+        )
+
+
+def build_discover_boundary_refused(root: Path) -> None:
+    """The refused half of the boundary pair: 710 leaves, P = 7,145."""
+    build_discover_boundary(root, DISCOVER_BOUNDARY_REFUSED_LEAVES)
+
+
+def build_discover_fan(root: Path) -> None:
+    """The RFC fan: root, 62 chain keys and 9,937 leaves at depth 63."""
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "runevidence.json").write_text(
+        json.dumps(_member_manifest("root"), sort_keys=True), encoding="utf-8"
+    )
+    current = root
+    for depth in range(62):
+        current = current / f"c{depth:02d}"
+        current.mkdir()
+        (current / "runevidence.json").write_text(
+            json.dumps(_member_manifest(f"chain-{depth}"), sort_keys=True),
+            encoding="utf-8",
+        )
+    for leaf in range(9_937):
+        folder = current / f"l{leaf:031d}"
+        folder.mkdir()
+        (folder / "runevidence.json").write_text(
+            json.dumps(_member_manifest(f"leaf-{leaf}"), sort_keys=True),
+            encoding="utf-8",
+        )
+
+
+DISCOVER_P65_SIBLINGS = 65
+DISCOVER_P65_ARTIFACTS = 5_000
+
+
+def build_discover_p65(root: Path) -> None:
+    """A valid root plus 65 invalid sibling manifests (the refused P=65 row).
+
+    Each manifest carries 5,000 three-field invalid artifact entries, so its
+    load error is about 1,091,673 characters, the v5 fixture size.
+    """
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "runevidence.json").write_text(
+        json.dumps(_member_manifest("root"), sort_keys=True), encoding="utf-8"
+    )
+    document = {
+        "schema_version": "0.1",
+        "project": {"id": "p", "name": "p"},
+        "artifacts": [
+            {"id": "!", "path": "", "sha256": "zz"}
+            for _ in range(DISCOVER_P65_ARTIFACTS)
+        ],
+    }
+    raw = json.dumps(document, separators=(",", ":")).encode("utf-8")
+    for sibling in range(DISCOVER_P65_SIBLINGS):
+        folder = root / f"bad-{sibling:02d}"
+        folder.mkdir()
+        (folder / "runevidence.json").write_bytes(raw)
+
+
+def build_discover_last_manifest(root: Path, source_bytes: int) -> None:
+    """A valid root manifest plus one child padded to ``source_bytes``."""
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "runevidence.json").write_text(
+        json.dumps(_member_manifest("root"), sort_keys=True), encoding="utf-8"
+    )
+    child = root / "z-padded"
+    child.mkdir()
+    core = json.dumps(_member_manifest("padded"), sort_keys=True).encode("utf-8")
+    padding = source_bytes - len(core)
+    if padding < 0:
+        raise AssertionError("the padded manifest is smaller than its JSON")
+    with (child / "runevidence.json").open("wb") as handle:
+        handle.write(core)
+        handle.write(b" " * padding)
+
 
 
 # --- session fixtures ------------------------------------------------------
@@ -528,6 +655,18 @@ class ScaleFixtures:
             self._document_root = self._charge(build)
         return self._document_root
 
+    def discover_root(self, name: str, builder) -> Path:
+        if name in self._roots:
+            return self._roots[name]
+
+        def build() -> Path:
+            root = self.roots / name
+            builder(root)
+            return root
+
+        self._roots[name] = self._charge(build)
+        return self._roots[name]
+
     def write_spec(self, name: str, spec: dict[str, Any]) -> Path:
         path = self.specs / f"{name}.json"
         path.write_text(json.dumps(spec), encoding="utf-8")
@@ -719,6 +858,143 @@ def _prepare_tag_inventory(spec: dict[str, Any]) -> Plan:
     return Plan(operation, describe)
 
 
+def _discover_index(root: Path, members: list[Any]) -> _PathIndex | None:
+    index = _PathIndex()
+    for order, item in enumerate(members):
+        resolved = root if item.path == "." else root / item.path
+        if not index.insert(resolved.resolve(), item.path, order):
+            return None
+    return index
+
+
+def _discover_facts(root: Path) -> dict[str, Any]:
+    """The exact P, n and predicted peak, recomputed off the measured window."""
+    result = discover(root)
+    index = _discover_index(root, result.members)
+    if index is None:
+        return {"P": 0, "predicted_mb": None, "f0_mb": PROCESS_FLOOR_MB,
+                "refused": "construction"}
+    earlier = discover_earlier_errors(result.errors, result.members)
+    preflight = _preflight(index, result.members, earlier, str(result.root))
+    return {
+        "P": preflight.p,
+        "n": preflight.n,
+        "c": preflight.c,
+        "predicted_mb": preflight.predicted_mb,
+        "predicted_ref_mb": preflight.predicted_ref_mb,
+        "earlier_errors": len(earlier),
+        "f0_mb": PROCESS_FLOOR_MB,
+    }
+
+
+def _prepare_discover(spec: dict[str, Any]) -> Plan:
+    root = Path(spec["root"]).resolve()
+    flow = spec.get("discover_flow", "json")
+    capture = bool(spec.get("capture", False))
+    facts = _discover_facts(root)
+    if flow == "init":
+        arguments = ["init", str(root)]
+    elif flow == "text":
+        arguments = ["discover", str(root)]
+    else:
+        arguments = ["discover", "--json", str(root)]
+
+    output_path: Path | None = None
+    if capture:
+        # Capture to a file, not a StringIO: the refused P=65 payload is more
+        # than 100 MiB of JSON, and holding it in memory inside the measured
+        # window would inflate the peak the row is meant to check.
+        fd, name = tempfile.mkstemp(
+            prefix=f"discover-{root.name}-{flow}-", suffix=".out", dir=root.parent
+        )
+        os.close(fd)
+        output_path = Path(name)
+
+    def operation() -> Any:
+        from runevidence.rungraph_cli import main
+
+        saved = sys.stdout
+        if capture:
+            sink = open(output_path, "w", encoding="utf-8")
+        else:
+            sink = open(os.devnull, "w", encoding="utf-8")
+        sys.stdout = sink
+        try:
+            code = main(arguments)
+        finally:
+            sys.stdout = saved
+            sink.close()
+        if capture:
+            return code, output_path
+        return code
+
+    def describe(result: Any) -> dict[str, Any]:
+        if capture:
+            code, path = result
+            captured = dict(facts)
+            captured["output_bytes"] = path.stat().st_size
+            output = path.read_text(encoding="utf-8")
+            payload = json.loads(output)
+            if isinstance(payload, dict):
+                if "errors" in payload:
+                    captured["errors"] = payload["errors"]
+                    captured["error_count"] = len(payload["errors"])
+                if isinstance(payload.get("error"), dict):
+                    captured["message"] = payload["error"].get("message")
+            path.unlink(missing_ok=True)
+            return {**captured, "exit_code": code, "flow": flow}
+        return {**facts, "exit_code": result, "flow": flow}
+
+    return Plan(operation, describe)
+
+
+def _prepare_discover_reference(spec: dict[str, Any]) -> Plan:
+    """The uncapped reference emitter for one refused discover shape."""
+    root = Path(spec["root"]).resolve()
+    result = discover(root)
+    index = _discover_index(root, result.members)
+    if index is None:
+        raise AssertionError("the reference shape was construction-refused")
+    earlier = discover_earlier_errors(result.errors, result.members)
+    preflight = _preflight(index, result.members, earlier, str(result.root))
+    facts = {
+        "P": preflight.p,
+        "n": preflight.n,
+        "c": preflight.c,
+        "predicted_mb": preflight.predicted_mb,
+        "f0_mb": PROCESS_FLOOR_MB,
+    }
+
+    def operation() -> None:
+        errors = list(earlier)
+        errors.extend(_nested_messages(index))
+        payload = {
+            "format": "rungraph-discover",
+            "version": "0.1",
+            "root": str(result.root),
+            "members": [
+                {
+                    "path": item.path,
+                    "id": item.id,
+                    "stable": item.stable,
+                    "loads": item.loads,
+                    "schema_version": item.schema_version,
+                    "duplicate": item.duplicate,
+                    "error": item.error,
+                    "check": None,
+                }
+                for item in result.members
+            ],
+            "errors": errors,
+            "exit_code": 2,
+        }
+        text = json.dumps(payload, indent=2, sort_keys=False)
+        with open(os.devnull, "w", encoding="utf-8") as sink:
+            sink.write(text)
+
+    return Plan(operation, lambda _result: dict(facts))
+
+
 def _prepare_contract_sleep(spec: dict[str, Any]) -> Plan:
     time.sleep(float(spec.get("prepare_seconds", 0.0)))
 
@@ -892,6 +1168,9 @@ _PREPARE: dict[str, Callable[[dict[str, Any]], Plan]] = {
     "v3_claims": _prepare_workspace_claims,
     "v4_tags": _prepare_tag_inventory,
     "contract_sleep": _prepare_contract_sleep,
+    "discover_boundary": _prepare_discover,
+    "discover_fan": _prepare_discover,
+    "discover_fan_reference": _prepare_discover_reference,
     "fingerprint_500k": _prepare_fingerprint,
     "fingerprint_195k_compare": _prepare_fingerprint_compare,
     "fingerprint_depth_480": _prepare_fingerprint_depth,
@@ -942,8 +1221,66 @@ def _probe_reset_proof(spec: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _probe_discover_last_manifest(spec: dict[str, Any]) -> dict[str, Any]:
+    """Sample VmRSS before and after the loop-reference release, in process."""
+    import weakref
+
+    from runevidence import workspace as workspace_module
+
+    root = Path(spec["root"])
+    source_bytes = int(spec["source_bytes"])
+    build_discover_last_manifest(root, source_bytes)
+    expected_loads = sum(1 for _ in root.rglob("runevidence.json"))
+    real_load = workspace_module.load_manifest
+    real_lstat = os.lstat
+    references: list[Any] = []
+    state: dict[str, Any] = {
+        "control_rss_kb": None,
+        "released_rss_kb": None,
+        "last_load_alive": None,
+    }
+
+    def tracked(path):
+        loaded = real_load(path)
+        references.append(weakref.ref(loaded))
+        # The loop variable still holds this load, so this is the pre-release
+        # resident size at the stop of the member loop.
+        rss, _peak = scale_harness.read_vm()
+        state["control_rss_kb"] = rss
+        return loaded
+
+    def probing_lstat(path, *args, **kwargs):
+        if (
+            state["released_rss_kb"] is None
+            and len(references) >= expected_loads
+            and os.fspath(path).endswith("runevidence.json")
+        ):
+            # The duplicate pass is the first lstat after the member loop, so
+            # the loop reference must be gone by now.
+            state["last_load_alive"] = references[-1]() is not None
+            rss, _peak = scale_harness.read_vm()
+            state["released_rss_kb"] = rss
+        return real_lstat(path, *args, **kwargs)
+
+    workspace_module.load_manifest = tracked
+    os.lstat = probing_lstat
+    try:
+        result = discover(root)
+    finally:
+        os.lstat = real_lstat
+        workspace_module.load_manifest = real_load
+    if state["released_rss_kb"] is None:
+        raise AssertionError("the duplicate pass did not sample the release")
+    return {
+        **state,
+        "source_bytes": source_bytes,
+        "errors": len(result.errors),
+    }
+
+
 _PROBES: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
     "reset_proof": _probe_reset_proof,
+    "discover_last_manifest": _probe_discover_last_manifest,
 }
 
 

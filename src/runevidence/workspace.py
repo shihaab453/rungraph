@@ -11,6 +11,7 @@ import os
 import re
 import stat
 
+from array import array
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
@@ -490,6 +491,633 @@ class Discovery:
         return 2 if self.errors else 0
 
 
+# --- discovery nesting preflight -------------------------------------------
+#
+# The nesting phase used to compare every ordered pair of resolved folders with
+# ``outer in inner.parents``: n(n-1) pair tests and one Path per ancestor. The
+# preflight below replaces the resolved dict with a component trie keyed from
+# the volume anchor, counts the nested pairs exactly, and refuses a payload
+# that cannot fit the output budget before any message or serializer copy is
+# allocated. See docs/discover-preflight-budget-rfc.md (v13).
+
+PROCESS_FLOOR_MB = 35.2
+NESTING_BUDGET_MB = 200.0
+PREFLIGHT_MARGIN = 1.20
+MIB = 1024 * 1024
+
+TRIE_NODE_BYTES = 73
+TRIE_EDGE_BYTES = 160
+TRIE_ANCHOR_BYTES = TRIE_NODE_BYTES + TRIE_EDGE_BYTES  # 233
+CONSTRUCTION_LIMIT_BYTES = 144_004_437
+
+STRING_HEADER_ASCII = 49
+STRING_HEADER_WIDE = 76
+
+MEMBER_SLOT_BYTES = 8
+MEMBER_FIXED_BYTES = 512
+MEMBER_JSON_TOKEN_BYTES = 896
+KEY_SLOT_BYTES = 8
+ERROR_SLOT_BYTES = 9
+ERROR_JSON_TOKEN_BYTES = 64
+PAIR_INDEX_BYTES = 4
+# The pair index is charged at its exact CPython allocation, not the RFC's
+# rounded ``4 B per pair, 1.06 overalloc`` plus ``64 B per outer`` terms. On a
+# 64-bit build an ``array('i')`` object is 80 B, and its data block holds
+# ``capacity(k) * 4`` bytes where an append-grown array steps 4, 8, 16, 25, 34,
+# 44, 54, 65, 77, 89, 102, ... (CPython ``array_resize`` allocates
+# ``newsize + (newsize >> 4) + (3 if size < 8 else 7)``). ``_pair_buckets``
+# pre-sizes the outer list so its exact allocation is 56 B plus 8 B per bucket.
+# This is an RFC erratum for the docs unit, not a cap change. The flat 96 B per
+# outer term missed the short-bucket capacity: 454 22-key chains retain
+# 1,425,616 B against the old 1,403,514 B charge, 909 chains 2,854,316 B
+# against 2,810,119 B, 400 25-key chains 1,481,656 B against 1,468,800 B, and
+# 11 nested directories 1,344 B against 1,289.20 B. The shortfall stayed inside
+# the 1.20 margin, but the model claim was false.
+ARRAY_OBJECT_BYTES = 80
+BUCKET_LIST_OVERHEAD_BYTES = 56
+BUCKET_LIST_SLOT_BYTES = 8
+COUNT_METADATA_BYTES = 640
+
+NESTED_PREFIX = "nested manifest: "
+NESTED_SEPARATOR = " is inside "
+NESTED_FRAMING_BYTES = len(NESTED_PREFIX) + len(NESTED_SEPARATOR)  # 28
+CONSTRUCTION_REFUSAL = "discovery path index exceeds the construction budget"
+NESTING_REFUSAL = "nested manifest output exceeds the discovery budget"
+
+
+def _string_width(text: str) -> int:
+    """The compact-``str`` width of one string: 1, 2 or 4 bytes per character."""
+    if text.isascii():
+        # The C-level check keeps the long ASCII rows (the P=0 error payloads)
+        # from paying a Python loop per character.
+        return 1
+    width = 1
+    for char in text:
+        code = ord(char)
+        if code > 0xFFFF:
+            return 4
+        if code > 0x7F:
+            width = 2
+    return width
+
+
+def _internal(text: str) -> int:
+    """The retained model size of one compact ``str`` (RFC section 5.1)."""
+    width = _string_width(text)
+    header = STRING_HEADER_ASCII if width == 1 else STRING_HEADER_WIDE
+    return header + width * len(text)
+
+
+def _array_capacity(count: int) -> int:
+    """The allocated slot count of ``array('i')`` after ``count`` appends.
+
+    CPython ``array_resize`` bypasses reallocation while the allocated block
+    has unused slots. When it does grow, it sets the new capacity to
+    ``newsize + (newsize >> 4) + (3 if size < 8 else 7)``, so the growth points
+    are 4, 8, 16, 25, 34, 44, 54, 65, 77, 89, 102, ... (the sequence documented
+    in ``Modules/arraymodule.c``).
+    """
+    capacity = 0
+    while capacity < count:
+        newsize = capacity + 1
+        capacity = newsize + (newsize >> 4) + (3 if capacity < 8 else 7)
+    return capacity
+
+
+def _bucket_index_bytes(hits: list[int]) -> int:
+    """The exact retained size of the pair index for the ``hits`` bucket sizes.
+
+    One ``array('i')`` object plus its append-grown data block per outer, and
+    the pre-sized outer list at 56 B plus 8 B per slot. Called before ``hits``
+    is released, so the decision charges the storage the emission pass will
+    actually allocate.
+    """
+    n = len(hits)
+    total = BUCKET_LIST_OVERHEAD_BYTES + BUCKET_LIST_SLOT_BYTES * n
+    capacities: dict[int, int] = {}
+    for count in hits:
+        capacity = capacities.get(count)
+        if capacity is None:
+            capacity = _array_capacity(count)
+            capacities[count] = capacity
+        total += ARRAY_OBJECT_BYTES + PAIR_INDEX_BYTES * capacity
+    return total
+
+
+def _json_char_length(char: str) -> int:
+    code = ord(char)
+    if code < 0x20:
+        return 2 if char in "\b\f\n\r\t" else 6
+    # Everything outside printable ASCII is escaped. DEL (U+007F) is not
+    # printable, so ensure_ascii=True emits the six-byte \u007f for it.
+    if code < 0x7F:
+        return 2 if char in '"\\' else 1
+    if code <= 0xFFFF:
+        return 6
+    return 12
+
+
+def _json_escape_length(text: str) -> int:
+    """The ``ensure_ascii=True`` content length of one JSON string."""
+    if text.isascii() and text.isprintable():
+        # Only the quote and the backslash cost two bytes in printable ASCII.
+        return len(text) + text.count('"') + text.count("\\")
+    return sum(_json_char_length(char) for char in text)
+
+
+def _json_string_length(text: str) -> int:
+    return 2 + _json_escape_length(text)
+
+
+def _json_dict_length(items: list[tuple[int, int]], level: int) -> int:
+    """The ``json.dumps(indent=2)`` length of a dict of item lengths."""
+    count = len(items)
+    if count == 0:
+        return 2
+    key_indent = 2 * (level + 1)
+    body = sum(key_indent + key_len + 2 + value_len for key_len, value_len in items)
+    return 1 + 1 + body + 2 * (count - 1) + 1 + 2 * level + 1
+
+
+def _json_list_length(count: int, total: int, level: int) -> int:
+    """The ``json.dumps(indent=2)`` length of a list of ``count`` item lengths."""
+    if count == 0:
+        return 2
+    item_indent = 2 * (level + 1)
+    return 1 + 1 + count * item_indent + total + 2 * (count - 1) + 1 + 2 * level + 1
+
+
+def _member_json_length(item: "DiscoveredMember") -> int:
+    fields = [
+        (_json_string_length("path"), _json_string_length(item.path)),
+        (_json_string_length("id"), _json_string_length(item.id)),
+        (_json_string_length("stable"), 4 if item.stable else 5),
+        (_json_string_length("loads"), 4 if item.loads else 5),
+        (
+            _json_string_length("schema_version"),
+            4 if item.schema_version is None else _json_string_length(item.schema_version),
+        ),
+        (_json_string_length("duplicate"), 4 if item.duplicate else 5),
+        (
+            _json_string_length("error"),
+            4 if item.error is None else _json_string_length(item.error),
+        ),
+        (_json_string_length("check"), 4),
+    ]
+    return _json_dict_length(fields, level=2)
+
+
+def _discover_payload_length(
+    root_text: str,
+    members: list["DiscoveredMember"],
+    earlier_errors: list[str],
+    nested_count: int,
+    nested_literal_total: int,
+    *,
+    member_json_total: Optional[int] = None,
+) -> int:
+    """The exact length of ``json.dumps(payload, indent=2)`` for ``discover``."""
+    if member_json_total is None:
+        member_json_total = sum(_member_json_length(item) for item in members)
+    members_block = _json_list_length(len(members), member_json_total, level=1)
+    earlier_total = sum(_json_string_length(text) for text in earlier_errors)
+    error_count = len(earlier_errors) + nested_count
+    errors_block = _json_list_length(
+        error_count, earlier_total + nested_literal_total, level=1
+    )
+    exit_code = 2 if error_count else 0
+    fields = [
+        (_json_string_length("format"), _json_string_length("rungraph-discover")),
+        (_json_string_length("version"), _json_string_length("0.1")),
+        (_json_string_length("root"), _json_string_length(root_text)),
+        (_json_string_length("members"), members_block),
+        (_json_string_length("errors"), errors_block),
+        (_json_string_length("exit_code"), len(str(exit_code))),
+    ]
+    return _json_dict_length(fields, level=0)
+
+
+def _init_envelope_length(message_literal: int) -> int:
+    """The exact length of the ``_error("init", "discovery", message)`` envelope."""
+    inner = _json_dict_length(
+        [
+            (_json_string_length("code"), _json_string_length("discovery")),
+            (_json_string_length("message"), message_literal),
+        ],
+        level=1,
+    )
+    fields = [
+        (_json_string_length("format"), _json_string_length("rungraph-error")),
+        (_json_string_length("version"), _json_string_length("0.1")),
+        (_json_string_length("command"), _json_string_length("init")),
+        (_json_string_length("error"), inner),
+        (_json_string_length("exit_code"), 1),
+    ]
+    return _json_dict_length(fields, level=0)
+
+
+class _TrieNode:
+    """One distinct resolved component."""
+
+    __slots__ = ("parent", "children", "slot")
+
+    def __init__(self, parent: int) -> None:
+        self.parent = parent
+        self.children: dict[str, int] = {}
+        self.slot = -1
+
+
+def _component_key(part: str, windows: bool) -> str:
+    """The delivered ``Path`` key for one component.
+
+    On Windows the delivered comparison is ``component.lower()`` (``str.lower``)
+    through ``PurePath._str_normcase``: never ``ntpath.normcase`` and never
+    ``str.casefold``. POSIX and macOS compare the exact component.
+    """
+    return part.lower() if windows else part
+
+
+def _split_anchor(parts: tuple[str, ...], windows: bool) -> tuple[str, tuple[str, ...]]:
+    """Split a resolved path into its volume token and its components below it."""
+    first = parts[0]
+    if not windows:
+        return first, parts[1:]
+    # A drive token is ``C:`` (``parts[0]`` is ``C:\\``) and a UNC share is
+    # ``\\\\server\\share`` (``parts[0]`` carries the trailing separator).
+    return first.rstrip("\\"), parts[1:]
+
+
+class _PathIndex:
+    """The component trie, the key slot list and the construction guard."""
+
+    def __init__(self, *, windows: Optional[bool] = None) -> None:
+        self.windows = os.name == "nt" if windows is None else windows
+        self.nodes: list[_TrieNode] = []
+        self.slots: list[int] = []
+        self.paths: list[str] = []
+        self.folders: list[int] = []
+        self.trie_bytes = 0
+        self.cache_bytes = 0
+        self._anchor: Optional[str] = None
+        self._anchors: dict[str, int] = {}
+        self._multi = False
+        self._volumes = 0
+        self._components = 0
+
+    @property
+    def g_bytes(self) -> int:
+        return self.trie_bytes + self.cache_bytes
+
+    @property
+    def n(self) -> int:
+        return len(self.slots)
+
+    @property
+    def c(self) -> int:
+        return self._components
+
+    @property
+    def v(self) -> int:
+        return self._volumes
+
+    def _grow(self, amount: int, *, trie: bool) -> bool:
+        """Check one write against the construction cap, then retain it."""
+        if amount > 0 and self.g_bytes + amount > CONSTRUCTION_LIMIT_BYTES:
+            return False
+        if trie:
+            self.trie_bytes += amount
+        else:
+            self.cache_bytes += amount
+        return True
+
+    def insert(self, resolved, relative_path: str, folder_index: int) -> bool:
+        """Insert one resolved folder path. Returns False at a refused write."""
+        anchor, components = _split_anchor(resolved.parts, self.windows)
+        node = self._anchor_node(anchor)
+        if node is None:
+            return False
+        for part in components:
+            key = _component_key(part, self.windows)
+            children = self.nodes[node].children
+            child = children.get(key)
+            if child is None:
+                if not self._grow(TRIE_ANCHOR_BYTES + _internal(key), trie=True):
+                    return False
+                child = len(self.nodes)
+                self.nodes.append(_TrieNode(node))
+                children[key] = child
+                self._components += 1
+            node = child
+        return self._record_key(node, relative_path, folder_index)
+
+    def _anchor_node(self, anchor: str) -> Optional[int]:
+        key = anchor.lower() if self.windows else anchor
+        if self._anchor is None:
+            # The root node and its string are one write, charged once. On
+            # Windows the trie stores the lowered key, so the charge follows
+            # that token, not the original spelling.
+            if not self._grow(TRIE_NODE_BYTES + _internal(key), trie=True):
+                return None
+            self._anchor = key
+            self._anchors[key] = 0
+            self.nodes.append(_TrieNode(-1))
+            return 0
+        existing = self._anchors.get(key)
+        if existing is not None:
+            return existing
+        if not self._multi:
+            # Promote the folded volume root to an anchor under a synthetic
+            # root. The promotion is one anchor write minus its string: the
+            # 73 B synthetic root node and the 160 B edge to the promoted
+            # anchor. The anchor string token is unchanged.
+            if not self._grow(TRIE_ANCHOR_BYTES, trie=True):
+                return None
+            self._multi = True
+            self._volumes = 1
+        if not self._grow(TRIE_ANCHOR_BYTES + _internal(key), trie=True):
+            return None
+        index = len(self.nodes)
+        self.nodes.append(_TrieNode(-1))
+        self._anchors[key] = index
+        self._volumes += 1
+        return index
+
+    def _record_key(self, node: int, relative_path: str, folder_index: int) -> bool:
+        slot = self.nodes[node].slot
+        if slot < 0:
+            # The key slot and the cached path are one write: compute the
+            # whole size, check it, and only then retain the slot and the
+            # path. A refused key leaves no half-record behind. RFC erratum
+            # for the docs unit: section 2.1 lists the slot and the cached
+            # path as separate writes, but the implementation checks and
+            # discards them together, which is the stronger guarantee.
+            path_bytes = _internal(relative_path)
+            if not self._grow(KEY_SLOT_BYTES + path_bytes, trie=False):
+                return False
+            slot = len(self.slots)
+            self.nodes[node].slot = slot
+            self.slots.append(node)
+            self.paths.append(relative_path)
+            self.folders.append(folder_index)
+            return True
+        # A repeated resolved key keeps its first slot and takes the later
+        # folder as the survivor: dict last-value-wins with first-key order.
+        if not self._grow(_internal(relative_path) - _internal(self.paths[slot]), trie=False):
+            return False
+        self.paths[slot] = relative_path
+        self.folders[slot] = folder_index
+        return True
+
+    def _ancestor_slots(self, slot: int):
+        """Yield the key slots of the ancestor nodes, nearest first."""
+        parent = self.nodes[self.slots[slot]].parent
+        while parent >= 0:
+            other = self.nodes[parent].slot
+            if other >= 0:
+                yield other
+            parent = self.nodes[parent].parent
+
+
+@dataclass
+class _Preflight:
+    """The exact nesting preflight, including the post-refusal projection."""
+
+    p: int
+    n: int
+    m: int
+    c: int
+    v: int
+    trie_bytes: int
+    cache_bytes: int
+    member_bytes: int
+    count_bytes: int
+    error_bytes: int
+    chars: int
+    pair_index_bytes: int
+    text_bytes: float
+    json_bytes: float
+    init_bytes: float
+    predicted_mb: float
+    error_ref_bytes: int
+    text_ref_bytes: float
+    json_ref_bytes: float
+    init_ref_bytes: float
+    predicted_ref_mb: float
+
+
+def _members_bytes(members: list["DiscoveredMember"]) -> int:
+    total = (MEMBER_SLOT_BYTES + MEMBER_FIXED_BYTES) * len(members)
+    for item in members:
+        total += _internal(item.path) + _internal(item.id) + _internal(item.manifest)
+        if item.schema_version is not None:
+            total += _internal(item.schema_version)
+        if item.error is not None:
+            total += _internal(item.error)
+    return total
+
+
+def _preflight(
+    index: _PathIndex,
+    members: list["DiscoveredMember"],
+    earlier_errors: list[str],
+    root_text: str,
+) -> _Preflight:
+    """Count the nested pairs exactly and evaluate both payload states."""
+    n = index.n
+    m = len(members)
+    earlier_count = len(earlier_errors)
+    earlier_chars = 0
+    earlier_width = 1
+    earlier_escape = 0
+    earlier_internal = 0
+    for text in earlier_errors:
+        length = len(text)
+        width = _string_width(text)
+        earlier_chars += length
+        earlier_escape += _json_escape_length(text)
+        earlier_internal += _internal(text)
+        if width > earlier_width:
+            earlier_width = width
+
+    # Count pass. ``metadata`` is ``Q``: one repr string per distinct key plus
+    # the 640 B per-key term. It is released before the pair index is built.
+    metadata: list[tuple[int, int, int]] = []
+    count_bytes = COUNT_METADATA_BYTES * n
+    for slot in range(n):
+        path_repr = repr(index.paths[slot])
+        count_bytes += _internal(path_repr)
+        metadata.append(
+            (len(path_repr), _string_width(path_repr), _json_escape_length(path_repr))
+        )
+    p = 0
+    hits = [0] * n
+    chars = 0
+    escape_total = 0
+    nested_internal = 0
+    nested_width = 1
+    for slot in range(n):
+        inner_len, inner_width, inner_escape = metadata[slot]
+        for outer in index._ancestor_slots(slot):
+            outer_len, outer_width, outer_escape = metadata[outer]
+            p += 1
+            hits[outer] += 1
+            length = NESTED_FRAMING_BYTES + inner_len + outer_len
+            chars += length
+            escape_total += NESTED_FRAMING_BYTES + inner_escape + outer_escape
+            width = inner_width if inner_width > outer_width else outer_width
+            if width > nested_width:
+                nested_width = width
+            header = STRING_HEADER_ASCII if width == 1 else STRING_HEADER_WIDE
+            nested_internal += header + width * length
+    del metadata
+    # The exact bucket storage is summed while every bucket size is known.
+    # ``hits`` is part of the count metadata and is released immediately after
+    # the charge, before the emission pass allocates the buckets.
+    pair_index = _bucket_index_bytes(hits)
+    del hits
+
+    # ``Q`` was released above (``del metadata``); ``pair_index`` is charged
+    # exactly from ``hits`` before that list is released, and no serializer
+    # copy exists yet.
+
+    trie_bytes = index.trie_bytes
+    cache_bytes = index.cache_bytes
+    member_bytes = _members_bytes(members)
+    member_json_total = sum(_member_json_length(item) for item in members)
+    accepted_errors = earlier_count + p
+    error_bytes = (
+        ERROR_SLOT_BYTES * accepted_errors + earlier_internal + nested_internal
+    )
+    retained = trie_bytes + cache_bytes + member_bytes + error_bytes
+    count_phase = retained + count_bytes
+    text_bytes = max(count_phase, retained + pair_index + MIB)
+
+    nested_literal_total = 2 * p + escape_total
+    o_json = _discover_payload_length(
+        root_text,
+        members,
+        earlier_errors,
+        p,
+        nested_literal_total,
+        member_json_total=member_json_total,
+    )
+    json_bytes = max(
+        count_phase,
+        retained
+        + 2 * o_json
+        + MEMBER_JSON_TOKEN_BYTES * m
+        + ERROR_JSON_TOKEN_BYTES * accepted_errors,
+    )
+
+    join_chars = earlier_chars + chars + 2 * max(0, accepted_errors - 1)
+    join_width = max(1, earlier_width, nested_width) if accepted_errors else 1
+    join_header = STRING_HEADER_ASCII if join_width == 1 else STRING_HEADER_WIDE
+    join_bytes = join_header + join_width * join_chars
+    o_init = _init_envelope_length(
+        2 + earlier_escape + escape_total + 2 * max(0, accepted_errors - 1)
+    )
+    init_bytes = max(count_phase, retained + join_bytes + 2 * o_init)
+    predicted_mb = PROCESS_FLOOR_MB + PREFLIGHT_MARGIN * max(
+        text_bytes, json_bytes, init_bytes
+    ) / MIB
+
+    # The post-refusal projection: one 51-byte string in the nested block's
+    # place, e = earlier + 1, and the count-phase term kept.
+    refused_errors = earlier_count + 1
+    refusal_internal = _internal(NESTING_REFUSAL)
+    error_ref_bytes = (
+        ERROR_SLOT_BYTES * refused_errors + earlier_internal + refusal_internal
+    )
+    retained_ref = trie_bytes + cache_bytes + member_bytes + error_ref_bytes
+    text_ref_bytes = max(retained_ref + count_bytes, retained_ref)
+    o_json_ref = _discover_payload_length(
+        root_text,
+        members,
+        earlier_errors,
+        1,
+        _json_string_length(NESTING_REFUSAL),
+        member_json_total=member_json_total,
+    )
+    json_ref_bytes = max(
+        retained_ref + count_bytes,
+        retained_ref
+        + 2 * o_json_ref
+        + MEMBER_JSON_TOKEN_BYTES * m
+        + ERROR_JSON_TOKEN_BYTES * refused_errors,
+    )
+    refusal_escape = _json_escape_length(NESTING_REFUSAL)
+    ref_join_chars = (
+        earlier_chars + len(NESTING_REFUSAL) + 2 * max(0, refused_errors - 1)
+    )
+    ref_join_width = max(1, earlier_width, _string_width(NESTING_REFUSAL))
+    ref_join_header = (
+        STRING_HEADER_ASCII if ref_join_width == 1 else STRING_HEADER_WIDE
+    )
+    ref_join_bytes = ref_join_header + ref_join_width * ref_join_chars
+    o_init_ref = _init_envelope_length(
+        2 + earlier_escape + refusal_escape + 2 * max(0, refused_errors - 1)
+    )
+    init_ref_bytes = max(
+        retained_ref + count_bytes, retained_ref + ref_join_bytes + 2 * o_init_ref
+    )
+    predicted_ref_mb = PROCESS_FLOOR_MB + PREFLIGHT_MARGIN * max(
+        text_ref_bytes, json_ref_bytes, init_ref_bytes
+    ) / MIB
+
+    return _Preflight(
+        p=p,
+        n=n,
+        m=m,
+        c=index.c,
+        v=index.v,
+        trie_bytes=trie_bytes,
+        cache_bytes=cache_bytes,
+        member_bytes=member_bytes,
+        count_bytes=count_bytes,
+        error_bytes=error_bytes,
+        chars=chars,
+        pair_index_bytes=pair_index,
+        text_bytes=text_bytes,
+        json_bytes=json_bytes,
+        init_bytes=init_bytes,
+        predicted_mb=predicted_mb,
+        error_ref_bytes=error_ref_bytes,
+        text_ref_bytes=text_ref_bytes,
+        json_ref_bytes=json_ref_bytes,
+        init_ref_bytes=init_ref_bytes,
+        predicted_ref_mb=predicted_ref_mb,
+    )
+
+
+def _pair_buckets(index: _PathIndex) -> list[array]:
+    """Fill the outer-major pair buckets with packed 32-bit slots.
+
+    A list of Python ``int`` objects is 8 bytes of slot plus a 28-byte int
+    per pair, far above the 4 P model. ``array('i')`` stores one 4-byte slot
+    per pair. The outer list is pre-sized rather than built by a comprehension,
+    so the charge in ``_preflight`` is the exact ``56 + 8 * n`` allocation
+    instead of the comprehension's overallocated list.
+    """
+    buckets: list[array] = [None] * index.n  # type: ignore[list-item]
+    for slot in range(index.n):
+        buckets[slot] = array("i")
+    for inner in range(index.n):
+        for outer in index._ancestor_slots(inner):
+            buckets[outer].append(inner)
+    return buckets
+
+
+def _nested_messages(index: _PathIndex):
+    """Yield the nested messages in delivered outer-major, inner-major order."""
+    for outer, bucket in enumerate(_pair_buckets(index)):
+        outer_text = index.paths[outer]
+        for inner in bucket:
+            yield (
+                f"{NESTED_PREFIX}{index.paths[inner]!r}"
+                f"{NESTED_SEPARATOR}{outer_text!r}"
+            )
+
+
 def _iter_manifest_folders(root: Path) -> list[Path]:
     found: list[Path] = []
     stack: list[tuple[Path, int]] = [(root, 0)]
@@ -588,6 +1216,9 @@ def discover(root: Path) -> Discovery:
             entry.error = str(exc)
             result.errors.append(f"{rel}: {exc}")
         result.members.append(entry)
+    # Drop the last successful load before the duplicate pass and the resolved
+    # map: LoadedManifest.source_bytes retains the exact parsed snapshot.
+    loaded = None  # noqa: F841 - release the last manifest's source snapshot
     seen: dict[tuple[int, int], str] = {}
     for folder in folders:
         rel = folder.relative_to(root).as_posix()
@@ -608,15 +1239,21 @@ def discover(root: Path) -> Discovery:
             result.errors.append(f"duplicate manifest: {seen[key]!r} and {folder.relative_to(root).as_posix()!r}")
         else:
             seen[key] = folder.relative_to(root).as_posix()
-    # Nested member folders.
-    resolved = {folder.resolve(): folder for folder in folders}
-    for outer in resolved:
-        for inner in resolved:
-            if inner != outer and outer in inner.parents:
-                result.errors.append(
-                    f"nested manifest: {resolved[inner].relative_to(root).as_posix()!r} is inside "
-                    f"{resolved[outer].relative_to(root).as_posix()!r}"
-                )
+    # Nested member folders: a component trie keyed from the volume anchor,
+    # then an exact count pass and either the delivered emission or one fixed
+    # refusal. A tree refused during construction stops before the count.
+    index = _PathIndex()
+    for order, folder in enumerate(folders):
+        relative = folder.relative_to(root).as_posix()
+        if not index.insert(folder.resolve(), relative, order):
+            result.errors.append(CONSTRUCTION_REFUSAL)
+            return result
+    preflight = _preflight(index, result.members, result.errors, str(result.root))
+    if preflight.p and preflight.predicted_mb > NESTING_BUDGET_MB:
+        result.errors.append(NESTING_REFUSAL)
+        return result
+    if preflight.p:
+        result.errors.extend(_nested_messages(index))
     return result
 
 

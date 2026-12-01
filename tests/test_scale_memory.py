@@ -313,6 +313,303 @@ def test_v4_tag_inventory(scale_fixtures):
     assert sorted(facts["rows"]) == sorted(expected)
 
 
+# --- discover: the nesting preflight rows ----------------------------------
+
+
+DISCOVER_PEAK_MB = 300.0
+
+
+def _assert_discover_report(report: dict, *, peak_mb: float | None = DISCOVER_PEAK_MB,
+                            wall_s: float | None = None) -> None:
+    """A discover row asserts the absolute post-reset peak, not a delta."""
+    assert harness.REPORT_KEYS <= set(report), sorted(report)
+    assert report["outcome"] == "ok", report
+    assert report["reset_gap_kb"] <= harness.RESET_TOLERANCE_KB, report
+    if peak_mb is not None:
+        assert report["peak_kb"] / 1024.0 <= peak_mb, report
+    # The report's own post-reset baseline is the absolute floor, not a
+    # hard-coded F0 constant. It includes whatever the prepare phase retained.
+    baseline_mb = report["baseline_kb"] / 1024.0
+    assert baseline_mb >= 20.0, report
+    assert report["peak_kb"] >= report["baseline_kb"] - harness.RESET_TOLERANCE_KB, report
+    if wall_s is not None:
+        assert report["seconds"] <= wall_s, report
+
+
+def _discover_measure(scale_fixtures, name: str, root: Path, *, vector: str,
+                      flow: str, operation_deadline_s: float,
+                      capture: bool = False):
+    return _measure(
+        scale_fixtures,
+        name,
+        root,
+        vector=vector,
+        prepare_budget_s=600,
+        operation_deadline_s=operation_deadline_s,
+        extra={"discover_flow": flow, "capture": capture},
+    )
+
+
+def _measured_peak_mb(
+    report: dict, facts: dict, *, prediction: str = "predicted_mb"
+) -> float:
+    """Record the measured peak against the row's prediction."""
+    peak_mb = report["peak_kb"] / 1024.0
+    assert peak_mb <= facts[prediction], (peak_mb, facts)
+    print(
+        f"discover peak {peak_mb:.2f} MiB vs {prediction} {facts[prediction]:.2f} MiB "
+        f"(flow={facts.get('flow')}, P={facts.get('P')})"
+    )
+    return peak_mb
+
+
+def _record_refused_peak(report: dict, facts: dict) -> float:
+    """Record a refused row's peak without asserting the pre-refusal model.
+
+    ``predicted_mb`` is the accepted-state prediction the refusal prevents, so
+    comparing the measured peak with it cannot fail. The absolute cap check in
+    ``_assert_discover_report`` is the real assertion here, and
+    ``predicted_ref_mb`` is printed for context. The report's own baseline is
+    the post-reset prepare-phase floor rather than the RFC's ``F0``, so the
+    delta is not comparable to an absolute prediction either.
+    """
+    peak_mb = report["peak_kb"] / 1024.0
+    print(
+        f"discover refused peak {peak_mb:.2f} MiB vs accepted-state "
+        f"predicted_mb {facts['predicted_mb']:.2f} MiB and post-refusal "
+        f"predicted_ref_mb {facts['predicted_ref_mb']:.2f} MiB "
+        f"(baseline {report['baseline_kb'] / 1024.0:.2f} MiB, "
+        f"P={facts.get('P')})"
+    )
+    return peak_mb
+
+
+def test_discover_boundary_json(scale_fixtures):
+    root = scale_fixtures.discover_root(
+        "discover-boundary-json", vectors.build_discover_boundary
+    )
+    report = _discover_measure(
+        scale_fixtures,
+        "discover-boundary-json",
+        root,
+        vector="discover_boundary",
+        flow="json",
+        operation_deadline_s=300,
+        capture=True,
+    )
+    _assert_discover_report(report, peak_mb=200.0, wall_s=300)
+    facts = report["facts"]
+    peak_mb = _measured_peak_mb(report, facts)
+    assert facts["flow"] == "json"
+    assert facts["P"] == 7_045
+    assert facts["predicted_mb"] <= 200.0, facts
+    assert peak_mb < 200.0, report
+    assert facts["exit_code"] == 2
+    # The accepted row emits the nested block, not the refusal.
+    assert facts["error_count"] == 7_045, facts
+    assert all(
+        error.startswith("nested manifest: ") for error in facts["errors"]
+    ), facts["errors"][:3]
+    assert vectors.NESTING_REFUSAL not in facts["errors"]
+    assert facts["output_bytes"] > 0
+
+
+def test_discover_boundary_init(scale_fixtures):
+    root = scale_fixtures.discover_root(
+        "discover-boundary-init", vectors.build_discover_boundary
+    )
+    report = _discover_measure(
+        scale_fixtures,
+        "discover-boundary-init",
+        root,
+        vector="discover_boundary",
+        flow="init",
+        operation_deadline_s=300,
+        capture=True,
+    )
+    _assert_discover_report(report, peak_mb=200.0, wall_s=300)
+    facts = report["facts"]
+    peak_mb = _measured_peak_mb(report, facts)
+    assert facts["flow"] == "init"
+    assert facts["predicted_mb"] <= 200.0, facts
+    assert peak_mb < 200.0, report
+    assert facts["exit_code"] == 2
+    message = facts["message"]
+    assert message.count("nested manifest: ") == 7_045, message[:80]
+    assert vectors.NESTING_REFUSAL not in message
+    assert facts["output_bytes"] > 0
+
+
+def test_discover_boundary_710_json_is_refused(scale_fixtures):
+    root = scale_fixtures.discover_root(
+        "discover-boundary-710", vectors.build_discover_boundary_refused
+    )
+    report = _discover_measure(
+        scale_fixtures,
+        "discover-boundary-710-json",
+        root,
+        vector="discover_boundary",
+        flow="json",
+        operation_deadline_s=300,
+        capture=True,
+    )
+    _assert_discover_report(report, peak_mb=200.0, wall_s=300)
+    facts = report["facts"]
+    _record_refused_peak(report, facts)
+    assert facts["P"] == 7_145
+    assert facts["predicted_mb"] > 200.0, facts
+    assert facts["predicted_ref_mb"] <= 200.0, facts
+    assert facts["exit_code"] == 2
+    assert facts["error_count"] == 1
+    assert facts["errors"] == [vectors.NESTING_REFUSAL], facts["errors"][:3]
+
+
+def test_discover_boundary_710_init_is_refused(scale_fixtures):
+    root = scale_fixtures.discover_root(
+        "discover-boundary-710", vectors.build_discover_boundary_refused
+    )
+    report = _discover_measure(
+        scale_fixtures,
+        "discover-boundary-710-init",
+        root,
+        vector="discover_boundary",
+        flow="init",
+        operation_deadline_s=300,
+        capture=True,
+    )
+    _assert_discover_report(report, peak_mb=200.0, wall_s=300)
+    facts = report["facts"]
+    _record_refused_peak(report, facts)
+    assert facts["P"] == 7_145
+    assert facts["predicted_mb"] > 200.0, facts
+    assert facts["predicted_ref_mb"] <= 200.0, facts
+    assert facts["exit_code"] == 2
+    assert facts["message"] == vectors.NESTING_REFUSAL
+
+
+def test_discover_fan_refuses_before_emission(scale_fixtures):
+    root = scale_fixtures.discover_root("discover-fan", vectors.build_discover_fan)
+    report = _discover_measure(
+        scale_fixtures,
+        "discover-fan",
+        root,
+        vector="discover_fan",
+        flow="json",
+        operation_deadline_s=600,
+        capture=True,
+    )
+    _assert_discover_report(report, wall_s=600)
+    facts = report["facts"]
+    assert facts["P"] == 627_984
+    assert facts["predicted_mb"] > 200.0, facts
+    assert facts["exit_code"] == 2
+    _record_refused_peak(report, facts)
+    # The refusal payload is the one fixed 51-byte string, so the capped run
+    # never allocates the nested block it predicted.
+    assert facts["error_count"] == 1, facts
+    assert facts["errors"] == [vectors.NESTING_REFUSAL], facts
+    assert len(vectors.NESTING_REFUSAL.encode("utf-8")) == 51
+    assert len(facts["errors"][0].encode("utf-8")) == 51
+    # The member list still dominates this payload (about 7.2 MiB); the nested
+    # block it replaced was 272 MiB of JSON.
+    assert facts["output_bytes"] < 16 * 1024 * 1024, facts
+
+
+def test_discover_fan_reference_emitter(scale_fixtures):
+    root = scale_fixtures.discover_root("discover-fan", vectors.build_discover_fan)
+    report = _measure(
+        scale_fixtures,
+        "discover-fan-reference",
+        root,
+        vector="discover_fan_reference",
+        prepare_budget_s=600,
+        operation_deadline_s=600,
+    )
+    assert report["outcome"] == "ok", report
+    facts = report["facts"]
+    peak_mb = report["peak_kb"] / 1024.0
+    assert facts["P"] == 627_984
+    assert peak_mb <= facts["predicted_mb"], (peak_mb, facts)
+    # The uncapped emitter is the reference the prediction must cover.
+    assert peak_mb > 200.0, report
+
+
+def test_discover_p65_refused_json(scale_fixtures):
+    root = scale_fixtures.discover_root("discover-p65", vectors.build_discover_p65)
+    report = _discover_measure(
+        scale_fixtures,
+        "discover-p65-json",
+        root,
+        vector="discover_boundary",
+        flow="json",
+        operation_deadline_s=600,
+        capture=True,
+    )
+    _assert_discover_report(report, peak_mb=None, wall_s=600)
+    facts = report["facts"]
+    assert facts["P"] == 65
+    assert facts["predicted_ref_mb"] > 200.0, facts
+    # The local fixture's three-field error text predicts 529.32 MiB against
+    # the RFC's 522.63. The 6.69 MiB gap is dependency text in the validation
+    # error, not a model difference, so the tolerance stays 10 MiB.
+    assert facts["predicted_ref_mb"] == pytest.approx(529.32, abs=10.0), facts
+    assert facts["exit_code"] == 2
+    _measured_peak_mb(report, facts, prediction="predicted_ref_mb")
+    # The refused row carries the one refusal string, not the 65 nested pairs.
+    assert facts["errors"][-1] == vectors.NESTING_REFUSAL, facts["errors"][-1]
+    assert vectors.NESTING_REFUSAL in facts["errors"]
+    assert not any(
+        error.startswith("nested manifest: ") for error in facts["errors"]
+    ), facts["errors"][:3]
+    assert facts["error_count"] == 66, facts
+
+
+def test_discover_p65_refused_init(scale_fixtures):
+    root = scale_fixtures.discover_root("discover-p65", vectors.build_discover_p65)
+    report = _discover_measure(
+        scale_fixtures,
+        "discover-p65-init",
+        root,
+        vector="discover_boundary",
+        flow="init",
+        operation_deadline_s=600,
+        capture=True,
+    )
+    _assert_discover_report(report, peak_mb=None, wall_s=600)
+    facts = report["facts"]
+    assert facts["P"] == 65
+    assert facts["predicted_ref_mb"] > 200.0, facts
+    assert facts["exit_code"] == 2
+    _measured_peak_mb(report, facts, prediction="predicted_ref_mb")
+    message = facts["message"]
+    assert message.endswith("; " + vectors.NESTING_REFUSAL), message[-80:]
+    assert "nested manifest: " not in message
+
+
+@pytest.mark.parametrize("size_mb", [160, 180])
+def test_discover_last_manifest_release(scale_fixtures, size_mb):
+    root = scale_fixtures.scratch_root(f"discover-last-{size_mb}")
+    spec_path = scale_fixtures.write_spec(
+        f"discover-last-{size_mb}",
+        {
+            "mode": "probe",
+            "probe": "discover_last_manifest",
+            "root": str(root),
+            "source_bytes": size_mb * 1024 * 1024,
+        },
+    )
+    report = _child(spec_path, time.monotonic() + 900, 0, fixed_timeout_s=900)
+    assert report["outcome"] == "ok", report
+    facts = report["facts"]
+    assert facts["errors"] == 1, facts
+    # The probe samples inside discover: the last LoadedManifest must already
+    # be dead at the start of the duplicate pass, or the release was removed.
+    assert facts["last_load_alive"] is False, facts
+    assert facts["control_rss_kb"] > 150 * 1024, facts
+    assert facts["released_rss_kb"] < 50 * 1024, facts
+    assert facts["control_rss_kb"] - facts["released_rss_kb"] > 100 * 1024, facts
+
+
 # --- the reset proof ------------------------------------------------------
 
 
