@@ -794,3 +794,248 @@ def test_explain_100k(scale_fixtures):
     assert facts["semantic_format"] == "recorded-manifest-v2"
     assert facts["object_changes"] == 2
     assert facts["relationship_changes"] == 0
+
+
+# --- declared-manifest load (docs/discover-declared-load-rfc.md) ------------
+#
+# Record-only rows: they assert the report shape, the outcome, the reset gap,
+# the exit code and the row's own facts. They never call _assert_report and
+# never read or compare PEAK_BUDGET_MB or RATIO_BUDGET. Every row is opt-in.
+
+DECLARED_LOAD_ENV = "RUNEVIDENCE_SCALE_DECLARED_LOAD"
+DECLARED_LOAD_REASON = (
+    f"set {DECLARED_LOAD_ENV}=1 to run the declared-load scale rows"
+)
+declared_load = pytest.mark.skipif(
+    os.environ.get(DECLARED_LOAD_ENV) != "1", reason=DECLARED_LOAD_REASON
+)
+
+
+def _declared_measure(
+    scale_fixtures,
+    name: str,
+    root: Path,
+    *,
+    flow: str = "json",
+    prepare_budget_s: float = 30,
+    operation_deadline_s: float,
+) -> dict:
+    return _measure(
+        scale_fixtures,
+        name,
+        root,
+        vector="declared_discover",
+        prepare_budget_s=prepare_budget_s,
+        operation_deadline_s=operation_deadline_s,
+        extra={"flow": flow},
+    )
+
+
+def _record_only(report: dict, *, exit_code: int = 0) -> dict:
+    assert harness.REPORT_KEYS <= set(report), sorted(report)
+    assert report["outcome"] == "ok", report
+    assert report["reset_gap_kb"] <= harness.RESET_TOLERANCE_KB, report
+    assert report["peak_kb"] >= report["baseline_kb"] - harness.RESET_TOLERANCE_KB, report
+    facts = report["facts"]
+    assert facts["exit_code"] == exit_code, facts
+    print(
+        f"declared-load {facts.get('flow', facts.get('stage'))}: "
+        f"baseline {report['baseline_kb']} KiB, peak {report['peak_kb']} KiB, "
+        f"delta {report['delta_mb']:.3f} MiB, {report['seconds']:.1f} s, "
+        f"source {report.get('source_root') or 'head'}"
+        + (
+            f", reads {facts['read_member_manifest']}, "
+            f"loads {facts['load_manifest']}, resolves {facts['resolve_members']}"
+            if "read_member_manifest" in facts
+            else ""
+        )
+    )
+    return facts
+
+
+@pytest.mark.parametrize(
+    ("members", "deadline"),
+    [(2_000, 240), (4_000, 480), (10_000, 900)],
+    ids=["2000", "4000", "10000"],
+)
+@declared_load
+def test_declared_row_a(scale_fixtures, members, deadline):
+    root = scale_fixtures.discover_root(
+        f"declared-row-a-{members}",
+        lambda path, count=members: vectors.build_declared_row_a(path, count),
+    )
+    report = _declared_measure(
+        scale_fixtures,
+        f"declared-row-a-{members}",
+        root,
+        operation_deadline_s=deadline,
+    )
+    facts = _record_only(report)
+    assert facts["members"] == members
+    assert report["seconds"] <= deadline, report
+
+
+@declared_load
+@pytest.mark.parametrize(
+    ("name", "builder", "expected"),
+    [
+        ("wide150", vectors.build_declared_wide150, vectors.WIDE150_DOCUMENT_BYTES),
+        ("cjk50", vectors.build_declared_cjk50, vectors.CJK50_DOCUMENT_BYTES),
+        ("d100w2", vectors.build_declared_d100w2, vectors.D100W2_DOCUMENT_BYTES),
+        ("d100w15", vectors.build_declared_d100w15, vectors.D100W15_DOCUMENT_BYTES),
+    ],
+    ids=["wide150", "cjk50", "d100w2", "d100w15"],
+)
+def test_declared_attribution_controls(scale_fixtures, name, builder, expected):
+    root = scale_fixtures.discover_root(f"declared-{name}", builder)
+    assert (root / vectors.WORKSPACE_FILENAME).stat().st_size == expected
+    report = _declared_measure(
+        scale_fixtures, f"declared-{name}", root, operation_deadline_s=60
+    )
+    facts = _record_only(report)
+    assert facts["members"] == vectors.DECLARED_WIDTH_MEMBERS
+    assert report["seconds"] <= 60, report
+
+
+@declared_load
+@pytest.mark.parametrize(
+    ("name", "builder"),
+    [
+        ("heavy", vectors.build_declared_heavy),
+        ("heavy-padded", vectors.build_declared_heavy_padded),
+    ],
+    ids=["heavy", "heavy-padded"],
+)
+def test_declared_heavy(scale_fixtures, name, builder):
+    root = scale_fixtures.discover_root(f"declared-{name}", builder)
+    report = _declared_measure(
+        scale_fixtures, f"declared-{name}", root, operation_deadline_s=120
+    )
+    facts = _record_only(report)
+    assert facts["members"] == vectors.HEAVY_MEMBERS
+    assert report["seconds"] <= 120, report
+
+
+@declared_load
+@pytest.mark.parametrize(
+    ("name", "builder"),
+    [
+        ("doc-ascii", vectors.build_declared_doc_ascii),
+        ("doc-astral", vectors.build_declared_doc_astral),
+    ],
+    ids=["doc-ascii", "doc-astral"],
+)
+def test_declared_document_rows(scale_fixtures, name, builder):
+    root = scale_fixtures.discover_root(f"declared-{name}", builder)
+    assert (
+        root / vectors.WORKSPACE_FILENAME
+    ).stat().st_size == vectors.DECLARED_DOCUMENT_ROW_BYTES
+    report = _declared_measure(
+        scale_fixtures, f"declared-{name}", root, operation_deadline_s=120
+    )
+    facts = _record_only(report)
+    assert facts["members"] == 1
+    assert report["seconds"] <= 120, report
+
+
+def _declared_probe(
+    scale_fixtures,
+    name: str,
+    root: Path,
+    *,
+    stage: str,
+    operation_deadline_s: float,
+) -> dict:
+    spec_path = scale_fixtures.write_spec(
+        name,
+        {
+            "mode": "declared_probe",
+            "vector": "declared_probe",
+            "root": str(root),
+            "stage": stage,
+            "operation_deadline_s": operation_deadline_s,
+        },
+    )
+    return _child(
+        spec_path,
+        time.monotonic() + 30,
+        operation_deadline_s,
+        fixed_timeout_s=30 + harness.RESET_DEADLINE_S + operation_deadline_s + 30,
+    )
+
+
+def _assert_declared_probe(
+    report: dict,
+    *,
+    expected_members: int,
+    expected_stage: str,
+    deadline: float,
+) -> dict:
+    facts = _record_only(report)
+    assert facts["stage"] == expected_stage
+    assert facts["resolve_members"] == 1, facts
+    assert facts["load_manifest"] == expected_members, facts
+    sample = facts["sample_kb"]
+    assert report["baseline_kb"] <= sample, (sample, report)
+    assert sample <= report["peak_kb"] + harness.RESET_TOLERANCE_KB, (
+        sample,
+        report,
+    )
+    assert report["seconds"] <= deadline, report
+    return facts
+
+
+def _measured_head(report: dict) -> bool:
+    source = report.get("source_root") or report["facts"].get("source_root")
+    if not source:
+        return True
+    return Path(source).resolve() == harness.REPO.resolve()
+
+
+@declared_load
+@pytest.mark.parametrize("stage", ["resolve", "scan"])
+def test_declared_probe_a10k(scale_fixtures, stage):
+    root = scale_fixtures.discover_root(
+        "declared-row-a-10000",
+        lambda path: vectors.build_declared_row_a(path, 10_000),
+    )
+    report = _declared_probe(
+        scale_fixtures,
+        f"probe-a10k-{stage}",
+        root,
+        stage=stage,
+        operation_deadline_s=900,
+    )
+    facts = _assert_declared_probe(
+        report, expected_members=10_000, expected_stage=stage, deadline=900
+    )
+    if _measured_head(report):
+        assert facts["read_member_manifest"] == 0, facts
+
+
+@declared_load
+@pytest.mark.parametrize(
+    ("label", "fixture", "builder"),
+    [
+        ("heavy", "declared-heavy", vectors.build_declared_heavy),
+        ("control", "declared-heavy-padded", vectors.build_declared_heavy_padded),
+    ],
+    ids=["heavy", "control"],
+)
+@pytest.mark.parametrize("stage", ["resolve", "scan"])
+def test_declared_probe_heavy(scale_fixtures, label, fixture, builder, stage):
+    root = scale_fixtures.discover_root(fixture, builder)
+    report = _declared_probe(
+        scale_fixtures,
+        f"probe-{label}-{stage}",
+        root,
+        stage=stage,
+        operation_deadline_s=300,
+    )
+    facts = _assert_declared_probe(
+        report, expected_members=vectors.HEAVY_MEMBERS, expected_stage=stage,
+        deadline=300,
+    )
+    if _measured_head(report):
+        assert facts["read_member_manifest"] == 0, facts
+

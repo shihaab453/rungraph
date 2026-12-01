@@ -55,6 +55,9 @@ CHILD_MARGIN_S = 30.0
 SKIP_EXIT = 77
 REQUIRED_ENV = "RUNEVIDENCE_SCALE_REQUIRED"
 WORKSPACE_FULL_ENV = "RUNEVIDENCE_SCALE_WORKSPACE_FULL"
+# Additive test-support seam: when set, the child imports the project from
+# this source root instead of this checkout. It is inert when unset.
+SOURCE_ROOT_ENV = "RUNEVIDENCE_SCALE_SOURCE_ROOT"
 
 LINUX_ONLY_REASON = "VmHWM and clear_refs are Linux-only"
 
@@ -233,7 +236,16 @@ def child_timeout(
 
 def child_environment() -> dict[str, str]:
     environment = dict(os.environ)
-    environment["PYTHONPATH"] = os.pathsep.join(str(path) for path in PROJECT_PATHS)
+    paths = list(PROJECT_PATHS)
+    override = os.environ.get(SOURCE_ROOT_ENV)
+    if override:
+        root = Path(override)
+        paths = [
+            root / "src",
+            root / "packages" / "runevidence-tensorboard" / "src",
+            *paths,
+        ]
+    environment["PYTHONPATH"] = os.pathsep.join(str(path) for path in paths)
     return environment
 
 
@@ -321,6 +333,7 @@ def _payload(stdout: str) -> dict[str, Any] | None:
 
 
 CHILD_SOURCE = r'''
+import os
 import sys
 import time
 import signal
@@ -381,6 +394,48 @@ try:
         _emit({"outcome": "ok", "seconds": _seconds, "facts": _facts})
         raise SystemExit(0)
 
+    if _spec.get("mode") == "declared_probe":
+        # The named declared-load probes reset and read the counters
+        # themselves after their no-op preparation, so their operation timer
+        # starts after the reset and their sample is theirs to take.
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        _plan = scale_vectors.prepare(_spec)
+        signal.signal(signal.SIGALRM, scale_harness._reset_expired)
+        signal.setitimer(signal.ITIMER_REAL, scale_harness.RESET_DEADLINE_S)
+        scale_harness.release_prepare()
+        scale_harness.reset_peak()
+        _baseline_rss, _baseline = scale_harness.read_vm()
+        _reset_gap = abs(_baseline - _baseline_rss)
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        if _reset_gap > scale_harness.RESET_TOLERANCE_KB:
+            _emit({"outcome": "clear-refs-did-not-reset", "reset_gap_kb": _reset_gap})
+            raise SystemExit(5)
+        _operation_deadline_s = float(_spec["operation_deadline_s"])
+        signal.signal(signal.SIGALRM, scale_harness._operation_expired)
+        signal.setitimer(signal.ITIMER_REAL, _operation_deadline_s)
+        _operation_started = time.perf_counter()
+        _result = _plan.operation()
+        _seconds = time.perf_counter() - _operation_started
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        _peak_rss, _peak = scale_harness.read_vm()
+        _facts = _plan.describe(_result)
+        _report = {
+            "outcome": "ok",
+            "delta_mb": (_peak - _baseline) / 1024.0,
+            "seconds": _seconds,
+            "baseline_kb": _baseline,
+            "peak_kb": _peak,
+            "reset_gap_kb": _reset_gap,
+            "nproc": scale_harness.nproc(),
+            "mem_total_kb": scale_harness.mem_total_kb(),
+            "python": scale_harness.python_version(),
+            "kernel": scale_harness.kernel_release(),
+            "source_root": os.environ.get(scale_harness.SOURCE_ROOT_ENV, ""),
+            "facts": _facts,
+        }
+        _emit(_report)
+        raise SystemExit(0)
+
     _prepare_started = time.monotonic()
     _plan = scale_vectors.prepare(_spec)
     signal.setitimer(signal.ITIMER_REAL, 0)
@@ -422,6 +477,7 @@ try:
         "mem_total_kb": scale_harness.mem_total_kb(),
         "python": scale_harness.python_version(),
         "kernel": scale_harness.kernel_release(),
+        "source_root": os.environ.get(scale_harness.SOURCE_ROOT_ENV, ""),
         "facts": _facts,
     }
     if _post is not None:
