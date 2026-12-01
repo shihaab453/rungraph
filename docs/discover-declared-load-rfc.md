@@ -174,7 +174,7 @@ Paired faults pin precedence:
 
 These stay exactly as delivered and are not edited by R:
 
-- `_iter_manifest_folders` at `:1172-1177`, including its three caps.
+- `_iter_manifest_folders` at `:1173-1177`, including its three caps.
 - The declared merge and the `sorted(set(...))` order at `:1179-1185`, including the ignored-folder rule.
 - The empty discovery refusal at `:1186-1188`.
 - The per-folder loop at `:1191-1218`: sorted folder order, `load_manifest(folder / manifest_name)` at `:1212`, `loads`, `schema_version`, `entry.error`, and the `f"{rel}: {exc}"` error at `:1217`.
@@ -200,17 +200,21 @@ Precision on everything else:
 - A non-family exception from the shared parse still escapes at the surviving read, but later and with a different traceback. Today an uncaught helper exception is exit 1 with a traceback because the CLI does not catch it; it is not an undocumented exit code.
 - Byte identity excludes uncaught tracebacks for that reason.
 
-Parity inputs must actually reach the removed loop. Missing and symlinked manifests short-circuit in `_manifest_path` before the loop and cannot test it. The inputs that do reach it are: `chmod 000` (an `OSError`), invalid JSON, a schema-invalid manifest, a manifest past the supported validation recursion depth, non-UTF-8 bytes, and a manifest snapshot over 50 MiB.
+Parity inputs must actually reach the removed loop. Missing and symlinked manifests short-circuit in `_manifest_path` before the loop and cannot test it. The inputs that do reach it are: an injected `OSError` at the manifest read, invalid JSON, a schema-invalid manifest, a manifest past the supported validation recursion depth, non-UTF-8 bytes, and a manifest snapshot over 50 MiB.
+
+The `OSError` family is proved through an explicit read seam, not through a permission bit: patch `read_member_manifest` to raise `OSError` for one member, run `discover` on a real declared tree whose manifest file is present and valid, and assert the outward output is unchanged. `discover`'s own `load_manifest` reads the real file, so an error that the removed loop catches into `item.error` cannot change stdout, stderr, the member list or the exit code. The test also asserts the seam fired N times, so the loop really ran. `chmod 000` is not used: it is not portable and it may not fail for the process owner.
 
 ### 4.6 Differential proof
 
 The implementation PR must include a differential suite, not only new unit tests.
 
-#### 4.6.1 In-process pre-R mode, the CI mechanism
+#### 4.6.1 Pre-R mode in a child process, the CI mechanism
 
 Cross-platform committed goldens are removed as the CI mechanism. A golden cannot represent Windows line endings, Windows paths, platform I/O message text or versioned pydantic diagnostics without becoming a platform matrix of its own.
 
-CI instead proves R against pre-R in the same process at the same absolute path. The head's `discover` is run twice on one fixture: once unpatched, and once with `workspace._load_workspace_core` replaced by a wrapper that calls the full `load_workspace` and returns its four fields. The wrapper restores the real core for the duration of the call, because `load_workspace` itself now calls `_load_workspace_core`:
+CI instead proves the loop removal against pre-R in a fresh child process at the same absolute path. Each side is one `subprocess.run` of the head's CLI with `stdout=subprocess.PIPE` and `stderr=subprocess.PIPE`, and the test compares `completed.stdout`, `completed.stderr` and `completed.returncode` **as bytes**. Nothing is decoded, so the CLI's real encoding and newline translation are exercised. A `StringIO` or `contextlib.redirect_stdout` capture compares Unicode and never touches either, so it is not used.
+
+The pre-R side is the same child source with a `--pre-r` switch that installs the wrapper before dispatch. The wrapper calls the full `load_workspace` and returns its four fields, restoring the real core for the duration of the call, because `load_workspace` itself now calls `_load_workspace_core`:
 
 ```
 def _pre_r_core(target):
@@ -222,11 +226,13 @@ def _pre_r_core(target):
     return loaded.root, loaded.path, loaded.document, loaded.members
 ```
 
-The wrapper runs the head's unchanged `load_workspace` body, including the member manifest loop, and `discover` still indexes `[2]`. This reproduces pre-R behavior without a copied body and without recursion. Both runs capture raw stdout and stderr through `contextlib.redirect_stdout` and `redirect_stderr`, plus the exit code. `--json` runs compare the captured JSON bytes. For `init` and `init --force`, the test snapshots the fixture tree before each run, restores it between runs, and compares the written `rungraph.json` bytes and the backup bytes as well. Both runs see the same absolute path, so no normalization is involved. This runs on Linux and on Windows and proves the routes against pre-R on every CI platform.
+The wrapper runs the head's unchanged `load_workspace` body, including the member manifest loop, and `discover` still indexes `[2]`. Both sides run in their own process, so each run gets a fresh fixture: the accepted and refused rows rebuild the tree for the second run, and the `init`, `init --dry-run` and `init --force` rows rebuild it too, because the first run writes `rungraph.json` and a `.bak`. The test also compares the written `rungraph.json` bytes and the backup bytes as raw bytes. Both children see the same absolute root, so no normalization is involved.
+
+The wrapper proves that removing the loop changes nothing on Linux and on Windows, for every route row. It cannot detect drift inside the moved core, because both runs use the head's core. Core-move drift is covered separately: the refusal texts are asserted as independent literals on both platforms, and the Linux live diff of section 4.6.2 compares the whole output against `11432aa`. The wrapper's claim is scoped to the loop removal only.
 
 #### 4.6.2 Local live diff
 
-The live diff against the `11432aa` source stays. It runs the same fixture at the same absolute path, once with `PYTHONPATH` pointing at the `11432aa` `src` and once at the head `src`, and is recorded in the PR. For `init` and `init --force` the fixture is built twice, once per revision, because the first run writes `rungraph.json` and a `.bak` and changes the second run's tree and backup name.
+The live diff against the `11432aa` source stays and is separate from the CI wrapper. It runs the same fixture at the same absolute path, once with `PYTHONPATH` pointing at the `11432aa` `src` and once at the head `src`, captures stdout, stderr and the written bytes the same raw way, and is recorded in the PR. It is Linux-only and is the only comparison whose two sides run different source trees, so it is the only one that can see drift in the moved core. For `init` and `init --force` the fixture is built twice, once per revision, because the first run writes `rungraph.json` and a `.bak` and changes the second run's tree and backup name.
 
 #### 4.6.3 Goldens, if any survive
 
@@ -242,17 +248,19 @@ Windows rows use real junctions through the existing helper at `tests/conftest.p
 
 #### 4.6.6 Default suite size
 
-`boundary-700`, `boundary-710`, `flat10k` and `fan10k` move to the scale suite. The default differential suite uses small refusal-seam cases instead, at or below 200 members and depth 50.
+The default differential suite stays at or below 200 declared members and depth 50. That is a size limit set by this plan, not a code cap: `MAX_MEMBERS` is 10,000 at `src/runevidence/workspace.py:31`. Every row carries a `rungraph.json`, because a flat tree never calls the core and cannot test R.
+
+`boundary-700`, `boundary-710`, `flat10k` and `fan10k` are not carried into this plan. They have no `rungraph.json`, so `discover` never reaches the core on them and they prove nothing about R. They stay covered by the delivered preflight record; if they run at all under this plan they are scale-only and record-only.
 
 ## 5. I/O semantics
 
-`discover` now makes one protected load attempt per resolved declaration, not one read per declared manifest in the naive sense: the removed work is one `read_member_manifest` call, one `parse_manifest_source` call and one retained model per resolved declaration, attempted inside `load_workspace`. The surviving read is `discover`'s own `load_manifest` at `:1212`. That is a real I/O semantic change and it is stated, not incidental.
+`discover` today makes one protected load attempt per resolved declaration, attempted inside `load_workspace`; after R it makes zero. The surviving read is `discover`'s own `load_manifest` at `:1212`. A protected attempt is not always a read and a parse: `_member_folder` (`:343`) and `_manifest_path` (`:375`) run before `read_member_manifest` and can stop the attempt on a missing folder, a missing manifest or a containment refusal, before any byte is parsed. When the attempt does proceed, the removed work is one `read_member_manifest` call, one `parse_manifest_source` call and one retained model per resolved declaration. That is a real I/O semantic change and it is stated, not incidental.
 
 Consequences:
 
-- One fewer protected load attempt per resolved declaration, so one fewer descriptor walk, one fewer parse and one fewer retained model.
-- `discover --check` re-reads each loadable manifest at `rungraph_cli.py:89` for the checks. It therefore goes from three reads per loadable manifest to two and is a control row, not a gain row.
-- A declaration spelled `./a` with a custom manifest keeps a delivered divergence. `load_workspace` filters the `.` part and loads the custom manifest, while `discover` looks up the normalized relative path `a`, misses the `./a` key and selects the default `runevidence.json`. R preserves that divergence. The N-read assertion is therefore scoped to canonical declared paths whose spelling equals the normalized relative path.
+- One fewer protected load attempt per resolved declaration: one fewer descriptor walk, one fewer parse where the attempt reached the parse, and one fewer retained model.
+- `discover --check` re-reads each loadable manifest at `rungraph_cli.py:89` for the checks. For a declared manifest it therefore goes from three reads to two and is a control row, not a gain row. The three-to-two statement applies to declared manifests only: a scanned member was never read by `load_workspace`, so it stays at two reads and is unchanged.
+- A declaration spelled `./a` with a custom manifest keeps a delivered divergence. `load_workspace` filters the `.` part and loads the custom `custom.json`, while `discover` looks up the normalized relative path `a`, misses the `./a` key and selects the default `runevidence.json`. R preserves that divergence. The N-read assertion is therefore scoped to canonical declared paths whose spelling equals the normalized relative path.
 - One fewer window in which a concurrent mutation between the two reads can be observed. Today the protected read at `:463` and the plain read at `:1212` can see different bytes for the same path; after R only the `:1212` read decides the outward result. The removed window is not a guarantee anyone documented, and it is closed, not widened.
 - The surviving read is the one whose result `discover` already used. No refusal is weakened: every error the removed read can raise is either caught into `item.error` (the three families of section 4.5) or, outside them, already escaped today.
 - Access time: a read can update a file's atime. The surviving read still does, and atime is not part of any contract. Under `relatime` a second read inside the window does not change it anyway.
@@ -269,7 +277,7 @@ Phases in `discover`, in order, with what R does to each:
 | 2 | Byte cap, `:448-449` | none; the check follows the read and precedes decode | unchanged |
 | 3 | Decode and parse, `:451` | decoded `str`, then the JSON parse tree | unchanged |
 | 4 | Validation, `:455` | the `Workspace` model | unchanged |
-| 5 | `_resolve_members`, `:388-438` | one `folder` and one `manifest_path` `Path` per member, `seen_files`, `paths`, the `resolved` list, `index_of`, the `parents` scan; the whole-run peak on row A is reached here | unchanged; the peak stays here |
+| 5 | `_resolve_members`, `:388-438` | one `folder` and one `manifest_path` `Path` per member, `seen_files`, `paths`, the `resolved` list, `index_of`, the `parents` scan; the whole-run peak on row A is set here (section 7.3) | unchanged; the peak stays here |
 | 6 | Member manifest read, parse and retention, `:461-467` | one snapshot and decoded `str` transient per member, plus one retained `Manifest` model and digest on every `LoadedMember` at once | **removed on the `discover` route only** |
 | 7 | Folder scan and merged folder list, `:1121-1185` | one `Path` per manifest folder, the merged list up to 20,000 entries | unchanged |
 | 8 | `discover`'s per-folder `load_manifest`, `:1212` | one snapshot, decoded `str`, parse tree and model at a time; the previous `LoadedManifest` can overlap the next load, and the last is released at `:1221`; failed loads append one `rel: exc` string to `result.errors`, which stays alive through emission | unchanged, now the only declared-manifest read |
@@ -281,6 +289,8 @@ Phases in `discover`, in order, with what R does to each:
 | 14 | `init` join | the joined error text and envelope | unchanged |
 
 Table note: the core's four-tuple is indexed at the call site, not unpacked. `discover` binds `document` from `_load_workspace_core(root)[2]` and the tuple has no other name, so the `members` mapping and every `LoadedMember` it holds are released as soon as the call expression completes, before phase 7 begins. An unpack that binds the mapping to a name, even to `_`, would keep the whole mapping alive to the end of `discover` and defeat the removal in phase 6.
+
+Order note: the document parse (phases 3 and 4) precedes every member check and follows the document byte cap (phase 2). The cap is checked on the whole document `bytes` before decode, and no member folder, manifest path or manifest byte is touched until validation and `_resolve_members` have run.
 
 What R does not remove:
 
@@ -299,7 +309,7 @@ No additive claim. R does not justify `F0 + U + N`, does not bound `U` and does 
 
 All fixtures are added to the repo test support, in `tests/scale_vectors.py`, next to `build_member_workspace` (`:227`) and `build_document_workspace` (`:250`). One builder function per shape, one `spec.json` per row through `ScaleFixtures.write_spec` (`tests/scale_vectors.py:670`), and a single `tests/test_scale_memory.py` row per fixture. No scratch fixture and no ad hoc script may produce a number that enters the record.
 
-The labels `wide150`, `cjk50`, `d100w2` and `d100w15` are fixed by the table. The final code measures only these.
+The labels `wide150`, `cjk50`, `d100w2` and `d100w15` are fixed by the table; no row carries a second label.
 
 | Fixture | Exact shape | Axis |
 | --- | --- | --- |
@@ -309,16 +319,18 @@ The labels `wide150`, `cjk50`, `d100w2` and `d100w15` are fixed by the table. Th
 | `d100w2` | 200 declared siblings sharing 100 components of 2 ASCII digits (`%02d`) under `node_modules`, each leaf `l%03d` with one valid manifest; compact document, 68,687 bytes; P = 0; exit 0 | depth at minimal component width |
 | `d100w15` | 200 declared siblings sharing 100 components of 15 ASCII characters (`d%014d`) under `node_modules`, each leaf `l%03d` with one valid manifest; compact document, 328,687 bytes; P = 0; exit 0 | depth at realistic width; the pair with `d100w2` isolates width |
 | heavy | 1,000 declared members at depth 1, paths `member-%05d`, each with a valid 59,000-byte dense manifest; compact document, 38,087 bytes; no root manifest; exit 0 | the phase R removes |
-| heavy-padded | the same 1,000 members, each with a valid 59,000-byte manifest whose only bulk is one `metadata.pad` string; exit 0 | padded-string control, retained bytes only |
+| heavy-padded | the same 1,000 members at depth 1, paths `member-%05d`, each with a valid 59,000-byte manifest shaped like heavy's but with the `metadata` object of `results[0]` replaced by `{"pad": "<filler>"}`, so the `rows` list is gone and the filler is the only bulk; exit 0 | padded-string control, retained bytes only |
 | doc-ascii | one document of exactly 15,600,000 bytes with one real member `member-00000` and its valid manifest; the remainder is one ASCII `metadata.pad` string; exit 0 | document read, decode, parse and validation |
 | doc-astral | the same size and shape with an astral `metadata.pad` string written with `ensure_ascii=False`; exit 0 | the same, at 4 bytes per character |
 | `v3-load` | the delivered `scale_fixtures.workspace(2_000)` row (`tests/test_scale_memory.py:217`); runs `load_workspace` directly | control for all `load_workspace` routes |
 | `v3-load-cap` | the delivered `workspace(10_000)` row under `RUNEVIDENCE_SCALE_WORKSPACE_FULL=1` (`tests/test_scale_memory.py:278-294`); runs `load_workspace` directly | control at the member cap |
 | `v3-doc-load` | the delivered 16 MiB document row (`tests/test_scale_memory.py:247`); runs `load_workspace` directly | control for the document-only path |
 
+Every byte count in this table assumes workspace id `"study"`, workspace name `"Study"` and member ids `m%05d`, exactly what `build_member_workspace` (`tests/scale_vectors.py:227`) already writes. A different id, name or id width changes every count, so each builder asserts its stated byte total rather than a computed one.
+
 Every width and depth row uses 200 sibling members under one shared prefix, so the scan skips the prefix at `node_modules` and only the declarations make the members visible. Without that prefix placement the depth rows are refused by `MAX_DEPTH = 64` (`workspace.py:37`, `:1127-1128`) before they can be attribution rows. With it, the scan never descends and every row exits 0.
 
-Heavy manifest recipe, exact: `schema_version` `0.3`; `project` `{"id":"p","name":"P"}`; `runs` `[{"id":"r","name":"R"}]`; `artifacts` `[]`; one `results` entry `{"id":"r","run_id":"r","name":"R","value":1.0,"metadata":{"rows":[...]}}`; `rows` is a list of exactly 7,200 dicts, each `{"i":0}`; compact separators; then 1,217 ASCII spaces inserted immediately after `"metadata":{`, which brings the file to exactly 59,000 bytes. The builder asserts the byte count, the 7,200 dicts and the last dict value. The padded control keeps the same 59,000 bytes but puts them in one `metadata.pad` string, so it retains roughly its own bytes; the canonical row's magnitude is measured, not assumed to be 1.4 GiB.
+Heavy manifest recipe, exact: `schema_version` `0.3`; `project` `{"id":"p","name":"P"}`; `runs` `[{"id":"r","name":"R"}]`; `artifacts` `[]`; one `results` entry `{"id":"r","run_id":"r","name":"R","value":1.0,"metadata":{"rows":[...]}}`; `rows` is a list of exactly 7,200 dicts, each `{"i":0}`; compact separators. Then 1,217 ASCII spaces are inserted immediately after `"metadata":{`, which brings the file to exactly 59,000 bytes. The builder asserts the byte count, the 7,200 dicts and the last dict value. heavy-padded uses the same envelope and the same 59,000 bytes, but `metadata` is `{"pad": "<filler>"}`: the `pad` key sits directly in the `results[0]` `metadata` object where `rows` sits in the canonical manifest, and the filler is one string of `59,000 - len(envelope)` ASCII characters. The padded control retains roughly its own bytes; the canonical row's magnitude is measured, not assumed to be 1.4 GiB.
 
 Document rows, exact: both start from the same 147-byte compact base document with `"metadata":{"pad":""}` and one real member. doc-ascii adds 15,599,853 `x` characters. doc-astral adds 3,899,963 U+1F600 characters (15,599,852 UTF-8 bytes) plus one ASCII `x` for the 1-byte remainder, so the total is 15,600,000 bytes either way. Each builder asserts `len(raw) == 15_600_000`. The JSON string is encoded at code points and never splits a 4-byte UTF-8 sequence.
 
@@ -326,24 +338,28 @@ The child runs under `RLIMIT_AS = 2,500,000 KiB` (`tests/scale_harness.py:43`), 
 
 ### 7.2 Procedure
 
-1. The parent builds the fixture and writes `spec.json` before launch, then starts one fresh child through `scale_harness.run_child` (`tests/scale_harness.py:240`). No fixture work happens in the child after the reset.
-2. The child records the post-import `VmHWM` as the baseline, writes `5` to `/proc/self/clear_refs` (`tests/scale_harness.py:152`) and verifies the reset by reading `VmHWM` and `VmRSS` back; the gap must be inside `RESET_TOLERANCE_KB = 512` (`:47`). A failed reset fails the row, it does not skip.
+1. The parent builds the fixture and writes `spec.json` before launch, then starts one fresh child through `scale_harness.run_child` (`tests/scale_harness.py:240`). Every new vector's child-side `prepare` is a no-op over the already-built root: it builds nothing, runs no `discover` and runs no `load_workspace`. The single measured operation is the first and only load in that child.
+2. The child writes `5` to `/proc/self/clear_refs` (`tests/scale_harness.py:152`), reads `VmHWM` and `VmRSS` back, and requires the gap to be inside `RESET_TOLERANCE_KB = 512` (`:47`). The baseline is the post-reset `VmHWM` returned by that read (`tests/scale_harness.py:395-397`), not a post-import reading. A failed reset fails the row, it does not skip.
 3. Run exactly one operation: the row's CLI command, or `load_workspace` for the v3 controls, with stdout captured or discarded as the row needs.
 4. Three runs per row per revision, in the same session, on the same host and filesystem.
 5. Report, per run: baseline, absolute post-reset `VmHWM`, delta over baseline, wall time, exit code, and the row's stdout byte length. Report the median and the spread, and keep all three runs in the record.
-6. Phase attribution: call counters (`read_member_manifest`, `load_manifest`, `_resolve_members` entry) plus in-process `VmHWM` and `VmRSS` samples at the loop boundary. `VmHWM` is the attribution quantity; a sample at a boundary is a stage high-water mark since that child's reset, never a whole-run peak, and it is labelled as such.
-7. Baseline and head are measured in the same session. The `11432aa` source is measured at the same absolute fixture path with a separate `PYTHONPATH` pointing at its `src`; the baseline is the post-reset `VmHWM` on each side. Only rows produced by the final code count. No scratch or other provisional number may be substituted, compared or averaged in.
+6. Phase attribution uses separate instrumented children, one per sample point: one child samples `VmHWM` and `VmRSS` immediately after `_resolve_members` returns, and another samples at entry to `_iter_manifest_folders`. A single cumulative `VmHWM` at scan entry cannot separate the two phases, because it carries the whole pre-scan history. Call counters (`read_member_manifest`, `load_manifest`, `_resolve_members` entry) ride on the same instrumented children. `VmHWM` is the attribution quantity; a sample at a boundary is a stage high-water mark since that child's reset, never a whole-run peak, and it is labelled as such. Whole-run peaks come only from the uninstrumented row children.
+7. The child selects its source tree through one additive test-support override, because `tests/scale_harness.py` `child_environment()` (`:234-237`) overwrites `PYTHONPATH` with `PROJECT_PATHS` derived from `__file__`, so a `PYTHONPATH` set by the parent never reaches the child. The mechanism is a `RUNEVIDENCE_SCALE_SOURCE_ROOT` variable read by `child_environment()`: when it is set, the override prepends `<root>/src` and `<root>/packages/runevidence-tensorboard/src` ahead of `PROJECT_PATHS`; when it is unset, the environment is exactly today's. The row records which tree it used. The rejected alternative is running the head's tests from an `11432aa` worktree with a pinned fixture root: it needs a second checkout, a fixture root both trees see, and it adds moving parts without adding evidence.
+8. Baseline and head are measured in the same session, on the same host, filesystem and absolute fixture path, with one revision per invocation as in section 7.5. The baseline is the post-reset `VmHWM` on each side. Only rows produced by the final code count. No scratch or other provisional number may be substituted, compared or averaged in.
+
+The override and the new `tests/scale_vectors.py` builders are additive test-support edits. The "no delivered test is edited" rule forbids changing a delivered assertion or test body; it does not forbid adding a helper branch, a probe or a builder. The override is inert unless its variable is set, so no delivered row changes behavior.
 
 ### 7.3 Expected result and the pass condition
 
 - Heavy canonical: the removed phase retains one parsed model per member, so this row is expected to fall. The magnitude is measured, and no 1.4 GiB target is asserted. The padded control is reported separately and is not evidence for the canonical row.
-- Row A: the stock record reaches the resolve-stage sample at 378.3 MiB absolute (387,332 KiB) inside `_resolve_members`, before `discover`'s manifest phase, while a different child's whole-run peak is about 370.0 MiB (379,176 KiB). The 8 MiB difference is inside the 1.7 to 10.0 MiB per-point run spread. Removing the manifest loop changes call counts, wall time and retained models, but the whole-run peak is expected unchanged within the spread. If a fall appears, report it without a minimum. Do not require a fall.
-- The row A pass condition is: no rise beyond the run spread, the row stays linear (the three medians fit one slope with R^2 at or above 0.99 and the per-point cost does not increase with N), and phase 6 removal is proved three ways: the `read_member_manifest` counter is zero in `discover`; the wall time is recorded as a supporting signal, clear on the heavy row and not allowed to rise on row A; and a loop-boundary release probe finds the members mapping released at `_iter_manifest_folders`.
-- `wide150`, `cjk50`, `d100w2`, `d100w15`: expected unchanged; they are attribution and regression controls for the resolve phase, at exit 0.
-- `doc-ascii` and `doc-astral`: expected unchanged; they show the pre-cap parse is untouched.
-- `v3-load`, `v3-load-cap`, `v3-doc-load`: expected unchanged or slightly lower, because `data` and `raw` are released before the member loop (section 6). A rise on any control blocks acceptance until explained.
+- Row A: the recorded 10,000-member whole-run median is 388,012 KiB (378.9 MiB), 680 KiB above the 387,332 KiB resolve-stage sample inside `_resolve_members`. The three uninstrumented runs range from about 370.3 to 379.5 MiB, so 680 KiB is far inside the per-point spread, and the low run's 379,176 KiB (370.3 MiB) is the minimum of the three, not the representative peak. Removing the manifest loop changes call counts, wall time and retained models, but the whole-run peak is expected unchanged within the spread. If a fall appears, report it without a minimum. Do not require a fall.
+- The row A pass condition uses one rule at each of 2,000, 4,000 and 10,000: the head median does not rise above the baseline median by more than the baseline's three-run spread at that point, defined as that point's maximum minus minimum. Linearity is a second condition: the three medians fit one slope with R^2 at or above 0.99.
+- Phase 6 removal is proved by the counter and the release probe together: the `read_member_manifest` counter is zero in `discover`, which proves removal, and every `LoadedMember` weakref is dead at `_iter_manifest_folders`, which proves non-retention on the head. The release probe alone does not prove phase removal, because `11432aa` also releases the members mapping by scan entry. Wall time is recorded as a supporting signal and judged by the same spread rule.
+- `wide150`, `cjk50`, `d100w2`, `d100w15`: expected unchanged; they are attribution and regression controls for the resolve phase, at exit 0, judged against the baseline's three-run spread at the same point.
+- `doc-ascii` and `doc-astral`: expected unchanged; they show the pre-cap parse is untouched, judged by the same spread rule.
+- `v3-load`, `v3-load-cap`, `v3-doc-load`: expected unchanged or slightly lower, because `data` and `raw` are released before the member loop (section 6). Each is judged by the same spread rule.
 
-No row is presented as a bound. No pass condition requires a fall.
+No row is a bound. No pass condition requires a fall.
 
 ### 7.4 Scale rows are record-only
 
@@ -351,22 +367,54 @@ Every new row in this plan is `scale`-marked and record-only. A record-only row:
 
 - does not call `_assert_report` and does not read or compare `PEAK_BUDGET_MB` or `RATIO_BUDGET`;
 - asserts only the report shape, `outcome == "ok"`, the reset gap, the exit code and the row's facts;
-- records the delta and the absolute peak without a pass or fail threshold;
-- keeps the 10,000-member rows behind `RUNEVIDENCE_SCALE_WORKSPACE_FULL=1`.
+- records the delta and the absolute peak without a pass or fail threshold.
+
+Every new row is also opt-in. The row A series, the heavy rows, the document rows, the four attribution controls and the two attribution probes are all skipped unless `RUNEVIDENCE_SCALE_DECLARED_LOAD=1` is set, using the delivered `skipif` pattern. Without it the advisory job's default `python -m pytest -m scale` selection runs none of them, so its documented 3,770 s allocation is unchanged. `v3-load-cap` keeps its own `RUNEVIDENCE_SCALE_WORKSPACE_FULL=1` guard. No production flag and no public option is added; both variables are test support.
 
 The delivered v3 rows keep their existing assertions; the new record-only rule applies to the new rows.
 
-### 7.5 Wall clock and default-suite budget
+### 7.5 Budgets, wall clock and the default suite
 
-The row A series is about 110 minutes for both revisions at three runs, dominated by the 10,000-member point at about 11 minutes per child. That cost is accepted once for the final head and is not a per-push job.
+Each new row gets one preparation budget and one operation deadline, in seconds, in the delivered harness's units:
 
-The default suite stays at or below 200 declared members and depth 50, inside the 120 s `ubuntu-latest` and 180 s `windows-latest` budgets in `.github/workflows/ci.yml:31`.
+| Row | `prepare_budget_s` | `operation_deadline_s` | Child allowance |
+| --- | --- | --- | --- |
+| Row A, 2,000 | 30 | 240 | 310 |
+| Row A, 4,000 | 30 | 480 | 550 |
+| Row A, 10,000 | 30 | 900 | 970 |
+| heavy | 30 | 120 | 190 |
+| heavy-padded | 30 | 120 | 190 |
+| doc-ascii | 30 | 120 | 190 |
+| doc-astral | 30 | 120 | 190 |
+| `wide150` | 30 | 60 | 130 |
+| `cjk50` | 30 | 60 | 130 |
+| `d100w2` | 30 | 60 | 130 |
+| `d100w15` | 30 | 60 | 130 |
+| probe `resolve-sample` | 30 | 60 | 130 |
+| probe `scan-entry` | 30 | 60 | 130 |
+
+The child allowance is the delivered formula, `prepare + 10 + op + 30` (`docs/scale-measurement.md:138`). The 10,000-member point is measured at about 660 s per child, so its 900 s deadline is a 1.36x margin; 2,000 and 4,000 scale with N, at about 132 s and 264 s.
+
+The new rows are grouped into invocations so that each invocation's worst-case sum stays under the job's 4,800 s (80 minutes, `.github/workflows/ci.yml:97-100`). One revision per invocation:
+
+- Group A, four load-shape rows: `760 x 3 = 2,280 s`.
+- Group B, four attribution controls and two probes: `780 x 3 = 2,340 s`.
+- Group C, row A 2,000 and 4,000: `860 x 3 = 2,580 s`.
+- Group D, row A 10,000: `970 x 3 = 2,910 s`.
+
+Each group runs once for the baseline source and once for the head source, so the full opt-in set is eight invocations. Group A for both revisions would be 4,560 s and group B for both revisions 4,680 s, so either would fit the job limit alone, but the remaining slack is too thin to cover setup and collection. One revision per invocation is therefore the rule. Parent fixture build time sits outside the child allowance and is paid once per session. The default advisory selection is unchanged at 3,770 s of 4,800 s because no new row runs without the opt-in variable. The `docs/scale-measurement.md` allocation table predates these rows, so a refresh of that page is queued in section 10.
+
+The row A series is about 110 minutes for both revisions at three runs, dominated by the 10,000-member point at about 11 minutes per child. That cost is accepted once for the final head and is not a per-push job. The full series, all three points at 2,000, 4,000 and 10,000, is gated for final qualification; the 10,000 point alone is not a substitute.
+
+The default suite stays at or below 200 declared members and depth 50. This plan's own runtime target for the new default module is under 120 s on `ubuntu-latest` and under 180 s on `windows-latest`, inside the job's 10-minute timeout (`.github/workflows/ci.yml:31`); the two target figures are a design target, not a CI-enforced budget.
 
 ## 8. Test plan
 
 ### 8.1 The new differential suite
 
 One new module, `tests/test_discover_declared_load.py`, default-suite (not scale-marked), plus the `tests/scale_vectors.py` builders of section 7.1. The implementation adds them; this document only specifies them. The default module asserts behavior and I/O counts, not memory.
+
+The scale rows are added to `tests/test_scale_memory.py` and use the additive source override and the new builders of sections 7.1 and 7.2. Those are additions to test support, not edits to a delivered test. Their budgets are in section 7.5.
 
 The new module changes the test counts recorded in `docs/qualification.md`, so those counts go stale on merge. The refresh is queued as a separate docs PR after merge and is not part of R.
 
@@ -376,31 +424,33 @@ The new module changes the test counts recorded in `docs/qualification.md`, so t
 | --- | --- | --- |
 | `discover` text | accepted flat tree, declared tree, ignored folder, root member, no document | stdout, stderr, exit, member order, error order, byte for byte |
 | `discover --json` | the same trees plus a true-key-order payload | JSON bytes byte for byte |
-| `discover --check` | a clean member, a member with a check error, a refused tree, and one tree with both a check error and a discovery error | stdout, stderr, exit; check exit 1 wins over discovery exit 2 |
+| `discover --check` | a clean member, a member with a check error, a refused tree, and one tree with both a check error and a discovery error | stdout, stderr, exit; the mixed-error row names the `rungraph-discover` payload and asserts exit 1 in both the returned exit code and the payload's `exit_code` field, so check exit 1 wins over discovery exit 2 |
 | `init` | fresh root, existing document without `--force`, `--dry-run` text and `--json` | stdout, stderr, payload, no write, written bytes, exit |
 | `init --force` | with members and with a discovery error, with and without a prior document, including after a loader refusal | stdout, stderr, payload, written bytes, `.bak` bytes, exit; the loader refusal is `no manifests found`, exit 2, no write and no backup |
 | no manifests found | empty root, and a root where every manifest is declared under an ignored folder but absent | `no manifests found`, exit 2, no write |
-| accepted fixtures | flat600cjk, flat2000apos, astral420, a small 12-leaf boundary seam and a small flat seam | full output and exit identical to `11432aa` |
+| accepted declared rows | declared-cjk, declared-apos, declared-astral at 200 declared members each, a small 12-leaf declared boundary seam, and a small flat seam as a no-core control | full output and exit identical to `11432aa` |
 | delivered refused controls | small seam versions of the over-cap, CJK and fan refusals | one fixed refusal in the same position, members and earlier errors unchanged, exit 2 |
-| refusals | bad JSON, over-cap document, invalid document (unknown field, duplicate key, non-finite, `MAX_MEMBERS`), an unreadable document (`chmod 000`), missing folder, symlink component, same manifest inode, same folder, nested member, duplicate manifests, and the four paired precedence faults of section 4.2 | text, order, exit, and the point of return |
+| refusals | bad JSON, over-cap document, invalid document (unknown field, duplicate key, non-finite, `MAX_MEMBERS`), a document path that is a directory named `rungraph.json` (`IsADirectoryError`), an injected `OSError` from `read_member_manifest`, missing folder, symlink component, same manifest inode, same folder, nested member, duplicate manifests, and the four paired precedence faults of section 4.2 | text, order, exit, and the point of return |
 | declared plus scanned `P > 0` | a declared tree that also has a bad manifest in a scanned folder, producing earlier errors before the nested block | the full error list, including the `rel: exc` entry, identical |
 | Windows rows | case-variant member pair, drive-prefixed declared path, real junction alias through `tests/conftest.py:176` and `:193` | same-root self-comparison on `windows-latest` (`.github/workflows/ci.yml:36`), no Linux golden |
 
 Every row runs on Linux; the Windows-only rows run through the existing `windows-latest` matrix entry and keep their current skips. No row claims a macOS measurement.
+
+flat600cjk, flat2000apos and astral420 are not used in this module. They exceed the plan's 200-member default-suite limit and, more importantly, they have no `rungraph.json`, so `discover` never calls the core and they cannot test R. The declared variants keep their axes within the limit: `declared-cjk` uses 15-CJK-character leaf names, `declared-apos` uses apostrophes in leaf names, and `declared-astral` uses astral leaf names, each with 200 declared members, one valid manifest per leaf, and a compact document written with `ensure_ascii=False` where the name needs it. The delivered flat rows stay in the delivered preflight record and, if rerun, are scale-only.
 
 ### 8.3 I/O and API pins
 
 - Exactly one read per canonical declared manifest in `discover`: patch `workspace_module.read_member_manifest` with a counter and assert zero calls during `discover` and N calls during `load_workspace` on the same tree. Patch `workspace_module.load_manifest` and assert N calls per `discover` run. The counts are scoped to canonical paths because of the `./a` divergence in section 5.
 - Zero `load_workspace` calls in `discover`, asserted by patching `workspace_module.load_workspace` with a raising counter and running the accepted and refused rows.
 - The core is private: assert the name starts with `_`, that no public doc page names it, and that no module re-exports it.
-- The indexed form is pinned by AST, not by name text. The only `_load_workspace_core` call in `discover` is the value of a `Subscript` whose slice is the constant `2`; the call node is not an assignment target, and the tuple it returns is never bound to a name. The subscript's value (the document) may be assigned. A bound tuple fails the AST pin even if every name in it is `_`.
+- The indexed form is pinned by AST, not by name text. The only `_load_workspace_core` call in `discover` sits in a `Subscript` node's `value`, and that subscript's index is the constant `2`; the call node is not an assignment target, and the tuple it returns is never bound to a name. The subscript expression (the document) may be assigned. A bound tuple fails the AST pin even if every name in it is `_`.
 - A runtime release pin backs the AST pin. Wrap `_resolve_members` to capture a `weakref.ref` to every `LoadedMember` in the returned mapping, run `discover`, and at `_iter_manifest_folders` call `gc.collect()` and assert every weakref is dead. A bound or retained mapping keeps them alive and fails.
 - `load_workspace` is unchanged: `inspect.signature` still takes one `target`, the return is `LoadedWorkspace`, its fields are exactly `root`, `path`, `document`, `members`, and the members mapping is fully populated with manifests and digests on success.
-- The removed loop's exception parity uses the section 4.5 inputs (`chmod 000`, invalid JSON, schema-invalid, recursion depth, non-UTF-8, over 50 MiB). Missing and symlinked manifests are asserted separately as pre-loop `_manifest_path` refusals, not as parity cases.
+- The removed loop's exception parity uses the section 4.5 inputs (an injected `OSError` at `read_member_manifest`, invalid JSON, schema-invalid, recursion depth, non-UTF-8, over 50 MiB). Missing and symlinked manifests are asserted separately as pre-loop `_manifest_path` refusals, not as parity cases. The read seam asserts the outward output is unchanged and that the patch fired once per declaration, so the caught family is exercised without depending on file permissions.
 
 ### 8.4 Runtime budget
 
-The new default suite must finish in under 120 s on `ubuntu-latest` and under 180 s on `windows-latest` inside the existing 10-minute job timeout. Its largest fixture is capped at 200 declared members and depth 50. The row A points, the heavy rows, the document rows and `v3-load-cap` are scale-only and opt-in as in section 7.4.
+The new default suite must finish in under 120 s on `ubuntu-latest` and under 180 s on `windows-latest`, both design targets inside the existing 10-minute job timeout (`.github/workflows/ci.yml:31`). Its largest fixture is held to 200 declared members and depth 50, the plan's default-suite size limit. The row A points, the heavy rows, the document rows, the four attribution controls, the two attribution probes and `v3-load-cap` are scale-only and opt-in as in sections 7.4 and 7.5.
 
 ## 9. Risks and mitigations
 
@@ -412,18 +462,19 @@ The new default suite must finish in under 120 s on `ubuntu-latest` and under 18
 | Assuming `discover` reads a field it does not | The exception-parity rows and the `LoadedMember.error` reader grep (section 4.5) are tests, and the implementation PR states the grep result |
 | A test that assumed two reads and is edited quietly | The I/O pin of section 8.3 asserts the counts; any change to a delivered test is listed in the PR body with its reason, and no delivered output may change |
 | A later edit reintroduces the four-name unpack and retains the members mapping | The AST pin plus the weakref release pin fail if the mapping survives `_load_workspace_core`, so the removed phase cannot come back silently |
-| Treating a fall on row A as the goal | Section 7.3 states the peak is reached in `_resolve_members`, accepts no rise beyond the spread, and does not require a fall |
-| A reviewer accepting a bound claim | Sections 1.4, 6 and 7.3 forbid it, and the PR body repeats that R is a measured reduction |
-| Performance regression from the helper call | The helper adds one call and one four-tuple per load; the v3 controls must stay within the three-run spread, and `discover` saves one parse and one retained model per declared manifest |
-| The 10,000-member fixture costs a long time per run, about 11 minutes, because of the O(depth squared) `.parents` scans | The row is scale-only and opt-in, uses the existing 2,700 s operation deadline (`tests/test_scale_memory.py:278-294`), and is run once on the final head rather than on every push |
-| The released `data` and `raw` change a control row's peak | Section 6 discloses it, section 7.2 requires a same-session baseline, and a rise blocks acceptance |
+| Treating a fall on row A as the goal | Section 7.3 states the peak is set in `_resolve_members`, accepts no rise beyond the baseline's three-run spread, and does not require a fall |
+| A published bound claim | Sections 1.4, 6 and 7.3 forbid it, and the implementation PR repeats that R is a measured reduction |
+| Performance regression from the helper call | The helper adds one call and one four-tuple per load; the v3 controls must stay within the baseline's three-run spread at the same point, and `discover` saves one parse and one retained model per declared manifest |
+| The 10,000-member fixture costs a long time per run, about 11 minutes, because of the O(depth squared) `.parents` scans | The row is scale-only and opt-in, uses its own 900 s operation deadline and the opt-in guard of section 7.4, and is run once on the final head rather than on every push |
+| The released `data` and `raw` change a control row's peak | Section 6 discloses it, section 7.2 requires a same-session baseline, and a rise beyond the baseline's three-run spread is investigated and reported |
 | A golden silently regenerated from the head | Goldens are capped, large ones become `sha256` plus length, and every capture pins the command and the `11432aa` capture commit |
+| The baseline is measured from the wrong source tree | Section 7.2 step 7 replaces `PYTHONPATH` with an explicit source-root override, and every row records the selected tree; a row without it fails |
 
 ## 10. Queued residuals
 
-Each of these needs its own design gate. None is part of R and none may be folded into the implementation.
+Each of these needs its own design. None is part of R and none may be folded into the implementation.
 
-- Rows B, C, D and E from the earlier residual set, with their numbers and their unverified provenance. Row B's 319.81 MiB label is unresolved and must be re-measured before any use.
+- Rows B, C, D and E from the earlier residual set, with their numbers and their unverified provenance. The recorded C to E figures stay queued and outside R: the padded-manifest shapes at 321.50 MiB (`discover --json`) and 321.45 MiB (`init`), the larger padded child at 354.92 MiB, and the retained-error shape at 1,424.85 MiB (`--json`) and 1,196.82 MiB (`init`). Row B's 319.81 MiB label is unresolved and must be re-measured before any use.
 - The heavy-manifest residual for the other `load_workspace` routes. `init` runs `discover`, so it gains R. `validate`, `graph`, `report`, `impact`, `compare`, `matrix`, `db-check`, `runs`, `stats`, `leaderboard` and `db-export` still call the full `load_workspace` and still retain one manifest model per member. Two specific routes belong here: `_author` at `src/runevidence/rungraph_cli.py:684`, which every patch route uses, and the baseline load at `src/runevidence/workspace_consumers.py:423`, which loads a second full workspace.
 - Row A path retention inside `_resolve_members`, and the trie direction that would bound it. The 2,000 / 4,000 / 10,000 rows keep it visible.
 - The work before any per-member check: the whole document is read at `:445` before the 16 MiB check at `:448`, and decode, parse and validation at `:451-457` run before `_resolve_members` at `:458`. The byte cap bounds the bytes after the read, not the read itself.
@@ -431,18 +482,19 @@ Each of these needs its own design gate. None is part of R and none may be folde
 - Write-side asymmetry: `save_workspace` (`:1302`) has no byte gate and no component gate, and `canonical_document` (`:1271`) checks neither, so `init` and `apply_patch` can write a document the loader later refuses at `:448`. `apply_patch` also resolves the patched document before saving (`:1486`), so an over-cap list pays a full `_resolve_members` and is written anyway.
 - The `--force` refusal text, which is untested: `init --force` after a loader refusal is inferred from `:132-135` and reports `no manifests found` only because `:1172` returns with empty members. Section 8.2 adds the comparison, but the text is still not separately pinned.
 - The `db-export` side, which reads through `load_workspace` and therefore keeps the declared-manifest retention. It gains only the earlier release of `data` and `raw`, not the phase R removes. `db-import` is unaffected.
+- The `docs/scale-measurement.md` refresh. Its allocation table predates the new rows of section 7.5, so its budgets, its vector list and its 3,770 of 4,800 s sum need updating once the rows exist. It is a separate docs PR after the implementation, not part of R.
 - The `docs/qualification.md` count refresh after the new default-suite module lands. It is a separate docs PR after merge.
 
-## 11. Acceptance criteria for the design gate
+## 11. Acceptance criteria
 
-- The design gate closes with no unresolved blocker on the mechanism. The verification plan in sections 4.6, 7 and 8 is the revised plan presented for re-gate.
+- No unresolved blocker remains on the mechanism. Sections 4.6, 7 and 8 are the verification plan.
 - The mechanism is one shared private core with one body. No copied sequence, no public parameter, no second public entry point, no new public type.
 - Byte-identical is defined (section 4.1), testable, and backed by a differential plan that runs on the final code (sections 4.6 and 8). No cross-platform committed golden is the CI mechanism.
 - No bound claim anywhere: no global 300 MiB claim, no `U <= 100 MiB` claim, no additive `F0 + U + N` claim. R is a measured reduction and the residual stays open.
 - `P7`, `PEAK_BUDGET_MB = 300.0`, the 2.5x bound, `NESTING_BUDGET_MB = 200.0` and `144_004_437` B are untouched, as are both refusal texts and exit 2.
 - No public behavior change on any route: same output, same errors, same order, same exit codes, same written and backup bytes.
-- No delivered test is edited. No new scale row asserts `PEAK_BUDGET_MB` or `RATIO_BUDGET`.
-- Row A is accepted on no rise beyond the run spread and on linearity, never on a required fall. The heavy row's magnitude is measured, not targeted.
+- No delivered test is edited. Additive test support, including the source override of section 7.2 step 7 and the new `tests/scale_vectors.py` builders, is allowed. No new scale row asserts `PEAK_BUDGET_MB` or `RATIO_BUDGET`.
+- Row A is accepted on no rise beyond the baseline's three-run spread and on linearity, never on a required fall. The heavy row's magnitude is measured, not targeted.
 - The runtime release pin of section 8.3 is an acceptance criterion, not an optional extra.
-- The measurement plan and the differential plan are executable as written on the final code, with one canonical fixture generator in the repo test support.
-- The implementation PR is separate, starts only after this gate closes, and carries no scope beyond sections 3, 4, 5 and 8.
+- The measurement plan, its budgets and the differential plan are executable as written on the final code, with one canonical fixture generator in the repo test support.
+- The implementation PR is separate and carries no scope beyond sections 3, 4, 5 and 8.
