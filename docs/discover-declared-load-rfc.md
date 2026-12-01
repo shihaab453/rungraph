@@ -106,14 +106,14 @@ The only change in `discover` is at `:1166-1172`:
 ```
     if (root / WORKSPACE_FILENAME).exists():
         try:
-            _, _, document, _ = _load_workspace_core(root)
+            document = _load_workspace_core(root)[2]
             declared = {m.path: m for m in document.members}
         except WorkspaceError as exc:
             result.errors.append(str(exc))
             return result
 ```
 
-`document` stays bound for the rest of `discover` exactly as today, so retention of the validated model is unchanged. The core's `root` and `path` are discarded, which is what `:1168` already does with the same two values through the temporary `LoadedWorkspace`. The core's `members` mapping is discarded at the unpack, which is what `:1168` already does with the same mapping.
+`document` stays bound for the rest of `discover` exactly as today, so retention of the validated model is unchanged. The core returns a four-tuple and `discover` indexes it rather than unpacking it, so nothing holds the tuple once the call expression completes: `root`, `path` and the `members` mapping are free immediately, and the mapping is released before the folder scan. An unpack such as `_, _, document, _ = _load_workspace_core(root)` would bind the mapping to `_` and keep it, together with every `LoadedMember` it holds, alive for the rest of `discover`, which is exactly the retention R exists to remove. The discarded values are the same ones `:1168` discards today through the temporary `LoadedWorkspace`.
 
 ### 3.3 What moves and what does not
 
@@ -127,7 +127,7 @@ The only change in `discover` is at `:1166-1172`:
 | `_resolve_members`, `:458` | `load_workspace` | core, verbatim |
 | Member manifest loop and its three caught families, `:459-467` | `load_workspace` | `load_workspace` only, verbatim |
 | `LoadedWorkspace` construction, `:468` | `load_workspace` | `load_workspace` only, verbatim |
-| The call at `:1168` | `load_workspace(root).document` | `_load_workspace_core(root)` |
+| The call at `:1168` | `load_workspace(root).document` | `_load_workspace_core(root)[2]` |
 | Everything else in `discover`, `:1158-1260` | `discover` | unchanged |
 
 `_resolve_members` itself (`:343-438`) is not edited. `read_member_manifest` (`:286-340`), `_member_folder` (`:343-372`) and `_manifest_path` (`:375-385`) are not edited. `save_workspace` (`:1302`) and `canonical_document` (`:1271`) are not edited.
@@ -182,7 +182,7 @@ These stay exactly as delivered and are not edited by R:
 
 ### 4.5 Exception parity for the removed loop
 
-The removed loop catches `ManifestLoadError`, `OSError` and `ValueError` into `item.error` (`:466-467`). `discover` never reads `LoadedMember.error`: the mapping returned by the core is discarded at the unpack, `discover`'s own `entry.error` at `:1216` belongs to `DiscoveredMember`, and no caller receives the core's mapping. Therefore no outward exception, text or exit code can disappear for those three families.
+The removed loop catches `ManifestLoadError`, `OSError` and `ValueError` into `item.error` (`:466-467`). `discover` never reads `LoadedMember.error`: the mapping returned by the core is discarded with the indexed temporary, `discover`'s own `entry.error` at `:1216` belongs to `DiscoveredMember`, and no caller receives the core's mapping. Therefore no outward exception, text or exit code can disappear for those three families.
 
 One precision: an exception outside those families, such as `MemoryError` raised while allocating a manifest model, is not caught today and would escape `load_workspace` and then `discover`. After R that allocation does not happen on the `discover` route, so the escape becomes unreachable there. That is a process-level failure with no documented text or exit code, it is not part of the route contract, and no fixture provokes it deterministically. It is recorded here rather than hidden.
 
@@ -227,9 +227,11 @@ Phases in `discover`, in order, with what R does to each:
 | 12 | `--json` | the payload and its serializer copies | unchanged |
 | 13 | `init` join | the joined error text and envelope | unchanged |
 
+Table note: the core's four-tuple is indexed at the call site, not unpacked. `discover` binds `document` from `_load_workspace_core(root)[2]` and the tuple has no other name, so the `members` mapping and every `LoadedMember` it holds are released as soon as the call expression completes, before phase 6 begins. An unpack that binds the mapping to a name, even to `_`, would keep the whole mapping alive to the end of `discover` and defeat the removal in phase 5.
+
 What R does not remove:
 
-- The per-member `Path` retention inside `_resolve_members` (phase 4). Row A is unchanged by R.
+- The per-member `Path` retention inside `_resolve_members` (phase 4). This is untouched by R and is still the dominant residual on row A. Row A is not unchanged: each of its declared members holds one valid small manifest, so row A loses phase 5 as well and is expected to fall by the removed N small manifest reads. The exact magnitude is measured, not predicted.
 - The document read, decode, parse and validation (phases 1 to 3). The pre-cap parse still happens before any cap could fire.
 - The folder scan, the duplicate pass, the trie, the count, the emission, the `--json` copy and the `init` join (phases 6 and 8 to 13).
 - The `discover` per-manifest transient (phase 7), which is one manifest at a time and is the only declared-manifest read left.
@@ -273,12 +275,12 @@ The labels `wide150`, `cjk50`, `d100w2` and `d100w15` are inherited from the mem
 ### 7.3 Expected directional result
 
 - Heavy: the decision record's directional finding is that the retained declared manifests dominate, about 1.4 GiB on a legal 62 KB document with 1,000 valid 59 KB manifests, with `discover` exiting 0. R removes that phase, so the row is expected to fall to the document, one per-manifest transient and the folder phase. The exact figure is unknown until measured and no target number is asserted.
-- Row A: expected approximately unchanged, because R does not touch `_resolve_members`. The 2,000 / 4,000 / 10,000 points exist to show the residual is still there and still linear.
+- Row A: expected to fall by the removed N small manifest reads, because every declared member has one valid small manifest and phase 5 is removed for all of them. The per-member `Path` retention inside `_resolve_members` is untouched by R and remains the dominant residual on this row. The 2,000 / 4,000 / 10,000 points exist to show that residual is still there and still linear, and the exact fall is measured, not predicted.
 - `wide150`, `cjk50`, `d100w2`, `d100w15`: expected unchanged; they are attribution and regression controls for the resolve phase.
 - `doc-ascii` and `doc-astral`: expected unchanged; they show the pre-cap parse is untouched.
 - `v3-load`, `v3-load-cap`, `v3-doc-load`: expected unchanged or slightly lower, because `data` and `raw` are released before the member loop (section 6). A rise on any control blocks acceptance until explained.
 
-The pass condition for R is qualitative and honest: the heavy row falls by a large margin, every other row is unchanged within the run spread, and no row is presented as a bound.
+The pass condition for R is qualitative and honest: the heavy row falls by a large margin, row A falls by its removed N small manifest reads and stays linear, every other row is unchanged within the run spread, and no row is presented as a bound.
 
 ## 8. Test plan
 
@@ -308,6 +310,7 @@ Every row runs on Linux; the Windows-only rows run through the existing `windows
 
 - Exactly one read per declared manifest in `discover`: patch `workspace_module.read_member_manifest` with a counter and assert zero calls during `discover` and N calls during `load_workspace` on the same tree. Patch `workspace_module.load_manifest` and assert N calls per `discover` run, which is the delivered count.
 - The core is private: assert the name starts with `_`, that no public doc page names it, and that no module re-exports it.
+- The indexed form is required: `discover` binds the document with `_load_workspace_core(root)[2]` and never unpacks the four-tuple, asserted by a source test that the call site has no four-name assignment. The differential suite must not depend on the members mapping surviving the call, because it does not; it compares output, exit codes and I/O counts only.
 - `load_workspace` is unchanged: `inspect.signature` still takes one `target`, the return is `LoadedWorkspace`, its fields are exactly `root`, `path`, `document`, `members`, and the members mapping is fully populated with manifests and digests on success.
 - The removed loop's exception parity: a declared member with a missing manifest, a symlinked manifest, a 51 MiB manifest and an invalid manifest each produce identical outward output to `11432aa`, because `discover`'s own read decides.
 
@@ -324,6 +327,7 @@ The new suite must finish in under 120 s on `ubuntu-latest` and under 180 s on `
 | An accidental public API (`manifests=False`, a public core, a new dataclass) | Section 3.4 is asserted: signature pin, name pin, docs pin, no new type in the diff |
 | Assuming `discover` reads a field it does not | The exception-parity rows and the `LoadedMember.error` reader grep (section 4.5) are tests, and the implementation PR states the grep result |
 | A test that assumed two reads and is edited quietly | The I/O pin of section 8.3 asserts one read; any change to a delivered test is listed in the PR body with its reason, and no delivered output may change |
+| A later edit reintroduces the four-name unpack and retains the members mapping for the whole of `discover` | Section 8.3 pins the indexed call form and fails if the call site unpacks the tuple, so the removed phase cannot come back silently |
 | A reviewer accepting a bound claim | Sections 1.4, 6 and 7.3 forbid it, and the PR body repeats that R is a measured reduction |
 | Performance regression from the helper call | The helper adds one call and one four-tuple per load; the controls `v3-load`, `v3-load-cap` and `v3-doc-load` must stay within the three-run spread, and `discover` saves one read and parse per declared manifest, which dominates for large manifests |
 | The 10,000-member fixture costs a long time per run, roughly 10 minutes directionally, because of the O(depth squared) `.parents` scans | The row is scale-only and behind `RUNEVIDENCE_WORKSPACE_FULL=1`, it uses the existing 2,700 s operation deadline pattern (`tests/test_scale_memory.py:282`), and it is run once on the final head rather than on every push |
