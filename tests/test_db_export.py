@@ -1890,3 +1890,496 @@ def test_windows_canonical_link_to_a_non_regular_target(
         "a symlink to a Windows device target is not portable; the type row is covered "
         "by the POSIX character-device case"
     )
+
+
+# ---------------------------------------------------------------------------
+# Private staging directory containment
+# ---------------------------------------------------------------------------
+
+
+def _private_dirs(root: Path) -> list[Path]:
+    return sorted(p for p in root.glob(".runevidence-stage-*") if p.is_dir())
+
+
+def _loaded_manifest():
+    from runevidence.manifest import load_manifest
+
+    return load_manifest(MANIFEST / "runevidence.json")
+
+
+def _stage_file(root: Path) -> Path:
+    (directory,) = _private_dirs(root)
+    return directory / "stage.db"
+
+
+def test_export_new_path_staging_swap_no_suffix(tmp_path: Path, capsys, monkeypatch):
+    output = tmp_path / "cache.sqlite"
+    foreign = tmp_path / "foreign.bin"
+    foreign.write_bytes(b"foreign")
+    real = db_export._recheck_target
+
+    def swap(path, identity):
+        staged = _stage_file(tmp_path)
+        staged.unlink()
+        os.symlink(foreign, staged)
+        real(path, identity)
+
+    links: list = []
+    monkeypatch.setattr(db_export, "_link", lambda *args: links.append(args))
+    monkeypatch.setattr(db_export, "_recheck_target", swap)
+    _refusal(capsys, output, force=False, text=db_export.EXPORT_STAGING, suffix=False)
+    assert links == []
+    assert not output.exists()
+    assert foreign.read_bytes() == b"foreign"
+
+
+def test_export_fallback_staging_swap_no_suffix(tmp_path: Path, capsys, monkeypatch):
+    output = tmp_path / "cache.sqlite"
+    foreign = tmp_path / "foreign.bin"
+    foreign.write_bytes(b"foreign")
+
+    def link(staging, target):
+        staged = Path(staging)
+        staged.unlink()
+        os.symlink(foreign, staged)
+        raise FileExistsError(errno.EEXIST, "exists")
+
+    replaces: list = []
+    monkeypatch.setattr(db_export, "_link", link)
+    monkeypatch.setattr(db_export, "_replace", lambda *args: replaces.append(args))
+    _refusal(capsys, output, force=False, text=db_export.EXPORT_STAGING, suffix=False)
+    assert replaces == []
+    assert not output.exists()
+    assert foreign.read_bytes() == b"foreign"
+
+
+def test_private_dir_preopen_swap_mode(tmp_path: Path, capsys, monkeypatch):
+    output = tmp_path / "cache.sqlite"
+    real = db_export._stage_mkdtemp
+    rmdirs: list = []
+
+    def swap(directory):
+        made = Path(real(directory))
+        made.rename(made.with_name(made.name + "-kept"))
+        made.mkdir(mode=0o755)
+        return str(made)
+
+    monkeypatch.setattr(db_export, "_stage_mkdtemp", swap)
+    monkeypatch.setattr(db_export, "_stage_rmdir", lambda path: rmdirs.append(path))
+    _refusal(capsys, output, force=False, text=db_export.EXPORT_WRITE_FAILED, suffix=True)
+    assert rmdirs == []
+    assert not output.exists()
+    (replacement,) = [p for p in tmp_path.iterdir() if p.is_dir() and not p.name.endswith("-kept")]
+    assert stat.S_IMODE(replacement.stat().st_mode) == 0o755
+    assert not (replacement / "stage.db").exists()
+
+
+@posix_only
+def test_private_dir_preopen_swap_uid(tmp_path: Path, capsys, monkeypatch):
+    output = tmp_path / "cache.sqlite"
+    real_mkdtemp = db_export._stage_mkdtemp
+    real_fstat = db_export._stage_fstat
+    rmdirs: list = []
+
+    def swap(directory):
+        made = Path(real_mkdtemp(directory))
+        made.rename(made.with_name(made.name + "-kept"))
+        made.mkdir(mode=0o700)
+        return str(made)
+
+    def fstat(fd):
+        info = real_fstat(fd)
+        return SimpleNamespace(
+            st_mode=info.st_mode,
+            st_dev=info.st_dev,
+            st_ino=info.st_ino,
+            st_uid=info.st_uid + 1,
+            st_size=info.st_size,
+            st_mtime_ns=info.st_mtime_ns,
+        )
+
+    monkeypatch.setattr(db_export, "_stage_mkdtemp", swap)
+    monkeypatch.setattr(db_export, "_stage_fstat", fstat)
+    monkeypatch.setattr(db_export, "_stage_rmdir", lambda path: rmdirs.append(path))
+    _refusal(capsys, output, force=False, text=db_export.EXPORT_WRITE_FAILED, suffix=True)
+    assert rmdirs == []
+    (replacement,) = [p for p in tmp_path.iterdir() if p.is_dir() and not p.name.endswith("-kept")]
+    assert stat.S_IMODE(replacement.stat().st_mode) == 0o700
+    assert not (replacement / "stage.db").exists()
+
+
+def test_private_dir_failed_open_leaves_path(tmp_path: Path, capsys, monkeypatch):
+    output = tmp_path / "cache.sqlite"
+    real = db_export._stage_open
+    rmdirs: list = []
+
+    def refused(target, flags, mode=0o777, *, dir_fd=None):
+        if dir_fd is None and ".runevidence-stage-" in str(target) and not flags & os.O_CREAT:
+            raise PermissionError(errno.EACCES, "denied")
+        return real(target, flags, mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr(db_export, "_stage_open", refused)
+    monkeypatch.setattr(db_export, "_stage_rmdir", lambda path: rmdirs.append(path))
+    _refusal(capsys, output, force=False, text=db_export.EXPORT_WRITE_FAILED, suffix=True)
+    assert rmdirs == []
+    (directory,) = _private_dirs(tmp_path)
+    assert list(directory.iterdir()) == []
+
+
+def test_private_dir_zero_pair_refused(tmp_path: Path, capsys, monkeypatch):
+    output = tmp_path / "cache.sqlite"
+    real = db_export._stage_fstat
+    rmdirs: list = []
+
+    def fstat(fd):
+        info = real(fd)
+        return SimpleNamespace(
+            st_mode=info.st_mode,
+            st_dev=0,
+            st_ino=0,
+            st_uid=info.st_uid,
+            st_size=info.st_size,
+            st_mtime_ns=info.st_mtime_ns,
+        )
+
+    monkeypatch.setattr(db_export, "_stage_fstat", fstat)
+    monkeypatch.setattr(db_export, "_stage_rmdir", lambda path: rmdirs.append(path))
+    _refusal(capsys, output, force=False, text=db_export.EXPORT_WRITE_FAILED, suffix=True)
+    assert rmdirs == []
+    (directory,) = _private_dirs(tmp_path)
+    assert list(directory.iterdir()) == []
+    assert not output.exists()
+
+
+def test_export_preconnect_swap_leaves_referent(tmp_path: Path, capsys, monkeypatch):
+    output = tmp_path / "cache.sqlite"
+    foreign = tmp_path / "foreign.bin"
+    foreign.write_bytes(b"foreign")
+    foreign.chmod(0o644)
+    real = db_export._export_preconnect
+    connects: list = []
+
+    def swap(stage):
+        staged = stage.path / "stage.db"
+        staged.unlink()
+        os.symlink(foreign, staged)
+        real(stage)
+
+    monkeypatch.setattr(db_export, "_export_preconnect", swap)
+    monkeypatch.setattr(
+        db_export, "_connect_staging", lambda path: connects.append(path)
+    )
+    _refusal(capsys, output, force=False, text=db_export.EXPORT_STAGING, suffix=False)
+    assert connects == []
+    assert foreign.read_bytes() == b"foreign"
+    assert stat.S_IMODE(foreign.stat().st_mode) == 0o644
+    assert not output.exists()
+
+
+def test_export_preconnect_zero_pair(tmp_path: Path, capsys, monkeypatch):
+    output = tmp_path / "cache.sqlite"
+    real_fstat = db_export._stage_fstat
+    real_lstat = db_export._stage_lstat
+    fstats: list = []
+    lstats: list = []
+    connects: list = []
+
+    def fstat(fd):
+        info = real_fstat(fd)
+        fstats.append(fd)
+        if len(fstats) == 2:
+            return SimpleNamespace(
+                st_mode=stat.S_IFREG, st_dev=0, st_ino=0, st_size=0, st_mtime_ns=0
+            )
+        return info
+
+    def lstat(target, *, dir_fd=None):
+        info = real_lstat(target, dir_fd=dir_fd)
+        lstats.append((target, dir_fd))
+        if len(lstats) == 2:
+            return SimpleNamespace(
+                st_mode=stat.S_IFREG,
+                st_dev=0,
+                st_ino=0,
+                st_size=info.st_size,
+                st_mtime_ns=info.st_mtime_ns,
+            )
+        return info
+
+    monkeypatch.setattr(db_export, "_stage_fstat", fstat)
+    monkeypatch.setattr(db_export, "_stage_lstat", lstat)
+    monkeypatch.setattr(
+        db_export, "_connect_staging", lambda path: connects.append(path)
+    )
+    _refusal(capsys, output, force=False, text=db_export.EXPORT_STAGING, suffix=False)
+    assert connects == []
+    assert not output.exists()
+    (directory,) = _private_dirs(tmp_path)
+    assert (directory / "stage.db").exists()
+
+
+def _reopen_tracking(monkeypatch, tmp_path: Path):
+    real_open = db_export._stage_open
+    real_close = db_export._stage_close
+    reopened: set[int] = set()
+    state = {"opened": False, "closed": False}
+    events: list[str] = []
+
+    def open_(target, flags, mode=0o777, *, dir_fd=None):
+        fd = real_open(target, flags, mode, dir_fd=dir_fd)
+        if flags & os.O_RDWR and not flags & os.O_CREAT:
+            reopened.add(fd)
+            state["opened"] = True
+        return fd
+
+    def close_(fd):
+        reopened_now = fd in reopened
+        real_close(fd)
+        if reopened_now:
+            reopened.discard(fd)
+            state["closed"] = True
+            events.append("close")
+
+    monkeypatch.setattr(db_export, "_stage_open", open_)
+    monkeypatch.setattr(db_export, "_stage_close", close_)
+    return state, events, reopened
+
+
+def test_export_post_build_pair_mismatch(tmp_path: Path, monkeypatch):
+    output = tmp_path / "cache.sqlite"
+    state, events, reopened = _reopen_tracking(monkeypatch, tmp_path)
+    real_lstat = db_export._stage_lstat
+    full: list = []
+    final: list = []
+    prepublish: list = []
+
+    def lstat(target, *, dir_fd=None):
+        info = real_lstat(target, dir_fd=dir_fd)
+        if dir_fd is None and Path(target).name == "stage.db":
+            full.append(target)
+            if state["closed"]:
+                final.append(target)
+            return SimpleNamespace(
+                st_mode=stat.S_IFREG,
+                st_dev=info.st_dev,
+                st_ino=info.st_ino + 1,
+                st_size=info.st_size,
+                st_mtime_ns=info.st_mtime_ns,
+            )
+        return info
+
+    real_recheck = db_export._recheck_private_staging
+
+    def recheck(private, identity):
+        prepublish.append(identity)
+        real_recheck(private, identity)
+
+    monkeypatch.setattr(db_export, "_stage_lstat", lstat)
+    monkeypatch.setattr(db_export, "_recheck_private_staging", recheck)
+    with pytest.raises(NoAbsenceClaim) as record:
+        db_export.export_sqlite(_loaded_manifest(), output)
+    assert str(record.value) == db_export.EXPORT_STAGING
+    assert state["opened"]
+    assert state["closed"]
+    assert "close" in events
+    assert final == []
+    assert prepublish == []
+    assert not output.exists()
+    (directory,) = _private_dirs(tmp_path)
+    assert (directory / "stage.db").exists()
+
+
+def test_export_post_build_descriptor_pair_mismatch(tmp_path: Path, monkeypatch):
+    output = tmp_path / "cache.sqlite"
+    state, _, reopened = _reopen_tracking(monkeypatch, tmp_path)
+    real_fstat = db_export._stage_fstat
+    prepublish: list = []
+
+    def fstat(fd):
+        info = real_fstat(fd)
+        if fd in reopened:
+            return SimpleNamespace(
+                st_mode=stat.S_IFREG,
+                st_dev=info.st_dev,
+                st_ino=info.st_ino + 1,
+                st_size=info.st_size,
+                st_mtime_ns=info.st_mtime_ns,
+            )
+        return info
+
+    real_recheck = db_export._recheck_private_staging
+
+    def recheck(private, identity):
+        prepublish.append(identity)
+        real_recheck(private, identity)
+
+    monkeypatch.setattr(db_export, "_stage_fstat", fstat)
+    monkeypatch.setattr(db_export, "_recheck_private_staging", recheck)
+    with pytest.raises(NoAbsenceClaim) as record:
+        db_export.export_sqlite(_loaded_manifest(), output)
+    assert str(record.value) == db_export.EXPORT_STAGING
+    assert state["closed"]
+    assert prepublish == []
+    assert not output.exists()
+    (directory,) = _private_dirs(tmp_path)
+    assert (directory / "stage.db").exists()
+
+
+def test_export_post_close_swap(tmp_path: Path, monkeypatch):
+    output = tmp_path / "cache.sqlite"
+    state, _, reopened = _reopen_tracking(monkeypatch, tmp_path)
+    tracked_close = db_export._stage_close
+    prepublish: list = []
+
+    def close_(fd):
+        reopened_now = fd in reopened
+        tracked_close(fd)
+        if reopened_now:
+            (directory,) = _private_dirs(tmp_path)
+            staged = directory / "stage.db"
+            staged.rename(directory / "stage.db.kept")
+            (directory / "stage.db").write_bytes(b"replacement")
+
+    real_recheck = db_export._recheck_private_staging
+
+    def recheck(private, identity):
+        prepublish.append(identity)
+        real_recheck(private, identity)
+
+    monkeypatch.setattr(db_export, "_stage_close", close_)
+    monkeypatch.setattr(db_export, "_recheck_private_staging", recheck)
+    with pytest.raises(NoAbsenceClaim) as record:
+        db_export.export_sqlite(_loaded_manifest(), output)
+    assert str(record.value) == db_export.EXPORT_STAGING
+    assert prepublish == []
+    assert not output.exists()
+    (directory,) = _private_dirs(tmp_path)
+    assert (directory / "stage.db").read_bytes() == b"replacement"
+    assert (directory / "stage.db.kept").exists()
+
+
+def test_private_sidecars_removed_at_cleanup(tmp_path: Path, capsys, monkeypatch):
+    output = tmp_path / "cache.sqlite"
+    shm = tmp_path / f".{output.name}.tmp-{os.getpid()}-shm"
+    wal = tmp_path / f".{output.name}.tmp-{os.getpid()}-wal"
+    shm.write_bytes(b"shared shm")
+    wal.write_bytes(b"shared wal")
+
+    def sidecars(stage):
+        (stage.path / "stage.db-wal").write_bytes(b"private wal")
+        (stage.path / "stage.db-shm").write_bytes(b"private shm")
+
+    monkeypatch.setattr(db_export, "_before_cleanup", sidecars)
+    assert _run(output) == 0
+    capsys.readouterr()
+    assert output.read_bytes().startswith(b"SQLite format 3\x00")
+    assert _private_dirs(tmp_path) == []
+    assert shm.read_bytes() == b"shared shm"
+    assert wal.read_bytes() == b"shared wal"
+
+
+def test_cleanup_swap_during_run(tmp_path: Path, capsys, monkeypatch):
+    output = tmp_path / "cache.sqlite"
+    moved = tmp_path / "moved"
+    original: list[Path] = []
+
+    def swap(stage):
+        original.append(stage.path)
+        stage.path.rename(moved)
+        stage.path.mkdir()
+        (stage.path / "sentinel").write_bytes(b"kept")
+        (stage.path / "payload.json").write_bytes(b"kept payload")
+
+    monkeypatch.setattr(db_export, "_before_cleanup", swap)
+    assert _run(output) == 0
+    assert "Wrote " in capsys.readouterr().out
+    assert output.read_bytes().startswith(b"SQLite format 3\x00")
+    assert (moved / "stage.db").exists()
+    (replacement,) = original
+    assert (replacement / "sentinel").read_bytes() == b"kept"
+    assert (replacement / "payload.json").read_bytes() == b"kept payload"
+
+
+def test_cleanup_error_keeps_outcome(tmp_path: Path, capsys, monkeypatch):
+    output = tmp_path / "cache.sqlite"
+
+    def unlink(target, *, dir_fd=None):
+        raise PermissionError(errno.EACCES, "denied")
+
+    def rmdir(path):
+        raise OSError(errno.ENOTEMPTY, "not empty")
+
+    monkeypatch.setattr(db_export, "_stage_unlink", unlink)
+    monkeypatch.setattr(db_export, "_stage_rmdir", rmdir)
+    assert _run(output) == 0
+    assert "Wrote " in capsys.readouterr().out
+    (directory,) = _private_dirs(tmp_path)
+    assert (directory / "stage.db").exists()
+
+
+def test_export_private_dir_create_failure_text(tmp_path: Path, capsys, monkeypatch):
+    output = tmp_path / "cache.sqlite"
+
+    def refused(directory):
+        raise PermissionError(errno.EACCES, "denied")
+
+    monkeypatch.setattr(db_export, "_stage_mkdtemp", refused)
+    _refusal(capsys, output, force=False, text=db_export.EXPORT_WRITE_FAILED, suffix=True)
+    assert not output.exists()
+    assert _private_dirs(tmp_path) == []
+
+
+def test_new_path_post_call_absence_and_divergent_link(tmp_path: Path, monkeypatch):
+    staging, identity = _staging_file(tmp_path)
+    output = tmp_path / "output.sqlite"
+    monkeypatch.setattr(db_export, "_link", lambda *args: None)
+    _expect_unproven(db_export._publish_new, staging, output, identity, _new_identity())
+    assert not output.exists()
+
+    staging, identity = _staging_file(tmp_path)
+    output = tmp_path / "other.sqlite"
+
+    def link(staging_path, output_path):
+        output_path.write_bytes(b"cache-bytes")
+
+    monkeypatch.setattr(db_export, "_link", link)
+    _expect_unproven(db_export._publish_new, staging, output, identity, _new_identity())
+
+
+@pytest.mark.parametrize("planted", ("file", "symlink"))
+def test_export_ignores_the_old_shared_staging_name(tmp_path: Path, capsys, planted):
+    output = tmp_path / "cache.sqlite"
+    old = tmp_path / f".{output.name}.tmp-{os.getpid()}"
+    referent = tmp_path / "referent"
+    referent.write_bytes(b"referent bytes")
+    if planted == "file":
+        old.write_bytes(b"planted bytes")
+        before = old.read_bytes()
+    else:
+        os.symlink(referent, old)
+        before = None
+    assert _run(output) == 0
+    capsys.readouterr()
+    assert output.read_bytes().startswith(b"SQLite format 3\x00")
+    if before is not None:
+        assert old.read_bytes() == before
+    else:
+        assert old.is_symlink()
+        assert referent.read_bytes() == b"referent bytes"
+
+
+def test_export_leaves_shared_sidecars_untouched(tmp_path: Path, capsys):
+    output = tmp_path / "cache.sqlite"
+    old = tmp_path / f".{output.name}.tmp-{os.getpid()}"
+    sidecars = {
+        "journal": Path(str(old) + "-journal"),
+        "wal": Path(str(old) + "-wal"),
+        "shm": Path(str(old) + "-shm"),
+    }
+    for name, path in sidecars.items():
+        path.write_bytes(b"planted " + name.encode())
+    assert _run(output) == 0
+    capsys.readouterr()
+    assert output.read_bytes().startswith(b"SQLite format 3\x00")
+    for name, path in sidecars.items():
+        assert path.read_bytes() == b"planted " + name.encode()

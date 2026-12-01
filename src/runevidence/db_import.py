@@ -30,6 +30,7 @@ from .db_export import (
     _read_exact,
     _stage_close,
     _stage_create_entry,
+    _stage_fstat,
     _stage_fsync,
     _stage_lseek,
     _stage_lstat,
@@ -321,21 +322,13 @@ def _verifiable_hash(meta: dict[str, str], key: str) -> str | None:
 
 def _read_before(output: Path) -> bytes:
     """Read the destination through one descriptor with fixed refusals."""
-    flags = (
-        os.O_RDONLY
-        | getattr(os, "O_NOFOLLOW", 0)
-        | getattr(os, "O_NONBLOCK", 0)
-        | getattr(os, "O_CLOEXEC", 0)
-        | getattr(os, "O_NOCTTY", 0)
-        | getattr(os, "O_BINARY", 0)
-    )
     try:
-        fd = os.open(output, flags)
+        fd = _open_destination(output)
     except OSError:
         _classify_open_failure(output)
     try:
         try:
-            info = os.fstat(fd)
+            info = _destination_fstat(fd)
         except OSError:
             raise InvalidDestinationError(DESTINATION_MISSING) from None
         if not stat.S_ISREG(info.st_mode):
@@ -357,7 +350,7 @@ def _read_before(output: Path) -> bytes:
         data = bytearray()
         try:
             while True:
-                chunk = os.read(fd, 65536)
+                chunk = _destination_read(fd, 65536)
                 if not chunk:
                     break
                 data.extend(chunk)
@@ -438,6 +431,29 @@ def _destination_lstat(path: Path) -> os.stat_result:
     return os.lstat(path)
 
 
+def _open_destination(path: Path) -> int:
+    """Module-local ``os.open`` seam for the one destination read helper."""
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_NOCTTY", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    return os.open(path, flags)
+
+
+def _destination_fstat(fd: int) -> os.stat_result:
+    """Module-local ``os.fstat`` seam for the destination descriptor."""
+    return os.fstat(fd)
+
+
+def _destination_read(fd: int, count: int) -> bytes:
+    """Module-local ``os.read`` seam for the destination read loop."""
+    return os.read(fd, count)
+
+
 def _link(staging: Path, output: Path) -> None:
     """Module-local ``os.link`` seam for the new-path publish."""
     os.link(staging, output)
@@ -451,7 +467,7 @@ def _replace(staging: Path, output: Path) -> None:
 def _stage_failure_owned(stage: _PrivateStage, fd: int) -> None:
     """Decide the ownership flag after a write or fsync failure."""
     try:
-        info = os.fstat(fd)
+        info = _stage_fstat(fd)
         pair = (info.st_dev, info.st_ino)
         if pair[0] == 0 or pair[1] == 0:
             stage.owned = False
@@ -477,7 +493,7 @@ def _write_staged_payload(stage: _PrivateStage, payload: bytes) -> tuple[int, in
         try:
             _write_all(fd, payload)
             _stage_fsync(fd)
-            info = os.fstat(fd)
+            info = _stage_fstat(fd)
         except OSError:
             _stage_failure_owned(stage, fd)
             raise ValueError(WRITE_FAILED) from None
@@ -636,7 +652,7 @@ def _write_backup(stage: _PrivateStage, before: bytes) -> Path:
         try:
             _write_all(private_fd, before)
             _stage_fsync(private_fd)
-            info = os.fstat(private_fd)
+            info = _stage_fstat(private_fd)
             _stage_lseek(private_fd, 0, os.SEEK_SET)
             _before_private_backup_readback(stage)
             readback = _read_exact(private_fd, len(before))
@@ -668,7 +684,7 @@ def _write_backup(stage: _PrivateStage, before: bytes) -> Path:
         _fail_backup(None, BACKUP_FAILED, backed_up=True)
     try:
         try:
-            copy_info = os.fstat(copy_fd)
+            copy_info = _stage_fstat(copy_fd)
             _write_all(copy_fd, before)
             _stage_fsync(copy_fd)
             _stage_lseek(copy_fd, 0, os.SEEK_SET)

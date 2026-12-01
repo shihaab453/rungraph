@@ -327,9 +327,10 @@ def _cleanup_stage(stage: _PrivateStage | None) -> None:
         try:
             if stage.fd is not None:
                 info = _stage_fstat(stage.fd)
-            else:
-                info = _stage_lstat(stage.path)
-            if (info.st_dev, info.st_ino) != stage.identity:
+                if (info.st_dev, info.st_ino) != stage.identity:
+                    owned = False
+            path_info = _stage_lstat(stage.path)
+            if (path_info.st_dev, path_info.st_ino) != stage.identity:
                 owned = False
         except OSError:
             owned = False
@@ -589,7 +590,7 @@ def _export_create_stage(stage: _PrivateStage) -> None:
             _stage_close(fd)
         except OSError:
             pass
-    if not stat.S_ISREG(info.st_mode) or info.st_dev == 0 or info.st_ino == 0:
+    if not stat.S_ISREG(info.st_mode):
         stage.owned = False
         raise NoAbsenceClaim(EXPORT_STAGING)
     stage.creation = (info.st_dev, info.st_ino)

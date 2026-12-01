@@ -1035,3 +1035,44 @@ def test_workspace_db_export_refuses_a_character_device(tmp_path: Path, capsys, 
     finally:
         os.close(master)
         os.close(slave)
+
+
+# ---------------------------------------------------------------------------
+# Private staging directory containment
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX workspace lock")
+def test_workspace_import_missing_parent_lock_error(tmp_path: Path, capsys):
+    output_db = tmp_path / "workspace.sqlite"
+    _export(WORKSPACE, output_db, capsys)
+    target = tmp_path / "missing" / "out.json"
+    code, data = _import(output_db, target, capsys)
+    assert code == 2
+    message = _error(data)
+    assert message.startswith("cannot lock ")
+    assert not target.parent.exists()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX workspace lock")
+def test_workspace_import_missing_parent_no_directory_flag(tmp_path: Path, capsys, monkeypatch):
+    output_db = tmp_path / "workspace.sqlite"
+    _export(WORKSPACE, output_db, capsys)
+    target = tmp_path / "missing" / "out.json"
+    monkeypatch.delattr(os, "O_DIRECTORY", raising=False)
+    code, data = _import(output_db, target, capsys)
+    assert code == 2
+    message = _error(data)
+    assert message.startswith("cannot lock ")
+    assert not target.parent.exists()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows-only workspace lock predicate")
+def test_workspace_import_missing_parent_windows_text(tmp_path: Path, capsys):
+    output_db = tmp_path / "workspace.sqlite"
+    _export(WORKSPACE, output_db, capsys)
+    target = tmp_path / "missing" / "out.json"
+    code, data = _import(output_db, target, capsys)
+    assert code == 2
+    assert _error(data) == "db-import: could not write the destination."
+    assert not target.parent.exists()
