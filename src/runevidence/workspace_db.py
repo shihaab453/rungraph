@@ -24,10 +24,17 @@ from .db_export import (
     EXPORT_UNPROVEN,
     EXPORT_UNREADABLE,
     NoAbsenceClaim,
+    _cleanup_stage,
+    _connect_staging,
+    _export_create_stage,
+    _export_preconnect,
+    _export_verify_built,
     _guard_export_target,
+    _private_stage,
     _publish_existing,
     _publish_new,
     _recheck_target,
+    _stage_path,
 )
 from .db_import import (
     CACHE_UNREADABLE,
@@ -40,8 +47,12 @@ from .db_import import (
     CacheReadError,
     DocumentComparisonError,
     InvalidDestinationError,
-    _publish,
+    _classify_destination,
+    _final_reread,
+    _publish_imported,
+    _read_before,
     _write_backup,
+    _write_staged_payload,
     documents_equal,
 )
 from .workspace import (
@@ -109,11 +120,11 @@ def export_workspace(loaded: LoadedWorkspace, output: Path, *, force: bool = Fal
     if identity.existed and not force:
         raise ValueError(f"{output} already exists; use --force to replace it")
     output.parent.mkdir(parents=True, exist_ok=True)
-    staging = output.with_name(f".{output.name}.tmp-{os.getpid()}")
+    stage = _private_stage(output, EXPORT_WRITE_FAILED)
     try:
-        if staging.exists():
-            staging.unlink()
-        connection = sqlite3.connect(staging)
+        _export_create_stage(stage)
+        _export_preconnect(stage)
+        connection = _connect_staging(_stage_path(stage, "stage.db"))
         try:
             connection.executescript(SCHEMA)
             digest = hashlib.sha256(loaded.path.read_bytes()).hexdigest()
@@ -150,25 +161,18 @@ def export_workspace(loaded: LoadedWorkspace, output: Path, *, force: bool = Fal
             connection.commit()
         finally:
             connection.close()
-        with staging.open("rb+") as handle:
-            info = os.fstat(handle.fileno())
-            staging_identity = (
-                info.st_dev,
-                info.st_ino,
-                info.st_size,
-                info.st_mtime_ns,
-            )
-            os.fsync(handle.fileno())
+        staging_identity = _export_verify_built(stage)
         if identity.existed:
             _recheck_target(output, identity)
-            _publish_existing(staging, output, staging_identity)
+            _publish_existing(
+                _stage_path(stage, "stage.db"), output, staging_identity, private=stage
+            )
         else:
-            _publish_new(staging, output, staging_identity, identity)
+            _publish_new(
+                _stage_path(stage, "stage.db"), output, staging_identity, identity, private=stage
+            )
     finally:
-        try:
-            staging.unlink()
-        except OSError:
-            pass
+        _cleanup_stage(stage)
     return {
         "format": FORMAT, "version": "0.1", "path": str(output),
         "workspace_sha256": digest,
@@ -322,13 +326,6 @@ def _verifiable_hash(meta: dict[str, str]) -> str | None:
     return recorded
 
 
-def _read_before(output: Path) -> bytes:
-    try:
-        return output.read_bytes()
-    except OSError:
-        raise InvalidDestinationError(DESTINATION_MISSING) from None
-
-
 def _strict_document(path: Path, data: bytes) -> Workspace:
     try:
         if len(data) > MAX_WORKSPACE_BYTES:
@@ -365,7 +362,7 @@ def _serialize(document: Workspace) -> bytes:
 
 def import_workspace(database: Path, output: Path, *, force: bool = False) -> dict[str, Any]:
     database, output = Path(database), Path(output)
-    existed = output.exists()
+    existed = _classify_destination(output)
     if not database.is_file():
         raise ValueError("database-not-found")
     if existed and not force:
@@ -424,38 +421,16 @@ def import_workspace(database: Path, output: Path, *, force: bool = False) -> di
             raise DocumentComparisonError(COMPARE_FAILED) from None
         if not matched:
             raise ValueError(CONTENT_MISMATCH)
-    staging = output.with_name(f".{output.name}.tmp-{os.getpid()}")
     backup: Path | None = None
-    published = False
+    stage = _private_stage(output, WRITE_FAILED)
     try:
-        try:
-            staging.write_bytes(payload)
-            with staging.open("rb+") as handle:
-                os.fsync(handle.fileno())
-        except OSError:
-            raise ValueError(WRITE_FAILED) from None
+        staging_identity = _write_staged_payload(stage, payload)
         if existed and before is not None:
-            backup = _write_backup(output, before)
-            current = _read_before(output)
-            if current != before:
-                raise ValueError(DESTINATION_CHANGED)
-            try:
-                os.replace(staging, output)
-            except OSError:
-                raise ValueError(WRITE_FAILED) from None
-        else:
-            _publish(staging, output)
-        published = True
+            backup = _write_backup(stage, before)
+            _final_reread(output, before)
+        _publish_imported(stage, output, staging_identity, existed=existed and before is not None)
     finally:
-        try:
-            staging.unlink()
-        except OSError:
-            pass
-        if backup is not None and not published:
-            try:
-                backup.unlink()
-            except OSError:
-                pass
+        _cleanup_stage(stage)
     result = {"format": "rungraph-db-import-v1", "version": "0.1", "path": str(output),
               "workspace_sha256": hashlib.sha256(payload).hexdigest(),
               "counts": {"members": len(workspace.members), "claims": len(workspace.claims),

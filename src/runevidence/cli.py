@@ -94,9 +94,11 @@ from .db_import import (
     CACHE_UNREADABLE,
     COMPARE_FAILED,
     MISSING_DATA,
+    BackedUp,
     CacheReadError,
     DocumentComparisonError,
     InvalidDestinationError,
+    PublicationUncertain,
     import_sqlite,
 )
 from .run_inventory import format_runs, runs_manifest
@@ -672,6 +674,12 @@ def cmd_db_import(args: argparse.Namespace) -> int:
         return _busy_failure()
     except _WriterLockUnavailable:
         return _lock_unavailable_failure()
+    except (PublicationUncertain, BackedUp) as exc:
+        if args.json:
+            print(json.dumps({"format": "runevidence-db-import-v1", "ok": False, "error": str(exc), "exit_code": EXIT_INVALID}, indent=2))
+        else:
+            print(f"ERROR: {exc}")
+        return EXIT_INVALID
     except (CacheReadError, ManifestLoadError):
         message = CACHE_UNREADABLE
     except InvalidDestinationError as exc:

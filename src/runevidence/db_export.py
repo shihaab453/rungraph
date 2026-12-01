@@ -14,6 +14,7 @@ import os
 import re
 import sqlite3
 import stat
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -39,6 +40,10 @@ EXPORT_APPEARED = "db-export: the output path appeared after the export started.
 EXPORT_CHANGED = "db-export: the output target changed before replacement; nothing was replaced."
 EXPORT_WRITE_FAILED = "db-export: the cache could not be written."
 EXPORT_UNPROVEN = "db-export: could not confirm the cache was published; inspect the output."
+EXPORT_STAGING = (
+    "db-export: the staging file changed or could not be verified; "
+    "inspect it before retrying."
+)
 
 # The largest target the guard reads before it stops proving non-authority: 128
 # MiB, the same per-file bound the TensorBoard checks apply. It limits bytes
@@ -91,6 +96,276 @@ def _replace(staging: Path, output: Path) -> None:
 
 def _before_publish_new() -> None:
     """No-op injection point between the new-path recheck and the link."""
+
+
+_STAGE_PREFIX = ".runevidence-stage-"
+_KNOWN_STAGE_NAMES = (
+    "stage.db",
+    "stage.db-journal",
+    "stage.db-wal",
+    "stage.db-shm",
+    "payload.json",
+    "backup.bak",
+)
+
+
+class _PrivateDirRefused(Exception):
+    """A private directory failed its identity, uid or exact-mode check."""
+
+
+class _PrivateStage:
+    """The private staging directory a run created and still owns."""
+
+    def __init__(self, path: Path, fd: int | None, identity: tuple[int, int]) -> None:
+        self.path = path
+        self.fd = fd
+        self.identity = identity
+        self.output: Path | None = None
+        self.owned = True
+        self.creation: tuple[int, int] | None = None
+
+
+def _stage_mkdtemp(directory: Path) -> str:
+    """Module-local ``tempfile.mkdtemp`` seam for the pre-open swap rows."""
+    return tempfile.mkdtemp(prefix=_STAGE_PREFIX, dir=directory)
+
+
+def _stage_open(target: Any, flags: int, mode: int = 0o777, *, dir_fd: int | None = None) -> int:
+    """Module-local ``os.open`` seam for the directory and every private entry."""
+    if dir_fd is None:
+        return os.open(target, flags, mode)
+    return os.open(target, flags, mode, dir_fd=dir_fd)
+
+
+def _stage_fstat(fd: int) -> os.stat_result:
+    """Module-local ``os.fstat`` seam for directory and file identities."""
+    return os.fstat(fd)
+
+
+def _stage_lstat(target: Any, *, dir_fd: int | None = None) -> os.stat_result:
+    """Module-local ``os.lstat`` seam for directory and file identities."""
+    if dir_fd is None:
+        return os.lstat(target)
+    return os.lstat(target, dir_fd=dir_fd)
+
+
+def _stage_unlink(target: Any, *, dir_fd: int | None = None) -> None:
+    """Module-local ``os.unlink`` seam for the cleanup names."""
+    if dir_fd is None:
+        os.unlink(target)
+    else:
+        os.unlink(target, dir_fd=dir_fd)
+
+
+def _stage_rmdir(path: Path) -> None:
+    """Module-local ``os.rmdir`` seam so a test can count directory removals."""
+    os.rmdir(path)
+
+
+def _stage_close(fd: int) -> None:
+    """Module-local ``os.close`` seam so a test can order a close and a text."""
+    os.close(fd)
+
+
+def _stage_fsync(fd: int) -> None:
+    """Module-local ``os.fsync`` seam."""
+    os.fsync(fd)
+
+
+def _stage_read(fd: int, count: int) -> bytes:
+    """Module-local ``os.read`` seam for the staged and backup readbacks."""
+    return os.read(fd, count)
+
+
+def _stage_write(fd: int, data: bytes) -> int:
+    """Module-local ``os.write`` seam for the staged and backup writes."""
+    return os.write(fd, data)
+
+
+def _stage_lseek(fd: int, offset: int, whence: int) -> int:
+    """Module-local ``os.lseek`` seam for every readback seek."""
+    return os.lseek(fd, offset, whence)
+
+
+def _before_cleanup(stage: _PrivateStage) -> None:
+    """No-op injection point after the run and before the cleanup checks."""
+
+
+def _private_dir_flags() -> int:
+    return (
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+
+
+def _exclusive_flags() -> int:
+    return (
+        os.O_RDWR
+        | os.O_CREAT
+        | os.O_EXCL
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+
+
+def _check_private_dir(info: os.stat_result) -> None:
+    """Require a directory with a non-zero device and inode pair."""
+    if not stat.S_ISDIR(info.st_mode):
+        raise _PrivateDirRefused
+    if info.st_dev == 0 or info.st_ino == 0:
+        raise _PrivateDirRefused
+
+
+def _private_dir_matches(stage: _PrivateStage) -> bool:
+    """True only when the directory name still resolves to the recorded pair.
+
+    The descriptor proves the directory the run opened; this check proves the
+    name the publish and the cleanup resolve. A renamed directory with a
+    replacement at its name fails here even while the descriptor still matches.
+    """
+    try:
+        info = _stage_lstat(stage.path)
+    except OSError:
+        return False
+    return (info.st_dev, info.st_ino) == stage.identity
+
+
+def _private_stage(output: Path, write_text: str) -> _PrivateStage:
+    """Create and identify one private staging directory.
+
+    The directory is requested at ``0o700`` and identified by a non-zero device
+    and inode pair. On POSIX the descriptor, the effective uid and the exact
+    owner bits are also required. Any failure is the route's write text and the
+    path is left untouched: no ``rmdir`` runs on an unproven directory.
+    """
+    try:
+        raw = _stage_mkdtemp(output.parent)
+    except OSError:
+        raise ValueError(write_text) from None
+    stage = _PrivateStage(Path(raw), None, (0, 0))
+    stage.output = output
+    try:
+        if os.name == "nt":
+            info = _stage_lstat(stage.path)
+            _check_private_dir(info)
+            stage.identity = (info.st_dev, info.st_ino)
+        else:
+            fd = _stage_open(stage.path, _private_dir_flags())
+            stage.fd = fd
+            info = _stage_fstat(fd)
+            _check_private_dir(info)
+            if info.st_uid != os.geteuid():
+                raise _PrivateDirRefused
+            if (info.st_mode & 0o777) != 0o700:
+                raise _PrivateDirRefused
+            path_info = _stage_lstat(stage.path)
+            _check_private_dir(path_info)
+            if (path_info.st_dev, path_info.st_ino) != (info.st_dev, info.st_ino):
+                raise _PrivateDirRefused
+            stage.identity = (info.st_dev, info.st_ino)
+    except (OSError, _PrivateDirRefused):
+        if stage.fd is not None:
+            fd = stage.fd
+            stage.fd = None
+            try:
+                _stage_close(fd)
+            except OSError:
+                pass
+        raise ValueError(write_text) from None
+    return stage
+
+
+def _stage_path(stage: _PrivateStage, name: str) -> Path:
+    return stage.path / name
+
+
+def _stage_create_entry(stage: _PrivateStage, name: str, mode: int) -> int:
+    """Create one fresh entry inside the private directory, exclusively."""
+    flags = _exclusive_flags()
+    if stage.fd is None:
+        return _stage_open(_stage_path(stage, name), flags, mode)
+    return _stage_open(name, flags, mode, dir_fd=stage.fd)
+
+
+def _stage_name_lstat(stage: _PrivateStage, name: str) -> os.stat_result:
+    if stage.fd is None:
+        return _stage_lstat(_stage_path(stage, name))
+    return _stage_lstat(name, dir_fd=stage.fd)
+
+
+def _stage_name_unlink(stage: _PrivateStage, name: str) -> None:
+    if stage.fd is None:
+        _stage_unlink(_stage_path(stage, name))
+    else:
+        _stage_unlink(name, dir_fd=stage.fd)
+
+
+def _write_all(fd: int, data: bytes) -> None:
+    """Write every byte through one descriptor, never trusting a short write."""
+    view = memoryview(data)
+    while view:
+        written = _stage_write(fd, view)
+        if written <= 0:
+            raise OSError(errno.EIO, "short write")
+        view = view[written:]
+
+
+def _read_exact(fd: int, limit: int) -> bytes:
+    """Read up to ``limit`` bytes from the current offset; a short read is short."""
+    data = bytearray()
+    while len(data) < limit:
+        chunk = _stage_read(fd, limit - len(data))
+        if not chunk:
+            break
+        data.extend(chunk)
+    return bytes(data)
+
+
+def _cleanup_stage(stage: _PrivateStage | None) -> None:
+    """Remove the private directory only when its identity is still proven.
+
+    Cleanup never raises: every step catches its own ``OSError``, including
+    ``ENOTEMPTY``, and the decided outcome is untouched.
+    """
+    if stage is None:
+        return
+    try:
+        _before_cleanup(stage)
+    except Exception:
+        pass
+    owned = stage.owned
+    if owned:
+        try:
+            if stage.fd is not None:
+                info = _stage_fstat(stage.fd)
+                if (info.st_dev, info.st_ino) != stage.identity:
+                    owned = False
+            path_info = _stage_lstat(stage.path)
+            if (path_info.st_dev, path_info.st_ino) != stage.identity:
+                owned = False
+        except OSError:
+            owned = False
+    if owned:
+        for name in _KNOWN_STAGE_NAMES:
+            try:
+                _stage_name_unlink(stage, name)
+            except OSError:
+                pass
+    if stage.fd is not None:
+        fd = stage.fd
+        stage.fd = None
+        try:
+            _stage_close(fd)
+        except OSError:
+            pass
+    if owned:
+        try:
+            _stage_rmdir(stage.path)
+        except OSError:
+            pass
 
 
 def _is_recursion_failure(exc: BaseException) -> bool:
@@ -311,24 +586,183 @@ def _matches_staging(
     return actual.st_size == size and actual.st_mtime_ns == mtime_ns
 
 
+def _export_create_stage(stage: _PrivateStage) -> None:
+    """Create the export database once inside the private directory."""
+    try:
+        fd = _stage_create_entry(stage, "stage.db", 0o644)
+    except OSError:
+        stage.owned = False
+        raise ValueError(EXPORT_WRITE_FAILED) from None
+    try:
+        try:
+            info = _stage_fstat(fd)
+        except OSError:
+            stage.owned = False
+            raise NoAbsenceClaim(EXPORT_STAGING) from None
+    finally:
+        try:
+            _stage_close(fd)
+        except OSError:
+            pass
+    if not stat.S_ISREG(info.st_mode):
+        stage.owned = False
+        raise NoAbsenceClaim(EXPORT_STAGING)
+    stage.creation = (info.st_dev, info.st_ino)
+
+
+def _export_preconnect(stage: _PrivateStage) -> None:
+    """Prove the created entry immediately before ``sqlite3.connect``."""
+    if not _private_dir_matches(stage):
+        stage.owned = False
+        raise NoAbsenceClaim(EXPORT_STAGING)
+    try:
+        info = _stage_name_lstat(stage, "stage.db")
+    except OSError:
+        stage.owned = False
+        raise NoAbsenceClaim(EXPORT_STAGING) from None
+    if not stat.S_ISREG(info.st_mode):
+        stage.owned = False
+        raise NoAbsenceClaim(EXPORT_STAGING)
+    if info.st_dev == 0 or info.st_ino == 0:
+        stage.owned = False
+        raise NoAbsenceClaim(EXPORT_STAGING)
+    if stage.creation is None or (info.st_dev, info.st_ino) != stage.creation:
+        stage.owned = False
+        raise NoAbsenceClaim(EXPORT_STAGING)
+
+
+def _export_verify_built(stage: _PrivateStage) -> tuple[int, int, int, int]:
+    """Verify the built database and return its post-close four-field identity."""
+    staging_path = _stage_path(stage, "stage.db")
+    flags = (
+        os.O_RDWR
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    try:
+        fd = _stage_open(staging_path, flags)
+    except OSError:
+        stage.owned = False
+        raise NoAbsenceClaim(EXPORT_STAGING) from None
+    try:
+        try:
+            _stage_fsync(fd)
+            info = _stage_fstat(fd)
+        except OSError:
+            stage.owned = False
+            raise NoAbsenceClaim(EXPORT_STAGING) from None
+        if not stat.S_ISREG(info.st_mode):
+            stage.owned = False
+            raise NoAbsenceClaim(EXPORT_STAGING)
+        try:
+            path_info = _stage_lstat(staging_path)
+        except OSError:
+            stage.owned = False
+            raise NoAbsenceClaim(EXPORT_STAGING) from None
+        if not stat.S_ISREG(path_info.st_mode):
+            stage.owned = False
+            raise NoAbsenceClaim(EXPORT_STAGING)
+        if stage.creation is None:
+            stage.owned = False
+            raise NoAbsenceClaim(EXPORT_STAGING)
+        if (info.st_dev, info.st_ino) != stage.creation:
+            stage.owned = False
+            raise NoAbsenceClaim(EXPORT_STAGING)
+        if (path_info.st_dev, path_info.st_ino) != stage.creation:
+            stage.owned = False
+            raise NoAbsenceClaim(EXPORT_STAGING)
+    finally:
+        try:
+            _stage_close(fd)
+        except OSError:
+            pass
+    try:
+        final = _stage_lstat(staging_path)
+    except OSError:
+        stage.owned = False
+        raise NoAbsenceClaim(EXPORT_STAGING) from None
+    if not stat.S_ISREG(final.st_mode):
+        stage.owned = False
+        raise NoAbsenceClaim(EXPORT_STAGING)
+    if final.st_dev == 0 or final.st_ino == 0:
+        stage.owned = False
+        raise NoAbsenceClaim(EXPORT_STAGING)
+    if (final.st_dev, final.st_ino) != stage.creation:
+        stage.owned = False
+        raise NoAbsenceClaim(EXPORT_STAGING)
+    return (final.st_dev, final.st_ino, final.st_size, final.st_mtime_ns)
+
+
+def _recheck_private_staging(
+    private: _PrivateStage, staging_identity: tuple[int, int, int, int]
+) -> None:
+    """Re-prove the directory and the staging entry immediately before publish."""
+    if not _private_dir_matches(private):
+        private.owned = False
+        raise NoAbsenceClaim(EXPORT_STAGING)
+    try:
+        if private.fd is not None:
+            dir_info = _stage_fstat(private.fd)
+        else:
+            dir_info = _stage_lstat(private.path)
+    except OSError:
+        private.owned = False
+        raise NoAbsenceClaim(EXPORT_STAGING) from None
+    if (dir_info.st_dev, dir_info.st_ino) != private.identity:
+        private.owned = False
+        raise NoAbsenceClaim(EXPORT_STAGING)
+    try:
+        info = _stage_name_lstat(private, "stage.db")
+    except OSError:
+        private.owned = False
+        raise NoAbsenceClaim(EXPORT_STAGING) from None
+    if not stat.S_ISREG(info.st_mode):
+        private.owned = False
+        raise NoAbsenceClaim(EXPORT_STAGING)
+    if info.st_dev == 0 or info.st_ino == 0:
+        private.owned = False
+        raise NoAbsenceClaim(EXPORT_STAGING)
+    if private.creation is None or (info.st_dev, info.st_ino) != private.creation:
+        private.owned = False
+        raise NoAbsenceClaim(EXPORT_STAGING)
+    if (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns) != staging_identity:
+        private.owned = False
+        raise NoAbsenceClaim(EXPORT_STAGING)
+
+
+def _connect_staging(path: Path) -> sqlite3.Connection:
+    """Module-local ``sqlite3.connect`` seam for the pre-connect swap row."""
+    return sqlite3.connect(path)
+
+
 def _publish_existing(
-    staging: Path, output: Path, staging_identity: tuple[int, int, int, int]
+    staging: Path, output: Path, staging_identity: tuple[int, int, int, int],
+    *, private: _PrivateStage | None = None, raised_before: bool = False,
 ) -> None:
     """Replace an existing target; success is read from the disk, not the call."""
+    if private is not None:
+        _recheck_private_staging(private, staging_identity)
+    raised = raised_before
     try:
         _replace(staging, output)
     except OSError:
-        pass
+        raised = True
     try:
         info = _lstat(output)
     except OSError:
+        if raised and private is not None:
+            private.owned = False
         raise NoAbsenceClaim(EXPORT_UNPROVEN) from None
     if not _matches_staging(info, staging_identity):
+        if raised and private is not None:
+            private.owned = False
         raise NoAbsenceClaim(EXPORT_UNPROVEN) from None
 
 
 def _publish_new_fallback(
-    staging: Path, output: Path, staging_identity: tuple[int, int, int, int], existed_error: bool
+    staging: Path, output: Path, staging_identity: tuple[int, int, int, int], existed_error: bool,
+    *, private: _PrivateStage | None = None,
 ) -> None:
     """The second absence recheck, then the fallback replace."""
     try:
@@ -336,12 +770,18 @@ def _publish_new_fallback(
     except (FileNotFoundError, NotADirectoryError):
         info = None
     except OSError:
+        if private is not None:
+            private.owned = False
         raise NoAbsenceClaim(EXPORT_UNPROVEN) from None
     if info is not None:
         if _matches_staging(info, staging_identity):
             return
+        if private is not None:
+            private.owned = False
         raise NoAbsenceClaim(EXPORT_APPEARED if existed_error else EXPORT_UNPROVEN) from None
-    _publish_existing(staging, output, staging_identity)
+    _publish_existing(
+        staging, output, staging_identity, private=private, raised_before=True
+    )
 
 
 def _publish_new(
@@ -349,9 +789,13 @@ def _publish_new(
     output: Path,
     staging_identity: tuple[int, int, int, int],
     identity: TargetIdentity,
+    *,
+    private: _PrivateStage | None = None,
 ) -> None:
     """Link a new path and confirm the published entry from the disk."""
     _recheck_target(output, identity)
+    if private is not None:
+        _recheck_private_staging(private, staging_identity)
     _before_publish_new()
     raised = False
     already_existed = False
@@ -365,12 +809,16 @@ def _publish_new(
     except (FileNotFoundError, NotADirectoryError):
         if not raised:
             raise NoAbsenceClaim(EXPORT_UNPROVEN) from None
-        _publish_new_fallback(staging, output, staging_identity, already_existed)
+        _publish_new_fallback(staging, output, staging_identity, already_existed, private=private)
         return
     except OSError:
+        if raised and private is not None:
+            private.owned = False
         raise NoAbsenceClaim(EXPORT_UNPROVEN) from None
     if _matches_staging(info, staging_identity):
         return
+    if raised and private is not None:
+        private.owned = False
     if raised and already_existed:
         raise NoAbsenceClaim(EXPORT_APPEARED) from None
     raise NoAbsenceClaim(EXPORT_UNPROVEN) from None
@@ -410,11 +858,11 @@ def export_sqlite(loaded: LoadedManifest, output: Path, *, force: bool = False) 
     if identity.existed and not force:
         raise ValueError(f"{output} already exists; use --force to replace it")
     output.parent.mkdir(parents=True, exist_ok=True)
-    staging = output.with_name(f".{output.name}.tmp-{os.getpid()}")
+    stage = _private_stage(output, EXPORT_WRITE_FAILED)
     try:
-        if staging.exists():
-            staging.unlink()
-        connection = sqlite3.connect(staging)
+        _export_create_stage(stage)
+        _export_preconnect(stage)
+        connection = _connect_staging(_stage_path(stage, "stage.db"))
         try:
             connection.executescript(SCHEMA)
             manifest = loaded.manifest
@@ -495,25 +943,18 @@ def export_sqlite(loaded: LoadedManifest, output: Path, *, force: bool = False) 
             connection.commit()
         finally:
             connection.close()
-        with staging.open("rb+") as handle:
-            info = os.fstat(handle.fileno())
-            staging_identity = (
-                info.st_dev,
-                info.st_ino,
-                info.st_size,
-                info.st_mtime_ns,
-            )
-            os.fsync(handle.fileno())
+        staging_identity = _export_verify_built(stage)
         if identity.existed:
             _recheck_target(output, identity)
-            _publish_existing(staging, output, staging_identity)
+            _publish_existing(
+                _stage_path(stage, "stage.db"), output, staging_identity, private=stage
+            )
         else:
-            _publish_new(staging, output, staging_identity, identity)
+            _publish_new(
+                _stage_path(stage, "stage.db"), output, staging_identity, identity, private=stage
+            )
     finally:
-        try:
-            staging.unlink()
-        except OSError:
-            pass
+        _cleanup_stage(stage)
     return {
         "format": FORMAT,
         "version": "0.1",

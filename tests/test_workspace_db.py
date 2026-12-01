@@ -384,9 +384,9 @@ def test_workspace_db_import_refuses_a_destination_changed_during_the_backup(
     target.write_bytes(document.read_bytes())
     original = workspace_db._write_backup
 
-    def changed(path, before):
-        backup = original(path, before)
-        path.write_bytes(before + b"\n")
+    def changed(stage, before):
+        backup = original(stage, before)
+        target.write_bytes(before + b"\n")
         return backup
 
     monkeypatch.setattr(workspace_db, "_write_backup", changed)
@@ -396,7 +396,8 @@ def test_workspace_db_import_refuses_a_destination_changed_during_the_backup(
         "db-import: destination changed before replacement; nothing was replaced."
     )
     assert target.read_bytes() == document.read_bytes() + b"\n"
-    assert not target.with_name(target.name + ".bak").exists()
+    backup = target.with_name(target.name + ".bak")
+    assert backup.read_bytes() == document.read_bytes()
 
 
 def test_workspace_db_import_reports_a_vanished_destination(tmp_path: Path, capsys, monkeypatch):
@@ -544,6 +545,7 @@ from runevidence.db_export import (
     EXPORT_AUTHORITY,
     EXPORT_CHANGED,
     EXPORT_NOT_REGULAR,
+    EXPORT_STAGING,
     EXPORT_UNPROVEN,
     EXPORT_UNREADABLE,
     EXPORT_WRITE_FAILED,
@@ -1034,3 +1036,164 @@ def test_workspace_db_export_refuses_a_character_device(tmp_path: Path, capsys, 
     finally:
         os.close(master)
         os.close(slave)
+
+
+# ---------------------------------------------------------------------------
+# Private staging directory containment
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX workspace lock")
+def test_workspace_import_missing_parent_lock_error(tmp_path: Path, capsys):
+    output_db = tmp_path / "workspace.sqlite"
+    _export(WORKSPACE, output_db, capsys)
+    target = tmp_path / "missing" / "out.json"
+    code, data = _import(output_db, target, capsys)
+    assert code == 2
+    message = _error(data)
+    assert message.startswith("cannot lock ")
+    assert not target.parent.exists()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX workspace lock")
+def test_workspace_import_missing_parent_no_directory_flag(tmp_path: Path, capsys, monkeypatch):
+    output_db = tmp_path / "workspace.sqlite"
+    _export(WORKSPACE, output_db, capsys)
+    target = tmp_path / "missing" / "out.json"
+    monkeypatch.delattr(os, "O_DIRECTORY", raising=False)
+    code, data = _import(output_db, target, capsys)
+    assert code == 2
+    message = _error(data)
+    assert message.startswith("cannot lock ")
+    assert not target.parent.exists()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows-only workspace lock predicate")
+def test_workspace_import_missing_parent_windows_text(tmp_path: Path, capsys):
+    output_db = tmp_path / "workspace.sqlite"
+    _export(WORKSPACE, output_db, capsys)
+    target = tmp_path / "missing" / "out.json"
+    code, data = _import(output_db, target, capsys)
+    assert code == 2
+    assert _error(data) == "db-import: could not write the destination."
+    assert not target.parent.exists()
+
+
+def _private_dirs(root: Path) -> list[Path]:
+    return sorted(p for p in root.glob(".runevidence-stage-*") if p.is_dir())
+
+
+@pytest.mark.parametrize("planted", ("file", "symlink"))
+def test_workspace_db_import_ignores_the_old_shared_staging_name(
+    tmp_path: Path, capsys, planted
+):
+    database = tmp_path / "workspace.sqlite"
+    _export(WORKSPACE, database, capsys)
+    target = tmp_path / "target.json"
+    old = tmp_path / f".{target.name}.tmp-{os.getpid()}"
+    referent = tmp_path / "referent.json"
+    referent.write_bytes((WORKSPACE / "rungraph.json").read_bytes())
+    if planted == "file":
+        old.write_bytes(b"planted")
+    else:
+        os.symlink(referent, old)
+    code, _ = _import(database, target, capsys)
+    assert code == 0
+    assert _private_dirs(tmp_path) == []
+    if planted == "file":
+        assert old.read_bytes() == b"planted"
+    else:
+        assert old.is_symlink()
+    assert referent.read_bytes() == (WORKSPACE / "rungraph.json").read_bytes()
+
+
+@pytest.mark.parametrize("planted", ("file", "symlink"))
+def test_workspace_db_export_ignores_the_old_shared_staging_name(
+    tmp_path: Path, capsys, planted
+):
+    output = tmp_path / "cache.sqlite"
+    old = tmp_path / f".{output.name}.tmp-{os.getpid()}"
+    referent = tmp_path / "referent"
+    referent.write_bytes(b"referent bytes")
+    if planted == "file":
+        old.write_bytes(b"planted bytes")
+        before = old.read_bytes()
+    else:
+        os.symlink(referent, old)
+        before = None
+    assert _export_run(output) == 0
+    capsys.readouterr()
+    assert output.read_bytes().startswith(b"SQLite format 3\x00")
+    assert _private_dirs(tmp_path) == []
+    if before is not None:
+        assert old.read_bytes() == before
+    else:
+        assert old.is_symlink()
+        assert referent.read_bytes() == b"referent bytes"
+
+
+def test_workspace_db_export_leaves_shared_sidecars_untouched(tmp_path: Path, capsys):
+    output = tmp_path / "cache.sqlite"
+    old = tmp_path / f".{output.name}.tmp-{os.getpid()}"
+    sidecars = {
+        "journal": Path(str(old) + "-journal"),
+        "wal": Path(str(old) + "-wal"),
+        "shm": Path(str(old) + "-shm"),
+    }
+    for name, path in sidecars.items():
+        path.write_bytes(b"planted " + name.encode())
+    assert _export_run(output) == 0
+    capsys.readouterr()
+    assert output.read_bytes().startswith(b"SQLite format 3\x00")
+    assert _private_dirs(tmp_path) == []
+    for name, path in sidecars.items():
+        assert path.read_bytes() == b"planted " + name.encode()
+
+
+def test_workspace_db_export_preconnect_swap(tmp_path: Path, capsys, monkeypatch):
+    output = tmp_path / "cache.sqlite"
+    foreign = tmp_path / "foreign.bin"
+    foreign.write_bytes(b"foreign")
+    real = workspace_db._export_preconnect
+    connects: list = []
+
+    def swap(stage):
+        staged = stage.path / "stage.db"
+        staged.unlink()
+        os.symlink(foreign, staged)
+        real(stage)
+
+    monkeypatch.setattr(workspace_db, "_export_preconnect", swap)
+    monkeypatch.setattr(
+        workspace_db, "_connect_staging", lambda path: connects.append(path)
+    )
+    _export_refusal(capsys, output, force=False, text=EXPORT_STAGING)
+    assert connects == []
+    assert foreign.read_bytes() == b"foreign"
+    assert not output.exists()
+
+
+def test_workspace_db_export_private_dir_swap_before_publish(
+    tmp_path: Path, capsys, monkeypatch
+):
+    from runevidence import db_export
+
+    output = tmp_path / "cache.sqlite"
+    real_recheck = db_export._recheck_target
+    links: list = []
+
+    # The descriptor still matches the renamed directory; only the directory
+    # name check can refuse before the link resolves the replacement.
+    def swap(path, identity):
+        (directory,) = _private_dirs(tmp_path)
+        directory.rename(tmp_path / "moved-stage")
+        directory.mkdir()
+        directory.joinpath("stage.db").write_bytes(b"replacement stage")
+        real_recheck(path, identity)
+
+    monkeypatch.setattr(db_export, "_recheck_target", swap)
+    monkeypatch.setattr(db_export, "_link", lambda *args: links.append(args))
+    _export_refusal(capsys, output, force=False, text=EXPORT_STAGING)
+    assert links == []
+    assert not output.exists()
+    assert (tmp_path / "moved-stage" / "stage.db").exists()
