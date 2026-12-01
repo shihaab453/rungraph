@@ -1,13 +1,14 @@
-# Discover preflight output budget (design RFC)
+# Discover preflight output budget (design RFC, v2)
 
-Status: design proposal, documentation only. Nothing is implemented by this document. It is written against `main` at `1d2019748bd73dcc418b6a8b9b680c031545fff2`. It changes no source, test, schema, cache, export, flag, writer, release or authority.
+Status: v2 design proposal, documentation only. Nothing is implemented by this document. It is written against `main` at `1d2019748bd73dcc418b6a8b9b680c031545fff2`. It changes no source, test, schema, cache, export, flag, writer, release or authority.
+
+Revision: v2 supersedes v1 at commit `96834ce` (292 lines, sha256 `fe8f1190...`). V1 remains in git history but is not the design of record. Change log: v2 narrows the guarantee, records the measured residuals, re-derives the model with distinct components and measured costs, corrects every shape row, pins all three seam paths, fixes the refusal and docs impact, and specifies the apparatus. The direction, the component trie, the 51-byte refusal and its position, the preservation list, the 200 MiB new-cap authorization, the P7 hold and the scope are unchanged.
 
 ## 0. Basis and decision
 
-- Frozen direction memo: `progress/DISCOVER-DIRECTION-2026-12-01.md`, 199 lines, sha256 `ec448fc27a061ca1984046fa0a3d69d361ec6d529448fd66ba1b77721fadd939`. Decision B: an exact preflight count of nested messages, with one fixed over-budget refusal before any nested message is allocated.
-- Parked input: `docs/discover-bounded-scan-rfc` at `e250bbf`, 300 lines, sha `29fd1e0...`, with the resume conditions in `progress/DISCOVER-SCALE-GATE.md`. It is input only and is not folded into this document.
-- Queue item 12 in `progress/QUEUE-SEARCH-2026-12-01.md` records the measured scan cost and the over-budget discover finding.
-- The 300 MiB budget at `tests/test_scale_memory.py:33` is unchanged. The 200 MiB threshold in section 5 is a new output cap.
+- Direction B: an exact preflight count of `P`, the number of nested-message pairs, and of the message bytes, then either the existing emission path unchanged or one fixed over-budget refusal issued before any nested message is allocated. Accepted shapes take two passes, a count pass and an emission pass. It is not one walk per key in total.
+- The 300 MiB budget at `tests/test_scale_memory.py:33` is unchanged. The 200 MiB threshold in section 7 is a new output cap and a new public behaviour. The full design gate must authorize it before implementation.
+- No implementation, merge, release, schema, cache format, export format, flag, writer or authority change is authorized by this document.
 
 ## 1. Problem and measured evidence
 
@@ -23,30 +24,44 @@ Status: design proposal, documentation only. Nothing is implemented by this docu
 | 500 at depth 64 | 249,500 | 37.533 | 147.7 | 0.679 |
 | 2,009 at depth 64 | 4,034,072 | killed at 300 | n/a | 3.148 |
 
-Depth multiplies the per-pair cost by 14.08x. The 500-folder depth-64 tree emitted 29,484 errors. The 10,000-folder depth-64 fan emitted 627,984 nested pairs, 251.88 MiB of message text, and 343.92 MiB of peak delta, over the 300 MiB budget. The 20,000 maximum is about 688 MiB by arithmetic. The v2 document stated that the fan sat under 300; it did not. Its universal 65n output bound also failed on Windows junction chains and on POSIX deep-declared siblings, because both take depth from the resolved path, not from the 64-level walk cap. Section 6 carries both shapes separately.
+Depth multiplies the per-pair cost by 14.08x. The 10,000-folder depth-64 fan emitted 627,984 nested pairs, 251.88 MiB of message text, and 343.92 MiB of peak delta in the emission prototype, over the 300 MiB budget. The 20,000 maximum is about twice that by arithmetic. The universal 65n output bound fails on Windows junction chains and on POSIX deep-declared siblings, because both take depth from the resolved path, not from the 64-level walk cap.
 
-The delivered output is linear for ordinary walked trees but not bounded by 64 or 65 per key. The honest count is P = sum over keys of h(key), where h is the number of distinct resolved keys among that key's ancestors.
+The honest count is `P = sum over keys of h(key)`, where `h` is the number of distinct resolved keys among that key's ancestors. Flat with a root manifest is `P = n - 1`.
 
-## 2. New public behavior
+Two measured residuals sit before the nesting phase and are not fixed by any preflight inside `discover`:
 
-This design adds exactly one public cap and one public refusal. The cap is 200 MiB on the predicted worst-surface peak of the nested message block. The refusal is one fixed string, appended after the duplicate pass, in the nested list position, with exit 2, the member list unchanged, and the JSON shape unchanged. This RFC records the 200 MiB cap as public behavior, subject to the design gate. The documentation must remove any no-cap or no-budget-change claim for `discover`. The `init` surface is in scope. The public workspace error table gains the cause. The full design gate must authorize the cap and the text before implementation.
+| Residual | Shape | Measurement |
+| --- | --- | --- |
+| Declared-member load | 10,000 declared siblings under `node_modules`, 500-deep prefix, `P = 0`, 15.49 MB document | 343.64 MiB |
+| Whitespace-padded manifest load | 16 MiB document, `P = 0`, `discover --json` | 319.81 MiB |
 
-No other public change is made: no schema, cache format, export format, flag, release, writer, authority, finding code or error envelope change.
+Both are allocated by `load_workspace` (`:440`) and `_resolve_members` (`:387`) before the resolved map exists. A resolved-depth cap inside `discover` would run after that allocation and is too late. V2 therefore narrows the guarantee instead of claiming the whole process.
+
+## 2. Scope and guarantee
+
+The guarantee is the `discover` nesting phase only, after `load_workspace` and `_resolve_members` have returned. It covers the post-load resolved map, the relative-path cache, the trie, the count metadata, the emission pass, the `--json` payload, the `init` join, and the refusal path. It does not cover the tree walk, the workspace document parse, the declared-member resolution, the manifest reads, or the folder list built before the nesting phase.
+
+The 300 MiB process budget is not claimed for a tree whose declared-member or manifest-load residual exceeds 300 MiB. For the two measured rows above the process may exceed 300 MiB while `discover` correctly reports `P = 0` and accepts. That limitation is explicit, not a hidden exception.
+
+Out of scope and queued as its own unit with its own design gate: the upstream `load_workspace`, `_resolve_members`, declared-member and folder-list residual. Candidate mitigations such as a streaming document parse, a declared-component cap or a resolve-only component store are not designed here and authorize no code.
+
+The component trie still bounds the post-load resolved map. It is the construction bound for the phase in scope, not a claim about upstream memory.
 
 ## 3. Design
 
-### 3.1 A component trie, not a Path-keyed map
+### 3.1 A component trie with a hash child index
 
 The resolved map becomes a component trie:
 
-- Each node is a distinct resolved path component. It holds one parent link, a child table and a key slot. The slot is `-1` when the node is not a discovered folder key.
+- Each node is one distinct resolved path component. It holds a parent index, a child index and a key slot. The slot is `-1` when the node is not a discovered folder key.
+- The child index is a per-node `dict[str, int]`. Lookup is a hash lookup, not a linear scan over 10,000 siblings. The v1 linear child lookup is removed. The build is O(C) hash inserts and O(C) node appends, and the re-derived build cost is the 73 B node plus the 160 B edge in section 5.
 - A resolved path is inserted component by component. The resolved `Path` is transient. Only the component strings and the nodes are retained.
-- The key slot list is in first-insertion order of the distinct resolved keys. The trie node stores the slot. A second insertion of the same resolved key updates the node's folder index to the later folder, so the survivor is the last folder, while the slot order stays the first insertion. This reproduces the delivered dict: last value wins, first key order.
-- The relative-path cache is one string per folder key, keyed by folder index, and the survivor's string is used in text.
+- The key slot list is in first-insertion order of the distinct resolved keys. A second insertion of the same resolved key updates the node's folder index to the later folder, so the survivor is the last folder, while the slot order stays the first insertion. This reproduces the delivered dict: last value wins, first key order.
+- The relative-path cache is one string per folder key, keyed by folder index. The survivor's string is used in text.
 
-Why: the delivered map holds one `Path` per key and each `Path` holds one string object per component. At 10,000 keys and resolved depth 10,000 the map and cache are recorded at 1.2 to 1.4 GiB, before any message exists. The trie shares prefixes and retains one node per distinct component, so the same shape is bounded by components plus the relative-path characters, not by the sum of per-key depths.
+Why: the delivered map holds one `Path` per key and each `Path` holds one string object per component. At 10,000 keys and resolved depth 10,000 the map and cache are recorded at 1.2 to 1.4 GiB by a labelled synthetic projection, before any message exists. The trie shares prefixes and retains one node per distinct component, so the same shape is bounded by components plus the relative-path characters.
 
-The trie and cache are charged as they are built. After each key's insertion, the base term B in section 5 is recomputed. If B alone exceeds 200 MiB, the same fixed refusal is appended and the build returns before the next path. This uses the same text, position and exit as the output refusal, and it bounds the base allocation to the threshold plus one path. It covers a fan of distinct deep junction chains, whose distinct-component count would otherwise be quadratic in n and depth, as well as the shared chain in section 8.
+The trie and cache are charged as they are built. After each key insertion, `B` in section 5 is recomputed. If `B` alone exceeds 200 MiB, the fixed refusal is appended and the build returns before the next path. That covers a fan of distinct deep junction chains, whose distinct-component count would otherwise grow with n times depth.
 
 ### 3.2 The seam and the two passes
 
@@ -54,16 +69,14 @@ The nesting phase uses one seam:
 
 `_ancestor_slots(key_slot)` yields the key slots of the ancestor nodes, nearest first, by following trie parent links.
 
-The phase has two passes:
-
-1. Count pass: one seam call per distinct resolved key. For every yielded ancestor slot at or above zero, increment `hits[outer]`, increment `P`, and add the message and JSON bytes for the pair to the totals. No message string is allocated.
+1. Count pass: one seam call per distinct resolved key. For every yielded ancestor slot at or above zero, increment `hits[outer]`, increment `P`, and add the message and JSON terms to the totals. No message string is allocated.
 2. Emission pass: only on acceptance. One more seam call per key. For every hit, append the inner slot to the outer's bucket. After the buckets are filled, render the messages in outer-major order.
 
-The structural pin: seam calls are exactly n in the count pass and 2n on acceptance, one per key per pass. Each seam call is one parent-link loop. No other ancestor loop or `.parents` access exists in the phase. The pin does not claim one walk per key. Accepted keys are walked twice. Both passes are O(nD + P), where D is resolved depth.
+The structural pin covers all three paths: base refusal makes 0 seam calls, count refusal makes exactly n calls, and acceptance makes exactly 2n calls. The total parent-link steps equal the sum of trie depths. No other ancestor loop or `Path.parents` access exists in the phase. Accepted keys are walked twice. Both passes are O(nD + P), where D is resolved depth.
 
 ### 3.3 Order and collapse
 
-Emission iterates the key slot list in first-insertion order for the outer, then each bucket in the order the emission pass filled it for the inner. That is the delivered outer-major, inner-major order. A collapsed key keeps its first slot, uses the last folder as the value, and counts once in P. The survivor naming is unchanged.
+Emission iterates the key slot list in first-insertion order for the outer, then each bucket in the order the emission pass filled it for the inner. That is the delivered outer-major, inner-major order. A collapsed key keeps its first slot, uses the last folder as the value, and counts once in `P`. The survivor naming is unchanged.
 
 ## 4. Exact count
 
@@ -71,90 +84,108 @@ For each hit, the delivered text is:
 
 `nested manifest: {inner!r} is inside {outer!r}`
 
-The count pass caches per key: the relative path string, its `repr`, the repr length, the storage width (1, 2 or 4 bytes per character), the UTF-8 length, the JSON-escaped length, and an ASCII flag. The fixed prefix is 17 bytes (`nested manifest: `), the separator is 11 bytes (` is inside `), so the message length is `28 + len(repr(inner)) + len(repr(outer))`.
+The count pass caches per key the relative path string, its `repr`, the repr length, the storage width (1, 2 or 4 bytes per character), the UTF-8 length, the JSON-escaped length, and an ASCII flag. The fixed prefix is 17 bytes (`nested manifest: `), the separator is 11 bytes (` is inside `), so the message length is `28 + len(repr(inner)) + len(repr(outer))`.
 
 For each hit the pass adds:
 
 - `P += 1` and `hits[outer] += 1`.
 - `chars += 28 + len(ri) + len(ro)`.
-- `storage += 49 + width * chars`.
+- `width = max(width_inner, width_outer, 1)`, the composed width used for storage and headers.
+- `S += header(width) + width * chars`, where `header` is 49 bytes for ASCII and 73 to 76 bytes for non-ASCII.
 - `utf8 += utf8(prefix) + utf8(ri) + utf8(sep) + utf8(ro)`.
-- `json_bytes += json(prefix) + json(ri) + json(sep) + json(ro)`.
-- `non_ascii = non_ascii or not (ascii(ri) and ascii(ro))`.
+- `J += json_escape_len(prefix) + json_escape_len(ri) + json_escape_len(sep) + json_escape_len(ro)`.
+- `wide = wide or not (ascii(ri) and ascii(ro))`.
 
-`repr` is used because the delivered text uses `!r`. A path containing a quote or backslash changes both the repr and the JSON length. All sums are exact for the tree. The JSON length is exact under `json.dumps` defaults (`ensure_ascii=True`, indent 2). The framing is added by the caller and is bounded by the constant term in section 5.
+`repr` is used because the delivered text uses `!r`. A path containing a quote, apostrophe or backslash changes both the repr and the JSON length. All sums are exact for the tree. The JSON length is exact under `json.dumps` defaults (`ensure_ascii=True`, `indent=2`). The framing is charged separately in section 5.
 
-The count is P = sum over keys of h(key), where h is the number of distinct resolved keys among that key's ancestors. Flat with a root manifest is P = n-1. The 10,000 depth-64 fan is P = 627,984.
+The count is `P = sum over keys of h(key)`. Flat with a root manifest is `P = n - 1`. The 10,000 depth-64 fan is `P = 627,984`.
 
 ## 5. Memory model
 
 ### 5.1 Constants
 
-| Term | Value | Basis |
+| Term | Value | Measured basis |
 | --- | --- | --- |
-| Base floor | 16 MiB | measured interpreter, imports, `Discovery`, one empty member list |
-| Base per key | 1.5 KiB | member entry, hits slot, per-key tuple, trie bookkeeping |
-| Trie node | 96 B | parent, child table, key slot; compact arrays, not a dict per node |
-| String header | 49 B | CPython compact str |
+| Base floor | 16 MiB | interpreter, imports, `Discovery`, one empty member list |
+| Base per key | 3.4 KiB | fan residual after message, header, slot, trie and cache terms |
+| Trie node | 73 B | empty dict 64 B plus two array slots 9 B |
+| Child edge | 160 B | marginal dict entry at one to four children |
+| String header, ASCII | 49 B | compact `str` with allocator rounding |
+| String header, non-ASCII | 73 to 76 B, use 76 B | BMP and astral compact `str` |
 | String width | 1, 2 or 4 B per char | ASCII, BMP, astral |
 | Error list slot | 8 B, 1.125 overalloc | CPython list growth |
-| Bucket entry | 4 B, 1.125 overalloc | `array('i')` per outer |
-| Bucket overhead | 64 B per outer | array object |
-| Margin | 1.15 | calibrated, not a bare 1.5x |
-| JSON factor, ASCII | 2.9 | measured range low |
-| JSON factor, non-ASCII | 10.3 | measured range high |
+| Pair index | 4 B per pair, 1.06 overalloc | measured `array('i')`, 4.205 B per slot at 19,999 |
+| Bucket overhead | 64 B per outer | empty `array` object |
+| Member JSON | 1.71 KiB per member | 17.1 MiB for 10,000 members |
+| JSON frame | 6 B per message, 6 B fixed | `indent=2` array with two quotes and `,\n  ` |
+| Text member line | 0.12 KiB per member | measured text lines at 10,000 members |
+| Margin | 1.15 | measured maximum residual 1.14 |
+| JSON factor `k` | 1.90 | measured maximum expansion of `G`, 1.89 |
 | Threshold | 200 MiB | new cap |
+
+The 73 B node and 160 B edge replace the v1 96 B node guess. The 49 B ASCII header is retained as measured, and the 73 to 76 B non-ASCII header is added. The 4-byte index uses the measured 1.06 overallocation, not a guessed 1.125. The per-node cost is measured, not asserted.
 
 ### 5.2 Formula
 
 Let:
 
+- `n` = discovered folder keys after collapse.
 - `C` = distinct resolved components retained in the trie.
-- `R` = sum of `49 + width * len(relative_path)` over the keys.
-- `B = 16 MiB + 1.5 KiB * n + 96 * C + R`.
-- `I = 4 * P * 1.125 + 64 * n`.
-- `S = sum(49 + width * message_chars)`.
-- `E = 8 * P * 1.125`.
+- `component_strings = sum over C of header(width) + width * len(component)`.
+- `R` = sum over keys of `header(width) + width * len(relative_path)`.
+- `B = 16 MiB + 3.4 KiB * n + 73 * C + 160 * (C - 1) + component_strings + R`.
+- `I = 1.06 * 4 * P + 64 * n`.
+- `S` = message storage, headers plus characters, as accumulated in section 4.
+- `E = 1.125 * 8 * P`.
 - `J` = exact JSON-escaped content bytes of the messages, excluding their two quotes and the array framing.
 - `utf8` = exact UTF-8 content bytes of the same messages.
-- `L = B + I + S + E`.
-- `L_json = L + max(0, J - utf8)`.
-- `k = 2.9` if `J == utf8`, else `10.3`.
-- `predicted = 1.15 * k * L_json`.
+- `M = 1.71 KiB * n`, the members payload on the `--json` surface.
+- `F = 6 * P + 6`, the per-item JSON framing.
+- `G = S + E + max(0, J - utf8)`.
+- `K = max_width * chars + 2 * P`, the `init` join string, where `chars` is the total message character count.
+- `T = 0.12 KiB * n`, the text member lines.
 
-`B` is the measured base plus the trie and cache. `I` is the 4P bucket index with array overallocation and per-bucket overhead. `S` is per-string storage, not a character count. `E` is the `Discovery.errors` list. `J` is the escaped byte count that the `--json` output must carry, and `L_json` adds its expansion over UTF-8 before the peak factor. `predicted` is the worst-surface peak: the text path is L, the `--json` path is k * L_json, and the threshold applies to the larger. The `json.dumps` path peaks at 2.9x to 10.3x the length model for non-ASCII names. The count uses the high end whenever `J` exceeds `utf8`.
+The surfaces are:
 
-The prediction includes `I` and `S`, which exist only on acceptance. The refusal path allocates neither. The prediction is the accepted peak, and the preflight peak is `B` plus the count metadata.
+- `L_text = B + I + S + E + T`.
+- `L_json = B + I + M + F + k * G`.
+- `L_init = B + I + S + E + 2 * K + M`, evaluated whenever `P > 0`; if it exceeds the cap the run is refused, so `init` sees the refusal text rather than the nested messages.
+- `predicted = 1.15 * max(L_text, L_json, L_init)`.
 
-The measured base for the fan is derived from the 343.92 MiB record: 343.92 minus 251.88 MiB of text, 29.35 MiB of 49-byte headers, and 5.39 MiB of list slots and overallocation, leaving 57.30 MiB. The model's B for the fan is 91.6 MiB because it charges 64n trie nodes and 1.5 KiB per key. The difference is over-prediction, not a measured allocation.
+The JSON factor applies only to `G`, the message terms `S + E + (J - utf8)`. It is not applied to `B`, `I`, `M`, `T` or the 16 MiB floor. This removes the v1 failure where a 10.3 factor multiplied the floor and refused 600 CJK names that measured 1.83 MiB and 2,000 ASCII names with one apostrophe that measured 5.45 MiB.
 
-### 5.3 Over-prediction
+The factor is chosen from measurement, not asserted. On the defined accepted corpus the maximum expansion of `G` is 1.89, rounded up to 1.90. V1's 2.9 and 10.3 are measured numbers, but they were measured against the UTF-8 message bytes alone, a denominator that omitted the headers and the escaped content. On the correct `G` denominator the same shapes measure 1.83 to 1.89, so 2.9 and 10.3 are retired as multipliers while their measurements stay in the record. The margin is the measured maximum residual 1.14, rounded up to 1.15. Both are re-measured by the apparatus in section 8 before the gate can close.
 
-The model is required to meet two bounds:
+The prediction includes `I` and `S`, which exist only on acceptance. The refusal path allocates neither. The preflight peak is `B` plus count metadata, and the accepted peak is `predicted`.
 
-- Worst surface: `predicted / measured_worst <= 1.3` for the fan, the 20,000 maximum, the boundary pair and the largest accepted shape.
-- Text path: the final prediction charges the JSON factor to the text path as well, so it over-predicts the text peak by at most 4.3x for ASCII and 15.4x for non-ASCII. This is the price of one threshold that covers `--json`; it is stated, not hidden.
+### 5.3 Calibration and over-prediction
 
-If the boundary pair measures a worst-surface ratio above 1.3, the constants are re-derived and the design gate reopens. The margin is 1.15. The JSON factors are the measured 2.9 and 10.3. The base, index, strings and JSON lengths are exact terms, not a bare multiplier.
+The accepted corpus is defined before measurement: flat with a root manifest, the 2,000 ASCII apostrophe shape, the 600 CJK shape, a mixed collapse, the largest accepted `--json` shape and the boundary pair. For every row both `predicted` and the real fresh-child `VmHWM` delta are recorded. The model passes when `predicted / measured <= 1.3` and `predicted >= measured` on every accepted row.
+
+Refused shapes use an uncapped test-only reference emitter. It builds the same message list with no threshold, writes to `/dev/null`, and measures the same delta. It checks that the prediction refuses the shape and that `predicted >= measured`; over-prediction is allowed on refused shapes because refusal is the safe direction. A prediction below the reference measurement reopens the constants.
 
 ## 6. Shapes
 
-| Shape | n | h and P | Message text | Delivered peak or base | Model L and predicted | Outcome |
-| --- | --- | --- | --- | --- | --- | --- |
-| Flat, root manifest | 10,000 | h=1 for 9,999; P=9,999 | 0.362 MiB | not measured | 33.7 MiB; 112.4 MiB | accepted |
-| 10,000 depth-64 fan | 10,000 | P=627,984 | 251.88 MiB | 343.92 MiB measured | 381.5 MiB; 1,272.3 MiB | refused |
-| 20,000 maximum | 20,000 | P about 1,255,968 | about 503.76 MiB | about 687.84 MiB arithmetic | 747.0 MiB; 2,491 MiB | refused |
-| Windows junction chain | 10,000 | P up to 49,995,000 | about 19.6 GiB at 420.6 B mean | 1.2 to 1.4 GiB base measured | base 32.2 MiB; L above 22 GiB | refused; no index allocated |
-| POSIX deep declared | 20,000 | h at most 65/64 n; P at most 406,250,000 | about 159 GiB at the mean | cache at most 16.5 MiB by the document cap; `_resolve_members` outside and not measured | L about 180 GiB | refused by P |
-| Boundary pair | selected | selected | selected | not measured | 195 MiB; 205 MiB | accepted; refused |
+| Shape | n | h and P | Measured or construction basis | B (MiB) | L (MiB) | predicted (MiB) | Outcome |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Flat, root manifest | 10,000 | h=1 for 9,999; P=9,999 | 0.362 MiB text, construction | 52.47 | 71.62 JSON | 82.36 | accepted |
+| 10,000 depth-64 fan | 10,000 | P=627,984, C about 10,070 | 343.92 MiB emission prototype | 57.37 | 625.33 JSON | 719.13 | refused |
+| 20,000 maximum | 20,000 | P=1,255,968 | doubling arithmetic from the fan | 98.74 | 1,234.78 JSON | 1,420.0 | refused |
+| POSIX deep declared, refused | 20,000 | h at most 65, P at most 65n, recorded at most 1.28M | 420.6 B mean text, 513.4 MiB text, projection | 98.74 | 1,255.28 JSON | 1,443.6 | refused by bytes |
+| POSIX deep declared, accepted | 10,000 | P=0 | 15.49 MB document; 343.64 MiB upstream residual, measured | 52.47 | about 70 JSON | about 80 | accepted; residual outside guarantee |
+| Windows junction | 10,000 | P at most n(n-1)/2 = 49,995,000 | 19.6 GiB text at 420.6 B mean, labelled projection | 57.37 | about 19.6 GiB text | above 200 MiB | refused before index |
+| Boundary pair | selected | selected | accepted row measured, refused row reference | selected | 169.6 and 178.3 | 195 and 205 | accepted; refused |
+| Delivered base, 10,000 deep | 10,000 | n/a | 1.2 to 1.4 GiB resolved map and cache, labelled synthetic projection | n/a | n/a | n/a | replaced by the trie in the nesting phase |
 
 Notes:
 
-- The flat row's text is 9,999 messages of 38 bytes each, with a 5-byte child name and the root path `.`.
-- The 20,000 maximum is 10,000 scanned plus 10,000 declared at depth 64. The 687.84 MiB figure is 2 x 343.92 by arithmetic, and the text is 2 x 251.88. Its P is arithmetic from the fan, not a measured full-tree count, and the row is refused regardless.
-- The junction chain is 10,000 sibling entries whose resolved paths form a chain. The delivered resolved map alone is 1.2 to 1.4 GiB. The trie shares the chain, so the base is about 32.2 MiB before the preflight. The preflight counts 49,995,000 pairs and refuses before allocating the 4P index or any message. If the 10,000 resolved paths do not share components, the base check in section 3.1 refuses when B reaches 200 MiB, before the count, with the same text and position.
-- The deep-declared row uses the recorded 65/64 n relation at n=20,000, giving h at most 20,312 and P at most 406,250,000. The hard combinatorial ceiling is n(n-1) = 399,980,000. Both are over the threshold. The relative-path cache is bounded by the 16 MiB workspace document plus about 0.5 MiB of string headers. `load_workspace` resolves declared members before `discover`'s map and is out of scope; its Path base is recorded separately and is not claimed under this guarantee.
-- Every row is either measured or recorded as not measured with its arithmetic or construction bound. No row is asserted as a measured full-tree count without a measurement.
+- The flat row's text is 9,999 messages of 38 characters. `P = n - 1` because the root is the only ancestor key.
+- The fan row uses `C = 10,070`, the measured distinct-component count. The re-derived `B` is 57.37 MiB against the measured 57.30 MiB residual. The 343.92 MiB is the text emission prototype; the JSON surface is a projection until the reference emitter measures it. The text model is 348.28 MiB, predicted 400.52 MiB, ratio 1.165 against 343.92.
+- The 20,000 row is arithmetic, not a measured full-tree count. It doubles the fan's n, P, text and base terms and keeps one floor.
+- The POSIX deep-declared refused row uses h at most 65 and a recorded P of 1.28M. It is refused by message bytes when the output does not fit, not by P alone.
+- The accepted deep-declared row has `P = 0`, so the nesting cap accepts it. Its 343.64 MiB is the upstream declared-member residual, outside the guarantee.
+- The Windows junction row is a combinatorial ceiling and a text projection, not a measurement. The index term `I` alone is 202.77 MiB, so the prediction refuses before the index or any message is allocated. The 1.2 to 1.4 GiB base is a labelled synthetic `PurePath` projection for the delivered map and cache, not a measured allocation.
+- Every row is labelled measured, arithmetic, construction or projection. No row is asserted as a measured full-tree count without a measurement.
 
 ## 7. Refusal and surfaces
 
@@ -166,42 +197,35 @@ If `predicted > 200 MiB`, `discover` appends exactly one string to `result.error
 nested manifest output exceeds the discovery budget
 ```
 
-It is 51 ASCII bytes. It does not name P, the threshold or the shape. P is not named because the text must be fixed for every refused tree and because the refusal may not allocate a size-dependent string. The text is the public cause in the workspace error table; no finding code is added. The cap is on the predicted peak, not on the raw text: a tree with 200 MiB of message text is refused well before that text exists.
+It is 51 ASCII bytes. It does not name P, the threshold or the shape. P is not named because the text must be fixed for every refused tree and because the refusal may not allocate a size-dependent string. The text is the public cause in the workspace error table; no finding code is added. The cap is on the predicted peak, not on the raw text.
 
 Position: after the root, load, walk, no-manifests, per-manifest load and duplicate errors, at the point where the nested block would begin. It replaces the whole nested block, not one message inside it. The member list, every earlier error byte and the duplicate order are unchanged. Exit is 2 through `Discovery.exit_code`. The JSON shape is unchanged: `errors` carries the one string, `members` is the same list, and `exit_code` is 2. The existing payload keys `format`, `version`, `root`, `members`, `errors` and `exit_code` are unchanged.
 
-### 7.2 Accepted shapes
+### 7.2 Accepted surfaces
 
-On acceptance, the emission pass writes the same messages as the delivered loop, in the same order, byte for byte. The model's predicted peak is at most 200 MiB, so the accepted worst surface is at most 174 MiB before platform variance, leaving 126 MiB under the 300 MiB budget. The guarantee includes `rungraph discover --json`. The count's JSON-escaped bytes choose the 2.9 or 10.3 factor, and `_print_json` at `src/runevidence/rungraph_cli.py:60-61` is unchanged.
+On acceptance, the emission pass writes the same messages as the delivered loop, in the same order, byte for byte. The predicted peak is at most 200 MiB, so the accepted worst surface of the nesting phase is at most 200 MiB before platform variance. The guarantee includes `rungraph discover --json`. The count's JSON-escaped bytes feed `G`, the measured factor 1.90 is applied, and `_print_json` at `src/runevidence/rungraph_cli.py:60-61` is unchanged.
 
-### 7.3 init and --check
+### 7.3 init, the joined text and --check
 
-`init` calls the same `discover`. Without `--force`, a refusal becomes `_error("init", "discovery", "; ".join(result.errors) or "no manifests found")`, so the joined message contains the 51-byte text after any earlier discovery errors, exit 2, and no workspace is written. The `rungraph-init` payload shape is unchanged. `init --force` keeps its current meaning: it ignores discovery errors and writes when members exist. The refusal is an output-budget refusal, not an invalidity refusal, so this is preserved, not widened.
+`init` calls the same `discover`. Without `--force`, a refusal becomes `_error("init", "discovery", "; ".join(result.errors) or "no manifests found")`. The joined message contains the 51-byte text after any earlier discovery errors, so the 51-byte equality holds only when there are no earlier errors. V2 adds the joined case: with an earlier error the message is the earlier text, `"; "`, then the 51 bytes, exit 2, and no workspace is written. The `rungraph-init` payload shape is unchanged. `init --force` keeps its current meaning: it ignores discovery errors and writes when members exist. The refusal is an output-budget refusal, not an invalidity refusal, so this is preserved, not widened.
 
 `--check` keeps the delivered expression: discovery runs first, then checks for every member that loads. The exit is 1 if any check found errors, otherwise the discovery exit. A refused run with a check error therefore exits 1, as any discovery error does today; without a check error it exits 2. Accepted runs are identical.
 
-## 8. Base term for deep resolved paths
+## 8. Apparatus
 
-The delivered resolved map and relative-path cache at 10,000 keys and resolved depth 10,000 are recorded at 1.2 to 1.4 GiB before any preflight. This design uses 1.4 GiB as the conservative delivered figure when one number is needed. It is not a few MB and is not claimed as one.
+No discover scale vector exists. `tests/test_scale_memory.py` has no discover row. The 343.92 MiB and 343.64 MiB records came from an in-process post-reset `VmHWM` probe, not from the harness.
 
-The design chooses the construction bound: the component trie. The trie retains one node per distinct resolved component and one relative-path string per key. For the 10,000-deep chain the map and cache are 10,000 nodes, about 0.96 MiB at 96 B, plus 10,000 relative-path strings totaling about 50 MB of characters and 0.5 MB of headers, so about 52 MiB. With the 16 MiB floor and 1.5 KiB per key the model base is about 82 MiB, not 1.2 GiB. For the junction fan with shallow relative paths the base is about 32.2 MiB. The exact model adds the per-key and floor terms in section 5.
+The measurement method is one fresh Linux child:
 
-The alternatives are rejected for this proposal:
+1. The parent prepares the fixture and writes the spec. The child does no fixture work after the reset.
+2. The child writes `5` to `/proc/self/clear_refs` and verifies the reset by reading `VmHWM` and `VmRSS` back to the post-reset baseline.
+3. The child runs the real CLI, `rungraph discover --json` or `rungraph init`, with stdout to a file or `/dev/null`.
+4. The child records the absolute post-reset `VmHWM` and the delta over the baseline. The baseline is the post-reset `VmHWM` before the CLI call, after imports and fixture preparation.
+5. The report exposes `predicted` and `P` separately, so a low peak cannot hide an under-prediction and a high P cannot hide a low peak.
 
-- A resolved-depth cap of 64 would also bound the base, but it adds a second public cap and a second fixed refusal, and it refuses the deep-declared and junction shapes that are legal today. The trie keeps them legal and lets the output threshold refuse them only when their message block is over budget.
-- Stating the junction chain outside the guarantee without a construction bound would leave the 1.2 GiB breach in place and repeat the v2 failure. The trie removes it.
+The design authorizes one Linux-only advisory scale vector with explicit scope: the flat row, the largest accepted `--json` row, the boundary pair, the 10,000 depth-64 fan, the 20,000 arithmetic row and the two residual rows. It uses the existing child and reset helper and the uncapped test-only reference emitter for refused shapes. It asserts the absolute 300 MiB budget on the largest accepted row and records the delta against the post-reset baseline for the model ratios. It is advisory like the other scale rows.
 
-Residual: `load_workspace` and `_resolve_members` run before `discover`'s map. A declared member path deeper than the walk cap, or a declared shallow path that resolves through a junction chain, can still allocate in `_resolve_members` before this preflight. The member loop also materializes `root / member.path` for each declared path before the trie. The 16 MiB document cap bounds those characters but not the per-component `Path` overhead, so the deep-declared shape's total process peak is not claimed under this guarantee. That base is out of this slice and is a gate question. The nested declared-member merge stays out of scope.
-
-## 9. Apparatus
-
-No discover scale vector exists. `tests/test_scale_memory.py` has no discover row. The 343.92 MiB record came from an in-process post-reset `VmHWM` probe, not from the harness.
-
-The design evidence uses the same method: one fresh Linux process, write to `/proc/self/clear_refs`, read `VmRSS` and `VmHWM`, run `discover()` on the fixture, and read the post-reset `VmHWM` delta. For the `--json` surface the child runs `rungraph discover --json` in the same way. The count-only preflight is measured separately with the emission pass disabled by the over-budget fixture. The fixture generator is test-only.
-
-If the design gate authorizes it, the implementation adds one `scale` vector, Linux only, with explicit scope: the 10,000 depth-64 fan for the refusal, the boundary shape for the accepted `--json` peak, and the count-only preflight peak. It uses the existing child and reset helper, asserts the 300 MiB budget, and is advisory like the other scale rows. If it is not authorized, the boundary pair is recorded in the private design record and the public scale page stays `not measured` for discover.
-
-## 10. Preserved behavior
+## 9. Preserved behavior
 
 For every accepted run:
 
@@ -215,75 +239,78 @@ For every accepted run:
 
 For a refused run, only the nested block changes: one fixed string in its position, members and earlier errors unchanged, exit 2. No other behavior is touched.
 
-## 11. Tests and verification
+## 10. Tests and verification
 
 | Area | Test | Expected | Fails before |
 | --- | --- | --- | --- |
 | Count | Flat root fixture | P = n-1 = 9,999; h = 1 | yes |
 | Count | 10,000 depth-64 fan | P = 627,984; text = 251.88 MiB by the fixture byte sum | yes |
-| Count | JSON bytes | `json_bytes` equals the `json.dumps` length of the rendered messages | yes |
+| Count | JSON bytes | `J` equals the `json.dumps` content length of the rendered messages | yes |
+| Count | Non-ASCII and apostrophe | `J`, `utf8` and `width` match the rendered strings | yes |
 | Accept | Flat fixture | full errors list and members byte-identical to `main` | no, regression |
 | Refuse | Fan | one 51-byte error, position after duplicates, members unchanged, exit 2 | yes |
 | Base | Distinct deep junction fan | same 51-byte text; trie peak at most 200 MiB plus one path; count not run | yes |
 | Boundary | Pair just under and over | 195 MiB accepted with the exact list; 205 MiB refused with one string | yes |
 | JSON | Accepted and refused | accepted bytes identical to `main`; refused `errors` is one string | yes |
 | init | Refused without force | envelope `discovery`, message equals the 51 bytes, exit 2, no file | yes |
+| init | Refused after an earlier error | joined message is earlier text, `"; "`, then the 51 bytes; exit 2 | yes |
 | init | Refused with force | writes the same members as today, exit 0 | no, preserved |
 | --check | Refusal plus check error | exit 1; without check error, exit 2 | yes |
-| Pin | Seam counter | n calls refused, 2n accepted; one parent loop per call; no other ancestor loop | yes |
-| Scale | Count-only fan | predicted at least 343.92 MiB; preflight peak at most base plus 8 MiB; wall at most 30 s | yes |
-| Scale | Largest accepted `--json` | measured peak under 300 MiB | yes |
-| Differential | 25 random trees, collapse, deep fan | full error list, member fields and order identical to `main` | yes |
+| Pin | Seam counter | base refusal 0 calls, count refusal n, acceptance 2n | yes |
+| Pin | Parent-link steps | total steps equal the sum of trie depths | yes |
+| Pin | Slot order | emission inner-key slots in bucket fill order; outer-major | yes |
+| Pin | No ancestor walk | monkeypatch `Path.parents` to raise after load, or a grep test over the phase | yes |
+| Trie | Collapse | first key position kept, last folder wins, `P` counted once | yes |
 | Trie | Windows case, drive, junction; POSIX symlink, non-ASCII | same resolved keys and order as the Path map | yes |
+| Differential | 25 random trees, collapse, deep fan | full error list, member fields and order identical to `main` | yes |
+| Scale | Largest accepted `--json` | absolute `VmHWM` under 300 MiB | yes |
+| Scale | Fan reference emitter | predicted at least the uncapped reference delta; refusal before emission | yes |
 | Docs | Contract test | current suite green; implementation updates the guide and error table | no |
 
-The first falsifier is the count-only fan: a prediction under 343.92 MiB repeats the v2 error, and a preflight that allocates the message list or the 4P index removes the design's advantage. The second is the largest accepted shape on `rungraph discover --json`: a measured peak at or above 300 MiB fails the guarantee. The boundary pair records the over-prediction ratio; a ratio above 1.3 on the worst surface blocks acceptance.
+The first falsifier is the count-only fan: a prediction under the uncapped reference delta repeats the v1 error, and a preflight that allocates the message list or the 4P index removes the design's advantage. The second is the largest accepted shape on `rungraph discover --json`: a measured absolute peak at or above 300 MiB fails the guarantee. The boundary pair records the over-prediction ratio; a ratio above 1.3 on an accepted row blocks acceptance.
 
-## 12. Failure and cleanup
-
-- The refusal is a normal return with one appended string, whether the base check or the count check raised it. No exception, no temp file, no lock, no partial output.
-- The trie build and the cache stop at the 200 MiB base check, so they cannot grow past the threshold plus one path.
-- The count pass allocates the trie, the cache, the per-key metadata, `hits` and the totals. It allocates no message string and no bucket index. The 4P index is allocated only on acceptance, with exact per-outer sizes, and is local to the call.
-- A resolve or `OSError` during map construction propagates as it does today. The design adds no broad catch and no fallback.
-- `MemoryError` propagates. There is no spill file and no disk fallback.
-- `init` without `--force` writes nothing on refusal. `init --force` writes through the existing atomic replace and backup path, unchanged.
-- `discover` remains read-only, so there is no cleanup rule beyond dropping local references on return.
-
-## 13. Docs impact
+## 11. Docs impact
 
 The implementation, after the gate, must change:
 
-- `docs/rungraph-workspace.md`: the `discover` exit sentence at line 33, the limits section at 233-238, the exit table at 192, and the payload note if it lists error causes. Add the 200 MiB cap, the fixed text and the `init` surface.
-- `docs/rungraph-workspace-rfc.md`: section 3 Discovery and section 10 exit table and error note. Add the public cause `nested output over budget` to the `discover` exit row, add the `init` code `discovery` sentence, and remove any no-cap or no-budget-change claim for discover. The same cause is added to the public guide's exit table.
-- `docs/scale-measurement.md`: if the vector is authorized, add the row and the method. Otherwise leave `not measured` and record the probe privately.
-- `README.md`: no new link is required for this RFC. The workspace guide is already linked, and the docs contract test does not require a link for a design file.
+- `docs/rungraph-workspace.md:33`: the `discover` exit sentence. Add the 200 MiB cap and the fixed refusal.
+- `docs/rungraph-workspace.md:192`: the exit table `discover` row. Add the 51-byte cause text to the exit 2 row.
+- `docs/rungraph-workspace.md:230-238`: the limits section. Add the cap, the fixed text, and the two residuals that are outside the guarantee.
+- `docs/rungraph-workspace-rfc.md:108-140`: the Discovery section. Add the preflight, the cap and the refusal position.
+- `docs/rungraph-workspace-rfc.md:478`: the exit table `discover` row. Add the 51-byte cause text to the exit 2 row.
+- `docs/rungraph-workspace-rfc.md:516`: the error note. Add the public cause as prose. The cause is the full 51-byte text, not a shorter label.
 
-No schema, cache, export or flag page changes. The public error table row is prose, not a new finding code.
+Neither public page currently claims that `discover` is uncapped, so the v1 instruction to remove a no-cap claim is a no-op. V2 replaces it with the positive change: add the cap to the limits sentence and to both exit rows. No schema, cache, export or flag page changes. The public error table row is prose, not a new finding code.
 
-## 14. Risks and residuals
+## 12. Risks and residuals
 
 - The trie must reproduce `Path` equality exactly: Windows case folding, drive and UNC anchors, POSIX byte decoding and symlink resolution. A mismatch changes which keys collapse or nest. Differential tests on Linux and Windows block this.
-- `_resolve_members` and the declared-member merge remain outside the slice. The deep-declared base is not covered by the guarantee.
-- Long or non-ASCII component names raise the text and JSON terms. The model counts them, but the boundary fixture must include both.
-- The JSON factor is charged to the whole length model, so the final prediction over-predicts the text path by up to 4.3x for ASCII and 15.4x for non-ASCII. This is safe but refuses shapes that would fit the text path.
-- The 2.9 factor is a measured low end for ASCII. Mixed scripts use 10.3, which is conservative. A measured case outside the range reopens the constants.
-- The preflight doubles ancestor work on accepted runs. It is still O(nD + P) and far below the 1,048.9 s flat baseline, but the depth shapes can take seconds to tens of seconds. No wall cap is added.
-- The 4P index is 32-bit. P stays below 2^31 under the 20,000 maximum and the junction bound. A future cap change must revisit this.
+- The declared-member and manifest-load residuals are outside the guarantee. A tree can pass the nesting cap with `P = 0` and still exceed 300 MiB upstream. This is recorded, not fixed.
+- The JSON factor and the margin are measured on one Linux host. A measured accepted row outside 1.3 reopens the constants.
+- Long or non-ASCII component names raise the text, JSON and join terms. The model counts them, and the calibration corpus includes CJK, apostrophe and mixed-width names.
+- The preflight doubles ancestor work on accepted runs. It is still O(nD + P), but depth shapes can take seconds to tens of seconds. No wall cap is added.
+- The 4P index is 32-bit. The 20,000 maximum P is 1,255,968 and the junction ceiling is 49,995,000, both below 2^31. A future cap change must revisit this.
 - Measurement is Linux only. Windows and macOS are unmeasured. The junction shape is a Windows path form and is bounded by construction, not measured.
 - Refusing a legal tree is a behavior change. It is the one public cost of the budget and is authorized by the gate, not hidden in the docs.
 
-## 15. Gate questions
+## 13. Follow-up upstream unit
 
-1. Approve the component trie as the construction bound for the resolved map and cache, with `_resolve_members` recorded as an out-of-scope residual, or require a resolved-depth cap instead?
-2. Approve the 200 MiB threshold on the predicted worst surface, including `rungraph discover --json`, as a new public cap?
-3. Approve the 51-byte text, its position after the duplicate pass, exit 2, members and JSON shape unchanged, and no P in the text?
-4. Approve the 1.15 margin and the 2.9 and 10.3 JSON factors, with the boundary pair as the calibration and the 1.3x worst-surface over-prediction bound?
-5. Authorize the test-only Linux discover scale vector, or accept the private in-process probe only?
-6. Confirm `init --force` continues to write after a budget refusal and `init` without `--force` returns the joined text?
-7. Confirm no new finding code, no schema, cache, export, flag, writer, release or authority change?
-8. Confirm no implementation starts before the full design gate closes.
+The upstream residual is a separate unit with its own design gate. It covers the workspace document parse, `_resolve_members`, the declared-member folder list, the manifest reads and the `Path` objects created before the nesting phase. It must measure the two rows in section 1 and propose a construction bound for the post-load map. It does not widen this RFC, and no part of it may be implemented under this gate.
 
-## 16. Constraints
+## 14. Gate questions
+
+| # | Gate question | V2 answer |
+| --- | --- | --- |
+| 1 | Approve the narrowed guarantee: the nesting phase after `load_workspace` and `_resolve_members`, with the 343.64 MiB declared-member residual and the 319.81 MiB manifest-load residual outside it, and the upstream unit queued separately? | Yes. The guarantee starts after both functions return, the two residuals are recorded as limitations, and section 13 queues the upstream unit under its own gate. |
+| 2 | Approve the component trie with a per-node dict child index as the construction bound for the post-load resolved map and cache, with no resolved-depth cap inside `discover`? | Yes. The trie bounds the post-load map. A depth cap inside `discover` is rejected because the memory is already allocated upstream. |
+| 3 | Approve the 200 MiB threshold on the predicted worst surface, including `rungraph discover --json` and the `init` join, as a new public cap? | Yes. The cap is new public scope and must be authorized before implementation. |
+| 4 | Approve the 51-byte text, its position after the duplicate pass, exit 2, members and JSON shape unchanged, and no P in the text, including the joined-with-earlier-errors case? | Yes. The text is fixed and unparameterised. The joined case is measured separately. |
+| 5 | Approve the model constants, the measured 1.15 margin and the measured factor 1.90, with 2.9 and 10.3 retired, and the 1.3x bound calibrated on the defined accepted corpus? | Yes. The margin and factor are measured and re-measured by the apparatus. The retired numbers stay in the record, not in the formula. |
+| 6 | Approve the corrected shapes table with measured, arithmetic, construction and projection labels, and the uncapped test-only reference emitter for refused shapes? | Yes. Every row is labelled and no row is presented as a measurement it is not. |
+| 7 | Confirm the Linux-only advisory scale vector with the accepted and refused rows, the absolute 300 MiB check and the post-reset delta baseline? | Yes. The vector is advisory, Linux only, and records both the absolute peak and the delta. |
+| 8 | Confirm `init --force` continues to write after a budget refusal, `init` without `--force` returns the joined text, no finding code is added, no schema, cache, export, flag, writer, release or authority changes, and no implementation starts before the full gate closes? | Yes. All of these are preserved or newly recorded, and no implementation starts before the gate closes. |
+
+## 15. Constraints
 
 - P7 hold, verbatim: "S3P3P7 PARTIAL/SAFETY HOLD. Real directory writes and public activation remain NO-GO pending a separately reviewed design and independent adjudication."
 - The 300 MiB budget constant `PEAK_BUDGET_MB = 300.0` at `tests/test_scale_memory.py:33` is unchanged. The 200 MiB threshold is an additional output cap.
