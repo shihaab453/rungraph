@@ -39,8 +39,8 @@ platform bounds, F3 and B6, listed under Limitations.
 
 ## Verification evidence
 
-- **Full suite**: 7,374 passed, 158 skipped on Python 3.12; the default suite deselects the 23
-  `scale` nodes. The last Python 3.10 run with pydantic 2.6.4 recorded 7,371 passed, 161 skipped.
+- **Full suite**: 7,430 passed, 158 skipped on Python 3.12; the default suite deselects the 33
+  `scale` nodes. The last Python 3.10 run with pydantic 2.6.4 recorded 7,427 passed, 161 skipped.
 - **Scale and memory (advisory)**: `tests/test_scale_memory.py` measures peak additional resident
   memory and wall time for an exact 128 MiB TensorBoard snapshot, its 128 MiB + 1 refusal, an exact
   50 MiB CSV snapshot and its +1 refusal, 10,000 TensorBoard results, a 16 MiB workspace document
