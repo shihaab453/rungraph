@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import math
 import os
@@ -12,6 +13,8 @@ import sqlite3
 import stat
 import subprocess
 import sys
+import time
+from contextlib import redirect_stdout
 from pathlib import Path
 
 import pytest
@@ -20,6 +23,13 @@ from runevidence import db_export, db_import
 from runevidence.cli import main
 
 EXAMPLES = ("generic-experiment", "hydra-sweep", "wandb-summary", "dogfood-mlp-sweep")
+
+try:
+    import fcntl
+
+    _FCNTL_FLOCK = hasattr(fcntl, "flock")
+except ImportError:  # pragma: no cover - Windows and hosts without fcntl
+    _FCNTL_FLOCK = False
 
 
 def _export(root: Path, database: Path, capsys) -> None:
@@ -86,6 +96,7 @@ def test_db_import_round_trips_and_refuses_overwrite(tmp_path: Path, capsys):
     assert code == 2
     assert data["exit_code"] == 2
     assert target.read_bytes() == before
+    assert _private_dirs(tmp_path) == []
 
 
 def test_db_import_new_path_authors_without_backup(tmp_path: Path, capsys):
@@ -573,6 +584,36 @@ def test_staged_file_zero_pair_leaves_directory(tmp_path: Path, capsys, monkeypa
     assert (directory / "payload.json").exists()
 
 
+def test_staged_failure_leaves_a_swapped_foreign_entry(
+    tmp_path: Path, capsys, monkeypatch
+):
+    source = Path("examples/generic-experiment/runevidence.json")
+    database = tmp_path / "cache.sqlite"
+    target = tmp_path / "target.json"
+    _export(source.parent, database, capsys)
+
+    # A write or fsync failure after the private name is swapped for a foreign
+    # regular file must leave that entry and the directory untouched.
+    def fail(fd):
+        (directory,) = _private_dirs(tmp_path)
+        staged = directory / "payload.json"
+        staged.rename(directory / "payload.kept")
+        staged.write_bytes(b"foreign payload")
+        raise OSError(5, "input/output error")
+
+    monkeypatch.setattr(db_import, "_stage_fsync", fail)
+    code, lines = _import_lines(database, target, capsys, force=False)
+    assert code == 2
+    assert lines == [
+        "ERROR: db-import: could not write the destination.",
+        "Nothing was written.",
+    ]
+    assert not target.exists()
+    (directory,) = _private_dirs(tmp_path)
+    assert (directory / "payload.json").read_bytes() == b"foreign payload"
+    assert (directory / "payload.kept").exists()
+
+
 def stat_result(mode: int, device: int, inode: int):
     from types import SimpleNamespace
 
@@ -581,6 +622,7 @@ def stat_result(mode: int, device: int, inode: int):
     )
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX private directory modes")
 def test_umask_preserves_delivered_modes(tmp_path: Path, capsys, monkeypatch):
     source = Path("examples/generic-experiment")
     modes: list[int] = []
@@ -621,6 +663,7 @@ def test_umask_preserves_delivered_modes(tmp_path: Path, capsys, monkeypatch):
         assert stat.S_IMODE(database.stat().st_mode) == 0o644 & ~umask
 
 
+@pytest.mark.skipif(os.name == "nt", reason="umask does not restrict a Windows directory")
 @pytest.mark.parametrize("umask", (0o200, 0o400, 0o777))
 def test_umask_refuses_an_unusable_private_directory(tmp_path: Path, capsys, umask):
     source = Path("examples/generic-experiment/runevidence.json")
@@ -658,8 +701,8 @@ def test_import_missing_parent_write_text(tmp_path: Path, capsys):
 
 
 @pytest.mark.skipif(
-    os.name != "posix" or not hasattr(os, "O_DIRECTORY"),
-    reason="the manifest writer lock is engaged only on POSIX with O_DIRECTORY",
+    os.name != "posix" or not hasattr(os, "O_DIRECTORY") or not _FCNTL_FLOCK,
+    reason="the manifest writer lock needs POSIX, O_DIRECTORY and fcntl.flock",
 )
 def test_import_missing_parent_lock_text(tmp_path: Path, capsys):
     from runevidence import cli
@@ -844,31 +887,55 @@ def test_new_path_returned_link_absent_output(tmp_path: Path, capsys, monkeypatc
     assert not target.with_name(target.name + ".bak").exists()
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX FIFO")
-def test_fifo_destination_nonblocking(tmp_path: Path, capsys, monkeypatch):
+@pytest.mark.skipif(os.name != "posix", reason="POSIX FIFO and fork")
+def test_fifo_destination_nonblocking(tmp_path: Path, capsys):
     source = Path("examples/generic-experiment/runevidence.json")
     database = tmp_path / "cache.sqlite"
     target = tmp_path / "target.json"
+    result = tmp_path / "result.json"
     _export(source.parent, database, capsys)
     _target_copy(source, target)
-    real = db_import._open_destination
 
-    def swap(path):
-        path.unlink()
-        os.mkfifo(path)
-        return real(path)
+    # The child swaps the destination for a FIFO with no writer immediately
+    # before the real open. Without O_NONBLOCK it blocks forever here, so the
+    # parent kills it and fails this one test instead of the whole session.
+    pid = os.fork()
+    if pid == 0:
+        real = db_import._open_destination
 
-    monkeypatch.setattr(db_import, "_open_destination", swap)
-    signal.alarm(10)
-    try:
-        code = main(
-            ["db-import", "--db", str(database), "--output", str(target), "--force"]
-        )
-        lines = capsys.readouterr().out.splitlines()
-    finally:
-        signal.alarm(0)
-    assert code == 2
-    assert lines == [
+        def swap(path):
+            path.unlink()
+            os.mkfifo(path)
+            return real(path)
+
+        buffer = io.StringIO()
+        try:
+            db_import._open_destination = swap
+            with redirect_stdout(buffer):
+                code = main(
+                    ["db-import", "--db", str(database), "--output", str(target), "--force"]
+                )
+            result.write_text(json.dumps({"code": code, "out": buffer.getvalue()}))
+        except BaseException as exc:  # pragma: no cover - reported by the parent
+            result.write_text(json.dumps({"code": None, "out": repr(exc)}))
+        finally:
+            os._exit(0)
+
+    deadline = time.monotonic() + 10
+    while True:
+        done, _ = os.waitpid(pid, os.WNOHANG)
+        if done:
+            break
+        if time.monotonic() >= deadline:
+            os.kill(pid, signal.SIGKILL)
+            os.waitpid(pid, 0)
+            pytest.fail("the FIFO destination open did not return within 10 s")
+        time.sleep(0.01)
+
+    assert result.exists()
+    data = json.loads(result.read_text())
+    assert data["code"] == 2
+    assert data["out"].splitlines() == [
         "ERROR: db-import: destination is not a regular file.",
         "Nothing was written.",
     ]
@@ -998,7 +1065,7 @@ def test_destination_zero_pair_unreadable(tmp_path: Path, capsys, monkeypatch):
     assert data["error"] == db_import.DESTINATION_MISSING
 
 
-def test_not_regular_destination_refused(tmp_path: Path, capsys):
+def test_not_regular_destination_refused(tmp_path: Path, short_socket_dir: Path, capsys):
     import socket
 
     source = Path("examples/generic-experiment/runevidence.json")
@@ -1013,12 +1080,14 @@ def test_not_regular_destination_refused(tmp_path: Path, capsys):
     directory = tmp_path / "directory.json"
     directory.mkdir()
     cases = [link, dangling, directory]
+    socket_path = short_socket_dir / "socket.json"
     if os.name == "posix":
         fifo = tmp_path / "fifo.json"
         os.mkfifo(fifo)
         cases.append(fifo)
         listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        listener.bind(str(tmp_path / "socket.json"))
+        listener.bind(str(socket_path))
+        cases.append(socket_path)
     try:
         for target in cases:
             code, data = _import(database, target, capsys, force=True)
@@ -1030,7 +1099,7 @@ def test_not_regular_destination_refused(tmp_path: Path, capsys):
         assert directory.is_dir()
         if os.name == "posix":
             assert stat.S_ISFIFO(os.stat(fifo).st_mode)
-            assert stat.S_ISSOCK(os.stat(tmp_path / "socket.json").st_mode)
+            assert stat.S_ISSOCK(os.stat(socket_path).st_mode)
         if os.name == "posix":
             code, data = _import(database, Path("/dev/null"), capsys, force=True)
             assert code == 2
@@ -1118,6 +1187,22 @@ def test_backup_published_readback_mismatch(tmp_path: Path, capsys, monkeypatch)
     assert target.read_bytes() == source.read_bytes()
 
 
+def test_backup_published_long_readback_mismatch(tmp_path: Path, capsys, monkeypatch):
+    database, target, source = _force_target(tmp_path, capsys)
+
+    def extend(attempt):
+        attempt.write_bytes(attempt.read_bytes() + b"extra")
+
+    monkeypatch.setattr(db_import, "_before_published_backup_readback", extend)
+    code, lines = _import_lines(database, target, capsys)
+    assert code == 2
+    assert lines == [
+        "ERROR: db-import: backup does not match the destination bytes; nothing was replaced."
+    ]
+    assert target.with_name(target.name + ".bak").exists()
+    assert target.read_bytes() == source.read_bytes()
+
+
 def test_backup_published_zero_pair(tmp_path: Path, capsys, monkeypatch):
     database, target, source = _force_target(tmp_path, capsys)
     real_open = db_import._stage_open
@@ -1162,8 +1247,7 @@ def test_backup_source_swap_before_publish(tmp_path: Path, capsys, monkeypatch):
 
     def swap(stage):
         staged = stage.path / "backup.bak"
-        staged.unlink()
-        os.symlink(foreign, staged)
+        os.replace(foreign, staged)
 
     monkeypatch.setattr(db_import, "_before_backup_source_check", swap)
     code, lines = _import_lines(database, target, capsys)
@@ -1173,12 +1257,15 @@ def test_backup_source_swap_before_publish(tmp_path: Path, capsys, monkeypatch):
         "Nothing was written.",
     ]
     assert not target.with_name(target.name + ".bak").exists()
-    assert foreign.read_bytes() == b"foreign source"
+    (directory,) = _private_dirs(tmp_path)
+    assert (directory / "backup.bak").read_bytes() == b"foreign source"
     assert target.read_bytes() == source.read_bytes()
     assert _private_dirs(tmp_path) != []
 
 
 def test_backup_source_zero_pair(tmp_path: Path, capsys, monkeypatch):
+    if os.name == "nt":
+        pytest.skip("the source seam is gated on dir_fd, which Windows does not open")
     database, target, source = _force_target(tmp_path, capsys)
     real_open = db_export._stage_open
     real_fstat = db_import._stage_fstat
@@ -1247,6 +1334,7 @@ def test_old_shared_staging_name_is_never_touched(tmp_path: Path, capsys, plante
         os.link(referent, old)
     code, _ = _import(database, target, capsys)
     assert code == 0
+    assert _private_dirs(tmp_path) == []
     if planted == "file":
         assert old.read_bytes() == b"planted"
     elif planted == "symlink":
@@ -1274,6 +1362,26 @@ def test_replace_commits_then_raises(tmp_path: Path, capsys, monkeypatch):
     assert target.with_name(target.name + ".bak").read_bytes() == source.read_bytes()
 
 
+def test_new_path_link_commits_then_raises(tmp_path: Path, capsys, monkeypatch):
+    database, _, source = _force_target(tmp_path, capsys)
+    authored = tmp_path / "authored.json"
+    code, _ = _import(database, authored, capsys)
+    assert code == 0
+    target = tmp_path / "linked.json"
+    real = db_import._link
+
+    def link(staging, output):
+        real(staging, output)
+        raise OSError(5, "input/output error")
+
+    monkeypatch.setattr(db_import, "_link", link)
+    code, data = _import(database, target, capsys)
+    assert code == 0
+    assert target.read_bytes() == authored.read_bytes()
+    assert not target.with_name(target.name + ".bak").exists()
+    assert _private_dirs(tmp_path) == []
+
+
 @pytest.mark.parametrize("outcome", ("absent", "changed"))
 def test_raised_replace_uncertain_output(tmp_path: Path, capsys, monkeypatch, outcome):
     database, target, source = _force_target(tmp_path, capsys)
@@ -1297,6 +1405,8 @@ def test_raised_replace_uncertain_output(tmp_path: Path, capsys, monkeypatch, ou
         assert target.read_bytes() == injected
     else:
         assert not target.exists()
+    (directory,) = _private_dirs(tmp_path)
+    assert (directory / "payload.json").exists()
 
 
 def test_new_path_link_raises_eexist_absent_output(tmp_path: Path, capsys, monkeypatch):
