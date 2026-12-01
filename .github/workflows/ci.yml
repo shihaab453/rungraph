@@ -87,7 +87,22 @@ jobs:
       - name: Check adapters are registered
         run: python -c "from runevidence.adapters import get_adapter; get_adapter('lightning'); get_adapter('keras'); get_adapter('sacred'); get_adapter('hydra'); get_adapter('mlflow'); get_adapter('tensorboard'); get_adapter('wandb')"
 
+      # The declared-load differential arm compares the head against the
+      # pinned base in docs/discover-declared-load-rfc.md. The default
+      # checkout history does not contain the commit, so fetch it explicitly;
+      # a failed fetch, worktree or HEAD check fails the job with no fallback.
+      - name: Materialize the pinned base
+        shell: bash
+        run: |
+          set -euo pipefail
+          base="${{ runner.temp }}/rungraph-base"
+          git fetch --no-tags --depth=1 origin 11432aae12882ccb180493e77601bd75a656127b
+          git worktree add --detach "$base" 11432aae12882ccb180493e77601bd75a656127b
+          test "$(git -C "$base" rev-parse HEAD)" = "11432aae12882ccb180493e77601bd75a656127b"
+
       - name: Run tests
+        env:
+          RUNEVIDENCE_DIFF_BASE: ${{ runner.temp }}/rungraph-base
         run: python -m pytest
 
   # Advisory Linux scale and memory measurements. This is NOT a required
