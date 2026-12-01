@@ -19,11 +19,17 @@ and **wall time of exactly one operation** at these limits:
 - A workspace at its document cap (16 MiB) and claim cap (10,000), a
   2,000-member load, and the 10,000-member load as an opt-in vector.
 - The TensorBoard tag inventory at 10,000 rows over the same 128 MiB file.
+- The declared-manifest load family: an opt-in row A at 2,000, 4,000 and
+  10,000 members under a 500-deep prefix, four width and depth controls, the
+  heavy and padded 59,000-byte manifests, two 15,600,000-byte document rows
+  and six named probes.
 
 The claim is deliberately narrow: on Linux, for these four families, peak
 additional resident memory stays under 300 MB and, where the input dominates,
-under 2.5 times the input. This page makes no claim about 10,000-member wall
-time, macOS or Windows, a general memory profile, throughput, or CPU time.
+under 2.5 times the input. The V5 declared-load family is record-only: it
+asserts no peak or ratio bound and is not covered by that claim. This page
+makes no claim about 10,000-member wall time, macOS or Windows, a general
+memory profile, throughput, or CPU time.
 
 ## 2. Method
 
@@ -155,7 +161,7 @@ syscalls and therefore by the filesystem.
 The child sets `resource.setrlimit(RLIMIT_AS, 2_500_000 * 1024)`, the delivered
 ceiling. A kill or a deadline fails, never skips.
 
-## 3. The four families and their exact fixtures
+## 3. The measured families and their exact fixtures
 
 ### V1: combined worst case
 
@@ -266,13 +272,72 @@ never calls the core `adapter_tags.validate_envelope`/`inventory`, so the
 `runevidence-adapter-tags-v1` envelope (10,000 rows, 16 MiB distinct tag bytes)
 is **not measured here**.
 
+### V5: declared-manifest load (opt-in, record-only)
+
+These rows were added with the declared-load change
+([`docs/discover-declared-load-rfc.md`](discover-declared-load-rfc.md) sections 6 to 8).
+Every row is skipped unless `RUNEVIDENCE_SCALE_DECLARED_LOAD=1` is set. A fresh child
+runs one `discover` CLI command per load-shape row; the probe rows run one staged
+operation in a fresh child. A row asserts the report shape,
+`outcome == "ok"`, the reset gap, the exit code (0) and its own facts: the member count,
+the stdout byte length, and for the probe rows the stage, the `load_manifest` count and
+the `resolve_members` count. A row never calls `_assert_report`, never reads
+`PEAK_BUDGET_MB` or `RATIO_BUDGET`, and records its delta and absolute peak with no pass
+or fail threshold.
+
+- **Row A**, `row-a-2000`, `row-a-4000` and `row-a-10000`: N declared siblings under one
+  `node_modules` prefix of 500 two-character ASCII components built from the alphabet
+  `0123456789abcdefghijklmnopqrstuvwxyz` by `divmod(index, 36)`. Each leaf is `l%06d`,
+  each member ID is `m%05d`, and each leaf holds one valid 0.1 manifest. The paths are
+  declared, so P = 0. The compact documents are exactly 3,092,087 bytes at 2,000,
+  6,184,087 at 4,000 and 15,460,087 at 10,000. The operation deadlines are 240, 480 and
+  900 s.
+- **wide150**, **cjk50**, **d100w2** and **d100w15**: 200 declared siblings under one
+  shared prefix, each leaf `l%03d` with one valid manifest, P = 0, exit 0. `wide150`
+  shares 150 components of 16 ASCII characters (`w%015d`) and its compact document is
+  518,687 bytes. `cjk50` shares 50 components of 16 CJK characters
+  (`chr(0x4E00 + i*16 + j)`), written with `ensure_ascii=False`, and its document is
+  498,687 UTF-8 bytes. `d100w2` shares 100 two-digit components (`%02d`), 68,687 bytes.
+  `d100w15` shares 100 components of `d%014d`, 328,687 bytes. All four use a 60 s
+  operation deadline.
+- **heavy** and **heavy-padded**: 1,000 declared members at depth 1, paths `member-%05d`,
+  and a compact 38,087-byte document. Each member manifest is exactly 59,000 bytes. The
+  canonical manifest is schema 0.3 with 7,200 `{"i": 0}` dicts in
+  `results[0].metadata.rows` and 1,217 ASCII spaces inserted after `"metadata":{` to
+  reach the byte count. The padded control keeps the same envelope and byte count but
+  replaces `rows` with one `pad` string of the remaining length. Both use a 120 s
+  operation deadline.
+- **doc-ascii** and **doc-astral**: one real member `member-00000` and a document of
+  exactly 15,600,000 bytes, from a 147-byte compact base plus a `metadata.pad` string.
+  `doc-ascii` pads with 15,599,853 `x` characters; `doc-astral` pads with 3,899,963
+  U+1F600 characters plus one `x` for the remainder, written with
+  `ensure_ascii=False`. Both use a 120 s operation deadline.
+- **The six named probes**: `probe-a10k-resolve` and `probe-a10k-scan` on row A at
+  10,000 (900 s each), `probe-heavy-resolve` and `probe-heavy-scan` on heavy and
+  `probe-control-resolve` and `probe-control-scan` on heavy-padded (300 s each). A probe
+  child prepares nothing, resets and reads the baseline itself, arms its operation timer
+  after that reset, and takes one sample after member resolution returns or at entry to
+  the folder scan. A sample is a stage high-water mark since that child's reset, never a
+  whole-run peak. The probe rows also recount `load_manifest`, `read_member_manifest` and
+  the resolution entry.
+
+The heavy canonical row is the measured result recorded for this family. On the named
+fixture it measures 1,393.18 MiB delta at `11432aa` against 8.07 MiB on the merged head,
+and 22.4 s against 5.8 s. The same row counts `read_member_manifest` 1,000 on the base
+against 0 on the head, while `load_manifest` stays 1,000 on both sides, so the surviving
+read is unchanged. The host is one Linux machine on CPython 3.12; a different host,
+filesystem or interpreter requires re-measuring. It is a measured reduction on this
+fixture, not a bound, and it does not describe any other route. The other rows in the
+family are specified here and run only under the opt-in variable; this page records no
+number for them and does not claim that every row was measured on the final head.
+
 ## 4. Budgets
 
-Every vector asserts `delta_mb <= 300` MiB, the delivered design budget
+Every bound vector asserts `delta_mb <= 300` MiB, the delivered design budget
 ([`docs/tensorboard-locator-rfc.md:397-400`](tensorboard-locator-rfc.md) and
 [`docs/csv-locator-slice-c-rfc.md:350-355`](csv-locator-slice-c-rfc.md)).
 
-Where the input dominates, a vector also asserts `delta_mb <= 2.5 * input_mb`.
+Where the input dominates, a bound vector also asserts `delta_mb <= 2.5 * input_mb`.
 At 128 MiB the bound is 320 MiB, so it never binds under 300 MiB. It bites only
 for V2-csv, where 2.5 times 50 MiB is 125 MiB. The over-cap vectors assert only
 the 300 MiB bound because the cap sets their peak.
@@ -305,6 +370,18 @@ the combined session build 300 s, so child and session-build allowances sum to
 collection, setup, the digest oracle and session teardown. Every wall bound is
 advisory until the first CI wall times are recorded; peak budgets ignore CI
 timing.
+
+The declared-load family of section 3 is a separate opt-in set. It is not part
+of the 3,770 s default allocation and does not run in the advisory job. The RFC
+groups its rows into eight invocations, with three runs per row per revision.
+Run once for the base source and once for the head source, the new rows are 16
+invocations and a worst case of 19,590 s per revision, about 5.4 hours, accepted
+once as an offline final-head run. The largest group is 2,910 s of 4,800 s; no
+group covers both 10,000-member probes. The three v3 controls that the RFC
+schedules separately are not part of that sum and keep their delivered
+deadlines. The 80-minute advisory job and its `python -m pytest -m scale -q`
+step are unchanged, because every new row skips without
+`RUNEVIDENCE_SCALE_DECLARED_LOAD=1`.
 
 Session fixtures are paid once for the whole session against one cumulative
 300 s allowance, not once per vector: the 128 MiB event file, its +1 copy, the
@@ -383,12 +460,27 @@ Run the opt-in 10,000-member load:
 RUNEVIDENCE_SCALE_WORKSPACE_FULL=1 python -m pytest -m scale -q -k v3_load_cap
 ```
 
+Run the opt-in declared-load rows:
+
+```
+RUNEVIDENCE_SCALE_DECLARED_LOAD=1 python -m pytest -m scale -q -k declared
+```
+
 The advisory CI job `scale memory (advisory)` runs on `ubuntu-latest` with
 Python 3.12, an 80-minute timeout, `RUNEVIDENCE_SCALE_REQUIRED=1` and the
 single step `python -m pytest -m scale -q`. The `ubuntu-latest` pin is what
 guarantees `/proc`; the environment variable only turns an unavailable counter
 into a failure. The job is advisory and is not part of the required ruleset or
 the test matrix.
+
+The default test job timeout is 12 minutes
+(`.github/workflows/ci.yml:37`). The slowest measured Windows 3.10
+latest-dependency leg took 9 min 56 s of the former 10-minute cap. The
+declared-load differential adds about 126 s there, and sharing one head run per
+scenario saves about 32 to 40 s, which still left the slow case within 60 s of
+the old cap. No scale or operation deadline moved: the new default module keeps
+its 120 s Ubuntu and 180 s Windows design targets, and the advisory job keeps
+its 80 minutes.
 
 ## 9. Known observations
 

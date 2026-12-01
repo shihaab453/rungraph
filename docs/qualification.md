@@ -39,13 +39,16 @@ platform bounds, F3 and B6, listed under Limitations.
 
 ## Verification evidence
 
-- **Full suite**: 7,430 passed, 158 skipped on Python 3.12; the default suite deselects the 33
-  `scale` nodes. The last Python 3.10 run with pydantic 2.6.4 recorded 7,427 passed, 161 skipped.
+- **Full suite**: 7,538 passed, 167 skipped on Python 3.12; the default suite deselects the 51
+  `scale` nodes: 23 earlier scale nodes, 10 discover preflight nodes and 18 declared-load nodes.
+  The last Python 3.10 run with pydantic 2.6.4 recorded 7,535 passed, 170 skipped, 51 deselected.
 - **Scale and memory (advisory)**: `tests/test_scale_memory.py` measures peak additional resident
   memory and wall time for an exact 128 MiB TensorBoard snapshot, its 128 MiB + 1 refusal, an exact
   50 MiB CSV snapshot and its +1 refusal, 10,000 TensorBoard results, a 16 MiB workspace document
   with 10,000 claims, a 2,000-member workspace load and an opt-in 10,000-member load; every
-  vector asserts at most 300 MiB and, where the input dominates, 2.5 times the input.
+  delivered vector asserts at most 300 MiB and, where the input dominates, 2.5 times the input.
+  The 18 declared-load nodes are opt-in and record-only: they are skipped unless
+  `RUNEVIDENCE_SCALE_DECLARED_LOAD=1` and record a measured reduction, not a bound.
   `docs/scale-measurement.md` records the method,
   its Linux-only limit and the budgets (F4 acceptance: `docs/product-completion.md:129`). The
   vectors run in the separate advisory `scale memory` job, not in the default suite.

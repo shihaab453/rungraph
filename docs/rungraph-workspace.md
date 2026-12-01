@@ -259,3 +259,8 @@ count and adds the fixed text. Both keep the complete member list and every earl
 exit `2`. The 200 MiB claim covers a refused tree only when its post-refusal predicted payload
 is at or below 200 MiB, so a refusal does not remove retained member or earlier-error payload
 that is already above the cap.
+
+`discover` reads each declared member manifest once, in its own folder scan, and does not retain
+the per-member model that the full load builds. The other routes still load the full member set.
+This changes I/O and memory only: the output, the member list, the error order, the JSON and the
+exit codes are unchanged. No memory bound is claimed.
