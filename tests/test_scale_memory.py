@@ -981,6 +981,7 @@ def _assert_declared_probe(
         sample,
         report,
     )
+    assert facts["output_bytes"] > 0, facts
     assert report["seconds"] <= deadline, report
     return facts
 
@@ -989,7 +990,11 @@ def _measured_head(report: dict) -> bool:
     source = report.get("source_root") or report["facts"].get("source_root")
     if not source:
         return True
-    return Path(source).resolve() == harness.REPO.resolve()
+    head_src = (harness.REPO / "src").resolve()
+    try:
+        return Path(source).resolve().is_relative_to(head_src)
+    except AttributeError:  # Python 3.8 fallback, not used here
+        return head_src in Path(source).resolve().parents
 
 
 @declared_load
@@ -1038,4 +1043,32 @@ def test_declared_probe_heavy(scale_fixtures, label, fixture, builder, stage):
     )
     if _measured_head(report):
         assert facts["read_member_manifest"] == 0, facts
+
+
+def test_declared_source_root_guard_rejects_a_head_fallback(
+    scale_fixtures, monkeypatch, tmp_path
+):
+    """A requested source root that loses the import fails, never labels head."""
+    missing = tmp_path / "missing-source-root"
+    monkeypatch.setenv(harness.SOURCE_ROOT_ENV, str(missing))
+    spec_path = scale_fixtures.write_spec(
+        "declared-wrong-source",
+        {
+            "vector": "declared_discover",
+            "root": str(tmp_path),
+            "flow": "json",
+            "operation_deadline_s": 1,
+        },
+    )
+    with pytest.raises(harness.ScaleFailure) as error:
+        harness.run_child(
+            spec_path, time.monotonic() + 30, 1, fixed_timeout_s=60
+        )
+    payload = error.value.payload or {}
+    assert payload["outcome"] == "wrong-source-root", payload
+    assert "is not under the requested source root" in str(error.value)
+    assert payload["imported_package"]
+    assert Path(payload["imported_package"]).resolve() != (
+        missing / "src" / "runevidence" / "__init__.py"
+    )
 

@@ -303,6 +303,13 @@ HEAVY_DOCUMENT_BYTES = 38_087
 DECLARED_DOCUMENT_ROW_BYTES = 15_600_000
 
 
+def imported_package_file() -> str:
+    """The package file the child actually imported, never a requested path."""
+    import runevidence
+
+    return str(Path(runevidence.__file__).resolve())
+
+
 def _declared_component(index: int) -> str:
     """A unique two-character ASCII component name for ``index``."""
     first, second = divmod(index, len(DECLARED_ALPHABET))
@@ -1429,7 +1436,7 @@ def _prepare_declared_discover(spec: dict[str, Any]) -> Plan:
             "flow": flow,
             "members": members,
             "output_bytes": output_bytes,
-            "source_root": os.environ.get(scale_harness.SOURCE_ROOT_ENV, ""),
+            "source_root": imported_package_file(),
         }
 
     return Plan(operation, describe)
@@ -1451,6 +1458,11 @@ def _prepare_declared_probe(spec: dict[str, Any]) -> Plan:
         "load_manifest": 0,
         "resolve_members": 0,
     }
+    fd, name = tempfile.mkstemp(
+        prefix=f"declared-probe-{root.name}-{stage}-", suffix=".out", dir=root.parent
+    )
+    os.close(fd)
+    output_path = Path(name)
     real_read = workspace_module.read_member_manifest
     real_load = workspace_module.load_manifest
     real_resolve = workspace_module._resolve_members
@@ -1489,7 +1501,7 @@ def _prepare_declared_probe(spec: dict[str, Any]) -> Plan:
         from runevidence.rungraph_cli import main
 
         saved = sys.stdout
-        sink = open(os.devnull, "w", encoding="utf-8")
+        sink = open(output_path, "w", encoding="utf-8")
         sys.stdout = sink
         try:
             code = main(["discover", "--json", str(root)])
@@ -1501,12 +1513,15 @@ def _prepare_declared_probe(spec: dict[str, Any]) -> Plan:
     def describe(code: int) -> dict[str, Any]:
         if state["sample_kb"] is None:
             raise AssertionError("the named probe took no sample")
+        output_bytes = output_path.stat().st_size
+        output_path.unlink(missing_ok=True)
         return {
             **counters,
             "sample_kb": state["sample_kb"],
+            "output_bytes": output_bytes,
             "stage": stage,
             "exit_code": code,
-            "source_root": os.environ.get(scale_harness.SOURCE_ROOT_ENV, ""),
+            "source_root": imported_package_file(),
         }
 
     return Plan(operation, describe)

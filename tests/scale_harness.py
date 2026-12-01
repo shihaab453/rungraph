@@ -337,6 +337,7 @@ import os
 import sys
 import time
 import signal
+from pathlib import Path
 
 
 def _argument(name):
@@ -385,6 +386,32 @@ try:
     _limit = scale_harness.ADDRESS_SPACE_LIMIT
     resource.setrlimit(resource.RLIMIT_AS, (_limit, _limit))
     import scale_vectors
+    import runevidence
+
+    # Record the source tree that actually imported, never the requested one.
+    # A set override that did not win the import is a failure, not a fallback.
+    _package_file = str(Path(runevidence.__file__).resolve())
+    _requested = os.environ.get(scale_harness.SOURCE_ROOT_ENV, "")
+    _requested_path = str(Path(_requested).resolve()) if _requested else ""
+    if _requested:
+        _root_path = Path(_requested).resolve()
+        try:
+            _under = Path(_package_file).is_relative_to(_root_path)
+        except AttributeError:  # Python 3.8 fallback, not used here
+            _under = _root_path == Path(_package_file).parent or _root_path in Path(_package_file).parents
+        if not _under:
+            _emit(
+                {
+                    "outcome": "wrong-source-root",
+                    "error": (
+                        f"imported package {_package_file} is not under the "
+                        f"requested source root {_requested_path}"
+                    ),
+                    "imported_package": _package_file,
+                    "requested_source_root": _requested_path,
+                }
+            )
+            raise SystemExit(6)
 
     if _spec.get("mode") == "probe":
         _started = time.perf_counter()
@@ -395,11 +422,15 @@ try:
         raise SystemExit(0)
 
     if _spec.get("mode") == "declared_probe":
-        # The named declared-load probes reset and read the counters
-        # themselves after their no-op preparation, so their operation timer
-        # starts after the reset and their sample is theirs to take.
-        signal.setitimer(signal.ITIMER_REAL, 0)
+        # The named declared-load probes keep the preparation timer armed
+        # through prepare(), then replace it with the reset and operation
+        # timers. The sample and stdout byte length stay in the record.
+        _prepare_started = time.monotonic()
         _plan = scale_vectors.prepare(_spec)
+        _prepare_seconds = time.monotonic() - _prepare_started
+        if time.monotonic() > _PREPARE_DEADLINE:
+            _emit({"outcome": "prepare-deadline", "prepare_seconds": _prepare_seconds})
+            raise SystemExit(4)
         signal.signal(signal.SIGALRM, scale_harness._reset_expired)
         signal.setitimer(signal.ITIMER_REAL, scale_harness.RESET_DEADLINE_S)
         scale_harness.release_prepare()
@@ -423,6 +454,7 @@ try:
             "outcome": "ok",
             "delta_mb": (_peak - _baseline) / 1024.0,
             "seconds": _seconds,
+            "prepare_seconds": _prepare_seconds,
             "baseline_kb": _baseline,
             "peak_kb": _peak,
             "reset_gap_kb": _reset_gap,
@@ -430,7 +462,8 @@ try:
             "mem_total_kb": scale_harness.mem_total_kb(),
             "python": scale_harness.python_version(),
             "kernel": scale_harness.kernel_release(),
-            "source_root": os.environ.get(scale_harness.SOURCE_ROOT_ENV, ""),
+            "source_root": _package_file,
+            "requested_source_root": _requested_path,
             "facts": _facts,
         }
         _emit(_report)
@@ -477,7 +510,8 @@ try:
         "mem_total_kb": scale_harness.mem_total_kb(),
         "python": scale_harness.python_version(),
         "kernel": scale_harness.kernel_release(),
-        "source_root": os.environ.get(scale_harness.SOURCE_ROOT_ENV, ""),
+        "source_root": _package_file,
+        "requested_source_root": _requested_path,
         "facts": _facts,
     }
     if _post is not None:
