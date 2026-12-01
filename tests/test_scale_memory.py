@@ -18,7 +18,6 @@ import os
 import platform
 import time
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
@@ -364,18 +363,25 @@ def _measured_peak_mb(
     return peak_mb
 
 
-def test_discover_earlier_error_filter_keeps_a_member_error_with_the_nested_prefix():
-    """A real load error named "nested manifest" is not dropped as nested text."""
-    member = SimpleNamespace(path="nested manifest", error="boom")
-    member_error = "nested manifest: boom"
-    real_nested = "nested manifest: 'a' is inside '.'"
-    duplicate = "duplicate manifest: 'a' and 'b'"
-    root_error = "/r is not a folder"
-    earlier = vectors._discover_earlier_errors(
-        [member_error, real_nested, duplicate, root_error, vectors.NESTING_REFUSAL],
-        [member],
+def _record_refused_peak(report: dict, facts: dict) -> float:
+    """Record a refused row's peak without asserting the pre-refusal model.
+
+    ``predicted_mb`` is the accepted-state prediction the refusal prevents, so
+    comparing the measured peak with it cannot fail. The absolute cap check in
+    ``_assert_discover_report`` is the real assertion here, and
+    ``predicted_ref_mb`` is printed for context. The report's own baseline is
+    the post-reset prepare-phase floor rather than the RFC's ``F0``, so the
+    delta is not comparable to an absolute prediction either.
+    """
+    peak_mb = report["peak_kb"] / 1024.0
+    print(
+        f"discover refused peak {peak_mb:.2f} MiB vs accepted-state "
+        f"predicted_mb {facts['predicted_mb']:.2f} MiB and post-refusal "
+        f"predicted_ref_mb {facts['predicted_ref_mb']:.2f} MiB "
+        f"(baseline {report['baseline_kb'] / 1024.0:.2f} MiB, "
+        f"P={facts.get('P')})"
     )
-    assert earlier == [member_error, duplicate, root_error]
+    return peak_mb
 
 
 def test_discover_boundary_json(scale_fixtures):
@@ -449,7 +455,7 @@ def test_discover_boundary_710_json_is_refused(scale_fixtures):
     )
     _assert_discover_report(report, peak_mb=200.0, wall_s=300)
     facts = report["facts"]
-    _measured_peak_mb(report, facts)
+    _record_refused_peak(report, facts)
     assert facts["P"] == 7_145
     assert facts["predicted_mb"] > 200.0, facts
     assert facts["predicted_ref_mb"] <= 200.0, facts
@@ -473,7 +479,7 @@ def test_discover_boundary_710_init_is_refused(scale_fixtures):
     )
     _assert_discover_report(report, peak_mb=200.0, wall_s=300)
     facts = report["facts"]
-    _measured_peak_mb(report, facts)
+    _record_refused_peak(report, facts)
     assert facts["P"] == 7_145
     assert facts["predicted_mb"] > 200.0, facts
     assert facts["predicted_ref_mb"] <= 200.0, facts
@@ -497,7 +503,7 @@ def test_discover_fan_refuses_before_emission(scale_fixtures):
     assert facts["P"] == 627_984
     assert facts["predicted_mb"] > 200.0, facts
     assert facts["exit_code"] == 2
-    _measured_peak_mb(report, facts)
+    _record_refused_peak(report, facts)
     # The refusal payload is the one fixed 51-byte string, so the capped run
     # never allocates the nested block it predicted.
     assert facts["error_count"] == 1, facts

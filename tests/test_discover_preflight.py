@@ -21,12 +21,15 @@ import sys
 import weakref
 from array import array
 from pathlib import Path, PurePosixPath, PureWindowsPath
+from types import SimpleNamespace
 
 import pytest
 
 import runevidence.workspace as workspace_module
 from runevidence.workspace import (
-    BUCKET_BYTES,
+    ARRAY_OBJECT_BYTES,
+    BUCKET_LIST_OVERHEAD_BYTES,
+    BUCKET_LIST_SLOT_BYTES,
     CONSTRUCTION_LIMIT_BYTES,
     CONSTRUCTION_REFUSAL,
     ERROR_SLOT_BYTES,
@@ -38,7 +41,6 @@ from runevidence.workspace import (
     NESTING_BUDGET_MB,
     NESTING_REFUSAL,
     PAIR_INDEX_BYTES,
-    PAIR_INDEX_OVERALLOC,
     PROCESS_FLOOR_MB,
     STRING_HEADER_ASCII,
     STRING_HEADER_WIDE,
@@ -47,6 +49,7 @@ from runevidence.workspace import (
     TRIE_NODE_BYTES,
     DiscoveredMember,
     _PathIndex,
+    _array_capacity,
     _component_key,
     _discover_payload_length,
     _init_envelope_length,
@@ -58,6 +61,7 @@ from runevidence.workspace import (
     _string_width,
     discover,
 )
+from discover_errors import discover_earlier_errors
 from runevidence.rungraph_cli import main
 
 MANIFEST = '{"schema_version": "0.1", "project": {"id": "p", "name": "p"}}'
@@ -613,8 +617,9 @@ def test_accept_and_refuse_boundary_pair():
 
     The 84-CJK chain and leaf shape is an in-process approximation of the
     boundary fixture; it reproduces the accept/refuse split, not the RFC
-    predictions of 198.10 / 200.42 MiB. The measured rows are 167.65 / 177.48
-    for boundary-700 and 170.06 / 179.28 for boundary-710.
+    predictions of 198.10 / 200.42 MiB. The RFC's own measurements are 167.65 /
+    177.48 MiB for boundary-700 and 170.06 / 179.28 MiB for boundary-710; the
+    710 row is uncapped in that record.
     """
     def build(leaves: int):
         index = _PathIndex(windows=False)
@@ -635,11 +640,16 @@ def test_accept_and_refuse_boundary_pair():
     accepted_index, accepted_members = build(700)
     accepted = _preflight(accepted_index, accepted_members, [], "/r")
     assert accepted.p == 7_045
+    assert accepted.predicted_mb == pytest.approx(198.83, abs=0.01)
     assert accepted.predicted_mb <= 200.0
     refused_index, refused_members = build(710)
     refused = _preflight(refused_index, refused_members, [], "/r")
     assert refused.p == 7_145
+    assert refused.predicted_mb == pytest.approx(201.16, abs=0.01)
     assert refused.predicted_mb > 200.0
+    # The post-refusal projection keeps the count-phase term and replaces the
+    # nested block with the 51-byte string, so the refused surface is 48.41 MiB.
+    assert refused.predicted_ref_mb == pytest.approx(48.41, abs=0.01)
     assert refused.predicted_ref_mb <= 200.0
 
 
@@ -672,6 +682,24 @@ def test_p0_load_error_payload_is_unenforced(tmp_path: Path, monkeypatch):
     result = discover(tmp_path)
     assert NESTING_REFUSAL not in result.errors
     assert all("nested manifest" not in error for error in result.errors)
+
+
+def test_earlier_error_filter_keeps_a_member_error_with_the_nested_prefix():
+    """A real load error named "nested manifest" is not dropped as nested text.
+
+    The helper is test support for the scale vectors, but its unit test runs in
+    the default suite rather than behind the ``scale`` marker.
+    """
+    member = SimpleNamespace(path="nested manifest", error="boom")
+    member_error = "nested manifest: boom"
+    real_nested = "nested manifest: 'a' is inside '.'"
+    duplicate = "duplicate manifest: 'a' and 'b'"
+    root_error = "/r is not a folder"
+    earlier = discover_earlier_errors(
+        [member_error, real_nested, duplicate, root_error, NESTING_REFUSAL],
+        [member],
+    )
+    assert earlier == [member_error, duplicate, root_error]
 
 
 def test_refusal_follows_the_duplicate_pass(tmp_path: Path, monkeypatch):
@@ -802,41 +830,87 @@ def test_count_metadata_is_released_before_the_pair_index():
     end = source.index("def _nested_messages(")
     section = source[start:end]
     assert section.index("del metadata") < section.index("pair_index =")
-    assert section.index("del hits") < section.index("pair_index =")
-
-
-def _pair_index_charge(pairs: int, buckets: int) -> float:
-    return PAIR_INDEX_OVERALLOC * PAIR_INDEX_BYTES * pairs + BUCKET_BYTES * buckets
+    # The exact bucket charge is summed from ``hits`` before that list is
+    # released; the release stays before the emission pass allocates buckets.
+    assert section.index("pair_index = _bucket_index_bytes(hits)") < section.index(
+        "del hits"
+    )
 
 
 def _pair_index_storage(buckets: list[array]) -> int:
     return sum(sys.getsizeof(bucket) for bucket in buckets) + sys.getsizeof(buckets)
 
 
-def test_pair_buckets_use_packed_array_storage():
-    """A 19,999-entry bucket must fit the 4 P model, not a list of ints."""
+def _chain_index(length: int, chains: int) -> _PathIndex:
+    """A tree of independent key chains, each ``length`` keys deep."""
+    index = _PathIndex(windows=False)
+    order = 0
+    for chain in range(chains):
+        components = [f"c{chain:05d}"] + [
+            f"k{depth:02d}" for depth in range(1, length)
+        ]
+        for depth in range(length):
+            relative = "/".join(components[: depth + 1])
+            assert index.insert(PurePosixPath("/" + relative), relative, order)
+            order += 1
+    return index
+
+
+def test_array_capacity_matches_cpython_growth():
+    """The charge follows the real ``array('i')`` capacity, not 4 P."""
+    actual = array("i")
+    for count in range(1, 20_001):
+        actual.append(0)
+        expected = (sys.getsizeof(actual) - ARRAY_OBJECT_BYTES) // PAIR_INDEX_BYTES
+        assert _array_capacity(count) == expected
+    assert [_array_capacity(count) for count in range(11)] == [
+        0,
+        4,
+        4,
+        4,
+        4,
+        8,
+        8,
+        8,
+        8,
+        16,
+        16,
+    ]
+    assert _array_capacity(19_999) == 21_006
+
+
+def test_pair_buckets_use_exact_packed_array_storage():
+    """A 19,999-entry bucket and its 20,000-slot list are charged exactly."""
     index = flat_index(20_000)
     buckets = _pair_buckets(index)
+    preflight = _preflight(index, [], [], "/")
+    assert preflight.p == 19_999
+    assert preflight.n == 20_000
     assert len(buckets) == 20_000
     assert all(isinstance(bucket, array) for bucket in buckets)
     assert buckets[0].itemsize == PAIR_INDEX_BYTES
     assert len(buckets[0]) == 19_999
-    bucket_charge = _pair_index_charge(19_999, 1)
-    assert sys.getsizeof(buckets[0]) <= bucket_charge
-    # The outer list is part of the index, not an uncharged wrapper.
-    assert _pair_index_storage(buckets) <= _pair_index_charge(19_999, 20_000)
+    # The exact array object plus its append-grown data block.
+    assert sys.getsizeof(buckets[0]) == (
+        ARRAY_OBJECT_BYTES + PAIR_INDEX_BYTES * _array_capacity(19_999)
+    )
+    # The pre-sized outer list is part of the index, at its exact 56 + 8n.
+    assert sys.getsizeof(buckets) == (
+        BUCKET_LIST_OVERHEAD_BYTES + BUCKET_LIST_SLOT_BYTES * 20_000
+    )
+    storage = _pair_index_storage(buckets)
+    assert storage == preflight.pair_index_bytes == 1_844_080
     # The old list-of-lists shape is far above the charge this test guards.
-    list_storage = sys.getsizeof([0] * 19_999)
-    assert list_storage > bucket_charge
+    assert sys.getsizeof([0] * 19_999) > sys.getsizeof(buckets[0])
 
 
 def test_pair_index_bounds_five_thousand_small_buckets():
-    """5,000 one-entry buckets over 10,000 keys must fit the model.
+    """5,000 one-entry buckets over 10,000 keys are charged exactly.
 
-    The 80 B term charged for each array object left this shape over the model:
-    880,000 B of arrays plus an 85,176 B outer list, 965,176 B in all, against
-    821,200 B. The 96 B term covers the 80 B header, the 16 B small-array data
-    block and the outer-list slot, and the row charges 981,200 B.
+    The pre-sized list plus the real 4-slot capacity of a one-entry array
+    retains 960,056 B: 880,000 B of array objects and data blocks plus an
+    80,056 B outer list. The old flat 96 B term charged 981,200 B here, so it
+    overcharged this shape while undercharging the short-bucket chains below.
     """
     index = _PathIndex(windows=False)
     order = 0
@@ -850,10 +924,34 @@ def test_pair_index_bounds_five_thousand_small_buckets():
     preflight = _preflight(index, [], [], "/")
     assert (preflight.n, preflight.p) == (10_000, 5_000)
     storage = _pair_index_storage(_pair_buckets(index))
-    charge = _pair_index_charge(preflight.p, preflight.n)
-    assert storage <= charge
-    # The old 80 B term did not cover this shape.
-    assert storage > PAIR_INDEX_OVERALLOC * PAIR_INDEX_BYTES * 5_000 + 80 * 10_000
+    assert storage == preflight.pair_index_bytes == 960_056
+
+
+@pytest.mark.parametrize(
+    "length, chains, expected_n, expected_p, expected_bytes",
+    [
+        (22, 454, 9_988, 104_874, 1_425_616),
+        (22, 909, 19_998, 209_979, 2_854_316),
+        (25, 400, 10_000, 120_000, 1_481_656),
+        # 11 nested directories with manifests: a single 10-entry bucket down
+        # to an empty one, so the 1,200 B of arrays plus the 144 B list is the
+        # whole index. The old flat charge was 1,289.20 B.
+        (11, 1, 11, 55, 1_344),
+    ],
+)
+def test_short_bucket_chains_are_charged_exactly(
+    length, chains, expected_n, expected_p, expected_bytes
+):
+    index = _chain_index(length, chains)
+    preflight = _preflight(index, [], [], "/")
+    assert (preflight.n, preflight.p) == (expected_n, expected_p)
+    buckets = _pair_buckets(index)
+    storage = _pair_index_storage(buckets)
+    assert storage == expected_bytes
+    assert storage == preflight.pair_index_bytes
+    # The old 4 P overalloc plus flat 96 B per outer undercharged every
+    # short-bucket chain shape.
+    assert storage > 1.06 * PAIR_INDEX_BYTES * preflight.p + 96 * preflight.n
 
 
 def test_hits_are_not_kept_after_the_count_pass():

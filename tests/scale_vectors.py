@@ -22,7 +22,6 @@ import shutil
 import sys
 import tempfile
 import time
-from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
@@ -31,6 +30,7 @@ import pytest
 
 import scale_harness
 import tensorboard_builder as tb
+from discover_errors import discover_earlier_errors
 from runevidence.checks import run_checks
 from runevidence.checks import files as check_files
 from runevidence.manifest import dump_manifest, load_manifest
@@ -301,8 +301,9 @@ def build_discover_boundary(root: Path, leaves: int = DISCOVER_BOUNDARY_LEAVES) 
     The 84-CJK chain component and the 87-character leaf are an in-process
     approximation of the RFC boundary fixture, not its measured 859-character
     leaf, so the row reproduces the accept/refuse split rather than the exact
-    RFC predictions of 198.10 / 200.42 MiB (measured 167.65 / 177.48 and
-    170.06 / 179.28).
+    RFC predictions of 198.10 / 200.42 MiB. The RFC's own measurements are
+    167.65 / 177.48 MiB for boundary-700 and 170.06 / 179.28 MiB for
+    boundary-710; the 710 row is uncapped in that record.
     """
     root.mkdir(parents=True, exist_ok=True)
     (root / "runevidence.json").write_text(
@@ -857,36 +858,6 @@ def _prepare_tag_inventory(spec: dict[str, Any]) -> Plan:
     return Plan(operation, describe)
 
 
-def _discover_earlier_errors(
-    errors: list[str], members: list[Any]
-) -> list[str]:
-    """The errors that precede the nested block, reconstructed from members.
-
-    A member load error is ``f"{path}: {error}"``. A folder literally named
-    "nested manifest" would make such an error start with the nested prefix, so
-    the member-error multiset is checked before the prefix heuristic. That keeps
-    a real earlier error that a bare prefix filter would drop.
-    """
-    expected = Counter(
-        f"{item.path}: {item.error}" for item in members if item.error is not None
-    )
-    earlier: list[str] = []
-    for error in errors:
-        if error in (NESTING_REFUSAL, CONSTRUCTION_REFUSAL):
-            continue
-        if expected[error] > 0:
-            expected[error] -= 1
-            earlier.append(error)
-            continue
-        if error.startswith("duplicate manifest: "):
-            earlier.append(error)
-            continue
-        if error.startswith("nested manifest: "):
-            continue
-        earlier.append(error)
-    return earlier
-
-
 def _discover_index(root: Path, members: list[Any]) -> _PathIndex | None:
     index = _PathIndex()
     for order, item in enumerate(members):
@@ -903,7 +874,7 @@ def _discover_facts(root: Path) -> dict[str, Any]:
     if index is None:
         return {"P": 0, "predicted_mb": None, "f0_mb": PROCESS_FLOOR_MB,
                 "refused": "construction"}
-    earlier = _discover_earlier_errors(result.errors, result.members)
+    earlier = discover_earlier_errors(result.errors, result.members)
     preflight = _preflight(index, result.members, earlier, str(result.root))
     return {
         "P": preflight.p,
@@ -984,7 +955,7 @@ def _prepare_discover_reference(spec: dict[str, Any]) -> Plan:
     index = _discover_index(root, result.members)
     if index is None:
         raise AssertionError("the reference shape was construction-refused")
-    earlier = _discover_earlier_errors(result.errors, result.members)
+    earlier = discover_earlier_errors(result.errors, result.members)
     preflight = _preflight(index, result.members, earlier, str(result.root))
     facts = {
         "P": preflight.p,
