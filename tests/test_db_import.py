@@ -24,6 +24,11 @@ from runevidence.cli import main
 
 EXAMPLES = ("generic-experiment", "hydra-sweep", "wandb-summary", "dogfood-mlp-sweep")
 
+posix_only = pytest.mark.skipif(
+    os.name == "nt",
+    reason="POSIX-only: Windows refuses to rename a file while its descriptor is open",
+)
+
 try:
     import fcntl
 
@@ -584,6 +589,7 @@ def test_staged_file_zero_pair_leaves_directory(tmp_path: Path, capsys, monkeypa
     assert (directory / "payload.json").exists()
 
 
+@posix_only
 def test_staged_failure_leaves_a_swapped_foreign_entry(
     tmp_path: Path, capsys, monkeypatch
 ):
@@ -612,6 +618,39 @@ def test_staged_failure_leaves_a_swapped_foreign_entry(
     (directory,) = _private_dirs(tmp_path)
     assert (directory / "payload.json").read_bytes() == b"foreign payload"
     assert (directory / "payload.kept").exists()
+
+
+def test_staged_identity_mismatch_leaves_directory(tmp_path: Path, capsys, monkeypatch):
+    source = Path("examples/generic-experiment/runevidence.json")
+    database = tmp_path / "cache.sqlite"
+    target = tmp_path / "target.json"
+    _export(source.parent, database, capsys)
+    real_name_lstat = db_import._stage_name_lstat
+
+    # Windows cannot rename an open file, so this variant reports a foreign
+    # regular pair for the name instead of swapping a real entry. The decision
+    # under test is the same: a path pair that differs from the descriptor pair
+    # clears ownership and leaves the directory.
+    def name_lstat(stage, name):
+        info = real_name_lstat(stage, name)
+        if name == "payload.json":
+            return stat_result(stat.S_IFREG, info.st_dev, info.st_ino + 1)
+        return info
+
+    def fail(fd):
+        raise OSError(5, "input/output error")
+
+    monkeypatch.setattr(db_import, "_stage_fsync", fail)
+    monkeypatch.setattr(db_import, "_stage_name_lstat", name_lstat)
+    code, lines = _import_lines(database, target, capsys, force=False)
+    assert code == 2
+    assert lines == [
+        "ERROR: db-import: could not write the destination.",
+        "Nothing was written.",
+    ]
+    assert not target.exists()
+    (directory,) = _private_dirs(tmp_path)
+    assert (directory / "payload.json").exists()
 
 
 def stat_result(mode: int, device: int, inode: int):
@@ -885,6 +924,8 @@ def test_new_path_returned_link_absent_output(tmp_path: Path, capsys, monkeypatc
     ]
     assert not target.exists()
     assert not target.with_name(target.name + ".bak").exists()
+    (directory,) = _private_dirs(tmp_path)
+    assert (directory / "payload.json").exists()
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX FIFO and fork")
@@ -978,20 +1019,20 @@ def test_destination_open_to_lstat_swap(tmp_path: Path, capsys, monkeypatch):
     target = tmp_path / "target.json"
     _export(source.parent, database, capsys)
     _target_copy(source, target)
-    replacement = tmp_path / "replacement.json"
-    replacement.write_bytes(b"replacement bytes")
-    real_fstat = db_import._destination_fstat
-    swapped = {"done": False}
+    real_lstat = db_import._destination_lstat
+    calls = {"count": 0}
 
-    def fstat(fd):
-        info = real_fstat(fd)
-        if not swapped["done"]:
-            swapped["done"] = True
-            target.unlink()
-            replacement.rename(target)
+    # The first observation is the pre-read classification; the next is the
+    # path check after the real descriptor is open. A stat seam works on every
+    # platform, unlike a real swap of an open file on Windows.
+    def lstat(path):
+        info = real_lstat(path)
+        calls["count"] += 1
+        if calls["count"] >= 2:
+            return stat_result(stat.S_IFREG, info.st_dev + 7, info.st_ino + 9)
         return info
 
-    monkeypatch.setattr(db_import, "_destination_fstat", fstat)
+    monkeypatch.setattr(db_import, "_destination_lstat", lstat)
     monkeypatch.setattr(
         db_import,
         "_destination_read",
@@ -1000,7 +1041,7 @@ def test_destination_open_to_lstat_swap(tmp_path: Path, capsys, monkeypatch):
     code, data = _import(database, target, capsys, force=True)
     assert code == 2
     assert data["error"] == db_import.NOT_REGULAR
-    assert target.read_bytes() == b"replacement bytes"
+    assert target.read_bytes() == source.read_bytes()
 
 
 def test_destination_descriptor_type_zero_pair(tmp_path: Path, capsys, monkeypatch):
@@ -1282,8 +1323,6 @@ def test_backup_source_swap_before_publish(tmp_path: Path, capsys, monkeypatch):
 
 
 def test_backup_source_zero_pair(tmp_path: Path, capsys, monkeypatch):
-    if os.name == "nt":
-        pytest.skip("the source seam is gated on dir_fd, which Windows does not open")
     database, target, source = _force_target(tmp_path, capsys)
     real_open = db_export._stage_open
     real_fstat = db_import._stage_fstat
@@ -1292,7 +1331,7 @@ def test_backup_source_zero_pair(tmp_path: Path, capsys, monkeypatch):
 
     def open_(target_name, flags, mode=0o777, *, dir_fd=None):
         fd = real_open(target_name, flags, mode, dir_fd=dir_fd)
-        if str(target_name) == "backup.bak" and dir_fd is not None:
+        if Path(target_name).name == "backup.bak":
             private_fds.add(fd)
         return fd
 
@@ -1304,7 +1343,7 @@ def test_backup_source_zero_pair(tmp_path: Path, capsys, monkeypatch):
 
     def lstat(path, *, dir_fd=None):
         info = real_lstat(path, dir_fd=dir_fd)
-        if str(path) == "backup.bak":
+        if Path(path).name == "backup.bak":
             return stat_result(stat.S_IFREG, 0, 0)
         return info
 
@@ -1445,6 +1484,9 @@ def test_new_path_link_raises_eexist_absent_output(tmp_path: Path, capsys, monke
         "inspect the destination and any backup."
     ]
     assert not target.exists()
+    assert not target.with_name(target.name + ".bak").exists()
+    (directory,) = _private_dirs(tmp_path)
+    assert (directory / "payload.json").exists()
 
 
 def test_import_private_dir_swapped_before_publish(tmp_path: Path, capsys, monkeypatch):
