@@ -16,6 +16,7 @@ allocate inside the window.
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 import shutil
@@ -35,7 +36,15 @@ from runevidence.manifest import dump_manifest, load_manifest
 from runevidence.models import Manifest05
 from runevidence.tensorboard_events import MAX_SUMMARY_BYTES
 from runevidence.workspace import WORKSPACE_FILENAME, load_workspace
-from runevidence.workspace import _PathIndex, _preflight, discover, PROCESS_FLOOR_MB
+from runevidence.workspace import (
+    CONSTRUCTION_REFUSAL,
+    NESTING_REFUSAL,
+    PROCESS_FLOOR_MB,
+    _PathIndex,
+    _nested_messages,
+    _preflight,
+    discover,
+)
 from runevidence.workspace_graph import (
     build_graph,
     claim_states,
@@ -285,10 +294,12 @@ DISCOVER_BOUNDARY_LEAVES = 700
 
 
 def build_discover_boundary(root: Path, leaves: int = DISCOVER_BOUNDARY_LEAVES) -> None:
-    """The boundary shape: a root key, a 9-deep chain and ``leaves`` at depth 10.
+    """A synthetic boundary pair: a root key, a 9-deep CJK chain and leaves.
 
-    Every component is long CJK text so the retained path strings dominate the
-    payload, which is what drives the nesting cap.
+    The 84-CJK chain component and the 87-character leaf are an in-process
+    approximation of the RFC boundary fixture, not its measured
+    859-character leaf, so the row reproduces the accept/refuse split rather
+    than the exact 198.10 / 200.42 MiB numbers.
     """
     root.mkdir(parents=True, exist_ok=True)
     (root / "runevidence.json").write_text(
@@ -303,7 +314,7 @@ def build_discover_boundary(root: Path, leaves: int = DISCOVER_BOUNDARY_LEAVES) 
             encoding="utf-8",
         )
     for leaf in range(leaves):
-        folder = current / (DISCOVER_CJK * 80 + f"{leaf:03d}")
+        folder = current / (DISCOVER_CJK * 84 + f"{leaf:03d}")
         folder.mkdir()
         (folder / "runevidence.json").write_text(
             json.dumps(_member_manifest(f"leaf-{leaf}"), sort_keys=True),
@@ -332,6 +343,35 @@ def build_discover_fan(root: Path) -> None:
             json.dumps(_member_manifest(f"leaf-{leaf}"), sort_keys=True),
             encoding="utf-8",
         )
+
+
+DISCOVER_P65_SIBLINGS = 65
+DISCOVER_P65_ARTIFACTS = 5_000
+
+
+def build_discover_p65(root: Path) -> None:
+    """A valid root plus 65 invalid sibling manifests (the refused P=65 row).
+
+    Each manifest carries 5,000 three-field invalid artifact entries, so its
+    load error is about 1,091,673 characters, the v5 fixture size.
+    """
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "runevidence.json").write_text(
+        json.dumps(_member_manifest("root"), sort_keys=True), encoding="utf-8"
+    )
+    document = {
+        "schema_version": "0.1",
+        "project": {"id": "p", "name": "p"},
+        "artifacts": [
+            {"id": "!", "path": "", "sha256": "zz"}
+            for _ in range(DISCOVER_P65_ARTIFACTS)
+        ],
+    }
+    raw = json.dumps(document, separators=(",", ":")).encode("utf-8")
+    for sibling in range(DISCOVER_P65_SIBLINGS):
+        folder = root / f"bad-{sibling:02d}"
+        folder.mkdir()
+        (folder / "runevidence.json").write_bytes(raw)
 
 
 def build_discover_last_manifest(root: Path, source_bytes: int) -> None:
@@ -809,22 +849,41 @@ def _prepare_tag_inventory(spec: dict[str, Any]) -> Plan:
     return Plan(operation, describe)
 
 
+def _discover_earlier_errors(errors: list[str]) -> list[str]:
+    """The errors that precede the nested block, without the block itself."""
+    return [
+        error
+        for error in errors
+        if not error.startswith("nested manifest: ")
+        and error not in (NESTING_REFUSAL, CONSTRUCTION_REFUSAL)
+    ]
+
+
+def _discover_index(root: Path, members: list[Any]) -> _PathIndex | None:
+    index = _PathIndex()
+    for order, item in enumerate(members):
+        resolved = root if item.path == "." else root / item.path
+        if not index.insert(resolved.resolve(), item.path, order):
+            return None
+    return index
+
+
 def _discover_facts(root: Path) -> dict[str, Any]:
     """The exact P, n and predicted peak, recomputed off the measured window."""
     result = discover(root)
-    index = _PathIndex()
-    for order, item in enumerate(result.members):
-        resolved = root if item.path == "." else root / item.path
-        if not index.insert(resolved.resolve(), item.path, order):
-            return {"P": 0, "predicted_mb": None, "f0_mb": PROCESS_FLOOR_MB,
-                    "refused": "construction"}
-    preflight = _preflight(index, result.members, [], str(result.root))
+    index = _discover_index(root, result.members)
+    if index is None:
+        return {"P": 0, "predicted_mb": None, "f0_mb": PROCESS_FLOOR_MB,
+                "refused": "construction"}
+    earlier = _discover_earlier_errors(result.errors)
+    preflight = _preflight(index, result.members, earlier, str(result.root))
     return {
         "P": preflight.p,
         "n": preflight.n,
         "c": preflight.c,
         "predicted_mb": preflight.predicted_mb,
         "predicted_ref_mb": preflight.predicted_ref_mb,
+        "earlier_errors": len(earlier),
         "f0_mb": PROCESS_FLOOR_MB,
     }
 
@@ -832,6 +891,7 @@ def _discover_facts(root: Path) -> dict[str, Any]:
 def _prepare_discover(spec: dict[str, Any]) -> Plan:
     root = Path(spec["root"]).resolve()
     flow = spec.get("discover_flow", "json")
+    capture = bool(spec.get("capture", False))
     facts = _discover_facts(root)
     if flow == "init":
         arguments = ["init", str(root)]
@@ -840,21 +900,82 @@ def _prepare_discover(spec: dict[str, Any]) -> Plan:
     else:
         arguments = ["discover", "--json", str(root)]
 
-    def operation() -> int:
+    def operation() -> Any:
         from runevidence.rungraph_cli import main
 
         saved = sys.stdout
-        with open(os.devnull, "w", encoding="utf-8") as sink:
-            sys.stdout = sink
-            try:
-                return main(arguments)
-            finally:
-                sys.stdout = saved
+        sink = io.StringIO() if capture else open(os.devnull, "w", encoding="utf-8")
+        sys.stdout = sink
+        try:
+            code = main(arguments)
+        finally:
+            sys.stdout = saved
+        if capture:
+            return code, sink.getvalue()
+        sink.close()
+        return code
 
-    def describe(code: int) -> dict[str, Any]:
-        return {**facts, "exit_code": code, "flow": flow}
+    def describe(result: Any) -> dict[str, Any]:
+        if capture:
+            code, output = result
+            payload = json.loads(output)
+            captured = dict(facts)
+            if isinstance(payload, dict):
+                if "errors" in payload:
+                    captured["errors"] = payload["errors"]
+                if isinstance(payload.get("error"), dict):
+                    captured["message"] = payload["error"].get("message")
+            return {**captured, "exit_code": code, "flow": flow}
+        return {**facts, "exit_code": result, "flow": flow}
 
     return Plan(operation, describe)
+
+
+def _prepare_discover_reference(spec: dict[str, Any]) -> Plan:
+    """The uncapped reference emitter for one refused discover shape."""
+    root = Path(spec["root"]).resolve()
+    result = discover(root)
+    index = _discover_index(root, result.members)
+    if index is None:
+        raise AssertionError("the reference shape was construction-refused")
+    earlier = _discover_earlier_errors(result.errors)
+    preflight = _preflight(index, result.members, earlier, str(result.root))
+    facts = {
+        "P": preflight.p,
+        "n": preflight.n,
+        "c": preflight.c,
+        "predicted_mb": preflight.predicted_mb,
+        "f0_mb": PROCESS_FLOOR_MB,
+    }
+
+    def operation() -> None:
+        errors = list(earlier)
+        errors.extend(_nested_messages(index))
+        payload = {
+            "format": "rungraph-discover",
+            "version": "0.1",
+            "root": str(result.root),
+            "members": [
+                {
+                    "path": item.path,
+                    "id": item.id,
+                    "stable": item.stable,
+                    "loads": item.loads,
+                    "schema_version": item.schema_version,
+                    "duplicate": item.duplicate,
+                    "error": item.error,
+                    "check": None,
+                }
+                for item in result.members
+            ],
+            "errors": errors,
+            "exit_code": 2,
+        }
+        text = json.dumps(payload, indent=2, sort_keys=False)
+        with open(os.devnull, "w", encoding="utf-8") as sink:
+            sink.write(text)
+
+    return Plan(operation, lambda _result: dict(facts))
 
 
 def _prepare_contract_sleep(spec: dict[str, Any]) -> Plan:
@@ -1032,6 +1153,7 @@ _PREPARE: dict[str, Callable[[dict[str, Any]], Plan]] = {
     "contract_sleep": _prepare_contract_sleep,
     "discover_boundary": _prepare_discover,
     "discover_fan": _prepare_discover,
+    "discover_fan_reference": _prepare_discover_reference,
     "fingerprint_500k": _prepare_fingerprint,
     "fingerprint_195k_compare": _prepare_fingerprint_compare,
     "fingerprint_depth_480": _prepare_fingerprint_depth,
@@ -1083,41 +1205,64 @@ def _probe_reset_proof(spec: dict[str, Any]) -> dict[str, Any]:
 
 
 def _probe_discover_last_manifest(spec: dict[str, Any]) -> dict[str, Any]:
-    """VmRSS after the member loop with the last manifest kept and released."""
-    import gc
+    """Sample VmRSS before and after the loop-reference release, in process."""
+    import weakref
 
     from runevidence import workspace as workspace_module
 
     root = Path(spec["root"])
     source_bytes = int(spec["source_bytes"])
     build_discover_last_manifest(root, source_bytes)
+    expected_loads = sum(1 for _ in root.rglob("runevidence.json"))
     real_load = workspace_module.load_manifest
-    kept = []
+    real_lstat = os.lstat
+    references: list[Any] = []
+    state: dict[str, Any] = {
+        "control_rss_kb": None,
+        "released_rss_kb": None,
+        "last_load_alive": None,
+    }
 
-    def keep(path):
+    def tracked(path):
         loaded = real_load(path)
-        kept.append(loaded)
+        references.append(weakref.ref(loaded))
+        # The loop variable still holds this load, so this is the pre-release
+        # resident size at the stop of the member loop.
+        rss, _peak = scale_harness.read_vm()
+        state["control_rss_kb"] = rss
         return loaded
 
-    workspace_module.load_manifest = keep
+    def probing_lstat(path, *args, **kwargs):
+        if (
+            state["released_rss_kb"] is None
+            and len(references) >= expected_loads
+            and os.fspath(path).endswith("runevidence.json")
+        ):
+            # The duplicate pass is the first lstat after the member loop, so
+            # the loop reference must be gone by now.
+            state["last_load_alive"] = references[-1]() is not None
+            rss, _peak = scale_harness.read_vm()
+            state["released_rss_kb"] = rss
+        return real_lstat(path, *args, **kwargs)
+
+    workspace_module.load_manifest = tracked
+    os.lstat = probing_lstat
     try:
-        discover(root)
-        control_rss, _ = scale_harness.read_vm()
+        result = discover(root)
     finally:
+        os.lstat = real_lstat
         workspace_module.load_manifest = real_load
-        kept.clear()
-    gc.collect()
-    result = discover(root)
-    released_rss, _ = scale_harness.read_vm()
+    if state["released_rss_kb"] is None:
+        raise AssertionError("the duplicate pass did not sample the release")
     return {
-        "control_rss_kb": control_rss,
-        "released_rss_kb": released_rss,
+        **state,
         "source_bytes": source_bytes,
         "errors": len(result.errors),
     }
 
 
-_PROBES: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {    "reset_proof": _probe_reset_proof,
+_PROBES: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
+    "reset_proof": _probe_reset_proof,
     "discover_last_manifest": _probe_discover_last_manifest,
 }
 
