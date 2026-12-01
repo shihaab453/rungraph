@@ -718,7 +718,9 @@ class _PathIndex:
         return self._volumes
 
     def _grow(self, amount: int, *, trie: bool) -> bool:
-        """Retain one write. The construction cap arrives in the next step."""
+        """Check one write against the construction cap, then retain it."""
+        if amount > 0 and self.g_bytes + amount > CONSTRUCTION_LIMIT_BYTES:
+            return False
         if trie:
             self.trie_bytes += amount
         else:
@@ -921,7 +923,14 @@ def discover(root: Path) -> Discovery:
             result.errors.append(f"duplicate manifest: {seen[key]!r} and {folder.relative_to(root).as_posix()!r}")
         else:
             seen[key] = folder.relative_to(root).as_posix()
-    # Nested member folders.
+    # Nested member folders: the component trie enforces the construction cap
+    # before the delivered nesting loop runs.
+    index = _PathIndex()
+    for order, folder in enumerate(folders):
+        relative = folder.relative_to(root).as_posix()
+        if not index.insert(folder.resolve(), relative, order):
+            result.errors.append(CONSTRUCTION_REFUSAL)
+            return result
     resolved = {folder.resolve(): folder for folder in folders}
     for outer in resolved:
         for inner in resolved:
