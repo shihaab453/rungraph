@@ -23,11 +23,15 @@ and **wall time of exactly one operation** at these limits:
   10,000 members under a 500-deep prefix, four width and depth controls, the
   heavy and padded 59,000-byte manifests, two 15,600,000-byte document rows
   and six named probes.
+- The declared-db family: `db-check` and `db-export` over three fixtures, all
+  reusing the same 38,087-byte workspace document with 1,000 declared members
+  and `P = 0`.
 
 The claim is deliberately narrow: on Linux, for these four families, peak
 additional resident memory stays under 300 MB and, where the input dominates,
-under 2.5 times the input. The V5 declared-load family is record-only: it
-asserts no peak or ratio bound and is not covered by that claim. This page
+under 2.5 times the input. The V5 declared-load and V6 declared-db families are
+record-only: they assert no peak or ratio bound and are not covered by that
+claim. This page
 makes no claim about 10,000-member wall time, macOS or Windows, a general
 memory profile, throughput, or CPU time.
 
@@ -331,6 +335,47 @@ fixture, not a bound, and it does not describe any other route. The other rows i
 family are specified here and run only under the opt-in variable; this page records no
 number for them and does not claim that every row was measured on the final head.
 
+### V6: declared-db (opt-in, record-only)
+
+These six rows were added with the db-check and db-export load change
+([`docs/db-check-export-load-rfc.md`](db-check-export-load-rfc.md) sections 4 to 7).
+`db-check` and `db-export` run over three fixtures: **heavy** and **heavy-padded**
+(1,000 declared members at depth 1, paths `member-%05d`, one exact 59,000-byte manifest
+each) and **small** (1,000 declarations whose member manifest is a minimal valid 105-byte
+file). All six reuse the exact 38,087-byte `HEAVY_DOCUMENT_BYTES` document with `P = 0`,
+so only the member manifest size varies between the rows.
+
+The parent builds the cache for a `db-check` row before the child starts, from a
+`LoadedWorkspace` built by the private core rather than by `load_workspace`, and records
+the cache sha256 in the row. A `db-export` row writes a fresh output path, which the row
+removes afterwards. Each row has a 30 s preparation budget and a 120 s operation deadline,
+so the child allowance is `30 + 10 + 120 + 30 = 190` s. Every row is skipped unless
+`RUNEVIDENCE_SCALE_DECLARED_LOAD=1`, the existing guard for the declared-load family; no
+new variable and no production flag is added. A row asserts the report shape, the reset
+gap, exit 0, zero `read_member_manifest` and zero `parse_manifest_source` calls, non-zero
+output bytes and its source root. It never reads `PEAK_BUDGET_MB` or `RATIO_BUDGET`.
+
+The three-run heavy result is the acceptance record for the family:
+
+| Route | Base median (MiB) | Base reads/parses | Head median (MiB) | Head reads/parses | Control median (MiB) | Rule A limit | 2.0x limit | Result |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| db-check | 1,393.176 | 1,000/1,000 | 4.801 | 0/0 | 3.391 | 11.391 | 6.781 | pass |
+| db-export | 1,393.262 | 1,000/1,000 | 4.812 | 0/0 | 3.395 | 11.395 | 6.789 | pass |
+
+Each figure is the median of three fresh-child runs on one absolute fixture path in one
+session. The rule is the RFC 6.5 comparison: the head median must be at most the control
+median plus the larger of the control's three-run spread and an 8 MiB floor
+(`3.391 + 8.000 = 11.391`), or at most 2.0 times the control median (`6.781`). Both routes
+pass both limbs, with about 6.6 MiB of headroom under the 8 MiB band. Wall time falls from
+about 19.6 s to 0.12 s for `db-check` and from about 18.4 s to 0.15 s for `db-export` on
+this host, which is recorded but not adjudicated.
+
+The host is one Linux machine on CPython 3.12; a different host, filesystem or
+interpreter requires re-measuring. The 1.396 MiB per member figure and the 10,000-member
+figures (13,960 MiB at 1x and 27,920 MiB at 2x) stay indicative and arithmetic, not a
+measured constant, and nothing here is a bound. The six rows are record-only, and the
+three-run series above is their acceptance record.
+
 ## 4. Budgets
 
 Every bound vector asserts `delta_mb <= 300` MiB, the delivered design budget
@@ -382,6 +427,11 @@ schedules separately are not part of that sum and keep their delivered
 deadlines. The 80-minute advisory job and its `python -m pytest -m scale -q`
 step are unchanged, because every new row skips without
 `RUNEVIDENCE_SCALE_DECLARED_LOAD=1`.
+
+The six declared-db rows of V6 are a second opt-in set under the same guard.
+Each has a 190 s child allowance (`30 + 10 + 120 + 30`) and is also outside the
+3,770 s default allocation, so the default selection and its recorded
+allowances do not change.
 
 Session fixtures are paid once for the whole session against one cumulative
 300 s allowance, not once per vector: the 128 MiB event file, its +1 copy, the
@@ -466,6 +516,12 @@ Run the opt-in declared-load rows:
 RUNEVIDENCE_SCALE_DECLARED_LOAD=1 python -m pytest -m scale -q -k declared
 ```
 
+Run only the opt-in declared-db rows:
+
+```
+RUNEVIDENCE_SCALE_DECLARED_LOAD=1 python -m pytest -m scale -q -k declared_db
+```
+
 The advisory CI job `scale memory (advisory)` runs on `ubuntu-latest` with
 Python 3.12, an 80-minute timeout, `RUNEVIDENCE_SCALE_REQUIRED=1` and the
 single step `python -m pytest -m scale -q`. The `ubuntu-latest` pin is what
@@ -473,14 +529,12 @@ guarantees `/proc`; the environment variable only turns an unavailable counter
 into a failure. The job is advisory and is not part of the required ruleset or
 the test matrix.
 
-The default test job timeout is 12 minutes
-(`.github/workflows/ci.yml:37`). The slowest measured Windows 3.10
-latest-dependency leg took 9 min 56 s of the former 10-minute cap. The
-declared-load differential adds about 126 s there, and sharing one head run per
-scenario saves about 32 to 40 s, which still left the slow case within 60 s of
-the old cap. No scale or operation deadline moved: the new default module keeps
-its 120 s Ubuntu and 180 s Windows design targets, and the advisory job keeps
-its 80 minutes.
+The default test job timeout is 15 minutes
+(`.github/workflows/ci.yml:37`). The measured reason is the worst recorded test
+leg at about 671 s plus the new differential module at under 120 s, which is
+about 791 s of the 900 s cap, leaving about 109 s of headroom. No scale or
+operation deadline moved: the default module keeps its 120 s Ubuntu and 180 s
+Windows design targets, and the advisory job keeps its 80 minutes.
 
 ## 9. Known observations
 
