@@ -26,6 +26,7 @@ from .db_export import (
     _PrivateStage,
     _cleanup_stage,
     _exclusive_flags,
+    _private_dir_matches,
     _private_stage,
     _read_exact,
     _stage_close,
@@ -535,6 +536,9 @@ def _require_staging(
     backed_up: bool,
 ) -> None:
     """Re-prove the staged entry immediately before the publish call."""
+    if not _private_dir_matches(stage):
+        stage.owned = False
+        raise (BackedUp(STAGING_UNVERIFIED) if backed_up else ValueError(STAGING_UNVERIFIED))
     try:
         info = _stage_name_lstat(stage, "payload.json")
     except OSError:
@@ -549,8 +553,6 @@ def _require_staging(
     ):
         stage.owned = False
         raise (BackedUp(STAGING_UNVERIFIED) if backed_up else ValueError(STAGING_UNVERIFIED))
-    if stage.creation is None:
-        stage.creation = (staging_identity[0], staging_identity[1])
 
 
 def _confirm_published(output: Path, staging_identity: tuple[int, int, int, int]) -> None:
@@ -600,8 +602,15 @@ def _publish_imported(
             raise ValueError(WRITE_FAILED) from None
         else:
             raise ValueError(DESTINATION_APPEARED) from None
-        _publish(staging, output)
-    _confirm_published(output, staging_identity)
+        try:
+            _publish(staging, output)
+        except PublicationUncertain:
+            pass
+    try:
+        _confirm_published(output, staging_identity)
+    except PublicationUncertain:
+        stage.owned = False
+        raise
 
 
 def _before_backup_source_check(stage: _PrivateStage) -> None:
@@ -655,7 +664,7 @@ def _write_backup(stage: _PrivateStage, before: bytes) -> Path:
             info = _stage_fstat(private_fd)
             _stage_lseek(private_fd, 0, os.SEEK_SET)
             _before_private_backup_readback(stage)
-            readback = _read_exact(private_fd, len(before))
+            readback = _read_exact(private_fd, len(before) + 1)
         except OSError:
             _fail_backup(stage, BACKUP_FAILED, backed_up=False)
     finally:
@@ -689,7 +698,7 @@ def _write_backup(stage: _PrivateStage, before: bytes) -> Path:
             _stage_fsync(copy_fd)
             _stage_lseek(copy_fd, 0, os.SEEK_SET)
             _before_published_backup_readback(attempt)
-            published = _read_exact(copy_fd, len(before))
+            published = _read_exact(copy_fd, len(before) + 1)
         except OSError:
             _fail_backup(None, BACKUP_FAILED, backed_up=True)
     finally:
