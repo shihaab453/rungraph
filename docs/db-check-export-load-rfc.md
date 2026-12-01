@@ -1,8 +1,12 @@
 # db-check and db-export load (design RFC): direction A, scoped
 
-Status: design proposal, documentation only. Nothing is implemented by this document. It is written against `main` at `5255dd4099e7f43ec089df2095967c7bb55688ba` (`5255dd4`). It changes no source, test, schema, cache, export, flag, writer, release or authority. The comparison base for delivered behavior is `194ebf470ef9d3a1489338d6f57b1f3581746661` (`194ebf4`); `git diff --name-only 194ebf4 5255dd4 -- src/` is empty.
+Status: design proposal, documentation only, v2. Nothing is implemented by this document. It is written against `main` at `5255dd4099e7f43ec089df2095967c7bb55688ba` (`5255dd4`). It changes no source, test, schema, cache, export, flag, writer, release or authority. The comparison base for delivered behavior is `194ebf470ef9d3a1489338d6f57b1f3581746661` (`194ebf4`); `git diff --name-only 194ebf4 5255dd4 -- src/` is empty.
 
-Scope of this document: direction A, scoped to `db-check` and `db-export` and nothing else. It is a smaller unit than R, and R is its precedent. It adds no cap, refusal, text, exit code, field, flag, schema, cache format, export format, writer, release, authority or public API. No number below is a bound. Every measured, indicative, arithmetic or directional label is stated where the number appears.
+Scope of this document: direction A, scoped to `db-check` and `db-export` and nothing else. It is a smaller unit than R, and R is its precedent. It adds no cap, refusal, text, exit code, field, flag, schema, cache format, export format, writer, release, authority or public API. No number below is a bound. Every measured, indicative, arithmetic or directional label is stated where the number appears. The implementation scope includes one edit to `.github/workflows/ci.yml` for the second pinned base in section 7.5, and no other workflow change.
+
+## 0. Changes in this version
+
+v2 folds the review items into one text: the full `cmd_db_export` block with both exception arms, a separate CI baseline variable and worktree, named differential rows and a stated output state, exact patch targets with a positive control and digest-order cases, a memory statement scoped to each phase, a control-relative acceptance rule with manifest-size invariance, and the runtime and queue corrections. No mechanism, scope or non-goal changes.
 
 ## 1. Summary and scope
 
@@ -60,17 +64,36 @@ The 1.396 MiB per member figure is the indicative mean of the two 1,000-member r
 
 ### 3.1 The exact call-site edits
 
-Add `LoadedWorkspace` and `_load_workspace_core` to the existing `from .workspace import (...)` block at `src/runevidence/rungraph_cli.py:16-27`. Replace only the loader call in each route. `cmd_db_export` (`:553-575`) becomes, at `:555-558`:
+Add `LoadedWorkspace` and `_load_workspace_core` to the existing `from .workspace import (...)` block at `src/runevidence/rungraph_cli.py:16-27`. Replace only the loader call in each route. `cmd_db_export` (`:553-575`) becomes, in full:
 
 ```
+def cmd_db_export(args: argparse.Namespace) -> int:
+    """Export a workspace to a derived SQLite cache; rows 8, 9 and 12 print the envelope only."""
     try:
         root, path, document, members = _load_workspace_core(Path(args.root))
     except WorkspaceError as exc:
         return _error("db-export", "workspace", str(exc))
+    except OSError:
+        return _error("db-export", "workspace", EXPORT_WRITE_FAILED)
     loaded = LoadedWorkspace(root=root, path=path, document=document, members=members)
+    try:
+        data = export_workspace(loaded, args.output, force=args.force)
+    except NoAbsenceClaim as exc:
+        return _error("db-export", "workspace", str(exc))
+    except UnicodeError:
+        return _error("db-export", "workspace", EXPORT_WRITE_FAILED)
+    except ValueError as exc:
+        return _error("db-export", "workspace", str(exc))
+    except (OSError, sqlite3.Error):
+        return _error("db-export", "workspace", EXPORT_WRITE_FAILED)
+    if args.json:
+        _print_json(data)
+    else:
+        print(f"Wrote {data['path']} ({data['counts']['members']} members).")
+    return EXIT_OK
 ```
 
-`cmd_db_check` (`:578-590`) becomes, at `:579-582`:
+The `except OSError` arm stays attached to the core call, not to `export_workspace`, and `LoadedWorkspace` is constructed after both arms. The core can still raise `OSError` from `_resolve_members`, because the folder and manifest `lstat` calls sit there and the base route caught the same `OSError` at the same place. `cmd_db_check` (`:578-590`) becomes the same shape at `:579-582`:
 
 ```
     try:
@@ -80,7 +103,7 @@ Add `LoadedWorkspace` and `_load_workspace_core` to the existing `from .workspac
     loaded = LoadedWorkspace(root=root, path=path, document=document, members=members)
 ```
 
-Everything else in both functions is unchanged: the `except OSError` and `except (OSError, sqlite3.Error)` handling, the `NoAbsenceClaim` and `ValueError` handling, the JSON and text emission, and the exit codes. The core raises the same `WorkspaceError` texts in the same order as the corresponding part of `load_workspace`, so the `WorkspaceError` arm is unchanged.
+Everything else in both functions is unchanged: the `NoAbsenceClaim`, `UnicodeError`, `ValueError` and `(OSError, sqlite3.Error)` handling around the consumer, the JSON and text emission, and the exit codes. The core raises the same `WorkspaceError` texts in the same order as the corresponding part of `load_workspace`.
 
 The function bodies of `cmd_db_check` and `cmd_db_export` contain no `read_member_manifest` call, no `parse_manifest_source` call and no loop over `loaded.members` or over the core's member mapping.
 
@@ -102,66 +125,88 @@ The resolved members keep `member`, `folder` and `manifest_path`. They carry `ma
 
 ## 4. Behavior preservation
 
-### 4.1 Byte-identical definition
+### 4.1 Byte identity and the state it is scoped to
 
-For every row that completes at `194ebf4`, byte-identical means:
+The parity contract covers rows that complete at `194ebf4` while both trees see equivalent filesystem and database state: the same document bytes, the same member and folder bytes, the same names, modes, sizes, symlink targets and inode identities, and the same cache file bytes. Under that condition, byte-identical means:
 
 - identical raw stdout bytes and raw stderr bytes, and an identical exit code, for `db-check`, `db-check --json`, `db-export`, and `db-export --json`;
 - identical cache bytes written by `db-export`, compared as raw bytes, including the SQLite header and every page;
 - identical `db-check` payload bytes, including key order, because `_print_json` (`rungraph_cli.py:60-61`) is untouched;
 - identical delivered refusal texts and exit 2, including `EXPORT_MEMBER` (`workspace_db.py:91`) and the other export target refusals.
 
-The comparison is by subprocess against the pinned `194ebf4` tree, as in R's base-source arm, on the same absolute fixture path. Uncaught tracebacks are excluded, for the reason in section 4.4.
+Two things differ and are not output. The first is atime on the member folders and manifests, because the removed protected read touched them and the head does not. The second is the side effect of that protected walk itself, the descriptor set it opened while it ran and the extra Windows read-only reopen. Neither is part of stdout, stderr, exit or the cache bytes, and neither is asserted.
+
+The comparison is by subprocess against the pinned `194ebf4` tree, on the same absolute fixture path. Uncaught tracebacks are excluded, for the reason in section 4.4.
 
 ### 4.2 The export target refusal still resolves
 
 `_refuse_export_target` (`workspace_db.py:106-113`) still iterates the resolved map and still compares `output` with `item.manifest_path` at `:112`. Eager and complete member resolution therefore stays: a declaration whose folder or manifest is missing, a symlinked folder, a symlinked manifest, two declarations naming the same inode or folder, and a nested member are all still refused before the export writes anything. `EXPORT_SYMLINK`, `EXPORT_DOCUMENT`, `EXPORT_MEMBER`, the overwrite refusal and the staged write path are unchanged.
 
-The delivered test that pins the member path refusal is `tests/test_workspace_db.py::test_workspace_db_export_refuses_its_inputs` (`tests/test_workspace_db.py:440`), which asserts `db-export: refusing to write the cache over an input member manifest.` and that both input files are unchanged. `tests/test_workspace_db.py::test_workspace_db_export_refuses_a_hard_link_to_an_input` (`:462`) pins the same path through a hard link. Both must pass unmodified.
+The delivered tests that pin the member path refusal are `tests/test_workspace_db.py::test_workspace_db_export_refuses_its_inputs` (`tests/test_workspace_db.py:440`), which asserts the refusal text and that both input bytes are unchanged, and `tests/test_workspace_db.py::test_workspace_db_export_refuses_a_hard_link_to_an_input` (`:462`), the same path through a hard link. Both must pass unmodified, and the new module repeats both rows against the base.
 
 ### 4.3 The document digest position
 
-`export_workspace` reads `loaded.path.read_bytes()` at `workspace_db.py:130`, after `_refuse_export_target` (`:118`) and `_guard_export_target` (`:119`). `check_workspace` reads it at `:202`, after the database is found and opened. The core returns the same `path` object that `load_workspace` returned, so both reads stay at the same position and hash the same bytes. A test pins this by counting reads of the document path: one read from the core, plus one digest read for a successful check or export, and no digest read when the target is refused.
+`export_workspace` calls `_refuse_export_target` (`workspace_db.py:117`), then `_guard_export_target` (`:118`), then reads `loaded.path.read_bytes()` at `:130`. `check_workspace` checks that the database file exists (`:195`), opens it (`:198-201`), then reads the digest at `:202`. The core returns the same `path` object that `load_workspace` returned, so both reads stay at the same position and hash the same bytes.
 
-### 4.4 No member read, and the removed crash path
+A test pins this three ways. On success it counts exactly two reads of the document path, one in the core and one for the digest. On a guard failure, an existing output without `--force`, it counts one read, because the refusal raises at `:120` before `:130`. On an open failure, a missing `--db` path, it counts one read, because `check_workspace` returns `database-not-found` at `:196` before `:202`.
 
-After the change, the two routes make no `read_member_manifest` call and no `parse_manifest_source` call. The loop's three caught families (`ManifestLoadError`, `OSError`, `ValueError`) cannot occur on these routes because they only arose inside that loop. A member whose folder or manifest is missing, symlinked, duplicated or nested is still refused by `_resolve_members` exactly as today. A manifest that is present but fails a content read or parse is ignored by both routes before and after, because neither route reads `item.manifest` or `item.error`.
+### 4.4 No member read, ignored manifests, and the removed crash class
 
-On the base, the loop can raise an exception outside those three families, such as `MemoryError` or `RecursionError`, from a very large or deeply nested manifest. That escapes `load_workspace` and the route. After the change it is unreachable on `db-check` and `db-export`, so a shape that crashed on the base may now complete. This is disclosed and is not part of the contract. Byte-identical applies to rows that complete at `194ebf4`; a row that runs out of memory on the base is outside the parity contract.
+After the change, the two routes make no `read_member_manifest` call and no `parse_manifest_source` call for a member manifest. The loop's three caught families (`ManifestLoadError`, `OSError`, `ValueError`) cannot occur on these routes because they only arose inside that loop. A member whose folder or manifest is missing, symlinked, duplicated or nested is still refused by `_resolve_members` exactly as today.
+
+A manifest that is present but fails a content read or parse is ignored by both routes before and after, because neither route reads `item.manifest` or `item.error`. The conflict fixtures that reach the removed loop's caught arms are therefore differential rows that assert unchanged stdout, stderr and exit: invalid JSON, a schema-invalid document, a deeply nested document, and an unreadable manifest.
+
+On the base, the loop can raise any exception outside those three families, and that class is broader than memory pressure: `MemoryError` and a `RecursionError` from a very large or deeply nested document are examples, not the whole list, and anything else the reader or the validator can raise escapes the same way. Each escapes `load_workspace` and the route. After the change none of them is reachable from `db-check` or `db-export`, so a shape that crashed on the base may now complete. This is disclosed and is not part of the contract: only rows that complete on the base are in the parity contract.
 
 ## 5. Memory statement
 
-For `db-check` and `db-export`, retained memory is O(document + resolved members) and independent of manifest size. The document term is the read, decode, parse and validated `Workspace`, capped by `MAX_WORKSPACE_BYTES` and unchanged. The resolved-members term is one `Member` reference and two `Path` objects per declaration, plus the resolution bookkeeping, and is unchanged. The only per-member manifest allocation on these routes is the loop that is removed, so no `Manifest` model and no manifest source bytes are retained after the core returns. No numeric bound is claimed.
+The structural claim is scoped to the load phase and the workspace state it retains. On `db-check` and `db-export` that state is O(document + resolved members). The document term is the retained `Workspace` model, capped by `MAX_WORKSPACE_BYTES`. The transient read bytes, the JSON parse tree and the validation input are released once the model is built. The resolved-members term is one `LoadedMember` per declaration, each holding a `Member` reference and two `Path` objects, and the resolution bookkeeping (`seen_files`, `paths`, the resolved list and its index) is transient. No `Manifest` model and no manifest source bytes are retained after the core returns. No numeric bound is claimed.
 
-The full-set residual stays open and is not changed by this unit: 1x for `validate`, `graph`, `report` and `impact`, and 2x for `_author` and `report --baseline`, because `_author` keeps the loaded set alive while `apply_patch` re-resolves and re-parses, and `--baseline` loads a second workspace. At the indicative 1.396 MiB per member, the 10,000-member arithmetic is 13,960 MiB at 1x and 27,920 MiB at 2x. That is arithmetic on the indicative figure, not a measurement, not a bound, and no 10,000-member row exists for any route.
+Two other phases have their own terms, and neither is changed by this unit. The check phase reads cache rows into per-table sets and builds sorted mismatch lists, so its term is bounded by the cache file, not by a rungraph cap. The export phase classifies an existing output, which reads up to `MAX_AUTHORITY_BYTES` (128 MiB) at `db_export.py:51`.
+
+The full-set residual stays open: 1x for `validate`, `graph`, `report` and `impact`, and 2x for `_author` and `report --baseline`, because `_author` keeps the loaded set alive while `apply_patch` re-resolves and re-parses, and `--baseline` loads a second workspace. At the indicative 1.396 MiB per member, the 10,000-member arithmetic is 13,960 MiB at 1x and 27,920 MiB at 2x. That is arithmetic on the indicative figure, not a measurement and not a bound. A 10,000-member row does exist for `discover`, R's row A, so the arithmetic is illustrative rather than unexercised scale.
 
 The five row routes are a separate measured increment. Each is admitted only after its own parity measurement and its own reduction measurement, because retained rows rather than retained models can dominate them. None is admitted by analogy to `db-check`.
 
-## 6. Falsifiers and measurement plan
+## 6. Falsifiers and measurement
 
-### 6.1 The counter
+### 6.1 The counters and what they prove
 
-Patch `workspace.read_member_manifest` and `manifest.parse_manifest_source` with counters, run `db-check` and `db-export` through `rungraph_cli.main` on a declared tree, and assert both counters are zero on both routes. The same run asserts `load_workspace` was not called, by patching it with a raising counter. These are call-site pins, not a whole-process grep.
+Patch these three names in a child process: `runevidence.workspace.read_member_manifest`, `runevidence.manifest.parse_manifest_source`, and `runevidence.rungraph_cli.load_workspace`. The second is the source module, not the `workspace` module attribute, because `load_workspace` imports the name lazily at call time. The third is the CLI's bound name, not `runevidence.workspace.load_workspace`, because `rungraph_cli` imported it directly at `:16-27`. Patching the wrong attribute is the failure mode this section exists to catch.
+
+A positive control runs on the same tree, the same fixture and the same child harness, calls `load_workspace` directly, and asserts exactly N `read_member_manifest` calls and N `parse_manifest_source` calls for N declared members. Without it, a wrong patch target would satisfy the zero counter vacuously.
+
+The zero claim is scoped to member loading. `db-export` still classifies an existing output by parsing it at `db_export.py:466` when the output looks like a manifest, and `db-check` still reads the `--db` file. Neither is a member load. The guarantee is that no member manifest is loaded, not that no file named like one is read.
 
 ### 6.2 The same-route control
 
-A control run on the same tree with the loop body disabled isolates the loop from the rest of the route. It separates "the loop is gone" from "the process got cheaper for another reason". The control is a measurement aid only and is not shipped as a mode or a flag.
+The control runs on the base tree at `194ebf4` with the loop body disabled in the child: the child replaces `load_workspace` with a function that calls the core, constructs `LoadedWorkspace` and returns it without the member loop, then runs the route. That is the same route, same consumers, same document, with only the loop removed. It separates "the loop is gone" from "the process got cheaper for another reason".
 
-### 6.3 Byte identity
+On the head there is no loop to disable, so the control is the base-with-loop-off row and it is measured on the base only. The control is a measurement aid, never shipped as a mode, a flag or a public parameter.
 
-The differential suite of section 7 compares raw stdout, raw stderr, exit code, cache bytes and the `db-check` payload against `194ebf4` on the same absolute fixture path.
+### 6.3 The differential rows
 
-### 6.4 The slope
+Both routes are compared by subprocess against a materialized `194ebf4` tree at the same absolute fixture path. The minimum set is: a success row; a cache-drift row, where the cache is valid but one row differs so `db-check` exits 1; a database-failure row, both a missing `--db` path and a corrupt cache file, so both `database-not-found` and `database-unreadable` are compared; and a loader-refusal row, a declaration that `_resolve_members` refuses. To those are added the manifests that reach the removed loop's caught arms: invalid JSON, schema-invalid, deeply nested, and an unreadable manifest (mode 000 as a non-root POSIX user, skipped elsewhere).
 
-At a fixed document size, the peak delta on `db-check` and `db-export` must not grow with member count. A delta that still scales with N means the model is not the dominant term and direction A is falsified for that route.
+`db-export` uses one absolute output path for both sides in sequence, and the output file is removed between the two runs, so the written cache bytes are compared in the same location and no run sees the other's file. Two export rows depend on that state: a non-existent output, which is the ordinary success write, and a `--force` row over an existing output. The existing-output row also pins the overwrite refusal without `--force` on the base and head. The export member refusal is a row of its own, with the output set to a member manifest and to a hard link of one, asserting `EXPORT_MEMBER`, exit 2 and untouched input bytes.
+
+### 6.4 Manifest-size invariance
+
+The falsifier is not a slope in N. At fixed N = 1,000, the head delta must not grow with manifest size beyond the control spread. Three rows carry it: `heavy`, the 59,000-byte dense manifest from `build_declared_heavy`; `heavy-padded`, the same 59,000 bytes with padding rather than rows, from `build_declared_heavy_padded`; and `small`, 1,000 declarations whose manifest is a minimal valid document of a few dozen bytes. The tolerance is the control's three-run spread on the same route: the range of the three head deltas across the three rows must not exceed the range of the three control runs.
+
+All three rows run under the opt-in guard of section 6.6, so the unit does run them. If a later revision drops the `small` row, the size-invariance claim is carried only by the heavy and heavy-padded contrast plus the structural argument of section 5, and that limitation must be recorded rather than implied.
 
 ### 6.5 Acceptance
 
-Acceptance is three fresh-child runs per route per revision, with reset proof, on the canonical heavy fixture at `194ebf4` and on the final head. `db-check` and `db-export` must each land in the core-plus-document class near the 8.07 MiB `discover` row. Parity alone is not acceptance: a unit that preserves output and does not reduce the class is not this unit's success. The three runs report baseline, absolute `VmHWM`, delta and wall time, and the record keeps all three.
+Acceptance is three fresh-child runs per route per revision, on the base and on the head, with reset proof, on the same host, filesystem and absolute fixture path in one session. Three fresh runs means three distinct invocations with three distinct spec names and three distinct output paths, never one `_measure` call repeated. All three runs are recorded with baseline, absolute `VmHWM`, delta and wall time.
+
+The base row must show 1,000 `read_member_manifest` calls and 1,000 `parse_manifest_source` calls; the head row must show zero of each. The head median delta must be at most the control median delta plus the control's three-run spread, or at most twice the control median. The 8.07 MiB `discover` row is a reference for the class, not the rule. Parity alone is not acceptance: a row that preserves output but does not meet this rule fails acceptance.
 
 ### 6.6 The scale vector, deadlines and opt-in guard
 
-Add one additive test-support vector, `declared_db`, in `tests/scale_vectors.py`, reusing `build_declared_heavy` (`tests/scale_vectors.py:469`) for the fixture. Its spec carries `route` in `{"db-check", "db-export"}` and, for export, a fresh `output` path. The child's operation calls `rungraph_cli.main` with that route, sends stdout to a temporary sink, and reports exit code, `read_member_manifest`, `parse_manifest_source`, output bytes and source root. A `db-check` cache is built once in the parent before the child is launched, outside the measured operation, and its provenance is recorded.
+Add one additive test-support vector, `declared_db`, in `tests/scale_vectors.py`, reusing `build_declared_heavy` (`tests/scale_vectors.py:469`) and `build_declared_heavy_padded` for the heavy rows and a new small-manifest builder for the third. Its spec carries `route` in `{"db-check", "db-export"}`, the `db` cache path for `db-check`, and the `output` path for `db-export`. The parent builds the cache for a `db-check` row before the child starts, outside the measured operation, from a `LoadedWorkspace` it constructs with `_load_workspace_core`, so the cache never depends on `load_workspace` having run; the parent records the cache's sha256 in the row. The child's operation calls `rungraph_cli.main` with that route, sends stdout to a temporary sink, and reports exit code, `read_member_manifest`, `parse_manifest_source`, output bytes and source root.
+
+The recorder is DB-specific, or it supplies `load_manifest` and `resolve_members` alongside `read_member_manifest`, because the delivered shared recorder prints all three whenever `read_member_manifest` is present and would raise on a partial fact set.
 
 Each row gets `prepare_budget_s = 30` and `operation_deadline_s = 120`, with the delivered child allowance `prepare + 10 + op + 30 = 190` s. Both rows are opt-in under the existing `RUNEVIDENCE_SCALE_DECLARED_LOAD=1` guard in `tests/test_scale_memory.py:805-811`; no new environment variable and no production flag is added. The rows are record-only: they assert the report shape, the reset gap, the exit code and the row's facts, and they do not read `PEAK_BUDGET_MB` or `RATIO_BUDGET`.
 
@@ -169,40 +214,43 @@ Each row gets `prepare_budget_s = 30` and `operation_deadline_s = 120`, with the
 
 ### 7.1 A new differential module
 
-Add `tests/test_db_check_export_load.py`, default-suite and not scale-marked, plus the additive vector and rows of section 6.6. The module covers:
+Add `tests/test_db_check_export_load.py`, default-suite and not scale-marked, plus the additive vector and rows of section 6.6. The module covers every row of section 6.3, the document and digest pins of section 4.3, the counters and positive control of section 6.1, and the AST pin of section 7.2. It shares one head run per scenario across its arms and rebuilds each fixture at the same absolute path before each child, as the delivered differential module does, so a row costs three children instead of four.
 
-- raw stdout, raw stderr and exit code for `db-check`, `db-check --json`, `db-export` and `db-export --json`, compared as bytes against `194ebf4`;
-- cache bytes written by `db-export`, compared as raw bytes;
-- the `db-check` JSON payload, compared as bytes including key order;
-- the export member refusal: output set to a member manifest and to a hard link of one, asserting `EXPORT_MEMBER`, exit 2 and unchanged input bytes;
-- the document digest position: one core read plus one digest read on success, and no digest read when the target is refused, using a counted `Path.read_bytes`;
-- the zero-read counter of section 6.1, on both routes;
-- the AST or source pin of section 7.2.
+### 7.2 API, AST and digest pins
 
-The differential arm against `194ebf4` uses `RUNEVIDENCE_DIFF_BASE` and runs each side's CLI in its own subprocess at the same absolute fixture path, as R's base-source arm does. It asserts the base tree's `rev-parse HEAD` is `194ebf4` before comparing, so a wrong or moved base fails instead of passing. Unset locally, the base arm skips; in CI the materialization step sets the variable and a skip cannot go green.
+An AST test parses `src/runevidence/rungraph_cli.py` and asserts that the `cmd_db_check` and `cmd_db_export` bodies contain a call to `_load_workspace_core`, contain no call to `load_workspace`, contain no call to `read_member_manifest` or `parse_manifest_source`, and contain no loop over the member mapping.
 
-### 7.2 The source pin
+The same pin resolves the core call's four-name tuple target and requires the `LoadedWorkspace(...)` construction in the same body to pass those exact names, `members=members` included. Without that, an empty mapping would satisfy a pin that only looks for the constructor.
 
-An AST test parses `src/runevidence/rungraph_cli.py` and asserts that the `cmd_db_check` and `cmd_db_export` function bodies contain a call to `_load_workspace_core`, contain no call to `load_workspace`, contain no call to `read_member_manifest` or `parse_manifest_source`, and contain no loop over the member mapping. A companion pin asserts `inspect.signature(load_workspace)` still takes one `target`, that `LoadedWorkspace` still has exactly `root`, `path`, `document` and `members`, and that `_load_workspace_core` is still module-private and not re-exported.
+A companion pin asserts that `inspect.signature(load_workspace)` still takes one `target`, that `LoadedWorkspace` still has exactly `root`, `path`, `document` and `members`, that `_load_workspace_core` is still module-private and not re-exported, and that the core is still the function immediately above `load_workspace` in `workspace.py`.
 
 ### 7.3 No delivered assertion changed
 
-Every delivered row in `tests/test_workspace_db.py`, including `test_workspace_db_export_refuses_its_inputs` and `test_workspace_db_export_refuses_a_hard_link_to_an_input`, stays as delivered. The new module and the `declared_db` vector and rows are additive. If a delivered test changes because of this unit, implementation stops and reports it before proceeding.
+Every delivered row in `tests/test_workspace_db.py`, including `test_workspace_db_export_refuses_its_inputs` and `test_workspace_db_export_refuses_a_hard_link_to_an_input`, stays as delivered. The new module, the `declared_db` vector and its rows are additive. If a delivered test changes because of this unit, implementation stops and reports it before proceeding.
 
 ### 7.4 The default-suite budget
 
-The new default module is a design target of under 90 s on `ubuntu-latest` and under 120 s on `windows-latest`, inside the existing 10-minute job timeout. It declares at most 50 members with manifests and depth 10. The 1,000-member heavy rows run only under the opt-in guard of section 6.6, so the default advisory selection and its recorded allocation do not change.
+The new default module is a design target of under 90 s on `ubuntu-latest` and under 120 s on `windows-latest`. Both figures are complete job time with both baselines active, not module wall time, inside the delivered 12-minute job timeout at `.github/workflows/ci.yml:37`. The module declares at most 50 members with manifests and depth 10. The 1,000-member heavy rows run only under the opt-in guard of section 6.6, so the default advisory selection and its recorded allocation do not change.
+
+### 7.5 The CI baseline
+
+The delivered workflow already pins `RUNEVIDENCE_DIFF_BASE` to `11432aae12882ccb180493e77601bd75a656127b` at `.github/workflows/ci.yml:105-111`, and the delivered discover differential module asserts that exact commit. This unit must not reuse it, move it or touch that test.
+
+Add a second test-only variable, `RUNEVIDENCE_DIFF_BASE_DB`, pinned to `194ebf470ef9d3a1489338d6f57b1f3581746661`. In the CI test job it gets its own fetch, its own worktree at that full SHA, and the same no-fallback HEAD assertion as the delivered step: a failed fetch, a failed worktree add or a mismatched `rev-parse` fails the job rather than skipping. The new module checks that the base tree's `rev-parse HEAD` is `194ebf4` before comparing, and skips only when the variable is unset locally.
+
+Both arms verify the source they actually import. Each child records `runevidence.__file__`, and the module asserts that the head arm's package resolves under the head `src` and the base arm's under the base worktree `src`, so a `PYTHONPATH` miss cannot compare a tree against itself and call it parity. This workflow edit is part of the implementation scope of this unit.
 
 ## 8. Queued residuals
 
 Each of these needs its own design and its own gate. None is part of this unit and none may be folded into its implementation.
 
 - The five row routes: `compare`, `matrix`, `runs`, `stats`, `leaderboard`, with their own parity and reduction measurements.
-- The full-set routes: `validate`, `graph`, `report`, `report --baseline`, `impact` and `_author`, including the second workspace and the second member set.
+- The full-set routes: `validate`, `graph`, `report`, `report --baseline`, `impact` and `_author`, including the second workspace, the second member set and the retained-row term.
+- Rows B, C, D and E from the earlier residual set, with their unverified provenance, and the padded and retained-error shapes.
 - Any per-manifest byte cap or refusal before parse. It is new public behavior and must agree on text between `read_member_manifest` and `load_manifest`.
-- Rows B to E from the earlier residual set, with their unverified provenance, and the padded and retained-error shapes.
 - The pre-cap document parse: the whole document is read before the 16 MiB check, and decode, parse and validation run before `_resolve_members`.
-- The write-side asymmetry: `save_workspace` and `canonical_document` have no byte or component gate, and `apply_patch` resolves before saving.
+- The write-side asymmetry: `save_workspace` (`workspace.py:1302`), `canonical_document` and `apply_patch` can write a document that the loader later refuses, and none has a byte or component gate.
+- The `docs/qualification.md` count refresh for this unit, as a separate docs PR after the implementation merges, as the R unit did.
 - The ReFS style infrastructure items (filesystem feature interaction, clone and sparse behavior), if a future measurement needs them. They are not touched here.
 
 ## 9. Risks and mitigations
@@ -211,21 +259,24 @@ Each of these needs its own design and its own gate. None is part of this unit a
 | --- | --- |
 | A copied body instead of the core | The AST pin asserts `_load_workspace_core` is called and no read, parse or resolve sequence is repeated in the two function bodies |
 | An accidental public seam | No signature change, no new type, no new keyword, and a pin that `_load_workspace_core` stays private and unexported |
-| A consumer that reads `item.manifest` | The code read shows none; the new module asserts the route output is byte-identical and the counter proves no parse ran |
-| The export path refusal regresses | `test_workspace_db_export_refuses_its_inputs` and its hard-link sibling stay delivered and unmodified, and the new module adds the same rows against the base |
-| The removed `MemoryError` or `RecursionError` path is mistaken for behavior | Section 4.4 discloses it, and the parity contract is scoped to rows that complete on the base |
-| Measurement host variance | Base and head are measured in the same session, on the same host, filesystem and absolute fixture path, with three fresh children and reset proof |
-| The 1,000-member fixture is costly | The rows are opt-in, record-only and run once on the final head, with a 120 s operation deadline and a 190 s child allowance |
-| A parity-only unit is accepted without a reduction | Section 6.5 states that parity alone is not acceptance and names the core-plus-document class |
+| A consumer that reads `item.manifest` | The code read shows none; the new module asserts byte-identical output and the counter proves no member parse ran |
+| The export path refusal regresses | The two delivered refusal tests stay unmodified, and the new module repeats both rows, hard link included, against the base |
+| The removed crash class is mistaken for behavior | Section 4.4 discloses that the class is broader than memory errors and scopes parity to rows that complete on the base |
+| A wrong patch target passes vacuously | The positive control calls `load_workspace` on the same tree and asserts N reads and N parses |
+| Measurement host variance | Base, control and head run in one session, on the same host, filesystem and absolute fixture path, with three fresh children and reset proof |
+| A parity-only unit is accepted | Section 6.5 states the control-relative rule and says parity alone fails acceptance |
+| The 1,000-member fixture is costly | The rows are opt-in, record-only, and run three times per route on the final head, with a 120 s operation deadline |
 
 ## 10. Acceptance criteria for the design gate
 
 - One shared core: both routes call the existing `_load_workspace_core`, with one body, no copied sequence, no public parameter, no second public loader and no new public type.
 - No public change: `load_workspace` and `LoadedWorkspace` are unchanged in signature, return type and shape, and no cap, refusal, text, flag, schema, cache, export, writer, release or authority changes.
-- Byte-identical is defined and testable for stdout, stderr, exit, cache bytes and the `db-check` payload, against `194ebf4`, for every row that completes on the base.
-- The zero-read counter is a call-site pin: zero `read_member_manifest` and zero `parse_manifest_source` on both routes.
-- Three fresh-child runs with reset proof are planned on the final code at `194ebf4` and on the head, and both routes land in the core-plus-document class near the 8.07 MiB `discover` row.
+- Byte identity is defined for stdout, stderr, exit, cache bytes and the `db-check` payload, against `194ebf4`, for rows that complete on the base under equivalent filesystem and database state.
+- The counters are call-site pins on the named targets, with a positive control that proves the targets are real, and the zero claim is scoped to member loading.
+- Three fresh-child runs per route per revision are planned with reset proof, the base row shows 1,000 reads and 1,000 parses, the head row shows zero, and the head median meets the control-relative rule.
+- Manifest-size invariance at N = 1,000 is measured on `heavy`, `heavy-padded` and `small`, with the control spread as the tolerance.
 - No bound claim: every number is labelled measured, indicative, arithmetic or directional, the 1.396 MiB per member is the indicative mean and not a constant, and the 13,960 and 27,920 MiB figures are arithmetic.
 - Constants stay verbatim: `PEAK_BUDGET_MB = 300.0`, `RATIO_BUDGET = 2.5`, `MAX_WORKSPACE_BYTES`, `MAX_MEMBERS`, `NESTING_BUDGET_MB = 200.0` and `CONSTRUCTION_LIMIT_BYTES = 144_004_437`.
-- No delivered test assertion is modified or weakened, and the new module, vector and rows are additive.
-- The full three-seat design gate (Opus, Sol and DeepSeek, with Gemini excluded) closes before any implementation starts.
+- No delivered test assertion is modified or weakened, including the delivered discover differential test and its `11432aa` assertion, and the new module, vector and rows are additive.
+- The CI workflow gains only the second pinned base, `RUNEVIDENCE_DIFF_BASE_DB`, with the same no-fallback assertion.
+- The full design gate closes before any implementation starts, on this text and no earlier revision.
