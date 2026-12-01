@@ -25,6 +25,7 @@ from __future__ import annotations
 import ast
 import errno
 import gc
+import hashlib
 import inspect
 import json
 import os
@@ -164,13 +165,107 @@ def build_empty(root: Path) -> None:
     root.mkdir(parents=True, exist_ok=True)
 
 
+def build_declared_members(root: Path) -> None:
+    """A fresh tree with valid member manifests but no workspace document."""
+    root.mkdir(parents=True, exist_ok=True)
+    for index in range(3):
+        _write_manifest(root / f"member-{index:05d}", CLEAN)
+
+
 def build_ignored_missing(root: Path) -> None:
+    """A declared member folder exists under an ignored directory.
+
+    The folder is present and its declared manifest is absent, so the loader
+    stops at the delivered ``_manifest_path`` refusal rather than at a missing
+    folder.
+    """
     root.mkdir(parents=True, exist_ok=True)
     _declared(
         root,
         [{"id": "gone", "path": "node_modules/gone"}],
         write_manifests=False,
     )
+    (root / "node_modules" / "gone").mkdir(parents=True)
+
+
+def build_declared_scanned(root: Path) -> None:
+    """One declared member plus two scanned manifests (manifest/folder caps)."""
+    root.mkdir(parents=True, exist_ok=True)
+    _declared(root, [{"id": "declared", "path": "declared"}])
+    _write_manifest(root / "scanned-one", CLEAN)
+    _write_manifest(root / "scanned-two", CLEAN)
+
+
+def build_declared_nested(root: Path) -> None:
+    """One declared member plus a scanned nested pair (nesting cap)."""
+    root.mkdir(parents=True, exist_ok=True)
+    _declared(root, [{"id": "declared", "path": "declared"}])
+    _write_manifest(root / "nest", CLEAN)
+    _write_manifest(root / "nest" / "child", CLEAN)
+
+
+def build_declared_scanned_nested(root: Path) -> None:
+    """A declared tree plus scanned nested members and an earlier load error."""
+    root.mkdir(parents=True, exist_ok=True)
+    _declared(root, [{"id": "declared", "path": "declared"}])
+    bad = root / "aaa-bad"
+    bad.mkdir()
+    (bad / "runevidence.json").write_bytes(b"{not json")
+    _write_manifest(root / "nest", CLEAN)
+    _write_manifest(root / "nest" / "child", CLEAN)
+
+
+def build_windows_case_variant(root: Path) -> None:
+    """Two declarations whose only difference is the case of the folder.
+
+    On a case-insensitive filesystem both spellings name one physical folder,
+    so the delivered same-folder refusal must fire.
+    """
+    root.mkdir(parents=True, exist_ok=True)
+    folder = root / "probe_a"
+    folder.mkdir()
+    (folder / "one.json").write_text(json.dumps(CLEAN), encoding="utf-8")
+    (folder / "two.json").write_text(json.dumps(CLEAN), encoding="utf-8")
+    if not (root / "PROBE_A").is_dir():
+        pytest.skip("host filesystem is case-sensitive: PROBE_A is a distinct folder")
+    _declared(
+        root,
+        [
+            {"id": "m0", "path": "probe_a", "manifest": "one.json"},
+            {"id": "m1", "path": "PROBE_A", "manifest": "two.json"},
+        ],
+        write_manifests=False,
+    )
+
+
+def build_windows_drive_prefixed(root: Path) -> None:
+    """A member declared with a drive-prefixed spelling beside the relative one."""
+    root.mkdir(parents=True, exist_ok=True)
+    drive = root.resolve().drive
+    if len(drive) != 2 or drive[1] != ":":
+        pytest.skip("workspace root is not on a two-character drive")
+    _write_manifest(root / "probe_a", CLEAN)
+    _write_manifest(root / "probe_a" / "y", CLEAN)
+    _declared(
+        root,
+        [
+            {"id": "m0", "path": f"{drive}/probe_a"},
+            {"id": "m1", "path": "probe_a/y"},
+        ],
+        write_manifests=False,
+    )
+
+
+def build_windows_junction_alias(root: Path) -> None:
+    """A declared member reached through a real Windows directory junction."""
+    from conftest import make_dir_link
+
+    root.mkdir(parents=True, exist_ok=True)
+    target = root / "node_modules" / "pkg"
+    _write_manifest(target, CLEAN)
+    if not make_dir_link(root / "alias", target):
+        pytest.skip("platform refused a disposable directory junction")
+    _declared(root, [{"id": "alias", "path": "alias"}], write_manifests=False)
 
 
 def build_check_clean(root: Path) -> None:
@@ -303,10 +398,17 @@ class Scenario:
     name: str
     argv: tuple[str, ...]
     build: Callable[[Path], None]
+    windows: bool = False
 
 
-def _s(name: str, argv: tuple[str, ...], build: Callable[[Path], None]) -> Scenario:
-    return Scenario(name=name, argv=argv, build=build)
+def _s(
+    name: str,
+    argv: tuple[str, ...],
+    build: Callable[[Path], None],
+    *,
+    windows: bool = False,
+) -> Scenario:
+    return Scenario(name=name, argv=argv, build=build, windows=windows)
 
 
 SCENARIOS = (
@@ -324,6 +426,26 @@ SCENARIOS = (
     _s("discover-json-apos", ("discover", "--json", "{root}"), build_declared_apos),
     _s("discover-json-astral", ("discover", "--json", "{root}"), build_declared_astral),
     _s("discover-json-parity-faults", ("discover", "--json", "{root}"), build_parity_faults),
+    _s("discover-json-declared-scanned-nested", ("discover", "--json", "{root}"), build_declared_scanned_nested),
+    # Windows-only rows (the base-source arm runs them on the Windows leg)
+    _s(
+        "discover-json-windows-case-variant",
+        ("discover", "--json", "{root}"),
+        build_windows_case_variant,
+        windows=True,
+    ),
+    _s(
+        "discover-json-windows-drive-prefixed",
+        ("discover", "--json", "{root}"),
+        build_windows_drive_prefixed,
+        windows=True,
+    ),
+    _s(
+        "discover-json-windows-junction-alias",
+        ("discover", "--json", "{root}"),
+        build_windows_junction_alias,
+        windows=True,
+    ),
     # discover --check
     _s("discover-check-clean", ("discover", "--check", "{root}"), build_check_clean),
     _s("discover-check-error", ("discover", "--check", "{root}"), build_check_error),
@@ -333,11 +455,11 @@ SCENARIOS = (
     _s("discover-check-json-error", ("discover", "--check", "--json", "{root}"), build_check_error),
     _s("discover-check-json-mixed", ("discover", "--check", "--json", "{root}"), build_check_mixed),
     # init
-    _s("init-fresh", ("init", "{root}", "--id", "study", "--name", "Study"), build_declared),
-    _s("init-fresh-json", ("init", "{root}", "--id", "study", "--name", "Study", "--json"), build_declared),
+    _s("init-fresh", ("init", "{root}", "--id", "study", "--name", "Study"), build_declared_members),
+    _s("init-fresh-json", ("init", "{root}", "--id", "study", "--name", "Study", "--json"), build_declared_members),
     _s("init-existing", ("init", "{root}", "--id", "study", "--name", "Study"), build_declared),
-    _s("init-dry-run", ("init", "{root}", "--id", "study", "--name", "Study", "--dry-run"), build_declared),
-    _s("init-dry-run-json", ("init", "{root}", "--id", "study", "--name", "Study", "--dry-run", "--json"), build_declared),
+    _s("init-dry-run", ("init", "{root}", "--id", "study", "--name", "Study", "--dry-run"), build_declared_members),
+    _s("init-dry-run-json", ("init", "{root}", "--id", "study", "--name", "Study", "--dry-run", "--json"), build_declared_members),
     # init --force
     _s("init-force-prior", ("init", "{root}", "--id", "study", "--name", "Study", "--force"), build_declared),
     _s("init-force-fresh", ("init", "{root}", "--id", "study", "--name", "Study", "--force"), build_flat),
@@ -347,13 +469,37 @@ SCENARIOS = (
 )
 
 WRAPPER_CHILD = r"""
+import json
+import os
 import sys
+from pathlib import Path
 
 pre_r = sys.argv.pop(1) == "1"
 
-if pre_r:
-    from runevidence import workspace
+from runevidence import workspace
 
+for name, value in json.loads(os.environ.get("RUNEVIDENCE_TEST_SEAMS", "{}")).items():
+    setattr(workspace, name, value)
+
+reads = [0]
+_real_read = workspace.read_member_manifest
+
+
+def _counted_read(*args, **kwargs):
+    reads[0] += 1
+    return _real_read(*args, **kwargs)
+
+
+if os.environ.get("RUNEVIDENCE_TEST_READ_OSERROR") == "1":
+    def _failing_read(*args, **kwargs):
+        reads[0] += 1
+        raise OSError("injected read failure")
+
+    workspace.read_member_manifest = _failing_read
+else:
+    workspace.read_member_manifest = _counted_read
+
+if pre_r:
     _real_core = workspace._load_workspace_core
 
     def _pre_r_core(target):
@@ -368,7 +514,13 @@ if pre_r:
 
 from runevidence.rungraph_cli import main
 
-raise SystemExit(main(sys.argv[1:]))
+_code = main(sys.argv[1:])
+_count_path = os.environ.get("RUNEVIDENCE_TEST_COUNT_FILE")
+if _count_path:
+    Path(_count_path).write_text(
+        json.dumps({"read_member_manifest": reads[0]}), encoding="utf-8"
+    )
+raise SystemExit(_code)
 """
 
 
@@ -393,8 +545,18 @@ def _invoke(
     cwd: Path,
     *,
     wrapper: str,
+    seams: dict | None = None,
+    read_oserror: bool = False,
+    count_path: Path | None = None,
 ) -> subprocess.CompletedProcess:
-    if wrapper == "plain":
+    environment = _environment(source_root)
+    if seams:
+        environment["RUNEVIDENCE_TEST_SEAMS"] = json.dumps(seams)
+    if read_oserror:
+        environment["RUNEVIDENCE_TEST_READ_OSERROR"] = "1"
+    if count_path is not None:
+        environment["RUNEVIDENCE_TEST_COUNT_FILE"] = str(count_path)
+    if wrapper == "plain" and count_path is None:
         command = [sys.executable, "-m", "runevidence.rungraph_cli", *arguments]
     else:
         flag = "1" if wrapper == "pre-r" else "0"
@@ -402,7 +564,7 @@ def _invoke(
     return subprocess.run(
         command,
         cwd=str(cwd),
-        env=_environment(source_root),
+        env=environment,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         timeout=300,
@@ -430,14 +592,29 @@ def _one_run(
     source_root: Path,
     *,
     wrapper: str,
+    seams: dict | None = None,
+    read_oserror: bool = False,
+    count_path: Path | None = None,
 ) -> tuple[subprocess.CompletedProcess, bytes | None, tuple[tuple[str, bytes], ...]]:
     if root.exists():
         shutil.rmtree(root)
     root.mkdir(parents=True)
     scenario.build(root)
     arguments = [part.replace("{root}", str(root)) for part in scenario.argv]
-    completed = _invoke(source_root, arguments, cwd, wrapper=wrapper)
+    completed = _invoke(
+        source_root,
+        arguments,
+        cwd,
+        wrapper=wrapper,
+        seams=seams,
+        read_oserror=read_oserror,
+        count_path=count_path,
+    )
     return (completed, *_snapshot(root))
+
+
+def _read_count(path: Path) -> int:
+    return json.loads(path.read_text(encoding="utf-8"))["read_member_manifest"]
 
 
 def _report(result: tuple) -> str:
@@ -454,6 +631,8 @@ def _report(result: tuple) -> str:
 @pytest.mark.parametrize("scenario", SCENARIOS, ids=[item.name for item in SCENARIOS])
 def test_pre_r_wrapper_matches_head_bytes(scenario: Scenario, tmp_path: Path):
     """Removing the ``load_workspace`` member loop changes no outward byte."""
+    if scenario.windows and os.name != "nt":
+        pytest.skip("Windows-only row; the Windows leg runs it")
     root = tmp_path / "fixture"
     cwd = tmp_path / "outside"
     cwd.mkdir()
@@ -461,6 +640,151 @@ def test_pre_r_wrapper_matches_head_bytes(scenario: Scenario, tmp_path: Path):
     wrapped = _one_run(scenario, root, cwd, REPO, wrapper="pre-r")
     assert _report(wrapped) == _report(head)
     assert wrapped[0].returncode == head[0].returncode
+
+
+def _run_built(
+    scenario: Scenario,
+    root: Path,
+    cwd: Path,
+    *,
+    source_root: Path = REPO,
+    wrapper: str = "plain",
+) -> tuple[subprocess.CompletedProcess, bytes | None, tuple[tuple[str, bytes], ...]]:
+    arguments = [part.replace("{root}", str(root)) for part in scenario.argv]
+    completed = _invoke(source_root, arguments, cwd, wrapper=wrapper)
+    return (completed, *_snapshot(root))
+
+
+def test_init_fresh_writes_a_document(tmp_path: Path):
+    """A tree without ``rungraph.json`` takes the fresh write branch."""
+    scenario = _s(
+        "init-fresh",
+        ("init", "{root}", "--id", "study", "--name", "Study"),
+        build_declared_members,
+    )
+    root = tmp_path / "fixture"
+    cwd = tmp_path / "outside"
+    cwd.mkdir()
+    completed, written, backups = _one_run(scenario, root, cwd, REPO, wrapper="plain")
+    assert completed.returncode == 0, completed.stderr
+    assert b"Wrote" in completed.stdout
+    assert written is not None
+    document = json.loads(written)
+    assert document["id"] == "study"
+    assert sorted(member["path"] for member in document["members"]) == [
+        "member-00000",
+        "member-00001",
+        "member-00002",
+    ]
+    assert backups == ()
+
+
+def test_init_fresh_json_reports_the_write(tmp_path: Path):
+    scenario = _s(
+        "init-fresh-json",
+        ("init", "{root}", "--id", "study", "--name", "Study", "--json"),
+        build_declared_members,
+    )
+    root = tmp_path / "fixture"
+    cwd = tmp_path / "outside"
+    cwd.mkdir()
+    completed, written, backups = _one_run(scenario, root, cwd, REPO, wrapper="plain")
+    assert completed.returncode == 0, completed.stderr
+    payload = json.loads(completed.stdout)
+    assert payload["format"] == "rungraph-init"
+    assert payload["written"] is True
+    assert payload["backup"] is None
+    assert written is not None
+    assert len(payload["members"]) == 3
+    assert backups == ()
+
+
+def test_init_dry_run_writes_nothing(tmp_path: Path):
+    scenario = _s(
+        "init-dry-run",
+        ("init", "{root}", "--id", "study", "--name", "Study", "--dry-run"),
+        build_declared_members,
+    )
+    root = tmp_path / "fixture"
+    cwd = tmp_path / "outside"
+    cwd.mkdir()
+    completed, written, backups = _one_run(scenario, root, cwd, REPO, wrapper="plain")
+    assert completed.returncode == 0, completed.stderr
+    assert b"Would write" in completed.stdout
+    assert b"with 3 members" in completed.stdout
+    assert written is None
+    assert backups == ()
+
+
+def test_init_dry_run_json_writes_nothing(tmp_path: Path):
+    scenario = _s(
+        "init-dry-run-json",
+        (
+            "init",
+            "{root}",
+            "--id",
+            "study",
+            "--name",
+            "Study",
+            "--dry-run",
+            "--json",
+        ),
+        build_declared_members,
+    )
+    root = tmp_path / "fixture"
+    cwd = tmp_path / "outside"
+    cwd.mkdir()
+    completed, written, backups = _one_run(scenario, root, cwd, REPO, wrapper="plain")
+    assert completed.returncode == 0, completed.stderr
+    payload = json.loads(completed.stdout)
+    assert payload["written"] is False
+    assert payload["backup"] is None
+    assert written is None
+    assert backups == ()
+
+
+def test_init_existing_refuses_without_writing(tmp_path: Path):
+    scenario = _s(
+        "init-existing",
+        ("init", "{root}", "--id", "study", "--name", "Study"),
+        build_declared,
+    )
+    root = tmp_path / "fixture"
+    cwd = tmp_path / "outside"
+    cwd.mkdir()
+    scenario.build(root)
+    before = (root / WORKSPACE_FILENAME).read_bytes()
+    completed, written, backups = _run_built(scenario, root, cwd)
+    assert completed.returncode == 2
+    payload = json.loads(completed.stdout)
+    assert payload["error"]["code"] == "exists"
+    assert "already exists" in payload["error"]["message"]
+    assert written == before
+    assert backups == ()
+
+
+def test_init_force_prior_writes_and_backs_up(tmp_path: Path):
+    scenario = _s(
+        "init-force-prior",
+        ("init", "{root}", "--id", "study", "--name", "Study", "--force", "--json"),
+        build_declared,
+    )
+    root = tmp_path / "fixture"
+    cwd = tmp_path / "outside"
+    cwd.mkdir()
+    scenario.build(root)
+    before = (root / WORKSPACE_FILENAME).read_bytes()
+    completed, written, backups = _run_built(scenario, root, cwd)
+    assert completed.returncode == 0, completed.stderr
+    payload = json.loads(completed.stdout)
+    assert payload["written"] is True
+    assert payload["backup"] is not None
+    assert written is not None
+    assert len(backups) == 1
+    name, backup_bytes = backups[0]
+    assert name == WORKSPACE_FILENAME + ".bak"
+    assert backup_bytes == before
+    assert written == (root / WORKSPACE_FILENAME).read_bytes()
 
 
 def test_pre_r_wrapper_really_runs_the_member_loop(tmp_path: Path, monkeypatch):
@@ -495,6 +819,8 @@ def _base_root() -> Path:
 @pytest.mark.parametrize("scenario", SCENARIOS, ids=[item.name for item in SCENARIOS])
 def test_base_source_matches_head_bytes(scenario: Scenario, tmp_path: Path):
     """The whole output is byte-identical to the pinned ``11432aa`` tree."""
+    if scenario.windows and os.name != "nt":
+        pytest.skip("Windows-only row; the Windows leg runs it")
     base = _base_root().resolve()
     resolved = subprocess.run(
         ["git", "-C", str(base), "rev-parse", "HEAD"],
@@ -730,39 +1056,99 @@ def test_precedence_first_declared_nesting_before_the_outer_scan(tmp_path: Path)
     assert result.errors == ["member 'b' is nested inside member 'a'"]
 
 
-def test_small_seam_manifest_cap_refusal(tmp_path: Path, monkeypatch):
-    monkeypatch.setattr(workspace_module, "MAX_DISCOVERY_MANIFESTS", 2)
-    build_flat(tmp_path)
-    result = discover(tmp_path)
-    assert result.errors == ["more than 2 manifests found"]
-    assert result.exit_code == 2
+def _seamed_comparison(
+    tmp_path: Path,
+    name: str,
+    build: Callable[[Path], None],
+    seams: dict,
+) -> tuple[tuple, int, int]:
+    """Run the head and the pre-R wrapper with the same reduced cap.
+
+    Returns the head run, the head read count and the wrapper read count. The
+    head read count must be zero because ``discover`` no longer reads member
+    manifests; the wrapper count must be positive because the full
+    ``load_workspace`` loop ran.
+    """
+    scenario = _s(name, ("discover", "{root}"), build)
+    root = tmp_path / "fixture"
+    cwd = tmp_path / "outside"
+    cwd.mkdir()
+    head_count = tmp_path / f"{name}-head-count.json"
+    wrapped_count = tmp_path / f"{name}-wrapped-count.json"
+    head = _one_run(
+        scenario,
+        root,
+        cwd,
+        REPO,
+        wrapper="plain",
+        seams=seams,
+        count_path=head_count,
+    )
+    wrapped = _one_run(
+        scenario,
+        root,
+        cwd,
+        REPO,
+        wrapper="pre-r",
+        seams=seams,
+        count_path=wrapped_count,
+    )
+    assert _report(wrapped) == _report(head)
+    return head, _read_count(head_count), _read_count(wrapped_count)
 
 
-def test_small_seam_folder_cap_refusal(tmp_path: Path, monkeypatch):
-    monkeypatch.setattr(workspace_module, "MAX_DISCOVERY_FOLDERS", 2)
-    build_flat(tmp_path)
-    result = discover(tmp_path)
-    assert result.errors == ["more than 2 folders were scanned"]
-    assert result.exit_code == 2
+def test_small_seam_manifest_cap_refusal(tmp_path: Path):
+    head, plain_reads, wrapped_reads = _seamed_comparison(
+        tmp_path,
+        "seam-manifest-cap",
+        build_declared_scanned,
+        {"MAX_DISCOVERY_MANIFESTS": 2},
+    )
+    assert head[0].returncode == 2
+    assert b"more than 2 manifests found" in head[0].stdout
+    assert plain_reads == 0
+    assert wrapped_reads == 1
 
 
-def test_small_seam_nesting_refusal(tmp_path: Path, monkeypatch):
-    monkeypatch.setattr(workspace_module, "NESTING_BUDGET_MB", 0.0)
-    _write_manifest(tmp_path, CLEAN)
-    _write_manifest(tmp_path / "a", CLEAN)
-    result = discover(tmp_path)
-    assert result.errors == [workspace_module.NESTING_REFUSAL]
+def test_small_seam_folder_cap_refusal(tmp_path: Path):
+    head, plain_reads, wrapped_reads = _seamed_comparison(
+        tmp_path,
+        "seam-folder-cap",
+        build_declared_scanned,
+        {"MAX_DISCOVERY_FOLDERS": 2},
+    )
+    assert head[0].returncode == 2
+    assert b"more than 2 folders were scanned" in head[0].stdout
+    assert plain_reads == 0
+    assert wrapped_reads == 1
+
+
+def test_small_seam_nesting_refusal(tmp_path: Path):
+    head, plain_reads, wrapped_reads = _seamed_comparison(
+        tmp_path,
+        "seam-nesting",
+        build_declared_nested,
+        {"NESTING_BUDGET_MB": 0.0},
+    )
+    assert head[0].returncode == 2
+    assert workspace_module.NESTING_REFUSAL.encode() in head[0].stdout
     assert len(workspace_module.NESTING_REFUSAL.encode("ascii")) == 51
-    assert result.exit_code == 2
+    assert plain_reads == 0
+    assert wrapped_reads == 1
 
 
-def test_small_seam_construction_refusal(tmp_path: Path, monkeypatch):
-    monkeypatch.setattr(workspace_module, "CONSTRUCTION_LIMIT_BYTES", 0)
-    build_flat(tmp_path)
-    result = discover(tmp_path)
-    assert result.errors == [workspace_module.CONSTRUCTION_REFUSAL]
+def test_small_seam_construction_refusal(tmp_path: Path):
+    head, plain_reads, wrapped_reads = _seamed_comparison(
+        tmp_path,
+        "seam-construction",
+        build_declared,
+        {"CONSTRUCTION_LIMIT_BYTES": 0},
+    )
+    assert head[0].returncode == 2
+    assert workspace_module.CONSTRUCTION_REFUSAL.encode() in head[0].stdout
     assert len(workspace_module.CONSTRUCTION_REFUSAL.encode("ascii")) == 52
-    assert result.exit_code == 2
+    assert plain_reads == 0
+    assert wrapped_reads == 12
 
 
 def test_exception_parity_inputs_do_not_reach_discover(tmp_path: Path):
@@ -875,17 +1261,40 @@ def test_split_ignored_folder_row(tmp_path: Path):
 
     absent = tmp_path / "absent"
     build_ignored_missing(absent)
+    before = (absent / WORKSPACE_FILENAME).read_bytes()
     refused = _cli_bytes(["discover", "--json", str(absent)], cwd)
     assert refused.returncode == 2
     payload = json.loads(refused.stdout)
     assert payload["errors"] == [
-        "member 'gone': folder 'node_modules/gone' does not exist"
+        "member 'gone': manifest 'runevidence.json' does not exist"
+    ]
+    assert (absent / WORKSPACE_FILENAME).read_bytes() == before
+    assert not list(absent.glob(WORKSPACE_FILENAME + ".bak*"))
+
+
+def test_declared_plus_scanned_p_gt_zero_keeps_the_earlier_error_first(
+    tmp_path: Path,
+):
+    """An earlier scan error stays ahead of the nested block on a P > 0 tree."""
+    root = tmp_path / "fixture"
+    build_declared_scanned_nested(root)
+    result = discover(root)
+    assert result.exit_code == 2
+    assert result.errors == [
+        "aaa-bad: Could not read manifest as UTF-8 JSON: "
+        "Expecting property name enclosed in double quotes: line 1 column 2 "
+        "(char 1)",
+        "nested manifest: 'nest/child' is inside 'nest'",
+    ]
+    assert [member.path for member in result.members] == [
+        "aaa-bad",
+        "declared",
+        "nest",
+        "nest/child",
     ]
 
 
 # --- I/O pins --------------------------------------------------------------
-
-
 def _counting(monkeypatch, name: str) -> list:
     calls = []
     real = getattr(workspace_module, name)
@@ -942,28 +1351,52 @@ def test_load_manifest_count_in_discover_equals_declarations(
     assert len(loads) == 12
 
 
-def test_read_member_manifest_oserror_is_invisible_to_discover(
-    tmp_path: Path, monkeypatch
-):
+def test_read_member_manifest_oserror_is_invisible_to_discover(tmp_path: Path):
+    """The removed loop's caught OSError changes no outward byte.
+
+    The fault runs through the pre-R wrapper arm, so the full
+    ``load_workspace`` loop really reads the member manifest and catches the
+    injected failure. The head run takes the fault too and must stay identical,
+    because ``discover`` no longer calls that read.
+    """
+    scenario = _s(
+        "read-oserror",
+        ("discover", "--json", "{root}"),
+        build_declared,
+    )
     root = tmp_path / "fixture"
-    build_declared(root)
-    baseline = discover(root)
-
-    calls = []
-    real = workspace_module.read_member_manifest
-
-    def broken(*args, **kwargs):
-        calls.append(args)
-        raise OSError("injected read failure")
-
-    monkeypatch.setattr(workspace_module, "read_member_manifest", broken)
-    assert discover(root) == baseline
-    assert calls == []
-
-    loaded = load_workspace(root)
-    assert len(calls) == len(loaded.members) == 12
-    assert all(item.manifest is None for item in loaded.members.values())
-    assert all("injected read failure" in item.error for item in loaded.members.values())
+    cwd = tmp_path / "outside"
+    cwd.mkdir()
+    baseline_count = tmp_path / "baseline-count.json"
+    head_count = tmp_path / "head-count.json"
+    wrapped_count = tmp_path / "wrapped-count.json"
+    baseline = _one_run(
+        scenario, root, cwd, REPO, wrapper="plain", count_path=baseline_count
+    )
+    head = _one_run(
+        scenario,
+        root,
+        cwd,
+        REPO,
+        wrapper="plain",
+        read_oserror=True,
+        count_path=head_count,
+    )
+    wrapped = _one_run(
+        scenario,
+        root,
+        cwd,
+        REPO,
+        wrapper="pre-r",
+        read_oserror=True,
+        count_path=wrapped_count,
+    )
+    assert _report(head) == _report(baseline)
+    assert _report(wrapped) == _report(head)
+    assert _read_count(baseline_count) == 0
+    assert _read_count(head_count) == 0
+    assert _read_count(wrapped_count) == 12
+    assert json.loads(head[0].stdout)["errors"] == []
 
 
 # --- API and AST pins ------------------------------------------------------
@@ -1044,16 +1477,30 @@ def test_discover_does_not_duplicate_the_core_body():
     assert forbidden_calls == []
 
 
-def test_load_workspace_signature_and_shape():
+def test_load_workspace_signature_and_shape(tmp_path: Path):
     signature = inspect.signature(load_workspace)
     assert list(signature.parameters) == ["target"]
-    assert signature.parameters["target"].default is inspect.Parameter.empty
+    target = signature.parameters["target"]
+    assert target.default is inspect.Parameter.empty
+    assert target.kind is inspect.Parameter.POSITIONAL_OR_KEYWORD, (
+        "target must stay positional-or-keyword, not positional-only"
+    )
     assert signature.return_annotation == "LoadedWorkspace"
     fields = [item.name for item in LoadedWorkspace.__dataclass_fields__.values()]
     assert fields == ["root", "path", "document", "members"]
     assert (
         LoadedWorkspace.__dataclass_fields__["members"].default_factory is dict
     )
+
+    root = tmp_path / "fixture"
+    build_declared(root)
+    loaded = load_workspace(root)
+    assert loaded.members
+    for item in loaded.members.values():
+        assert item.manifest is not None
+        assert item.manifest_digest, item.member.id
+        expected = hashlib.sha256(item.manifest_path.read_bytes()).hexdigest()
+        assert item.manifest_digest == expected, item.member.id
 
 
 def test_the_members_mapping_is_released_at_the_folder_scan(tmp_path: Path, monkeypatch):
@@ -1084,3 +1531,34 @@ def test_the_members_mapping_is_released_at_the_folder_scan(tmp_path: Path, monk
     assert state["sampled"] is True
     assert len(references) == 12
     assert all(state["all_dead"]), state["all_dead"]
+
+
+# --- Windows-only rows -----------------------------------------------------
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows case-insensitive declarations")
+def test_windows_case_variant_declared_pair_is_refused(tmp_path: Path):
+    root = tmp_path / "fixture"
+    build_windows_case_variant(root)
+    result = discover(root)
+    assert result.exit_code == 2
+    assert result.errors == ["members 'm0' and 'm1' resolve to the same folder"]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows drive-prefixed spelling only")
+def test_windows_drive_prefixed_member_loads_with_the_relative_one(tmp_path: Path):
+    root = tmp_path / "fixture"
+    build_windows_drive_prefixed(root)
+    loaded = load_workspace(root)
+    assert set(loaded.members) == {"m0", "m1"}
+    assert all(member.error is None for member in loaded.members.values())
+    assert all(member.manifest is not None for member in loaded.members.values())
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows junction alias only")
+def test_windows_junction_alias_member_loads(tmp_path: Path):
+    root = tmp_path / "fixture"
+    build_windows_junction_alias(root)
+    result = discover(root)
+    assert result.exit_code == 0, result.errors
+    assert [member.path for member in result.members] == ["alias"]
