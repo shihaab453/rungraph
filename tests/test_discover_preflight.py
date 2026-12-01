@@ -13,13 +13,16 @@ import io
 import json
 import os
 import random
+import sys
 import weakref
+from array import array
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 import pytest
 
 import runevidence.workspace as workspace_module
 from runevidence.workspace import (
+    BUCKET_BYTES,
     CONSTRUCTION_LIMIT_BYTES,
     CONSTRUCTION_REFUSAL,
     ERROR_SLOT_BYTES,
@@ -30,6 +33,8 @@ from runevidence.workspace import (
     NESTED_FRAMING_BYTES,
     NESTING_BUDGET_MB,
     NESTING_REFUSAL,
+    PAIR_INDEX_BYTES,
+    PAIR_INDEX_OVERALLOC,
     PROCESS_FLOOR_MB,
     STRING_HEADER_ASCII,
     STRING_HEADER_WIDE,
@@ -44,6 +49,7 @@ from runevidence.workspace import (
     _internal,
     _json_escape_length,
     _json_string_length,
+    _pair_buckets,
     _preflight,
     _string_width,
     discover,
@@ -126,13 +132,80 @@ def test_internal_uses_the_documented_header_and_width():
 
 
 def test_json_lengths_match_the_encoder():
-    for text in ["", "a", '"', "\\", "\n", "\u0001", "\u00e9", CJK, "\U0001f600", "a\"b\\c"]:
+    for text in ["", "a", '"', "\\", "\n", "\u0001", "\u007f", "\u00e9", CJK, "\U0001f600", "a\"b\\c"]:
         assert _json_string_length(text) == len(json.dumps(text))
     assert _json_escape_length("\u00e9") == 6
     assert _json_escape_length("\U0001f600") == 12
     assert _json_escape_length('"') == 2
     assert _json_escape_length("\\") == 2
     assert _json_escape_length("\n") == 2
+    # DEL is outside printable ASCII: ensure_ascii=True emits six bytes.
+    assert _json_escape_length("\u007f") == 6
+    assert _json_string_length("\u007f") == 8
+
+
+def test_del_escape_is_six_bytes_in_the_member_payload():
+    """DEL is not printable ASCII, so the JSON model must charge \\u007f."""
+    assert _json_string_length("\u007f") == len(json.dumps("\u007f")) == 8
+    path = "\u007f" * 250
+    members = [
+        DiscoveredMember(
+            path=path,
+            id="prov-del",
+            stable=False,
+            loads=True,
+            schema_version="0.1",
+        )
+    ]
+    payload = {
+        "format": "rungraph-discover",
+        "version": "0.1",
+        "root": "/r",
+        "members": [
+            {
+                "path": path,
+                "id": "prov-del",
+                "stable": False,
+                "loads": True,
+                "schema_version": "0.1",
+                "duplicate": False,
+                "error": None,
+                "check": None,
+            }
+        ],
+        "errors": [],
+        "exit_code": 0,
+    }
+    rendered = len(json.dumps(payload, indent=2, sort_keys=False))
+    assert _discover_payload_length("/r", members, [], 0, 0) == rendered
+
+
+def test_del_escape_drives_the_nesting_refusal():
+    """The old one-byte DEL charge accepted; the six-byte charge refuses.
+
+    This is a synthetic payload fixture: the member paths carry the DEL text
+    and the trie holds the three short keys, which isolates the JSON member
+    term from the repr-based text and init terms.
+    """
+    del_component = "\u007f" * 250
+    long_path = "/".join([del_component] * 15)
+    index = build_index(["/r", "/r/x", "/r/x/y"], [".", "x", "x/y"], windows=False)
+    members = [member_of(".", 0), member_of("x", 1), member_of("x/y", 2)]
+    # One path string is shared by every alias member record; the model scans
+    # it per member, which is the point of the row.
+    for alias in range(5_896):
+        members.append(
+            DiscoveredMember(
+                path=long_path,
+                id=f"prov-alias-{alias}",
+                stable=False,
+                loads=True,
+                schema_version="0.1",
+            )
+        )
+    preflight = _preflight(index, members, [], "/r")
+    assert preflight.p == 3
+    assert preflight.predicted_mb > NESTING_BUDGET_MB
 
 
 def test_discover_payload_length_matches_the_rendered_payload(tmp_path: Path):
@@ -234,7 +307,7 @@ def test_windows_component_key_is_str_lower():
 
 
 def test_windows_strasse_differential():
-    paths = [r"C:\\", r"C:\Strasse", r"C:\Stra\u00dfe", r"C:\Strasse\child", r"C:\Stra\u00dfe\child"]
+    paths = [r"C:\\", r"C:\Strasse", "C:\\Stra\u00dfe", r"C:\Strasse\child", "C:\\Stra\u00dfe\\child"]
     relatives = [".", "Strasse", "Stra\u00dfe", "Strasse/child", "Stra\u00dfe/child"]
     with_root = _preflight(build_index(paths, relatives, windows=True), [], [], "C:\\")
     assert (with_root.n, with_root.p) == (5, 6)
@@ -242,7 +315,7 @@ def test_windows_strasse_differential():
         build_index(paths[1:], relatives[1:], windows=True), [], [], "C:\\"
     )
     assert (without_root.n, without_root.p) == (4, 2)
-    # The casefold contrast: folding the two spellings merges the pair.
+    # The casefold contrast: folding ß to ss merges the two spellings.
     folded = [r"C:\\", r"C:\strasse", r"C:\strasse", r"C:\strasse\child", r"C:\strasse\child"]
     folded_root = _preflight(build_index(folded, relatives, windows=True), [], [], "C:\\")
     assert (folded_root.n, folded_root.p) == (3, 3)
@@ -250,6 +323,22 @@ def test_windows_strasse_differential():
         build_index(folded[1:], relatives[1:], windows=True), [], [], "C:\\"
     )
     assert (folded_plain.n, folded_plain.p) == (2, 1)
+
+
+def test_windows_key_is_lower_not_casefold(monkeypatch):
+    """A mutation to casefold must break the delivered differential."""
+    assert _component_key("Stra\u00dfe", True) == "stra\u00dfe"
+    assert _component_key("Strasse", True) != _component_key("Stra\u00dfe", True)
+
+    paths = [r"C:\\", r"C:\Strasse", "C:\\Stra\u00dfe", r"C:\Strasse\child", "C:\\Stra\u00dfe\\child"]
+    relatives = [".", "Strasse", "Stra\u00dfe", "Strasse/child", "Stra\u00dfe/child"]
+    monkeypatch.setattr(
+        workspace_module,
+        "_component_key",
+        lambda part, windows: part.casefold() if windows else part,
+    )
+    mutated = _preflight(build_index(paths, relatives, windows=True), [], [], "C:\\")
+    assert (mutated.n, mutated.p) == (3, 3)
 
 
 def test_windows_i_dot_differential():
@@ -274,8 +363,11 @@ def test_posix_and_macos_keys_are_exact():
     preflight = _preflight(index, [], [], "/r")
     assert preflight.n == 3
     assert preflight.p == 2
-    # macOS resolve() does not canonicalize case, so the casefold branch stays off.
-    assert workspace_module._is_case_insensitive() is False
+    # macOS resolve() does not canonicalize case, so the casefold branch stays
+    # off there. On Windows the delivered helper is True, so this row is a
+    # platform branch rather than an unconditional assertion.
+    if os.name != "nt":
+        assert workspace_module._is_case_insensitive() is False
 
 
 def test_multi_root_reads_the_two_anchor_tokens():
@@ -338,14 +430,64 @@ def test_cached_path_is_charged_at_insert():
     assert index.cache_bytes - before == KEY_SLOT_BYTES + 131_140
 
 
+def test_windows_anchor_is_charged_at_the_stored_lowered_token():
+    """The trie stores ``anchor.lower()``, so the charge follows that token."""
+    token = "\\\\\u0130\\share"
+    lowered = token.lower()
+    assert len(lowered) == len(token) + 1
+    assert _internal(lowered) == _internal(token) + 2
+    index = _PathIndex(windows=True)
+    assert index.insert(PureWindowsPath(token + "\\child"), "child", 0)
+    assert index._anchor == lowered
+    assert index.trie_bytes == (
+        TRIE_NODE_BYTES
+        + _internal(lowered)
+        + TRIE_ANCHOR_BYTES
+        + _internal("child")
+    )
+
+
+def test_a_refused_anchor_write_is_not_retained(monkeypatch):
+    monkeypatch.setattr(workspace_module, "CONSTRUCTION_LIMIT_BYTES", 100)
+    index = _PathIndex(windows=True)
+    assert index.insert(PureWindowsPath("C:/a"), "a", 0) is False
+    assert index._anchor is None
+    assert index._anchors == {}
+    assert index.nodes == []
+    assert index.trie_bytes == 0
+    assert index.n == 0
+
+
 def test_a_crossed_write_is_discarded(monkeypatch):
     monkeypatch.setattr(workspace_module, "CONSTRUCTION_LIMIT_BYTES", 500)
-    index = build_index(["/r"], ["."], windows=False)
-    retained = index.g_bytes
+    index = _PathIndex(windows=False)
+    assert index.insert(PurePosixPath("/"), ".", 0)
+    assert index.g_bytes == 181
     slots = index.n
-    assert index.insert(PurePosixPath("/r/a"), "a", 1) is False
-    assert index.g_bytes == retained
+    paths = list(index.paths)
+    assert index.insert(PurePosixPath("/a"), "a", 1) is False
+    # The component write fits and is retained; the key's slot and cached path
+    # are one write and are both discarded together.
+    assert index.g_bytes == 464
     assert index.n == slots
+    assert index.paths == paths
+    assert index.nodes[index.slots[0]].slot == 0
+
+
+def test_the_472_byte_probe_does_not_retain_the_refused_key(monkeypatch):
+    """The reported 472 B cap must not leave a path behind at 522 B retained."""
+    monkeypatch.setattr(workspace_module, "CONSTRUCTION_LIMIT_BYTES", 472)
+    index = _PathIndex(windows=False)
+    assert index.insert(PurePosixPath("/"), ".", 0)
+    assert index.g_bytes == 181
+    assert index.insert(PurePosixPath("/a"), "a", 1) is False
+    # The component write takes G to 464 B. The 8 B slot plus the 50 B path
+    # would take it to 522 B, over the cap, so neither is retained.
+    assert index.g_bytes == 464
+    assert index.g_bytes + KEY_SLOT_BYTES + _internal("a") == 522
+    assert index.n == 1
+    assert index.paths == ["."]
+    assert index.folders == [0]
 
 
 def test_construction_crossing_is_the_cached_path():
@@ -364,13 +506,20 @@ def test_construction_crossing_is_the_cached_path():
     assert len(final_relative) == 1_516
     assert index.insert(PurePosixPath("/" + final_relative), final_relative, 1_002) is False
     assert index.trie_bytes == 142_435_568
-    assert index.cache_bytes == 1_568_548
-    assert index.g_bytes == 144_004_116
-    assert index.g_bytes - KEY_SLOT_BYTES == 144_004_108
-    assert index.g_bytes + 1_565 > CONSTRUCTION_LIMIT_BYTES
-    assert index.n == 1_003
+    # The final components are retained, but the key's slot and cached path
+    # are one write: 8 B plus the 1,565 B path crosses 144,004,437 B, so
+    # neither is retained and the survivor list still has 1,002 keys.
+    assert index.cache_bytes == 1_568_540
+    assert index.g_bytes == 144_004_108
+    assert index.g_bytes <= CONSTRUCTION_LIMIT_BYTES
+    assert index.g_bytes + KEY_SLOT_BYTES + 1_565 == 144_005_681
+    assert index.n == 1_002
+    assert final_relative not in index.paths
+    assert index.nodes[index.slots[-1]].slot == index.n - 1
+    # The final components created nodes but no key slot on the last one.
+    assert index.nodes[-1].slot == -1
     # A guard that charges only the component writes sees the component base.
-    assert index.trie_bytes + KEY_SLOT_BYTES * 1_003 + 1_560_524 <= CONSTRUCTION_LIMIT_BYTES
+    assert index.trie_bytes + KEY_SLOT_BYTES * 1_002 + 1_560_524 <= CONSTRUCTION_LIMIT_BYTES
     assert len(CONSTRUCTION_REFUSAL) == 52
 
 
@@ -400,6 +549,12 @@ def test_a_small_trie_passes_the_construction_cap():
 
 
 def test_accept_and_refuse_boundary_pair():
+    """A synthetic boundary pair, not the RFC's measured 859-character row.
+
+    The 84-CJK chain and leaf shape is an in-process approximation of the
+    boundary fixture; it reproduces the accept/refuse split, not the measured
+    198.10 / 200.42 MiB numbers.
+    """
     def build(leaves: int):
         index = _PathIndex(windows=False)
         chain = [CJK * 84 for _ in range(9)]
@@ -428,6 +583,7 @@ def test_accept_and_refuse_boundary_pair():
 
 
 def test_p0_invalid_rows_stay_unenforced():
+    """A synthetic P=0 row: it is not the measured 220 invalid-manifest shape."""
     index = _PathIndex(windows=False)
     members = []
     errors = []
@@ -585,6 +741,32 @@ def test_count_metadata_is_released_before_the_pair_index():
     end = source.index("def _nested_messages(")
     section = source[start:end]
     assert section.index("del metadata") < section.index("pair_index =")
+    assert section.index("del hits") < section.index("pair_index =")
+
+
+def test_pair_buckets_use_packed_array_storage():
+    """A 19,999-entry bucket must fit the 4 P model, not a list of ints."""
+    index = flat_index(20_000)
+    buckets = _pair_buckets(index)
+    assert len(buckets) == 20_000
+    assert all(isinstance(bucket, array) for bucket in buckets)
+    assert buckets[0].itemsize == PAIR_INDEX_BYTES
+    assert len(buckets[0]) == 19_999
+    bucket_charge = PAIR_INDEX_OVERALLOC * PAIR_INDEX_BYTES * 19_999 + BUCKET_BYTES
+    assert sys.getsizeof(buckets[0]) <= bucket_charge
+    total_charge = (
+        PAIR_INDEX_OVERALLOC * PAIR_INDEX_BYTES * 19_999 + BUCKET_BYTES * 20_000
+    )
+    assert sum(sys.getsizeof(bucket) for bucket in buckets) <= total_charge
+    # The old list-of-lists shape is far above the charge this test guards.
+    list_storage = sys.getsizeof([0] * 19_999)
+    assert list_storage > bucket_charge
+
+
+def test_hits_are_not_kept_after_the_count_pass():
+    index = flat_index(100)
+    preflight = _preflight(index, [], [], "/")
+    assert not hasattr(preflight, "hits")
 
 
 def test_last_manifest_is_released_before_the_duplicate_pass(tmp_path: Path, monkeypatch):
