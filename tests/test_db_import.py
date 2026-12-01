@@ -1187,6 +1187,24 @@ def test_backup_published_readback_mismatch(tmp_path: Path, capsys, monkeypatch)
     assert target.read_bytes() == source.read_bytes()
 
 
+def test_backup_private_long_readback_mismatch(tmp_path: Path, capsys, monkeypatch):
+    database, target, source = _force_target(tmp_path, capsys)
+
+    def extend(stage):
+        staged = stage.path / "backup.bak"
+        staged.write_bytes(staged.read_bytes() + b"extra")
+
+    monkeypatch.setattr(db_import, "_before_private_backup_readback", extend)
+    code, lines = _import_lines(database, target, capsys)
+    assert code == 2
+    assert lines == [
+        "ERROR: db-import: backup does not match the destination bytes; nothing was replaced.",
+        "Nothing was written.",
+    ]
+    assert not target.with_name(target.name + ".bak").exists()
+    assert target.read_bytes() == source.read_bytes()
+
+
 def test_backup_published_long_readback_mismatch(tmp_path: Path, capsys, monkeypatch):
     database, target, source = _force_target(tmp_path, capsys)
 
