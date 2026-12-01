@@ -19,6 +19,7 @@ import hashlib
 import json
 import os
 import shutil
+import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -34,6 +35,7 @@ from runevidence.manifest import dump_manifest, load_manifest
 from runevidence.models import Manifest05
 from runevidence.tensorboard_events import MAX_SUMMARY_BYTES
 from runevidence.workspace import WORKSPACE_FILENAME, load_workspace
+from runevidence.workspace import _PathIndex, _preflight, discover, PROCESS_FLOOR_MB
 from runevidence.workspace_graph import (
     build_graph,
     claim_states,
@@ -272,6 +274,82 @@ def _document_bytes(document: dict[str, Any]) -> bytes:
     return json.dumps(document, separators=(",", ":"), ensure_ascii=True).encode(
         "utf-8"
     )
+
+
+# --- discover fixtures -----------------------------------------------------
+
+DISCOVER_CJK = "\u4e2d"
+DISCOVER_CHAIN_DEPTH = 9
+DISCOVER_CHAIN_COMPONENT = DISCOVER_CJK * 84  # 252 UTF-8 bytes, under the 255 limit
+DISCOVER_BOUNDARY_LEAVES = 700
+
+
+def build_discover_boundary(root: Path, leaves: int = DISCOVER_BOUNDARY_LEAVES) -> None:
+    """The boundary shape: a root key, a 9-deep chain and ``leaves`` at depth 10.
+
+    Every component is long CJK text so the retained path strings dominate the
+    payload, which is what drives the nesting cap.
+    """
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "runevidence.json").write_text(
+        json.dumps(_member_manifest("root"), sort_keys=True), encoding="utf-8"
+    )
+    current = root
+    for depth in range(DISCOVER_CHAIN_DEPTH):
+        current = current / DISCOVER_CHAIN_COMPONENT
+        current.mkdir()
+        (current / "runevidence.json").write_text(
+            json.dumps(_member_manifest(f"chain-{depth}"), sort_keys=True),
+            encoding="utf-8",
+        )
+    for leaf in range(leaves):
+        folder = current / (DISCOVER_CJK * 80 + f"{leaf:03d}")
+        folder.mkdir()
+        (folder / "runevidence.json").write_text(
+            json.dumps(_member_manifest(f"leaf-{leaf}"), sort_keys=True),
+            encoding="utf-8",
+        )
+
+
+def build_discover_fan(root: Path) -> None:
+    """The RFC fan: root, 62 chain keys and 9,937 leaves at depth 63."""
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "runevidence.json").write_text(
+        json.dumps(_member_manifest("root"), sort_keys=True), encoding="utf-8"
+    )
+    current = root
+    for depth in range(62):
+        current = current / f"c{depth:02d}"
+        current.mkdir()
+        (current / "runevidence.json").write_text(
+            json.dumps(_member_manifest(f"chain-{depth}"), sort_keys=True),
+            encoding="utf-8",
+        )
+    for leaf in range(9_937):
+        folder = current / f"l{leaf:031d}"
+        folder.mkdir()
+        (folder / "runevidence.json").write_text(
+            json.dumps(_member_manifest(f"leaf-{leaf}"), sort_keys=True),
+            encoding="utf-8",
+        )
+
+
+def build_discover_last_manifest(root: Path, source_bytes: int) -> None:
+    """A valid root manifest plus one child padded to ``source_bytes``."""
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "runevidence.json").write_text(
+        json.dumps(_member_manifest("root"), sort_keys=True), encoding="utf-8"
+    )
+    child = root / "z-padded"
+    child.mkdir()
+    core = json.dumps(_member_manifest("padded"), sort_keys=True).encode("utf-8")
+    padding = source_bytes - len(core)
+    if padding < 0:
+        raise AssertionError("the padded manifest is smaller than its JSON")
+    with (child / "runevidence.json").open("wb") as handle:
+        handle.write(core)
+        handle.write(b" " * padding)
+
 
 
 # --- session fixtures ------------------------------------------------------
@@ -528,6 +606,18 @@ class ScaleFixtures:
             self._document_root = self._charge(build)
         return self._document_root
 
+    def discover_root(self, name: str, builder) -> Path:
+        if name in self._roots:
+            return self._roots[name]
+
+        def build() -> Path:
+            root = self.roots / name
+            builder(root)
+            return root
+
+        self._roots[name] = self._charge(build)
+        return self._roots[name]
+
     def write_spec(self, name: str, spec: dict[str, Any]) -> Path:
         path = self.specs / f"{name}.json"
         path.write_text(json.dumps(spec), encoding="utf-8")
@@ -719,6 +809,54 @@ def _prepare_tag_inventory(spec: dict[str, Any]) -> Plan:
     return Plan(operation, describe)
 
 
+def _discover_facts(root: Path) -> dict[str, Any]:
+    """The exact P, n and predicted peak, recomputed off the measured window."""
+    result = discover(root)
+    index = _PathIndex()
+    for order, item in enumerate(result.members):
+        resolved = root if item.path == "." else root / item.path
+        if not index.insert(resolved.resolve(), item.path, order):
+            return {"P": 0, "predicted_mb": None, "f0_mb": PROCESS_FLOOR_MB,
+                    "refused": "construction"}
+    preflight = _preflight(index, result.members, [], str(result.root))
+    return {
+        "P": preflight.p,
+        "n": preflight.n,
+        "c": preflight.c,
+        "predicted_mb": preflight.predicted_mb,
+        "predicted_ref_mb": preflight.predicted_ref_mb,
+        "f0_mb": PROCESS_FLOOR_MB,
+    }
+
+
+def _prepare_discover(spec: dict[str, Any]) -> Plan:
+    root = Path(spec["root"]).resolve()
+    flow = spec.get("discover_flow", "json")
+    facts = _discover_facts(root)
+    if flow == "init":
+        arguments = ["init", str(root)]
+    elif flow == "text":
+        arguments = ["discover", str(root)]
+    else:
+        arguments = ["discover", "--json", str(root)]
+
+    def operation() -> int:
+        from runevidence.rungraph_cli import main
+
+        saved = sys.stdout
+        with open(os.devnull, "w", encoding="utf-8") as sink:
+            sys.stdout = sink
+            try:
+                return main(arguments)
+            finally:
+                sys.stdout = saved
+
+    def describe(code: int) -> dict[str, Any]:
+        return {**facts, "exit_code": code, "flow": flow}
+
+    return Plan(operation, describe)
+
+
 def _prepare_contract_sleep(spec: dict[str, Any]) -> Plan:
     time.sleep(float(spec.get("prepare_seconds", 0.0)))
 
@@ -892,6 +1030,8 @@ _PREPARE: dict[str, Callable[[dict[str, Any]], Plan]] = {
     "v3_claims": _prepare_workspace_claims,
     "v4_tags": _prepare_tag_inventory,
     "contract_sleep": _prepare_contract_sleep,
+    "discover_boundary": _prepare_discover,
+    "discover_fan": _prepare_discover,
     "fingerprint_500k": _prepare_fingerprint,
     "fingerprint_195k_compare": _prepare_fingerprint_compare,
     "fingerprint_depth_480": _prepare_fingerprint_depth,
@@ -942,8 +1082,43 @@ def _probe_reset_proof(spec: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-_PROBES: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
-    "reset_proof": _probe_reset_proof,
+def _probe_discover_last_manifest(spec: dict[str, Any]) -> dict[str, Any]:
+    """VmRSS after the member loop with the last manifest kept and released."""
+    import gc
+
+    from runevidence import workspace as workspace_module
+
+    root = Path(spec["root"])
+    source_bytes = int(spec["source_bytes"])
+    build_discover_last_manifest(root, source_bytes)
+    real_load = workspace_module.load_manifest
+    kept = []
+
+    def keep(path):
+        loaded = real_load(path)
+        kept.append(loaded)
+        return loaded
+
+    workspace_module.load_manifest = keep
+    try:
+        discover(root)
+        control_rss, _ = scale_harness.read_vm()
+    finally:
+        workspace_module.load_manifest = real_load
+        kept.clear()
+    gc.collect()
+    result = discover(root)
+    released_rss, _ = scale_harness.read_vm()
+    return {
+        "control_rss_kb": control_rss,
+        "released_rss_kb": released_rss,
+        "source_bytes": source_bytes,
+        "errors": len(result.errors),
+    }
+
+
+_PROBES: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {    "reset_proof": _probe_reset_proof,
+    "discover_last_manifest": _probe_discover_last_manifest,
 }
 
 

@@ -313,6 +313,114 @@ def test_v4_tag_inventory(scale_fixtures):
     assert sorted(facts["rows"]) == sorted(expected)
 
 
+# --- discover: the nesting preflight rows ----------------------------------
+
+
+DISCOVER_PEAK_MB = 300.0
+
+
+def _assert_discover_report(report: dict, *, peak_mb: float = DISCOVER_PEAK_MB,
+                            wall_s: float | None = None) -> None:
+    """A discover row asserts the absolute post-reset peak, not a delta."""
+    assert harness.REPORT_KEYS <= set(report), sorted(report)
+    assert report["outcome"] == "ok", report
+    assert report["reset_gap_kb"] <= harness.RESET_TOLERANCE_KB, report
+    assert report["peak_kb"] / 1024.0 <= peak_mb, report
+    assert report["facts"]["f0_mb"] == 35.2, report["facts"]
+    if wall_s is not None:
+        assert report["seconds"] <= wall_s, report
+
+
+def _discover_measure(scale_fixtures, name: str, root: Path, *, vector: str,
+                      flow: str, operation_deadline_s: float):
+    return _measure(
+        scale_fixtures,
+        name,
+        root,
+        vector=vector,
+        prepare_budget_s=600,
+        operation_deadline_s=operation_deadline_s,
+        extra={"discover_flow": flow},
+    )
+
+
+def test_discover_boundary_json(scale_fixtures):
+    root = scale_fixtures.discover_root(
+        "discover-boundary-json", vectors.build_discover_boundary
+    )
+    report = _discover_measure(
+        scale_fixtures,
+        "discover-boundary-json",
+        root,
+        vector="discover_boundary",
+        flow="json",
+        operation_deadline_s=300,
+    )
+    _assert_discover_report(report, wall_s=300)
+    facts = report["facts"]
+    assert facts["flow"] == "json"
+    assert facts["P"] == 7_045
+    assert facts["predicted_mb"] <= 200.0, facts
+    assert facts["exit_code"] == 2
+
+
+def test_discover_boundary_init(scale_fixtures):
+    root = scale_fixtures.discover_root(
+        "discover-boundary-init", vectors.build_discover_boundary
+    )
+    report = _discover_measure(
+        scale_fixtures,
+        "discover-boundary-init",
+        root,
+        vector="discover_boundary",
+        flow="init",
+        operation_deadline_s=300,
+    )
+    _assert_discover_report(report, wall_s=300)
+    facts = report["facts"]
+    assert facts["flow"] == "init"
+    assert facts["predicted_mb"] <= 200.0, facts
+    assert facts["exit_code"] == 2
+
+
+def test_discover_fan_refuses_before_emission(scale_fixtures):
+    root = scale_fixtures.discover_root("discover-fan", vectors.build_discover_fan)
+    report = _discover_measure(
+        scale_fixtures,
+        "discover-fan",
+        root,
+        vector="discover_fan",
+        flow="json",
+        operation_deadline_s=600,
+    )
+    _assert_discover_report(report, wall_s=600)
+    facts = report["facts"]
+    assert facts["P"] == 627_984
+    assert facts["predicted_mb"] > 200.0, facts
+    assert facts["exit_code"] == 2
+
+
+@pytest.mark.parametrize("size_mb", [160, 180])
+def test_discover_last_manifest_release(scale_fixtures, size_mb):
+    root = scale_fixtures.scratch_root(f"discover-last-{size_mb}")
+    spec_path = scale_fixtures.write_spec(
+        f"discover-last-{size_mb}",
+        {
+            "mode": "probe",
+            "probe": "discover_last_manifest",
+            "root": str(root),
+            "source_bytes": size_mb * 1024 * 1024,
+        },
+    )
+    report = _child(spec_path, time.monotonic() + 900, 0, fixed_timeout_s=900)
+    assert report["outcome"] == "ok", report
+    facts = report["facts"]
+    assert facts["errors"] == 1, facts
+    assert facts["control_rss_kb"] > 150 * 1024, facts
+    assert facts["released_rss_kb"] < 50 * 1024, facts
+    assert facts["control_rss_kb"] - facts["released_rss_kb"] > 100 * 1024, facts
+
+
 # --- the reset proof ------------------------------------------------------
 
 

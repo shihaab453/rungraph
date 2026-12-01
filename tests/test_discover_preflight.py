@@ -1,0 +1,798 @@
+"""The discover nesting preflight: trie, construction guard and exact count.
+
+The rows follow ``docs/discover-preflight-budget-rfc.md`` (v13). The model
+constants, the two fixed refusal texts and the size model are imported from
+``runevidence.workspace`` so a test can never drift from the production
+numbers.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+import random
+import weakref
+from pathlib import Path, PurePosixPath, PureWindowsPath
+
+import pytest
+
+import runevidence.workspace as workspace_module
+from runevidence.workspace import (
+    CONSTRUCTION_LIMIT_BYTES,
+    CONSTRUCTION_REFUSAL,
+    ERROR_SLOT_BYTES,
+    KEY_SLOT_BYTES,
+    MEMBER_FIXED_BYTES,
+    MEMBER_JSON_TOKEN_BYTES,
+    MEMBER_SLOT_BYTES,
+    NESTED_FRAMING_BYTES,
+    NESTING_BUDGET_MB,
+    NESTING_REFUSAL,
+    PROCESS_FLOOR_MB,
+    STRING_HEADER_ASCII,
+    STRING_HEADER_WIDE,
+    TRIE_ANCHOR_BYTES,
+    TRIE_EDGE_BYTES,
+    TRIE_NODE_BYTES,
+    DiscoveredMember,
+    _PathIndex,
+    _component_key,
+    _discover_payload_length,
+    _init_envelope_length,
+    _internal,
+    _json_escape_length,
+    _json_string_length,
+    _preflight,
+    _string_width,
+    discover,
+)
+from runevidence.rungraph_cli import main
+
+MANIFEST = '{"schema_version": "0.1", "project": {"id": "p", "name": "p"}}'
+CJK = "\u4e2d"
+
+
+def make_manifest(folder: Path) -> None:
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "runevidence.json").write_text(MANIFEST, encoding="utf-8")
+
+
+def build_index(paths, relatives, *, windows: bool = False, limit: int | None = None,
+                monkeypatch=None):
+    """Build the production trie from synthetic resolved paths."""
+    index = _PathIndex(windows=windows)
+    path_type = PureWindowsPath if windows else PurePosixPath
+    for order, (path, relative) in enumerate(zip(paths, relatives)):
+        assert index.insert(path_type(path), relative, order)
+        if limit is not None and index.g_bytes > limit:
+            break
+    return index
+
+
+def member_of(relative: str, order: int) -> DiscoveredMember:
+    return DiscoveredMember(
+        path=relative,
+        id="prov-root" if relative == "." else f"prov-{order}",
+        stable=False,
+        loads=True,
+        schema_version="0.1",
+    )
+
+
+def flat_index(count: int = 10_000):
+    index = _PathIndex(windows=False)
+    assert index.insert(PurePosixPath("/"), ".", 0)
+    for order in range(1, count):
+        name = f"k{order:05d}"
+        assert index.insert(PurePosixPath("/" + name), name, order)
+    return index
+
+
+def fan_index():
+    """The RFC fan: root, 62 chain keys of 3 characters, 9,937 leaves of 32."""
+    index = _PathIndex(windows=False)
+    prefix = ["p%d" % number for number in range(5)]
+    base = "/" + "/".join(prefix)
+    # The five workspace-prefix components live above the root key.
+    assert index.insert(PurePosixPath(base), ".", 0)
+    chain = [f"c{number:02d}" for number in range(62)]
+    for depth in range(1, 63):
+        relative = "/".join(chain[:depth])
+        assert index.insert(PurePosixPath(base + "/" + relative), relative, depth)
+    for leaf in range(9_937):
+        name = f"l{leaf:031d}"
+        relative = "/".join(chain + [name])
+        assert index.insert(PurePosixPath(base + "/" + relative), relative, 63 + leaf)
+    return index
+
+
+# --- the size model --------------------------------------------------------
+
+
+def test_internal_uses_the_documented_header_and_width():
+    assert _internal("/") == 50
+    assert _internal("D:") == 51
+    assert _internal("D:\\") == 52
+    assert _internal("") == 49
+    assert _internal("a" * 100) == STRING_HEADER_ASCII + 100
+    assert _internal("\u00e9") == STRING_HEADER_WIDE + 2
+    assert _internal("\U0001f600") == STRING_HEADER_WIDE + 4
+    assert _string_width("") == 1
+    assert _string_width("a") == 1
+    assert _string_width("\u4e2d") == 2
+    assert _string_width("\U0001f600") == 4
+
+
+def test_json_lengths_match_the_encoder():
+    for text in ["", "a", '"', "\\", "\n", "\u0001", "\u00e9", CJK, "\U0001f600", "a\"b\\c"]:
+        assert _json_string_length(text) == len(json.dumps(text))
+    assert _json_escape_length("\u00e9") == 6
+    assert _json_escape_length("\U0001f600") == 12
+    assert _json_escape_length('"') == 2
+    assert _json_escape_length("\\") == 2
+    assert _json_escape_length("\n") == 2
+
+
+def test_discover_payload_length_matches_the_rendered_payload(tmp_path: Path):
+    make_manifest(tmp_path)
+    make_manifest(tmp_path / "a")
+    make_manifest(tmp_path / "a" / "b")
+    make_manifest(tmp_path / CJK)
+    result = discover(tmp_path)
+    payload = {
+        "format": "rungraph-discover",
+        "version": "0.1",
+        "root": str(result.root),
+        "members": [
+            {
+                "path": item.path,
+                "id": item.id,
+                "stable": item.stable,
+                "loads": item.loads,
+                "schema_version": item.schema_version,
+                "duplicate": item.duplicate,
+                "error": item.error,
+                "check": None,
+            }
+            for item in result.members
+        ],
+        "errors": result.errors,
+        "exit_code": result.exit_code,
+    }
+    assert _discover_payload_length(
+        str(result.root),
+        result.members,
+        [],
+        len(result.errors),
+        sum(_json_string_length(error) for error in result.errors),
+    ) == len(json.dumps(payload, indent=2, sort_keys=False))
+
+
+def test_init_envelope_length_matches_the_rendered_envelope():
+    for message in [NESTING_REFUSAL, CONSTRUCTION_REFUSAL, "a; b; c", CJK * 3]:
+        payload = {
+            "format": "rungraph-error",
+            "version": "0.1",
+            "command": "init",
+            "error": {"code": "discovery", "message": message},
+            "exit_code": 2,
+        }
+        assert _init_envelope_length(_json_string_length(message)) == len(
+            json.dumps(payload, indent=2, sort_keys=False)
+        )
+
+
+# --- the component trie ----------------------------------------------------
+
+
+def test_flat_trie_counts_one_ancestor_per_key():
+    index = flat_index(10_000)
+    preflight = _preflight(index, [], [], "/")
+    assert preflight.n == 10_000
+    assert preflight.p == 9_999
+    for slot in range(1, preflight.n):
+        assert list(index._ancestor_slots(slot)) == [0]
+    assert preflight.c == 9_999
+
+
+def test_deep_fan_counts_the_corrected_pairs():
+    index = fan_index()
+    preflight = _preflight(index, [], [], "/r")
+    assert preflight.n == 10_000
+    assert preflight.c == 10_004
+    assert preflight.p == 627_984
+    assert preflight.chars / (1024 * 1024) == pytest.approx(260.24, abs=0.01)
+
+
+def test_parent_index_is_below_the_child_index():
+    index = flat_index(200)
+    for number, node in enumerate(index.nodes):
+        assert node.parent < number
+
+
+def test_collapse_keeps_the_first_slot_and_the_last_folder():
+    index = _PathIndex(windows=False)
+    assert index.insert(PurePosixPath("/"), ".", 0)
+    assert index.insert(PurePosixPath("/x"), "x", 1)
+    assert index.insert(PurePosixPath("/y"), "y", 2)
+    assert index.insert(PurePosixPath("/x"), "x-later", 3)
+    assert index.paths == [".", "x-later", "y"]
+    assert index.folders == [0, 3, 2]
+    preflight = _preflight(index, [], [], "/")
+    assert preflight.n == 3
+    assert preflight.p == 2
+
+
+def test_windows_component_key_is_str_lower():
+    assert _component_key("\u0130", True) == "\u0130".lower()
+    assert _component_key("\u0130", False) == "\u0130"
+    assert _component_key("Strasse", True) == "strasse"
+    # The delivered PureWindowsPath comparison agrees with str.lower here.
+    assert PureWindowsPath("\u0130") == PureWindowsPath("\u0130".lower())
+
+
+def test_windows_strasse_differential():
+    paths = [r"C:\\", r"C:\Strasse", r"C:\Stra\u00dfe", r"C:\Strasse\child", r"C:\Stra\u00dfe\child"]
+    relatives = [".", "Strasse", "Stra\u00dfe", "Strasse/child", "Stra\u00dfe/child"]
+    with_root = _preflight(build_index(paths, relatives, windows=True), [], [], "C:\\")
+    assert (with_root.n, with_root.p) == (5, 6)
+    without_root = _preflight(
+        build_index(paths[1:], relatives[1:], windows=True), [], [], "C:\\"
+    )
+    assert (without_root.n, without_root.p) == (4, 2)
+    # The casefold contrast: folding the two spellings merges the pair.
+    folded = [r"C:\\", r"C:\strasse", r"C:\strasse", r"C:\strasse\child", r"C:\strasse\child"]
+    folded_root = _preflight(build_index(folded, relatives, windows=True), [], [], "C:\\")
+    assert (folded_root.n, folded_root.p) == (3, 3)
+    folded_plain = _preflight(
+        build_index(folded[1:], relatives[1:], windows=True), [], [], "C:\\"
+    )
+    assert (folded_plain.n, folded_plain.p) == (2, 1)
+
+
+def test_windows_i_dot_differential():
+    dotted = "ai\u0307"
+    capital = "a\u0130"
+    junction_paths = [r"C:\\", "C:\\" + dotted, "C:\\" + capital, "C:\\" + capital]
+    junction_relatives = [".", dotted, capital, "b"]
+    junction = _preflight(
+        build_index(junction_paths, junction_relatives, windows=True), [], [], "C:\\"
+    )
+    assert (junction.n, junction.p) == (2, 1)
+    sibling_paths = [r"C:\\", "C:\\" + capital, "C:\\ai"]
+    sibling_relatives = [".", capital, "ai"]
+    siblings = _preflight(
+        build_index(sibling_paths, sibling_relatives, windows=True), [], [], "C:\\"
+    )
+    assert (siblings.n, siblings.p) == (3, 2)
+
+
+def test_posix_and_macos_keys_are_exact():
+    index = build_index(["/r", "/r/a", "/r/A"], [".", "a", "A"], windows=False)
+    preflight = _preflight(index, [], [], "/r")
+    assert preflight.n == 3
+    assert preflight.p == 2
+    # macOS resolve() does not canonicalize case, so the casefold branch stays off.
+    assert workspace_module._is_case_insensitive() is False
+
+
+def test_multi_root_reads_the_two_anchor_tokens():
+    paths = [r"C:\work", r"D:\\", r"D:\child"]
+    relatives = ["work", ".", "child"]
+    index = build_index(paths, relatives, windows=True)
+    preflight = _preflight(index, [], [], "C:\\work")
+    assert (preflight.v, preflight.c, preflight.n, preflight.p) == (2, 2, 3, 1)
+    assert preflight.trie_bytes == 1_005 + 209
+    # Without the C: anchor the tree is single-volume and folds.
+    folded = build_index(paths[1:], relatives[1:], windows=True)
+    folded_preflight = _preflight(folded, [], [], "D:\\")
+    assert (folded_preflight.v, folded_preflight.c, folded_preflight.n, folded_preflight.p) == (
+        0,
+        1,
+        2,
+        1,
+    )
+
+
+def test_single_volume_root_can_be_a_key():
+    index = build_index([r"D:\\", r"D:\a"], [".", "a"], windows=True)
+    preflight = _preflight(index, [], [], "D:\\")
+    assert (preflight.v, preflight.c, preflight.n, preflight.p) == (0, 1, 2, 1)
+    assert index.trie_bytes == 73 + 51 + TRIE_ANCHOR_BYTES + _internal("a")
+
+
+# --- the construction guard ------------------------------------------------
+
+
+def test_component_write_bounds_are_ceilings_not_fixed_charges():
+    def component_write(component: str) -> int:
+        index = build_index([r"C:\\"], ["."], windows=True)
+        before = index.trie_bytes
+        assert index.insert(PureWindowsPath("C:/" + component), "x", 1)
+        return index.trie_bytes - before
+
+    assert component_write("\u0130" * 255) == 1_329
+    assert component_write("\U0001f600" + "a" * 253) == 1_325
+    assert component_write("\U0001f600" * 127 + "a") == 821
+    assert component_write("\u0130" * 253 + "\U0001f600") == 2_337
+
+
+def test_cached_path_bounds():
+    assert _internal("\U0001f600" + "\u4e2d" * 32_765) == 131_140
+    assert _internal("\U0001f600" * 16_383 + "\u4e2d") == 65_612
+    assert _internal("\u4e2d" * 32_767) == 65_610
+    assert _internal("\U0001f600" + "a" * 4_092) == 16_448
+    assert _internal("\U0001f600" + "a" * 3_981 + "/" * 15) == 16_064
+    assert _internal("\udc80" * 4_096) == 8_268
+    assert _internal("\udc80" * 4_094) == 8_264
+    assert _internal("\U0001f600" + "a" * 1_279 + "/" * 7) == 5_224
+
+
+def test_cached_path_is_charged_at_insert():
+    index = build_index(["/r"], ["."], windows=False)
+    before = index.cache_bytes
+    long_path = "\U0001f600" + "\u4e2d" * 32_765
+    assert index.insert(PurePosixPath("/r/a"), long_path, 1)
+    assert index.cache_bytes - before == KEY_SLOT_BYTES + 131_140
+
+
+def test_a_crossed_write_is_discarded(monkeypatch):
+    monkeypatch.setattr(workspace_module, "CONSTRUCTION_LIMIT_BYTES", 500)
+    index = build_index(["/r"], ["."], windows=False)
+    retained = index.g_bytes
+    slots = index.n
+    assert index.insert(PurePosixPath("/r/a"), "a", 1) is False
+    assert index.g_bytes == retained
+    assert index.n == slots
+
+
+def test_construction_crossing_is_the_cached_path():
+    index = _PathIndex(windows=False)
+    first_components = []
+    for chain in range(1_002):
+        first = f"k{chain:011d}"
+        tail = ["a"] + ["bb"] * 498 if chain < 592 else ["bb"] * 499
+        components = [first] + tail
+        first_components.append(components)
+        relative = "/".join(components)
+        assert index.insert(PurePosixPath("/" + relative), relative, chain)
+    assert index.g_bytes == 143_862_091
+    final = ["z" * 12] + ["ccc"] * 7 + ["dd"] * 492
+    final_relative = "/".join(final)
+    assert len(final_relative) == 1_516
+    assert index.insert(PurePosixPath("/" + final_relative), final_relative, 1_002) is False
+    assert index.trie_bytes == 142_435_568
+    assert index.cache_bytes == 1_568_548
+    assert index.g_bytes == 144_004_116
+    assert index.g_bytes - KEY_SLOT_BYTES == 144_004_108
+    assert index.g_bytes + 1_565 > CONSTRUCTION_LIMIT_BYTES
+    assert index.n == 1_003
+    # A guard that charges only the component writes sees the component base.
+    assert index.trie_bytes + KEY_SLOT_BYTES * 1_003 + 1_560_524 <= CONSTRUCTION_LIMIT_BYTES
+    assert len(CONSTRUCTION_REFUSAL) == 52
+
+
+def test_v7_replay_is_fourteen_thousand_bytes_under():
+    index = _PathIndex(windows=False)
+    counts = [8_197 // 1_002 + (1 if number < 8_197 % 1_002 else 0) for number in range(1_002)]
+    for chain, ones in enumerate(counts):
+        components = [f"k{chain:011d}"] + ["a"] * ones + ["bb"] * (499 - ones)
+        relative = "/".join(components)
+        assert index.insert(PurePosixPath("/" + relative), relative, chain)
+    final = ["z" * 12] + ["ccc"] * 7 + ["dd"] * 492
+    relative = "/".join(final)
+    assert index.insert(PurePosixPath("/" + relative), relative, 1_002)
+    # The v7 reference predates the 50 B single-volume root-string charge.
+    assert index.g_bytes - _internal("/") == 143_990_421
+    assert CONSTRUCTION_LIMIT_BYTES - (index.g_bytes - _internal("/")) == 14_016
+
+
+def test_a_small_trie_passes_the_construction_cap():
+    index = flat_index(220)
+    preflight = _preflight(index, [], [], "/")
+    assert index.g_bytes < 1024 * 1024
+    assert preflight.p == 219
+
+
+# --- the count and the two decisions --------------------------------------
+
+
+def test_accept_and_refuse_boundary_pair():
+    def build(leaves: int):
+        index = _PathIndex(windows=False)
+        chain = [CJK * 84 for _ in range(9)]
+        members = []
+        assert index.insert(PurePosixPath("/r"), ".", 0)
+        members.append(member_of(".", 0))
+        for depth in range(1, 10):
+            relative = "/".join(chain[:depth])
+            assert index.insert(PurePosixPath("/r/" + relative), relative, depth)
+            members.append(member_of(relative, depth))
+        for leaf in range(leaves):
+            relative = "/".join(chain + [f"{CJK * 84}{leaf:03d}"])
+            assert index.insert(PurePosixPath("/r/" + relative), relative, 10 + leaf)
+            members.append(member_of(relative, 10 + leaf))
+        return index, members
+
+    accepted_index, accepted_members = build(700)
+    accepted = _preflight(accepted_index, accepted_members, [], "/r")
+    assert accepted.p == 7_045
+    assert accepted.predicted_mb <= 200.0
+    refused_index, refused_members = build(710)
+    refused = _preflight(refused_index, refused_members, [], "/r")
+    assert refused.p == 7_145
+    assert refused.predicted_mb > 200.0
+    assert refused.predicted_ref_mb <= 200.0
+
+
+def test_p0_invalid_rows_stay_unenforced():
+    index = _PathIndex(windows=False)
+    members = []
+    errors = []
+    for number in range(220):
+        name = f"m{number:03d}"
+        assert index.insert(PurePosixPath("/r/" + name), name, number)
+        item = member_of(name, number)
+        item.schema_version = None
+        item.loads = False
+        item.error = "x" * 4_000
+        members.append(item)
+        errors.append(f"{name}: {item.error}")
+    preflight = _preflight(index, members, errors, "/r")
+    assert preflight.p == 0
+    assert preflight.predicted_mb > PROCESS_FLOOR_MB
+    # A P=0 tree is never refused by the nesting cap and passes construction.
+    assert index.g_bytes < 1024 * 1024
+
+
+def test_p0_load_error_payload_is_unenforced(tmp_path: Path, monkeypatch):
+    # No manifest at the workspace root, so the tree has no nested pair.
+    for number in range(3):
+        make_manifest(tmp_path / f"m{number}")
+    monkeypatch.setattr(workspace_module, "NESTING_BUDGET_MB", 0.0)
+    result = discover(tmp_path)
+    assert NESTING_REFUSAL not in result.errors
+    assert all("nested manifest" not in error for error in result.errors)
+
+
+def test_refusal_follows_the_duplicate_pass(tmp_path: Path, monkeypatch):
+    pytest.importorskip("os")
+    if not hasattr(os, "link"):
+        pytest.skip("hardlinks unavailable")
+    make_manifest(tmp_path / "a")
+    make_manifest(tmp_path / "b")
+    os.unlink(tmp_path / "b" / "runevidence.json")
+    os.link(tmp_path / "a" / "runevidence.json", tmp_path / "b" / "runevidence.json")
+    make_manifest(tmp_path / "a" / "child")
+    monkeypatch.setattr(workspace_module, "NESTING_BUDGET_MB", 0.0)
+    result = discover(tmp_path)
+    assert result.errors[0].startswith("duplicate manifest:")
+    assert result.errors[-1] == NESTING_REFUSAL
+    assert len(result.errors) == 2
+    assert [item.path for item in result.members] == ["a", "a/child", "b"]
+    assert result.exit_code == 2
+
+
+def test_accepted_emission_matches_the_delivered_loop(tmp_path: Path):
+    make_manifest(tmp_path)
+    for name in ["a", "a/b", "a/b/c", "d", "d/e"]:
+        make_manifest(tmp_path / name)
+    result = discover(tmp_path)
+    assert result.errors == delivered_nested_errors(tmp_path)
+    assert result.exit_code == 2
+
+
+def delivered_nested_errors(root: Path) -> list[str]:
+    """The delivered O(n^2) nested loop, kept as the reference for one test."""
+    folders = workspace_module._iter_manifest_folders(root)
+    resolved = {folder.resolve(): folder for folder in folders}
+    errors = []
+    for outer in resolved:
+        for inner in resolved:
+            if inner != outer and outer in inner.parents:
+                errors.append(
+                    f"nested manifest: {resolved[inner].relative_to(root).as_posix()!r} "
+                    f"is inside {resolved[outer].relative_to(root).as_posix()!r}"
+                )
+    return errors
+
+
+def test_twenty_five_random_trees_match_the_delivered_loop(tmp_path: Path):
+    rng = random.Random(20261201)
+    for trial in range(25):
+        root = tmp_path / f"tree{trial}"
+        root.mkdir()
+        depth = rng.randint(1, 4)
+        paths = ["."]
+        for _ in range(rng.randint(0, 8)):
+            parts = [rng.choice("abcd") for _ in range(rng.randint(1, depth))]
+            paths.append("/".join(parts))
+        for relative in set(paths):
+            make_manifest(root if relative == "." else root / relative)
+        expected = delivered_nested_errors(root)
+        result = discover(root)
+        assert result.errors == expected, (trial, result.errors, expected)
+
+
+def test_seam_calls_are_zero_n_and_twice_n(tmp_path: Path, monkeypatch):
+    calls = {"count": 0}
+    original = _PathIndex._ancestor_slots
+
+    def counted(self, slot):
+        calls["count"] += 1
+        return original(self, slot)
+
+    monkeypatch.setattr(_PathIndex, "_ancestor_slots", counted)
+    make_manifest(tmp_path)
+    for name in ["a", "a/b", "c"]:
+        make_manifest(tmp_path / name)
+
+    result = discover(tmp_path)
+    assert result.exit_code == 2
+    expected_n = 4
+    assert calls["count"] == 2 * expected_n
+
+    calls["count"] = 0
+    monkeypatch.setattr(workspace_module, "NESTING_BUDGET_MB", 0.0)
+    discover(tmp_path)
+    assert calls["count"] == expected_n
+
+    calls["count"] = 0
+    monkeypatch.setattr(workspace_module, "CONSTRUCTION_LIMIT_BYTES", 200)
+    result = discover(tmp_path)
+    assert result.errors == [CONSTRUCTION_REFUSAL]
+    assert calls["count"] == 0
+
+
+def test_the_nesting_phase_never_walks_parents(tmp_path: Path, monkeypatch):
+    make_manifest(tmp_path)
+    for name in ["a", "a/b"]:
+        make_manifest(tmp_path / name)
+
+    original = Path.parents
+    active = {"on": False}
+
+    def guarded(self):
+        if active["on"]:
+            raise AssertionError("Path.parents is not part of the nesting phase")
+        return original.__get__(self, type(self))
+
+    original_seam = _PathIndex._ancestor_slots
+
+    def seam(self, slot):
+        active["on"] = True
+        try:
+            yield from original_seam(self, slot)
+        finally:
+            active["on"] = False
+
+    monkeypatch.setattr(Path, "parents", property(guarded))
+    monkeypatch.setattr(_PathIndex, "_ancestor_slots", seam)
+    result = discover(tmp_path)
+    assert any("nested manifest" in error for error in result.errors)
+
+    source = Path(workspace_module.__file__).read_text(encoding="utf-8")
+    start = source.index("def _preflight(")
+    end = source.index("def _iter_manifest_folders(")
+    assert ".parents" not in source[start:end]
+
+
+def test_count_metadata_is_released_before_the_pair_index():
+    source = Path(workspace_module.__file__).read_text(encoding="utf-8")
+    start = source.index("def _preflight(")
+    end = source.index("def _nested_messages(")
+    section = source[start:end]
+    assert section.index("del metadata") < section.index("pair_index =")
+
+
+def test_last_manifest_is_released_before_the_duplicate_pass(tmp_path: Path, monkeypatch):
+    make_manifest(tmp_path)
+    make_manifest(tmp_path / "a")
+    references = []
+    real_load = workspace_module.load_manifest
+    loads = {"count": 0}
+    expected = 2
+
+    def tracked(path):
+        loaded = real_load(path)
+        references.append(weakref.ref(loaded))
+        loads["count"] += 1
+        return loaded
+
+    real_lstat = os.lstat
+    seen = {"checked": False}
+
+    def probing_lstat(path, *args, **kwargs):
+        if (
+            not seen["checked"]
+            and loads["count"] >= expected
+            and os.fspath(path).endswith("runevidence.json")
+        ):
+            seen["checked"] = True
+            assert references, "no load was tracked"
+            assert references[-1]() is None, "the last LoadedManifest is still alive"
+        return real_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(workspace_module, "load_manifest", tracked)
+    monkeypatch.setattr(os, "lstat", probing_lstat)
+    result = discover(tmp_path)
+    assert seen["checked"], "the duplicate pass never ran"
+    assert result.exit_code == 2
+    assert len(result.errors) == 1
+
+
+def test_alias_members_are_charged_at_m():
+    """710 keys with 10,000 folder records: the alias shape refuses at m."""
+    index = _PathIndex(windows=False)
+    chain = [CJK * 84 for _ in range(9)]
+    members = []
+    assert index.insert(PurePosixPath("/r"), ".", 0)
+    members.append(member_of(".", 0))
+    for depth in range(1, 10):
+        relative = "/".join(chain[:depth])
+        assert index.insert(PurePosixPath("/r/" + relative), relative, depth)
+        members.append(member_of(relative, depth))
+    for leaf in range(700):
+        relative = "/".join(chain + [f"{CJK * 84}{leaf:03d}"])
+        assert index.insert(PurePosixPath("/r/" + relative), relative, 10 + leaf)
+        members.append(member_of(relative, 10 + leaf))
+    # 9,290 scanned junction aliases resolve to the same 710 keys.
+    for alias in range(9_290):
+        name = f"alias{alias:059d}"
+        members.append(
+            DiscoveredMember(
+                path=name, id="prov-" + "x" * 64, stable=False, loads=True,
+                schema_version="0.1",
+            )
+        )
+    # The duplicate pass emits one error per same-inode repeat.
+    duplicate = (
+        "duplicate manifest: " + repr("a" * 64) + " and " + repr("b" * 64)
+    )
+    last = "duplicate manifest: " + repr("a" * 64) + " and " + repr(CJK * 856 + "xyz")
+    assert len(duplicate) == 157
+    assert len(last) == 952
+    errors = [duplicate] * 9_289 + [last]
+    preflight = _preflight(index, members, errors, "/r")
+    assert preflight.n == 710
+    assert preflight.m == 10_000
+    assert preflight.member_bytes >= (MEMBER_SLOT_BYTES + MEMBER_FIXED_BYTES) * 10_000
+    assert preflight.error_bytes >= ERROR_SLOT_BYTES * 9_290
+    # 8m, 512m and 896m are charged at m, keys at n.
+    assert preflight.json_bytes > preflight.member_bytes + MEMBER_JSON_TOKEN_BYTES * 10_000
+    retained = (
+        preflight.trie_bytes
+        + preflight.cache_bytes
+        + preflight.member_bytes
+        + preflight.error_bytes
+    )
+    assert 29.0 <= retained / (1024 * 1024) <= 32.0
+    assert preflight.predicted_mb > 200.0
+
+
+def test_flat_accept_matches_the_delivered_members_and_errors(tmp_path: Path):
+    make_manifest(tmp_path)
+    for number in range(60):
+        make_manifest(tmp_path / f"m{number:02d}")
+    result = discover(tmp_path)
+    assert result.errors == delivered_nested_errors(tmp_path)
+    assert [item.path for item in result.members] == ["."] + [
+        f"m{number:02d}" for number in range(60)
+    ]
+    assert result.exit_code == 2
+
+
+def test_check_refusal_exit_parity(tmp_path: Path, monkeypatch):
+    check_manifest = {
+        "schema_version": "0.1",
+        "project": {"id": "p", "name": "p"},
+        "runs": [{"id": "r"}],
+        "artifacts": [
+            {"id": "data", "path": "data.csv", "sha256": "0" * 64, "size_bytes": 1}
+        ],
+        "results": [{"id": "acc", "run_id": "r", "name": "accuracy", "value": 0.9}],
+        "evidence": [
+            {"id": "claim", "claim": "d", "supports": ["data"], "contradicts": []}
+        ],
+    }
+    make_manifest(tmp_path)
+    (tmp_path / "runevidence.json").write_text(json.dumps(check_manifest))
+    make_manifest(tmp_path / "a")
+    (tmp_path / "a" / "runevidence.json").write_text(json.dumps(check_manifest))
+    monkeypatch.setattr(workspace_module, "NESTING_BUDGET_MB", 0.0)
+    code, output = run_cli(["discover", "--check", "--json", str(tmp_path)])
+    assert code == 1
+    payload = json.loads(output)
+    assert payload["errors"] == [NESTING_REFUSAL]
+    assert payload["exit_code"] == 1
+    code, output = run_cli(["discover", "--json", str(tmp_path)])
+    assert code == 2
+
+
+# --- the CLI surfaces ------------------------------------------------------
+
+
+def run_cli(argv):
+    stream = io.StringIO()
+    with contextlib.redirect_stdout(stream):
+        code = main(argv)
+    return code, stream.getvalue()
+
+
+def test_accepted_json_is_byte_identical_to_the_delivered_payload(tmp_path: Path):
+    make_manifest(tmp_path)
+    make_manifest(tmp_path / "a")
+    make_manifest(tmp_path / "a" / "b")
+    code, output = run_cli(["discover", "--json", str(tmp_path)])
+    assert code == 2
+    payload = json.loads(output)
+    assert payload["errors"] == delivered_nested_errors(tmp_path)
+    assert [member["path"] for member in payload["members"]] == [".", "a", "a/b"]
+
+
+def test_refused_json_has_one_error_and_exit_two(tmp_path: Path, monkeypatch):
+    make_manifest(tmp_path)
+    make_manifest(tmp_path / "a")
+    make_manifest(tmp_path / "a" / "b")
+    monkeypatch.setattr(workspace_module, "NESTING_BUDGET_MB", 0.0)
+    code, output = run_cli(["discover", "--json", str(tmp_path)])
+    assert code == 2
+    payload = json.loads(output)
+    assert payload["errors"] == [NESTING_REFUSAL]
+    assert payload["exit_code"] == 2
+
+
+def test_refused_init_envelope_and_force(tmp_path: Path, monkeypatch):
+    make_manifest(tmp_path)
+    make_manifest(tmp_path / "a")
+    make_manifest(tmp_path / "a" / "b")
+    monkeypatch.setattr(workspace_module, "NESTING_BUDGET_MB", 0.0)
+    code, output = run_cli(["init", str(tmp_path)])
+    assert code == 2
+    payload = json.loads(output)
+    assert payload["format"] == "rungraph-error"
+    assert payload["command"] == "init"
+    assert payload["error"]["code"] == "discovery"
+    assert payload["error"]["message"] == NESTING_REFUSAL
+    assert not (tmp_path / workspace_module.WORKSPACE_FILENAME).exists()
+
+    code, _ = run_cli(["init", str(tmp_path), "--force"])
+    assert code == 0
+    written = json.loads((tmp_path / workspace_module.WORKSPACE_FILENAME).read_text())
+    assert [member["path"] for member in written["members"]] == [".", "a", "a/b"]
+
+
+def test_refused_init_join_with_an_earlier_error(tmp_path: Path, monkeypatch):
+    if not hasattr(os, "link"):
+        pytest.skip("hardlinks unavailable")
+    make_manifest(tmp_path / "a")
+    make_manifest(tmp_path / "b")
+    os.unlink(tmp_path / "b" / "runevidence.json")
+    os.link(tmp_path / "a" / "runevidence.json", tmp_path / "b" / "runevidence.json")
+    make_manifest(tmp_path / "a" / "child")
+    monkeypatch.setattr(workspace_module, "NESTING_BUDGET_MB", 0.0)
+    code, output = run_cli(["init", str(tmp_path)])
+    assert code == 2
+    message = json.loads(output)["error"]["message"]
+    assert message.startswith("duplicate manifest:")
+    assert message.endswith("; " + NESTING_REFUSAL)
+
+
+def test_construction_refusal_is_fifty_two_bytes(tmp_path: Path, monkeypatch):
+    make_manifest(tmp_path)
+    make_manifest(tmp_path / "a")
+    monkeypatch.setattr(workspace_module, "CONSTRUCTION_LIMIT_BYTES", 100)
+    result = discover(tmp_path)
+    assert result.errors == [CONSTRUCTION_REFUSAL]
+    assert len(CONSTRUCTION_REFUSAL) == 52
+    assert len(NESTING_REFUSAL) == 51
+    assert NESTED_FRAMING_BYTES == 28
+    assert KEY_SLOT_BYTES == 8
+    assert ERROR_SLOT_BYTES == 9
+    assert TRIE_NODE_BYTES == 73
+    assert TRIE_EDGE_BYTES == 160
+    assert TRIE_ANCHOR_BYTES == 233
+    assert PROCESS_FLOOR_MB == 35.2
+    assert NESTING_BUDGET_MB == 200.0
