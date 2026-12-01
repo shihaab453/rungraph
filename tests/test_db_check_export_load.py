@@ -54,6 +54,10 @@ HEAD_SRC = REPO / "src"
 BASE_COMMIT = "194ebf470ef9d3a1489338d6f57b1f3581746661"
 BASE_ENV = "RUNEVIDENCE_DIFF_BASE_DB"
 MEMBER_COUNT = 12
+# The CLI prints through a text stream, so a Windows child emits CRLF for every
+# newline. Only the expected side follows the platform newline; the captured
+# head and base stdout are still compared as raw bytes.
+EOL = os.linesep.encode()
 
 CLEAN = {
     "schema_version": "0.1",
@@ -300,7 +304,7 @@ def _sqlite_bytes(value) -> bool:
 
 def _expect_check_ok(result: Result, paths: Paths, counts: dict) -> None:
     assert result.returncode == 0
-    assert result.stdout == b"OK: workspace cache matches (exit 0)\n"
+    assert result.stdout == b"OK: workspace cache matches (exit 0)" + EOL
     assert result.stderr == b""
     assert counts["document_reads"] == 2
 
@@ -434,13 +438,13 @@ def _expect_hardlink_refusal(result: Result, paths: Paths, counts: dict) -> None
 
 def _expect_bad_manifest_check(result: Result, paths: Paths, counts: dict) -> None:
     assert result.returncode == 0
-    assert result.stdout == b"OK: workspace cache matches (exit 0)\n"
+    assert result.stdout == b"OK: workspace cache matches (exit 0)" + EOL
     assert result.stderr == b""
 
 
 def _expect_bad_manifest_export(result: Result, paths: Paths, counts: dict) -> None:
     assert result.returncode == 0
-    assert result.stdout == b"Wrote " + str(paths.output).encode() + b" (12 members).\n"
+    assert result.stdout == b"Wrote " + str(paths.output).encode() + b" (12 members)." + EOL
     assert result.stderr == b""
     assert _sqlite_bytes(result.snapshot["extras"]["output"])
 
