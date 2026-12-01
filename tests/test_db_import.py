@@ -1218,11 +1218,11 @@ def test_backup_source_zero_pair(tmp_path: Path, capsys, monkeypatch):
 
 def test_backup_hardlinkless_volume(tmp_path: Path, capsys, monkeypatch):
     database, target, source = _force_target(tmp_path, capsys)
-    monkeypatch.setattr(
-        db_import,
-        "_link",
-        lambda staging, output: (_ for _ in ()).throw(PermissionError(1, "no links")),
-    )
+
+    def no_link(*args, **kwargs):
+        pytest.fail("the backup must not require os.link")
+
+    monkeypatch.setattr(os, "link", no_link)
     code, data = _import(database, target, capsys, force=True)
     assert code == 0
     backup = target.with_name(target.name + ".bak")
