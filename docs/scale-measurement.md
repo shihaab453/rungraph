@@ -341,7 +341,7 @@ These six rows were added with the db-check and db-export load change
 ([`docs/db-check-export-load-rfc.md`](db-check-export-load-rfc.md) sections 4 to 7).
 `db-check` and `db-export` run over three fixtures: **heavy** and **heavy-padded**
 (1,000 declared members at depth 1, paths `member-%05d`, one exact 59,000-byte manifest
-each) and **small** (1,000 declarations whose member manifest is a minimal few-dozen-byte
+each) and **small** (1,000 declarations whose member manifest is a minimal valid 105-byte
 file). All six reuse the exact 38,087-byte `HEAVY_DOCUMENT_BYTES` document with `P = 0`,
 so only the member manifest size varies between the rows.
 
