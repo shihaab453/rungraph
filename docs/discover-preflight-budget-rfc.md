@@ -2,6 +2,8 @@
 
 Status: v13 design proposal, documentation only. Nothing is implemented by this document. It is written against `main` at `1d2019748bd73dcc418b6a8b9b680c031545fff2`. It changes no source, test, schema, cache, export, flag, writer, release or authority.
 
+Implementation addendum (as built): the design is now implemented and merged at `main` `176900f` (`feat: bound the workspace discovery nesting scan (#142)`). Section 16 records the delivered behaviour and the as-built corrections. Sections 0 to 15 remain the frozen v13 design of record and their numbers are not rewritten; the sentence above describes the document as originally issued.
+
 Revision: v13 supersedes v12 at commit `1567156` (520 lines, sha256 `c34cdb0d...`). V12 remains in git history as the v12 editorial revision, and v11 remains the gated revision of record at `0643faf` (518 lines, sha256 `674dfca2...`).
 
 Change log: v13 is an editorial completion of v12. It folds the five residual editorial items from the v12 confirmation and changes no design, cap, bound, shape, preservation rule, alias or resident number, the P7 hold, the 300 MiB constant or the scope. E1: section 12 restates the POSIX maximum as 16,448 B with its formula `76 + 4 * 4,093` and the 76 B non-ASCII header, instead of a bare number. E2: the carried v11 summary now scopes the 4,094-byte usable relative path to Linux under the `/` root and labels the 16 B gap as a CPython string measurement. E3: gate answers 5 and 8 attribute the 5,208 B and 16,048 B measurements to CPython and mark the 8,268 / 8,264 B `surrogateescape` values as model values with no CPython measurement. E4: the M3 wording says 640 B per key for the `Q = 1.64` metadata, matching `Q = 640 * n + sum` in section 5.3, instead of a bare 640 B of metadata. E5: "about 3.9 KiB per entry" becomes about 3.8 KiB (3,884 B, about 3.9 kB decimal), which is 2.63 MiB / 710. Every v11 and v12 number of record, the M1 to M5 editorial fold, P7, the 300 MiB constant and the no-implementation statement are unchanged.
@@ -520,3 +522,136 @@ The upstream residual is a separate unit with its own design gate. It covers the
 - No schema, cache format, export format, flag, release, writer or authority change.
 - The declared-member merge is out of scope.
 - This document authorizes no implementation. The next step is the full design gate.
+
+## 16. Implementation notes (as built)
+
+The preflight is delivered in `src/runevidence/workspace.py` (`_PathIndex`,
+`_preflight`, `_pair_buckets`) with tests in `tests/test_discover_preflight.py` and
+`tests/test_scale_memory.py`. The 200.0 MiB nesting threshold, the 137.33 MiB
+construction cap, the 144,004,437 B integer limit, the two fixed refusal texts and
+the accepted-run output are unchanged from the design. The notes below record where
+the implementation is more exact than the frozen proposal.
+
+### 16.1 The pair index is charged at its exact CPython allocation
+
+Section 5.3 charges `I = 1.06 * 4 * P + 64 * n`. The delivered preflight replaces
+that term with the allocation the emission pass actually makes: one packed
+`array('i')` per outer, held in a pre-sized outer list. The charge is
+
+`I_built = 56 + 8 * n + sum over buckets of (80 + 4 * capacity(count))`
+
+where `capacity(count)` is the slot count CPython's `array_resize` reaches after
+`count` appends, including a bucket that stays empty. The growth points are 4, 8,
+16, 25, 34, 44, 54, 65, 77, 89, 102, ..., from
+`newsize + (newsize >> 4) + (3 if size < 8 else 7)`. The 80 B is the `array`
+object, its data block is 4 B per allocated slot, and the outer list is the exact
+56 B object plus 8 B per slot. The charge is summed from `hits` before `hits` is
+released and before the emission pass allocates the buckets. This is an RFC erratum,
+not a cap change: the threshold and the margin are unchanged.
+
+The charge equals `sys.getsizeof` on the shipped rows:
+
+| Shape | n | P | Pair-index bytes |
+| --- | --- | --- | --- |
+| 454 chains of 22 | 9,988 | 104,874 | 1,425,616 |
+| 909 chains of 22 | 19,998 | 209,979 | 2,854,316 |
+| 400 chains of 25 | 10,000 | 120,000 | 1,481,656 |
+| 11 nested directories | 11 | 55 | 1,344 |
+| 5,000 one-entry buckets | 10,000 | 5,000 | 960,056 |
+| one 19,999-entry bucket plus 20,000 slots | 20,000 | 19,999 | 1,844,080 |
+
+The unit suite asserts each total against `sys.getsizeof` of the real `array`
+objects and the real outer list. The 1,344 B row is the whole index for 11 nested
+directories: 1,200 B of arrays plus 144 B of list, against the old 1,289.20 B
+charge. The 5,000-bucket row is 880,000 B of arrays and data blocks plus an
+80,056 B list. Two earlier terms are superseded: the design's
+`1.06 * 4 * P + 64 * n` and the interim flat 96 B per outer both undercharged
+short-bucket chains. The capacity sequence is pinned to CPython for counts 0 to
+20,000. The boundary rows at 700 and 710 leaves run the same charge inside the
+full preflight and split at 198.83 accepted and 201.16 refused.
+
+### 16.2 The key slot and the cached path are one guarded write
+
+Section 2.1 lists the 8 B key slot and the cached relative-path string as separate
+`G` writes. The implementation makes them one write: for a new key,
+`_record_key` computes `internal(relative_path)`, tests `G + 8 + path_bytes`
+against 144,004,437 B, and only then appends the slot, the cached path and the
+folder. A crossing discards the path and the 8 B slot together, so no half-record
+is retained. A repeat of an existing key is a replacement write charged at the
+difference between the new and old cached paths, and a refused replacement keeps
+the old path and folder.
+
+This is output-equivalent. A key is emitted only from a complete slot and cached
+path pair; a retained slot without a path cannot be rendered in the text or the
+`init` join, so it is not a state that can be emitted. Discarding both leaves
+exactly the keys that fit the cap, and the refused key is never emitted. Retained
+`G` at refusal is 8 B lower than the design's state: the 1,003-key depth-500
+fixture retains 144,004,108 B after the last component, the design's final 8 B slot
+would take it to 144,004,116 B, and the combined 8 B slot plus 1,565 B path would
+take it to 144,005,681 B. The write is refused, so the slot is not retained, the
+final key is absent from `index.paths`, `n` stays 1,002 and the last node's slot
+stays `-1`. The 52-byte text is appended before the count.
+
+### 16.3 The boundary as built
+
+The delivered unit suite builds a synthetic boundary pair: a root key, a 9-deep
+84-CJK chain and 700 or 710 87-character CJK leaves, giving `n = 710` / `P = 7,045`
+and `n = 720` / `P = 7,145`. The delivered model predicts 198.83 MiB accepted and
+201.16 MiB refused, with a 48.41 MiB post-refusal projection. These are A
+predictions on that synthetic fixture, not fresh-child measurements. The frozen
+v13 rows for the measured 859-character boundary fixture remain 198.10 and 200.42
+predicted with 167.65 / 177.48 and 170.06 / 179.28 MiB measured. The synthetic
+fixture is not that measured fixture, and the pair index is charged exactly, so the
+predictions move while the accept/refuse split does not.
+
+Accepted runs are output-equivalent to the delivered loop. The unit suite compares
+the full errors list with the delivered O(n^2) loop on a fixed tree and on 25
+random trees, and the accepted boundary scale row asserts 7,045 nested messages,
+no refusal string and exit 2. The emission order, survivor naming, member order and
+JSON shape are unchanged.
+
+### 16.4 The measured scale rows
+
+The discover rows in `tests/test_scale_memory.py` are fresh-child, post-reset
+measurements unless labelled otherwise. M, E and A follow section 6.
+
+| Row | Label | As-built assertion |
+| --- | --- | --- |
+| `discover-boundary-json` and `-init` | M | accepted; `P = 7,045`; absolute peak at or below 200.0 MiB; 7,045 nested messages; no refusal; exit 2 |
+| `discover-boundary-710-json` and `-init` | M | refused; `P = 7,145`; predicted above 200.0, post-refusal prediction at or below 200.0; one 51-byte refusal; exit 2 |
+| `discover-fan` | M | refused before emission; `P = 627,984`; absolute peak at or below 300.0 MiB; one 51-byte refusal; output under 16 MiB; exit 2 |
+| `discover-fan-reference` | E | uncapped reference emitter; `P = 627,984`; peak above 200.0 and at or below the prediction |
+| `discover-p65-json` and `-init` | M | refused; `P = 65`; post-refusal prediction above 200.0; the local fixture predicts 529.32 against the RFC's 522.63 (A); the JSON run carries 66 errors with the refusal last, and the `init` message ends with the joined refusal |
+| `discover-last-manifest-160` and `-180` | M | `VmRSS` probe; the last `LoadedManifest` is dead at the start of the duplicate pass; released below 50 MiB and control above 150 MiB |
+
+The p65 gap is dependency text in the local validation error, not a model change, and
+the test keeps a 10 MiB tolerance. The fan row compares the capped run with the
+uncapped reference emitter row; the reference is the falsifier, not a cap claim.
+
+### 16.5 Exactness and the 1.20 margin
+
+The exact basis for the pair index is the requested allocation reported by
+`sys.getsizeof`, not an allocator size class: the `array` object is 80 B, its data
+block is 4 B per allocated slot, and the pre-sized outer list is 56 B plus 8 B per
+slot. The string model remains `internal(s)` from section 5.1, with the 49 B ASCII
+or 76 B non-ASCII header and one, two or four bytes per character. The measured
+16 B CPython string gap is inside the 1.20 margin, so the margin covers the
+difference and no cap moves. The 200.0 MiB threshold, the 144,004,437 B integer
+limit and the 300.0 MiB process budget are unchanged.
+
+### 16.6 The two refusal texts
+
+The delivered texts are byte-for-byte the design's:
+
+```
+nested manifest output exceeds the discovery budget
+discovery path index exceeds the construction budget
+```
+
+They are 51 and 52 ASCII bytes, fixed and unparameterised. The nesting refusal is
+appended after the count and the duplicate pass and replaces the whole nested block.
+The construction refusal is appended at the crossing write before the count, and no
+nested block exists. Both exit 2, keep the member list and every earlier error, and
+are joined by `init` after any earlier discovery error. `--check` exits 1 when a
+check found errors, otherwise the refusal's 2. `init --force` still writes when
+members exist.

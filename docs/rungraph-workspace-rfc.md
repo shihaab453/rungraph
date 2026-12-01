@@ -475,7 +475,7 @@ Exit codes:
 
 | Command | 0 | 1 | 2 |
 | --- | --- | --- | --- |
-| `discover` | listed | `--check` found evidence errors | empty, limits, nested/duplicate, unreadable root |
+| `discover` | listed | `--check` found evidence errors | empty, limits, nested/duplicate, unreadable root; `nested manifest output exceeds the discovery budget`; `discovery path index exceeds the construction budget` |
 | `init` | written or dry-run | — | refusal, empty discovery |
 | `validate` | no errors | evidence errors | workspace or any member manifest unreadable/schema-invalid, usage |
 | `graph` | built | `--fail-on-unresolved` and unresolved | load/usage |
@@ -517,6 +517,15 @@ result/evidence/claim support target (the `uncited` state) and is not an error.
 the cap named. `BUSY` is a CLI refusal code from the admission lock, reported in the error
 envelope, not a finding.
 
+The two discover preflight refusals are fixed `discover.errors` texts, not finding codes:
+`nested manifest output exceeds the discovery budget` (51 ASCII bytes, issued after the count
+when the predicted payload exceeds 200 MiB) and `discovery path index exceeds the construction
+budget` (52 ASCII bytes, issued before the count when the retained path index would exceed
+137.33 MiB). Both exit `2` and keep the member list and every earlier error. `init` without
+`--force` joins a refusal after any earlier discovery error; `init --force` still writes when
+members exist. `--check` keeps its precedence: a check error exits `1`, otherwise a refusal
+exits `2`.
+
 `--redact-manifest-path` replaces workspace and member paths in validate/report output.
 
 ## 11. Admission checklist
@@ -554,6 +563,18 @@ existing document, collision suffixes that skip taken IDs, declared member under
 folder, ignored dirs, symlinked folders, nested manifest found by the full scan, empty
 discovery, 10,001-manifest cap, depth-64 cap, `--check` parity with `validate`, metadata
 errors exit 2 with and without `--check`, no files created.
+
+Discovery preflight: the exact count on a flat root (`P = n - 1`) and the 10,000 depth-63 fan
+(`P = 627,984`); the 200 MiB nesting refusal with its fixed 51-byte text, exit 2 and unchanged
+members; the 137.33 MiB construction refusal with its fixed 52-byte text; the 1,003-key
+depth-500 crossing where the combined key-slot and cached-path write is discarded, leaving
+retained `G = 144,004,108 B`, 8 B under the design's 144,004,116 B slot state, and the 52-byte
+text fires before the count; the write bounds, including the Windows, POSIX mixed-width and
+`surrogateescape` cases; the multi-root `V = 2` and single-volume root-key cases; the synthetic
+boundary pair predicting 198.83 accepted and 201.16 refused with the 48.41 post-refusal
+projection; the pair index charged against `sys.getsizeof` and the real `array` capacity; `Q`
+released before the pair index; the P=65 refused row; accepted output byte-identical to the
+delivered loop; `--check` and `init --force` parity.
 
 Validate: a three-member workspace (generic, MLflow, TensorBoard) with missing file, changed
 value, unresolved ref, ambiguous duplicate local ID, invalid endpoint kind, cross-member
