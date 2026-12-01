@@ -2495,6 +2495,42 @@ def test_fallback_replace_then_failed_output_lstat_leaves_private_dir(
     assert (directory / "stage.db").exists()
 
 
+def test_fallback_replace_returns_a_divergent_entry_leaves_private_dir(
+    tmp_path: Path, capsys, monkeypatch
+):
+    output = tmp_path / "cache.sqlite"
+    real_lstat = db_export._lstat
+    replaced = {"done": False}
+
+    def link(staging, target):
+        raise FileExistsError(errno.EEXIST, "exists")
+
+    def replace(staging, target):
+        # The fallback replace returns normally; ownership must still be cleared
+        # because the link raised before it.
+        target.write_bytes(b"diverged bytes")
+        replaced["done"] = True
+
+    def lstat(path):
+        info = real_lstat(path)
+        if replaced["done"] and Path(path) == output:
+            return _stat(
+                device=info.st_dev,
+                inode=info.st_ino + 1,
+                size=info.st_size,
+                mtime_ns=info.st_mtime_ns,
+            )
+        return info
+
+    monkeypatch.setattr(db_export, "_link", link)
+    monkeypatch.setattr(db_export, "_replace", replace)
+    monkeypatch.setattr(db_export, "_lstat", lstat)
+    _refusal(capsys, output, force=False, text=db_export.EXPORT_UNPROVEN, suffix=False)
+    assert output.read_bytes() == b"diverged bytes"
+    (directory,) = _private_dirs(tmp_path)
+    assert (directory / "stage.db").exists()
+
+
 def test_new_path_raised_link_with_a_different_entry_leaves_private_dir(
     tmp_path: Path, capsys, monkeypatch
 ):
@@ -2541,6 +2577,36 @@ def test_export_directory_swapped_before_preconnect(tmp_path: Path, capsys, monk
     (directory,) = _private_dirs(tmp_path)
     assert (directory / "stage.db").read_bytes() == replacement_stage
     assert (moved / "stage.db").exists()
+
+
+def test_export_makes_no_mode_call(tmp_path: Path, capsys, monkeypatch):
+    output = tmp_path / "cache.sqlite"
+    mode_calls: list = []
+    real_chmod = os.chmod
+    real_fchmod = getattr(os, "fchmod", None)
+
+    # Windows has no os.fchmod, so the wrapper is installed with raising=False
+    # and records the call even where the real call cannot exist.
+    def chmod(path, mode, *args, **kwargs):
+        mode_calls.append((path, mode))
+        return real_chmod(path, mode, *args, **kwargs)
+
+    def fchmod(fd, mode):
+        mode_calls.append((fd, mode))
+        if real_fchmod is not None:
+            return real_fchmod(fd, mode)
+        return None
+
+    monkeypatch.setattr(os, "chmod", chmod)
+    monkeypatch.setattr(os, "fchmod", fchmod, raising=False)
+    assert _run(output) == 0
+    capsys.readouterr()
+    assert output.read_bytes().startswith(b"SQLite format 3\x00")
+    assert _run(output, force=True) == 0
+    capsys.readouterr()
+    assert output.read_bytes().startswith(b"SQLite format 3\x00")
+    assert mode_calls == []
+    assert _private_dirs(tmp_path) == []
 
 
 @posix_only
