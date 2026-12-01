@@ -1,12 +1,12 @@
 # db-check and db-export load (design RFC): direction A, scoped
 
-Status: design proposal, documentation only, v2. Nothing is implemented by this document. It is written against `main` at `5255dd4099e7f43ec089df2095967c7bb55688ba` (`5255dd4`). It changes no source, test, schema, cache, export, flag, writer, release or authority. The comparison base for delivered behavior is `194ebf470ef9d3a1489338d6f57b1f3581746661` (`194ebf4`); `git diff --name-only 194ebf4 5255dd4 -- src/` is empty.
+Status: design proposal, documentation only, v3. Nothing is implemented by this document. It is written against `main` at `5255dd4099e7f43ec089df2095967c7bb55688ba` (`5255dd4`). It changes no source, test, schema, cache, export, flag, writer, release or authority. The comparison base for delivered behavior is `194ebf470ef9d3a1489338d6f57b1f3581746661` (`194ebf4`); `git diff --name-only 194ebf4 5255dd4 -- src/` is empty.
 
-Scope of this document: direction A, scoped to `db-check` and `db-export` and nothing else. It is a smaller unit than R, and R is its precedent. It adds no cap, refusal, text, exit code, field, flag, schema, cache format, export format, writer, release, authority or public API. No number below is a bound. Every measured, indicative, arithmetic or directional label is stated where the number appears. The implementation scope includes one edit to `.github/workflows/ci.yml` for the second pinned base in section 7.5, and no other workflow change.
+Scope of this document: direction A, scoped to `db-check` and `db-export` and nothing else. It is a smaller unit than R, and R is its precedent. It adds no cap, refusal, text, exit code, field, flag, schema, cache format, export format, writer, release, authority or public API. No number below is a bound. Every measured, indicative, arithmetic or directional label is stated where the number appears. The implementation scope includes two edits to `.github/workflows/ci.yml`: the second pinned base in section 7.5, and raising the test job from 12 to 15 minutes for the measured reason in sections 7.4 and 7.5. No other workflow change is in scope.
 
 ## 0. Changes in this version
 
-v2 folds the review items into one text: the full `cmd_db_export` block with both exception arms, a separate CI baseline variable and worktree, named differential rows and a stated output state, exact patch targets with a positive control and digest-order cases, a memory statement scoped to each phase, a control-relative acceptance rule with manifest-size invariance, and the runtime and queue corrections. No mechanism, scope or non-goal changes.
+v3 folds the earlier items into one text: the corrupt-cache row is corrected to the delivered `table-missing` parity output, a separate injected open-failure row pins `database-unreadable` and digest order, the test job gains a measured timeout raise, manifest-size invariance uses per-row three-run medians against the same-route control band, and the anchors, counts and uncaught-class wording are corrected. No mechanism, scope or non-goal changes.
 
 ## 1. Summary and scope
 
@@ -146,9 +146,9 @@ The delivered tests that pin the member path refusal are `tests/test_workspace_d
 
 ### 4.3 The document digest position
 
-`export_workspace` calls `_refuse_export_target` (`workspace_db.py:117`), then `_guard_export_target` (`:118`), then reads `loaded.path.read_bytes()` at `:130`. `check_workspace` checks that the database file exists (`:195`), opens it (`:198-201`), then reads the digest at `:202`. The core returns the same `path` object that `load_workspace` returned, so both reads stay at the same position and hash the same bytes.
+`export_workspace` calls `_refuse_export_target` (`workspace_db.py:118`), then `_guard_export_target` (`:119`), then raises the overwrite refusal at `:121` before reading `loaded.path.read_bytes()` at `:130`. `check_workspace` checks that the database file exists (`:195`), opens it (`:198-201`), then reads the digest at `:202`. The core returns the same `path` object that `load_workspace` returned, so both reads stay at the same position and hash the same bytes.
 
-A test pins this three ways. On success it counts exactly two reads of the document path, one in the core and one for the digest. On a guard failure, an existing output without `--force`, it counts one read, because the refusal raises at `:120` before `:130`. On an open failure, a missing `--db` path, it counts one read, because `check_workspace` returns `database-not-found` at `:196` before `:202`.
+A test pins this three ways and needs a real open failure, not only a missing path. On success it counts exactly two reads of the document path, one in the core and one for the digest. On a guard failure, an existing output without `--force`, it counts one read, because the refusal raises at `:121` before `:130`. On an injected open failure, a child that patches `runevidence.workspace_db.sqlite3.connect` to raise `sqlite3.OperationalError` in both the base and head processes, it asserts the `database-unreadable` text, exit 2, and one read, because `check_workspace` returns at the connect arm at `:198-201` before the digest at `:202`. A missing `--db` path is a separate row: `check_workspace` returns `database-not-found` at `:196`, also before the digest.
 
 ### 4.4 No member read, ignored manifests, and the removed crash class
 
@@ -156,7 +156,7 @@ After the change, the two routes make no `read_member_manifest` call and no `par
 
 A manifest that is present but fails a content read or parse is ignored by both routes before and after, because neither route reads `item.manifest` or `item.error`. The conflict fixtures that reach the removed loop's caught arms are therefore differential rows that assert unchanged stdout, stderr and exit: invalid JSON, a schema-invalid document, a deeply nested document, and an unreadable manifest.
 
-On the base, the loop can raise any exception outside those three families, and that class is broader than memory pressure: `MemoryError` and a `RecursionError` from a very large or deeply nested document are examples, not the whole list, and anything else the reader or the validator can raise escapes the same way. Each escapes `load_workspace` and the route. After the change none of them is reachable from `db-check` or `db-export`, so a shape that crashed on the base may now complete. This is disclosed and is not part of the contract: only rows that complete on the base are in the parity contract.
+On the base, the loop can raise any exception outside those three families, and the uncaught class is the `MemoryError` class: a resource exhaustion such as `MemoryError` from a very large document is the example, not the whole list, and anything else the reader or the validator can raise outside the three caught families escapes the same way. `parse_manifest_source` converts `RecursionError` to `ManifestLoadError`, so a deeply nested manifest is caught by the loop rather than raised past it and is not an example of the uncaught class. Each uncaught exception escapes `load_workspace` and the route. After the change none of them is reachable from `db-check` or `db-export`, so a shape that crashed on the base may now complete. This is disclosed and is not part of the contract: only rows that complete on the base are in the parity contract.
 
 ## 5. Memory statement
 
@@ -186,13 +186,17 @@ On the head there is no loop to disable, so the control is the base-with-loop-of
 
 ### 6.3 The differential rows
 
-Both routes are compared by subprocess against a materialized `194ebf4` tree at the same absolute fixture path. The minimum set is: a success row; a cache-drift row, where the cache is valid but one row differs so `db-check` exits 1; a database-failure row, both a missing `--db` path and a corrupt cache file, so both `database-not-found` and `database-unreadable` are compared; and a loader-refusal row, a declaration that `_resolve_members` refuses. To those are added the manifests that reach the removed loop's caught arms: invalid JSON, schema-invalid, deeply nested, and an unreadable manifest (mode 000 as a non-root POSIX user, skipped elsewhere).
+Both routes are compared by subprocess against a materialized `194ebf4` tree at the same absolute fixture path. The minimum set is: a success row; a cache-drift row, where the cache is valid but one row differs so `db-check` exits 1; a missing-database row, where `--db` does not exist and `database-not-found` is returned with exit 2; a corrupt-cache parity row, where a cache with a corrupted header still opens under SQLite and `db-check` reports the delivered `table-missing` mismatches with exit 1, byte-identical on the base and head; and a loader-refusal row, a declaration that `_resolve_members` refuses. To those are added the manifests that reach the removed loop's caught arms: invalid JSON, schema-invalid, deeply nested, and an unreadable manifest (mode 000 as a non-root POSIX user, skipped elsewhere).
+
+A separate open-failure row injects a connect failure in both the base and head child processes, by patching `runevidence.workspace_db.sqlite3.connect` to raise `sqlite3.OperationalError`. Both sides must print the `database-unreadable` text with exit 2. This row also pins digest order: the child counts reads of the document path, and the open failure must show one read, from the core, with no digest read, because `check_workspace` returns at the `sqlite3.connect` arm (`workspace_db.py:198-201`) before `loaded.path.read_bytes()` at `:202`. The success row shows two reads and the guard-failure case shows one read, as section 4.3 states.
 
 `db-export` uses one absolute output path for both sides in sequence, and the output file is removed between the two runs, so the written cache bytes are compared in the same location and no run sees the other's file. Two export rows depend on that state: a non-existent output, which is the ordinary success write, and a `--force` row over an existing output. The existing-output row also pins the overwrite refusal without `--force` on the base and head. The export member refusal is a row of its own, with the output set to a member manifest and to a hard link of one, asserting `EXPORT_MEMBER`, exit 2 and untouched input bytes.
 
 ### 6.4 Manifest-size invariance
 
-The falsifier is not a slope in N. At fixed N = 1,000, the head delta must not grow with manifest size beyond the control spread. Three rows carry it: `heavy`, the 59,000-byte dense manifest from `build_declared_heavy`; `heavy-padded`, the same 59,000 bytes with padding rather than rows, from `build_declared_heavy_padded`; and `small`, 1,000 declarations whose manifest is a minimal valid document of a few dozen bytes. The tolerance is the control's three-run spread on the same route: the range of the three head deltas across the three rows must not exceed the range of the three control runs.
+The falsifier is not a slope in N. At fixed N = 1,000, the head delta must not grow with manifest size beyond the same-route control band. Three rows carry it: `heavy`, the 59,000-byte dense manifest from `build_declared_heavy`; `heavy-padded`, the same 59,000 bytes with padding rather than rows, from `build_declared_heavy_padded`; and `small`, 1,000 declarations whose member manifest is a minimal valid file of a few dozen bytes. All three rows reuse the exact 38,087-byte `HEAVY_DOCUMENT_BYTES` workspace document (`tests/scale_vectors.py:302`), so only the member manifest size varies.
+
+Each row's delta is the median of its three fresh-child runs, and the head median is compared against the same-route control median with the band rule of section 6.5: the head median must be at most the control median plus the larger of the control's three-run spread and a floor of 8 MiB, or at most 2.0 times the control median. The floor is 8 MiB, near the 8.07 MiB `discover` reference class, and the multiple is 2.0, the same as section 6.5. The `small` row is never compared against the heavy rows; each row is compared only with the control for its own route.
 
 All three rows run under the opt-in guard of section 6.6, so the unit does run them. If a later revision drops the `small` row, the size-invariance claim is carried only by the heavy and heavy-padded contrast plus the structural argument of section 5, and that limitation must be recorded rather than implied.
 
@@ -200,7 +204,7 @@ All three rows run under the opt-in guard of section 6.6, so the unit does run t
 
 Acceptance is three fresh-child runs per route per revision, on the base and on the head, with reset proof, on the same host, filesystem and absolute fixture path in one session. Three fresh runs means three distinct invocations with three distinct spec names and three distinct output paths, never one `_measure` call repeated. All three runs are recorded with baseline, absolute `VmHWM`, delta and wall time.
 
-The base row must show 1,000 `read_member_manifest` calls and 1,000 `parse_manifest_source` calls; the head row must show zero of each. The head median delta must be at most the control median delta plus the control's three-run spread, or at most twice the control median. The 8.07 MiB `discover` row is a reference for the class, not the rule. Parity alone is not acceptance: a row that preserves output but does not meet this rule fails acceptance.
+The base row must show 1,000 `read_member_manifest` calls and 1,000 `parse_manifest_source` calls; the head row must show zero of each. The head median delta must be at most the control median delta plus the larger of the control's three-run spread and the 8 MiB floor, or at most 2.0 times the control median. The 8.07 MiB `discover` row is a reference for the class, not the rule. Parity alone is not acceptance: a row that preserves output but does not meet this rule fails acceptance.
 
 ### 6.6 The scale vector, deadlines and opt-in guard
 
@@ -208,7 +212,7 @@ Add one additive test-support vector, `declared_db`, in `tests/scale_vectors.py`
 
 The recorder is DB-specific, or it supplies `load_manifest` and `resolve_members` alongside `read_member_manifest`, because the delivered shared recorder prints all three whenever `read_member_manifest` is present and would raise on a partial fact set.
 
-Each row gets `prepare_budget_s = 30` and `operation_deadline_s = 120`, with the delivered child allowance `prepare + 10 + op + 30 = 190` s. Both rows are opt-in under the existing `RUNEVIDENCE_SCALE_DECLARED_LOAD=1` guard in `tests/test_scale_memory.py:805-811`; no new environment variable and no production flag is added. The rows are record-only: they assert the report shape, the reset gap, the exit code and the row's facts, and they do not read `PEAK_BUDGET_MB` or `RATIO_BUDGET`.
+Each row gets `prepare_budget_s = 30` and `operation_deadline_s = 120`, with the delivered child allowance `prepare + 10 + op + 30 = 190` s. The six rows, three fixtures across the two routes, are opt-in under the existing `RUNEVIDENCE_SCALE_DECLARED_LOAD=1` guard in `tests/test_scale_memory.py:805-811`; no new environment variable and no production flag is added. The rows are record-only: they assert the report shape, the reset gap, the exit code and the row's facts, and they do not read `PEAK_BUDGET_MB` or `RATIO_BUDGET`.
 
 ## 7. Tests
 
@@ -230,13 +234,15 @@ Every delivered row in `tests/test_workspace_db.py`, including `test_workspace_d
 
 ### 7.4 The default-suite budget
 
-The new default module is a design target of under 90 s on `ubuntu-latest` and under 120 s on `windows-latest`. Both figures are complete job time with both baselines active, not module wall time, inside the delivered 12-minute job timeout at `.github/workflows/ci.yml:37`. The module declares at most 50 members with manifests and depth 10. The 1,000-member heavy rows run only under the opt-in guard of section 6.6, so the default advisory selection and its recorded allocation do not change.
+The new default module is a design target of under 90 s on `ubuntu-latest` and under 120 s on `windows-latest`. Both figures are the new module's own wall time with both baselines active, not the whole job. The worst recorded test leg on `5255dd4` is about 671 s of the 720 s cap, and the docs-only head `f6e3713` took 644 s, so a module that meets 120 s would push the slowest leg past the 12-minute cap. This unit therefore raises the test job from 12 to 15 minutes, per section 7.5, and the 15-minute cap covers the full-suite leg plus that increment: about 671 + 120 = 791 s against 900 s, about 109 s of headroom. No scale or operation deadline moves. The module declares at most 50 members with manifests and depth 10. The 1,000-member heavy rows run only under the opt-in guard of section 6.6, so the default advisory selection and its recorded allocation do not change.
 
 ### 7.5 The CI baseline
 
 The delivered workflow already pins `RUNEVIDENCE_DIFF_BASE` to `11432aae12882ccb180493e77601bd75a656127b` at `.github/workflows/ci.yml:105-111`, and the delivered discover differential module asserts that exact commit. This unit must not reuse it, move it or touch that test.
 
-Add a second test-only variable, `RUNEVIDENCE_DIFF_BASE_DB`, pinned to `194ebf470ef9d3a1489338d6f57b1f3581746661`. In the CI test job it gets its own fetch, its own worktree at that full SHA, and the same no-fallback HEAD assertion as the delivered step: a failed fetch, a failed worktree add or a mismatched `rev-parse` fails the job rather than skipping. The new module checks that the base tree's `rev-parse HEAD` is `194ebf4` before comparing, and skips only when the variable is unset locally.
+Add a second test-only variable, `RUNEVIDENCE_DIFF_BASE_DB`, pinned to `194ebf470ef9d3a1489338d6f57b1f3581746661`. In the CI test job it gets its own fetch, its own worktree at that full SHA, and the same no-fallback HEAD assertion as the delivered step: a failed fetch, a failed worktree add or a mismatched `rev-parse` fails the job rather than skipping. The second materialization step sets `shell: bash` explicitly, as the delivered step does, so its `set -euo pipefail` line and `test` assertion run under the same shell. The new module checks that the base tree's `rev-parse HEAD` is `194ebf4` before comparing, and skips only when the variable is unset locally.
+
+The same workflow edit raises the test job from 12 to 15 minutes, changing `timeout-minutes: 12` to `timeout-minutes: 15` at `.github/workflows/ci.yml:37`. The measured reason is the worst recorded test leg of about 671 s at `5255dd4`, the docs-only head `f6e3713` at 644 s, and this module's 120 s Windows target, which together reach about 791 s and leave about 109 s of headroom inside 900 s. No scale or operation deadline moves.
 
 Both arms verify the source they actually import. Each child records `runevidence.__file__`, and the module asserts that the head arm's package resolves under the head `src` and the base arm's under the base worktree `src`, so a `PYTHONPATH` miss cannot compare a tree against itself and call it parity. This workflow edit is part of the implementation scope of this unit.
 
@@ -265,7 +271,7 @@ Each of these needs its own design and its own gate. None is part of this unit a
 | A wrong patch target passes vacuously | The positive control calls `load_workspace` on the same tree and asserts N reads and N parses |
 | Measurement host variance | Base, control and head run in one session, on the same host, filesystem and absolute fixture path, with three fresh children and reset proof |
 | A parity-only unit is accepted | Section 6.5 states the control-relative rule and says parity alone fails acceptance |
-| The 1,000-member fixture is costly | The rows are opt-in, record-only, and run three times per route on the final head, with a 120 s operation deadline |
+| The 1,000-member fixture is costly | The rows are opt-in, record-only, and run three times per route on the base and head, with a 120 s operation deadline |
 
 ## 10. Acceptance criteria for the design gate
 
@@ -274,9 +280,9 @@ Each of these needs its own design and its own gate. None is part of this unit a
 - Byte identity is defined for stdout, stderr, exit, cache bytes and the `db-check` payload, against `194ebf4`, for rows that complete on the base under equivalent filesystem and database state.
 - The counters are call-site pins on the named targets, with a positive control that proves the targets are real, and the zero claim is scoped to member loading.
 - Three fresh-child runs per route per revision are planned with reset proof, the base row shows 1,000 reads and 1,000 parses, the head row shows zero, and the head median meets the control-relative rule.
-- Manifest-size invariance at N = 1,000 is measured on `heavy`, `heavy-padded` and `small`, with the control spread as the tolerance.
+- Manifest-size invariance at N = 1,000 uses each row's three-run median against the same-route control median on `heavy`, `heavy-padded` and `small`, with the larger of the control spread and the 8 MiB floor, or the 2.0 multiple, as the band, and all three rows reuse the 38,087-byte document.
 - No bound claim: every number is labelled measured, indicative, arithmetic or directional, the 1.396 MiB per member is the indicative mean and not a constant, and the 13,960 and 27,920 MiB figures are arithmetic.
 - Constants stay verbatim: `PEAK_BUDGET_MB = 300.0`, `RATIO_BUDGET = 2.5`, `MAX_WORKSPACE_BYTES`, `MAX_MEMBERS`, `NESTING_BUDGET_MB = 200.0` and `CONSTRUCTION_LIMIT_BYTES = 144_004_437`.
 - No delivered test assertion is modified or weakened, including the delivered discover differential test and its `11432aa` assertion, and the new module, vector and rows are additive.
-- The CI workflow gains only the second pinned base, `RUNEVIDENCE_DIFF_BASE_DB`, with the same no-fallback assertion.
+- The CI workflow gains only the second pinned base, `RUNEVIDENCE_DIFF_BASE_DB`, with the same no-fallback assertion and an explicit `shell: bash` step, and the test job timeout rises from 12 to 15 minutes for the measured reason in sections 7.4 and 7.5, with no scale or operation deadline moved.
 - The full design gate closes before any implementation starts, on this text and no earlier revision.
