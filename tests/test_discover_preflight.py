@@ -4,6 +4,10 @@ The rows follow ``docs/discover-preflight-budget-rfc.md`` (v13). The model
 constants, the two fixed refusal texts and the size model are imported from
 ``runevidence.workspace`` so a test can never drift from the production
 numbers.
+
+The Windows rows are Linux simulations through ``PureWindowsPath`` and the
+production key function called with the Windows flag. They are not Windows host
+results, and no row here claims a Windows or CI run.
 """
 
 from __future__ import annotations
@@ -260,6 +264,10 @@ def test_init_envelope_length_matches_the_rendered_envelope():
 # --- the component trie ----------------------------------------------------
 
 
+# The Windows rows below are PureWindowsPath simulations on Linux, not Windows
+# host results.
+
+
 def test_flat_trie_counts_one_ancestor_per_key():
     index = flat_index(10_000)
     preflight = _preflight(index, [], [], "/")
@@ -447,6 +455,37 @@ def test_windows_anchor_is_charged_at_the_stored_lowered_token():
     )
 
 
+def test_multi_volume_anchor_is_charged_at_the_lowered_token():
+    """A second anchor charge must follow the stored ``lower()`` token.
+
+    This is a PureWindowsPath simulation on Linux, not a Windows host result.
+    If the anchor reverts to the pre-lower spelling the trie is 2 B short, so
+    the exact total below fails.
+    """
+    first = _PathIndex(windows=True)
+    assert first.insert(PureWindowsPath("C:/work"), "work", 0)
+    token = "\\\\\u0130\\share"
+    lowered = token.lower()
+    assert _internal(lowered) == _internal(token) + 2
+    assert first.insert(PureWindowsPath(token + "\\child"), "child", 1)
+    assert first.v == 2
+    assert first._anchors == {"c:": 0, lowered: 2}
+    # Root 124 B, "work" component 286 B, promotion 233 B, the lowered anchor
+    # 233 B plus 96 B, and the "child" component 233 B plus 54 B.
+    assert first.trie_bytes == (
+        TRIE_NODE_BYTES
+        + _internal("c:")
+        + TRIE_ANCHOR_BYTES
+        + _internal("work")
+        + TRIE_ANCHOR_BYTES
+        + TRIE_ANCHOR_BYTES
+        + _internal(lowered)
+        + TRIE_ANCHOR_BYTES
+        + _internal("child")
+    )
+    assert first.trie_bytes == 1_259
+
+
 def test_a_refused_anchor_write_is_not_retained(monkeypatch):
     monkeypatch.setattr(workspace_module, "CONSTRUCTION_LIMIT_BYTES", 100)
     index = _PathIndex(windows=True)
@@ -456,6 +495,27 @@ def test_a_refused_anchor_write_is_not_retained(monkeypatch):
     assert index.nodes == []
     assert index.trie_bytes == 0
     assert index.n == 0
+
+
+def test_a_crossed_component_write_is_discarded(monkeypatch):
+    """A component write that crosses the cap leaves no node or edge behind."""
+    # Root: 73 B node + 50 B "/" string = 123 B trie; the root key's 8 B slot
+    # and 50 B path take G to 181 B. One child component costs 233 B plus its
+    # 50 B string, so 405 B refuses the component itself.
+    monkeypatch.setattr(workspace_module, "CONSTRUCTION_LIMIT_BYTES", 405)
+    index = _PathIndex(windows=False)
+    assert index.insert(PurePosixPath("/"), ".", 0)
+    assert index.g_bytes == 181
+    assert index.trie_bytes == 123
+    assert len(index.nodes) == 1
+    assert index.nodes[0].children == {}
+    assert index.insert(PurePosixPath("/a"), "a", 1) is False
+    assert len(index.nodes) == 1
+    assert index.nodes[0].children == {}
+    assert index.trie_bytes == 123
+    assert index._components == 0
+    assert index.n == 1
+    assert index.paths == ["."]
 
 
 def test_a_crossed_write_is_discarded(monkeypatch):
@@ -552,8 +612,9 @@ def test_accept_and_refuse_boundary_pair():
     """A synthetic boundary pair, not the RFC's measured 859-character row.
 
     The 84-CJK chain and leaf shape is an in-process approximation of the
-    boundary fixture; it reproduces the accept/refuse split, not the measured
-    198.10 / 200.42 MiB numbers.
+    boundary fixture; it reproduces the accept/refuse split, not the RFC
+    predictions of 198.10 / 200.42 MiB. The measured rows are 167.65 / 177.48
+    for boundary-700 and 170.06 / 179.28 for boundary-710.
     """
     def build(leaves: int):
         index = _PathIndex(windows=False)
@@ -884,6 +945,10 @@ def test_alias_members_are_charged_at_m():
     )
     assert 29.0 <= retained / (1024 * 1024) <= 32.0
     assert preflight.predicted_mb > 200.0
+    # The local synthetic alias and error text predicts 220.33 MiB. The RFC
+    # alias construction is 219.4 (219.40 on the rounded 153.50 inputs); the
+    # 0.93 MiB gap is fixture text, not a model difference.
+    assert preflight.predicted_mb == pytest.approx(220.33, abs=0.05)
 
 
 def test_flat_accept_matches_the_delivered_members_and_errors(tmp_path: Path):
