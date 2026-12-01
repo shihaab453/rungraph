@@ -2029,24 +2029,44 @@ def test_private_dir_failed_open_leaves_path(tmp_path: Path, capsys, monkeypatch
     assert list(directory.iterdir()) == []
 
 
-@posix_only
 def test_private_dir_zero_pair_refused(tmp_path: Path, capsys, monkeypatch):
     output = tmp_path / "cache.sqlite"
-    real = db_export._stage_fstat
     rmdirs: list = []
 
-    def fstat(fd):
-        info = real(fd)
-        return SimpleNamespace(
-            st_mode=info.st_mode,
-            st_dev=0,
-            st_ino=0,
-            st_uid=info.st_uid,
-            st_size=info.st_size,
-            st_mtime_ns=info.st_mtime_ns,
-        )
+    if os.name == "nt":
+        # Windows identifies the directory by its lstat pair, because a
+        # directory cannot be opened as a file there.
+        real = db_export._stage_lstat
 
-    monkeypatch.setattr(db_export, "_stage_fstat", fstat)
+        def lstat(target, *, dir_fd=None):
+            info = real(target, dir_fd=dir_fd)
+            if Path(target).name.startswith(db_export._STAGE_PREFIX):
+                return SimpleNamespace(
+                    st_mode=stat.S_IFDIR,
+                    st_dev=0,
+                    st_ino=0,
+                    st_size=0,
+                    st_mtime_ns=0,
+                )
+            return info
+
+        monkeypatch.setattr(db_export, "_stage_lstat", lstat)
+    else:
+        real = db_export._stage_fstat
+
+        def fstat(fd):
+            info = real(fd)
+            return SimpleNamespace(
+                st_mode=info.st_mode,
+                st_dev=0,
+                st_ino=0,
+                st_uid=info.st_uid,
+                st_size=info.st_size,
+                st_mtime_ns=info.st_mtime_ns,
+            )
+
+        monkeypatch.setattr(db_export, "_stage_fstat", fstat)
+
     monkeypatch.setattr(db_export, "_stage_rmdir", lambda path: rmdirs.append(path))
     _refusal(capsys, output, force=False, text=db_export.EXPORT_WRITE_FAILED, suffix=True)
     assert rmdirs == []
@@ -2154,13 +2174,21 @@ def test_export_post_build_pair_mismatch(tmp_path: Path, monkeypatch):
     output = tmp_path / "cache.sqlite"
     state, events, reopened = _reopen_tracking(monkeypatch, tmp_path)
     real_lstat = db_export._stage_lstat
+    real_fsync = db_export._stage_fsync
+    after_build = {"done": False}
     full: list = []
     final: list = []
     prepublish: list = []
 
+    def fsync(fd):
+        # The reopened descriptor fsync is the last step before the post-build
+        # path observation, so it marks the seam without keying on dir_fd.
+        after_build["done"] = True
+        real_fsync(fd)
+
     def lstat(target, *, dir_fd=None):
         info = real_lstat(target, dir_fd=dir_fd)
-        if dir_fd is None and Path(target).name == "stage.db":
+        if after_build["done"] and dir_fd is None and Path(target).name == "stage.db":
             full.append(target)
             if state["closed"]:
                 final.append(target)
@@ -2179,6 +2207,7 @@ def test_export_post_build_pair_mismatch(tmp_path: Path, monkeypatch):
         prepublish.append(identity)
         real_recheck(private, identity)
 
+    monkeypatch.setattr(db_export, "_stage_fsync", fsync)
     monkeypatch.setattr(db_export, "_stage_lstat", lstat)
     monkeypatch.setattr(db_export, "_recheck_private_staging", recheck)
     with pytest.raises(NoAbsenceClaim) as record:
@@ -2187,6 +2216,8 @@ def test_export_post_build_pair_mismatch(tmp_path: Path, monkeypatch):
     assert state["opened"]
     assert state["closed"]
     assert "close" in events
+    assert reopened == set()
+    assert full
     assert final == []
     assert prepublish == []
     assert not output.exists()
@@ -2435,6 +2466,83 @@ def test_replace_writes_then_raises_leaves_private_dir(tmp_path: Path, capsys, m
     assert (directory / "stage.db").exists()
 
 
+def test_fallback_replace_then_failed_output_lstat_leaves_private_dir(
+    tmp_path: Path, capsys, monkeypatch
+):
+    output = tmp_path / "cache.sqlite"
+    real_lstat = db_export._lstat
+    replaced = {"done": False}
+
+    def link(staging, target):
+        raise FileExistsError(errno.EEXIST, "exists")
+
+    def replace(staging, target):
+        # The replace returns normally; the ownership decision must come from
+        # the raised link, not from this call.
+        replaced["done"] = True
+
+    def lstat(path):
+        if replaced["done"] and Path(path) == output:
+            raise OSError(errno.EIO, "input/output error")
+        return real_lstat(path)
+
+    monkeypatch.setattr(db_export, "_link", link)
+    monkeypatch.setattr(db_export, "_replace", replace)
+    monkeypatch.setattr(db_export, "_lstat", lstat)
+    _refusal(capsys, output, force=False, text=db_export.EXPORT_UNPROVEN, suffix=False)
+    assert not output.exists()
+    (directory,) = _private_dirs(tmp_path)
+    assert (directory / "stage.db").exists()
+
+
+def test_new_path_raised_link_with_a_different_entry_leaves_private_dir(
+    tmp_path: Path, capsys, monkeypatch
+):
+    output = tmp_path / "cache.sqlite"
+
+    def link(staging, target):
+        target.write_bytes(b"other bytes")
+        raise FileExistsError(errno.EEXIST, "exists")
+
+    monkeypatch.setattr(db_export, "_link", link)
+    _refusal(capsys, output, force=False, text=db_export.EXPORT_APPEARED, suffix=False)
+    assert output.read_bytes() == b"other bytes"
+    (directory,) = _private_dirs(tmp_path)
+    assert (directory / "stage.db").exists()
+
+
+def test_export_directory_swapped_before_preconnect(tmp_path: Path, capsys, monkeypatch):
+    output = tmp_path / "cache.sqlite"
+    moved = tmp_path / "moved-stage"
+    replacement_stage = b"replacement stage"
+    real_create = db_export._export_create_stage
+    connects: list = []
+    publishes: list = []
+
+    def create(stage):
+        real_create(stage)
+        stage.path.rename(moved)
+        stage.path.mkdir()
+        (stage.path / "stage.db").write_bytes(replacement_stage)
+
+    def publish(*args):
+        publishes.append(args)
+
+    monkeypatch.setattr(db_export, "_export_create_stage", create)
+    monkeypatch.setattr(
+        db_export, "_connect_staging", lambda path: connects.append(path)
+    )
+    monkeypatch.setattr(db_export, "_link", publish)
+    monkeypatch.setattr(db_export, "_replace", publish)
+    _refusal(capsys, output, force=False, text=db_export.EXPORT_STAGING, suffix=False)
+    assert connects == []
+    assert publishes == []
+    assert not output.exists()
+    (directory,) = _private_dirs(tmp_path)
+    assert (directory / "stage.db").read_bytes() == replacement_stage
+    assert (moved / "stage.db").exists()
+
+
 @posix_only
 def test_private_entry_swap_before_preconnect_keeps_foreign_mode(
     tmp_path: Path, capsys, monkeypatch
@@ -2446,6 +2554,17 @@ def test_private_entry_swap_before_preconnect_keeps_foreign_mode(
     real_create = db_export._stage_create_entry
     connects: list = []
     links: list = []
+    chmod_calls: list = []
+    real_chmod = os.chmod
+    real_fchmod = os.fchmod
+
+    def chmod(path, mode, *args, **kwargs):
+        chmod_calls.append((path, mode))
+        return real_chmod(path, mode, *args, **kwargs)
+
+    def fchmod(fd, mode):
+        chmod_calls.append((fd, mode))
+        return real_fchmod(fd, mode)
 
     def create(stage, name, mode):
         fd = real_create(stage, name, mode)
@@ -2456,6 +2575,8 @@ def test_private_entry_swap_before_preconnect_keeps_foreign_mode(
         return fd
 
     monkeypatch.setattr(db_export, "_stage_create_entry", create)
+    monkeypatch.setattr(os, "chmod", chmod)
+    monkeypatch.setattr(os, "fchmod", fchmod)
     monkeypatch.setattr(
         db_export, "_connect_staging", lambda path: connects.append(path)
     )
@@ -2463,6 +2584,7 @@ def test_private_entry_swap_before_preconnect_keeps_foreign_mode(
     _refusal(capsys, output, force=False, text=db_export.EXPORT_STAGING, suffix=False)
     assert connects == []
     assert links == []
+    assert chmod_calls == []
     assert foreign.read_bytes() == b"foreign"
     assert stat.S_IMODE(foreign.stat().st_mode) == 0o644
 
