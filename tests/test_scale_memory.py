@@ -319,20 +319,26 @@ def test_v4_tag_inventory(scale_fixtures):
 DISCOVER_PEAK_MB = 300.0
 
 
-def _assert_discover_report(report: dict, *, peak_mb: float = DISCOVER_PEAK_MB,
+def _assert_discover_report(report: dict, *, peak_mb: float | None = DISCOVER_PEAK_MB,
                             wall_s: float | None = None) -> None:
     """A discover row asserts the absolute post-reset peak, not a delta."""
     assert harness.REPORT_KEYS <= set(report), sorted(report)
     assert report["outcome"] == "ok", report
     assert report["reset_gap_kb"] <= harness.RESET_TOLERANCE_KB, report
-    assert report["peak_kb"] / 1024.0 <= peak_mb, report
-    assert report["facts"]["f0_mb"] == 35.2, report["facts"]
+    if peak_mb is not None:
+        assert report["peak_kb"] / 1024.0 <= peak_mb, report
+    # The report's own post-reset baseline is the absolute floor, not a
+    # hard-coded F0 constant. It includes whatever the prepare phase retained.
+    baseline_mb = report["baseline_kb"] / 1024.0
+    assert baseline_mb >= 20.0, report
+    assert report["peak_kb"] >= report["baseline_kb"] - harness.RESET_TOLERANCE_KB, report
     if wall_s is not None:
         assert report["seconds"] <= wall_s, report
 
 
 def _discover_measure(scale_fixtures, name: str, root: Path, *, vector: str,
-                      flow: str, operation_deadline_s: float):
+                      flow: str, operation_deadline_s: float,
+                      capture: bool = False):
     return _measure(
         scale_fixtures,
         name,
@@ -340,7 +346,7 @@ def _discover_measure(scale_fixtures, name: str, root: Path, *, vector: str,
         vector=vector,
         prepare_budget_s=600,
         operation_deadline_s=operation_deadline_s,
-        extra={"discover_flow": flow},
+        extra={"discover_flow": flow, "capture": capture},
     )
 
 
@@ -356,11 +362,14 @@ def test_discover_boundary_json(scale_fixtures):
         flow="json",
         operation_deadline_s=300,
     )
-    _assert_discover_report(report, wall_s=300)
+    _assert_discover_report(report, peak_mb=200.0, wall_s=300)
     facts = report["facts"]
+    peak_mb = report["peak_kb"] / 1024.0
     assert facts["flow"] == "json"
     assert facts["P"] == 7_045
     assert facts["predicted_mb"] <= 200.0, facts
+    assert peak_mb <= facts["predicted_mb"], (peak_mb, facts)
+    assert peak_mb < 200.0, report
     assert facts["exit_code"] == 2
 
 
@@ -376,10 +385,13 @@ def test_discover_boundary_init(scale_fixtures):
         flow="init",
         operation_deadline_s=300,
     )
-    _assert_discover_report(report, wall_s=300)
+    _assert_discover_report(report, peak_mb=200.0, wall_s=300)
     facts = report["facts"]
+    peak_mb = report["peak_kb"] / 1024.0
     assert facts["flow"] == "init"
     assert facts["predicted_mb"] <= 200.0, facts
+    assert peak_mb <= facts["predicted_mb"], (peak_mb, facts)
+    assert peak_mb < 200.0, report
     assert facts["exit_code"] == 2
 
 
@@ -392,11 +404,71 @@ def test_discover_fan_refuses_before_emission(scale_fixtures):
         vector="discover_fan",
         flow="json",
         operation_deadline_s=600,
+        capture=True,
     )
     _assert_discover_report(report, wall_s=600)
     facts = report["facts"]
     assert facts["P"] == 627_984
     assert facts["predicted_mb"] > 200.0, facts
+    assert facts["exit_code"] == 2
+    # The refusal payload is the one fixed string, so the capped run never
+    # allocates the nested block it predicted.
+    assert facts["errors"] == [vectors.NESTING_REFUSAL], facts
+
+
+def test_discover_fan_reference_emitter(scale_fixtures):
+    root = scale_fixtures.discover_root("discover-fan", vectors.build_discover_fan)
+    report = _measure(
+        scale_fixtures,
+        "discover-fan-reference",
+        root,
+        vector="discover_fan_reference",
+        prepare_budget_s=600,
+        operation_deadline_s=600,
+    )
+    assert report["outcome"] == "ok", report
+    facts = report["facts"]
+    peak_mb = report["peak_kb"] / 1024.0
+    assert facts["P"] == 627_984
+    assert peak_mb <= facts["predicted_mb"], (peak_mb, facts)
+    # The uncapped emitter is the reference the prediction must cover.
+    assert peak_mb > 200.0, report
+
+
+def test_discover_p65_refused_json(scale_fixtures):
+    root = scale_fixtures.discover_root("discover-p65", vectors.build_discover_p65)
+    report = _discover_measure(
+        scale_fixtures,
+        "discover-p65-json",
+        root,
+        vector="discover_boundary",
+        flow="json",
+        operation_deadline_s=600,
+    )
+    _assert_discover_report(report, peak_mb=None, wall_s=600)
+    facts = report["facts"]
+    assert facts["P"] == 65
+    assert facts["predicted_ref_mb"] > 200.0, facts
+    # The recorded row is 522.63; the local fixture's three-field error text is
+    # a few MiB above the recorded 1,091,673 characters per manifest.
+    assert facts["predicted_ref_mb"] == pytest.approx(522.63, abs=10.0), facts
+    assert facts["exit_code"] == 2
+
+
+def test_discover_p65_refused_init(scale_fixtures):
+    root = scale_fixtures.discover_root("discover-p65", vectors.build_discover_p65)
+    report = _discover_measure(
+        scale_fixtures,
+        "discover-p65-init",
+        root,
+        vector="discover_boundary",
+        flow="init",
+        operation_deadline_s=600,
+    )
+    _assert_discover_report(report, peak_mb=None, wall_s=600)
+    facts = report["facts"]
+    assert facts["P"] == 65
+    assert facts["predicted_ref_mb"] > 200.0, facts
     assert facts["exit_code"] == 2
 
 
@@ -416,6 +488,9 @@ def test_discover_last_manifest_release(scale_fixtures, size_mb):
     assert report["outcome"] == "ok", report
     facts = report["facts"]
     assert facts["errors"] == 1, facts
+    # The probe samples inside discover: the last LoadedManifest must already
+    # be dead at the start of the duplicate pass, or the release was removed.
+    assert facts["last_load_alive"] is False, facts
     assert facts["control_rss_kb"] > 150 * 1024, facts
     assert facts["released_rss_kb"] < 50 * 1024, facts
     assert facts["control_rss_kb"] - facts["released_rss_kb"] > 100 * 1024, facts
