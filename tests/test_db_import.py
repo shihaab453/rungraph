@@ -653,6 +653,44 @@ def test_staged_identity_mismatch_leaves_directory(tmp_path: Path, capsys, monke
     assert (directory / "payload.json").exists()
 
 
+@pytest.mark.parametrize(
+    ("module", "name"),
+    ((db_export, "_stage_write"), (db_import, "_stage_fsync")),
+    ids=("write", "fsync"),
+)
+def test_staged_real_write_or_fsync_failure_keeps_ownership(
+    tmp_path: Path, capsys, monkeypatch, module, name
+):
+    source = Path("examples/generic-experiment/runevidence.json")
+    database = tmp_path / "cache.sqlite"
+    target = tmp_path / "target.json"
+    _export(source.parent, database, capsys)
+    rmdirs: list = []
+
+    # The real write and fsync failure branches, with the payload never renamed,
+    # so nothing but the failure itself is under test on any platform.
+    def fail(*args):
+        raise OSError(5, "input/output error")
+
+    monkeypatch.setattr(module, name, fail)
+    real_rmdir = db_export._stage_rmdir
+    monkeypatch.setattr(
+        db_export,
+        "_stage_rmdir",
+        lambda path: (rmdirs.append(path), real_rmdir(path)),
+    )
+    code, lines = _import_lines(database, target, capsys, force=False)
+    assert code == 2
+    assert lines == [
+        "ERROR: db-import: could not write the destination.",
+        "Nothing was written.",
+    ]
+    assert not target.exists()
+    assert _private_dirs(tmp_path) == []
+    (removed,) = rmdirs
+    assert not removed.exists()
+
+
 def stat_result(mode: int, device: int, inode: int):
     from types import SimpleNamespace
 
