@@ -1006,6 +1006,21 @@ def _preflight(
     )
 
 
+def _nested_messages(index: _PathIndex):
+    """Yield the nested messages in delivered outer-major, inner-major order."""
+    buckets: list[list[int]] = [[] for _ in range(index.n)]
+    for inner in range(index.n):
+        for outer in index._ancestor_slots(inner):
+            buckets[outer].append(inner)
+    for outer in range(index.n):
+        outer_text = index.paths[outer]
+        for inner in buckets[outer]:
+            yield (
+                f"{NESTED_PREFIX}{index.paths[inner]!r}"
+                f"{NESTED_SEPARATOR}{outer_text!r}"
+            )
+
+
 def _iter_manifest_folders(root: Path) -> list[Path]:
     found: list[Path] = []
     stack: list[tuple[Path, int]] = [(root, 0)]
@@ -1104,6 +1119,9 @@ def discover(root: Path) -> Discovery:
             entry.error = str(exc)
             result.errors.append(f"{rel}: {exc}")
         result.members.append(entry)
+    # Drop the last successful load before the duplicate pass and the resolved
+    # map: LoadedManifest.source_bytes retains the exact parsed snapshot.
+    loaded = None  # noqa: F841 - release the last manifest's source snapshot
     seen: dict[tuple[int, int], str] = {}
     for folder in folders:
         rel = folder.relative_to(root).as_posix()
@@ -1124,8 +1142,9 @@ def discover(root: Path) -> Discovery:
             result.errors.append(f"duplicate manifest: {seen[key]!r} and {folder.relative_to(root).as_posix()!r}")
         else:
             seen[key] = folder.relative_to(root).as_posix()
-    # Nested member folders: the component trie and the exact preflight decide
-    # before the delivered emission loop runs.
+    # Nested member folders: a component trie keyed from the volume anchor,
+    # then an exact count pass and either the delivered emission or one fixed
+    # refusal. A tree refused during construction stops before the count.
     index = _PathIndex()
     for order, folder in enumerate(folders):
         relative = folder.relative_to(root).as_posix()
@@ -1136,14 +1155,8 @@ def discover(root: Path) -> Discovery:
     if preflight.p and preflight.predicted_mb > NESTING_BUDGET_MB:
         result.errors.append(NESTING_REFUSAL)
         return result
-    resolved = {folder.resolve(): folder for folder in folders}
-    for outer in resolved:
-        for inner in resolved:
-            if inner != outer and outer in inner.parents:
-                result.errors.append(
-                    f"nested manifest: {resolved[inner].relative_to(root).as_posix()!r} is inside "
-                    f"{resolved[outer].relative_to(root).as_posix()!r}"
-                )
+    if preflight.p:
+        result.errors.extend(_nested_messages(index))
     return result
 
 
