@@ -916,6 +916,80 @@ def test_declared_heavy(scale_fixtures, name, builder):
     assert report["seconds"] <= 120, report
 
 
+# --- db-check and db-export declared load (docs/db-check-export-load-rfc.md) --
+#
+# Six opt-in record-only rows: three fixtures across two routes. The cache for
+# a db-check row is built in the parent, from the core, before the child
+# starts. These rows assert the report shape, the reset gap, the exit code and
+# the row's own facts; they never read PEAK_BUDGET_MB or RATIO_BUDGET.
+
+DECLARED_DB_FIXTURES = (
+    ("heavy", vectors.build_declared_heavy),
+    ("heavy-padded", vectors.build_declared_heavy_padded),
+    ("small", vectors.build_declared_small),
+)
+
+
+def _record_only_db(report: dict, *, route: str) -> dict:
+    assert harness.REPORT_KEYS <= set(report), sorted(report)
+    assert report["outcome"] == "ok", report
+    assert report["reset_gap_kb"] <= harness.RESET_TOLERANCE_KB, report
+    assert report["peak_kb"] >= report["baseline_kb"] - harness.RESET_TOLERANCE_KB, report
+    facts = report["facts"]
+    assert facts["route"] == route, facts
+    assert facts["exit_code"] == 0, facts
+    assert facts["read_member_manifest"] == 0, facts
+    assert facts["parse_manifest_source"] == 0, facts
+    assert facts["output_bytes"] > 0, facts
+    assert facts["source_root"], facts
+    print(
+        f"declared-db {route} {facts.get('cache_sha256', '')[:12]}: "
+        f"baseline {report['baseline_kb']} KiB, peak {report['peak_kb']} KiB, "
+        f"delta {report['delta_mb']:.3f} MiB, {report['seconds']:.1f} s, "
+        f"reads {facts['read_member_manifest']}, "
+        f"parses {facts['parse_manifest_source']}, "
+        f"source {facts['source_root']}"
+    )
+    return facts
+
+
+@declared_load
+@pytest.mark.parametrize(
+    ("name", "builder"),
+    DECLARED_DB_FIXTURES,
+    ids=[name for name, _builder in DECLARED_DB_FIXTURES],
+)
+@pytest.mark.parametrize("route", ["db-check", "db-export"])
+def test_declared_db(scale_fixtures, name, builder, route):
+    root = scale_fixtures.discover_root(f"declared-db-{name}", builder)
+    assert (root / vectors.WORKSPACE_FILENAME).stat().st_size == (
+        vectors.HEAVY_DOCUMENT_BYTES
+    )
+    cache_path = root.parent / f"declared-db-{name}.sqlite"
+    output_path = root.parent / f"declared-db-{name}-{route}.sqlite"
+    cache_sha256 = None
+    if route == "db-check":
+        cache_sha256 = vectors.build_declared_db_cache(root, cache_path)
+    report = _measure(
+        scale_fixtures,
+        f"declared-db-{name}-{route}",
+        root,
+        vector="declared_db",
+        prepare_budget_s=30,
+        operation_deadline_s=120,
+        extra={
+            "route": route,
+            "db": str(cache_path),
+            "output": str(output_path),
+            "cache_sha256": cache_sha256,
+        },
+    )
+    facts = _record_only_db(report, route=route)
+    if cache_sha256 is not None:
+        assert facts["cache_sha256"] == cache_sha256, facts
+    assert report["seconds"] <= 120, report
+
+
 @declared_load
 @pytest.mark.parametrize(
     ("name", "builder"),
