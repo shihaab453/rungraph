@@ -31,12 +31,19 @@ rungraph stats path/to/project
 ```
 
 `discover` exits `2` when it finds no manifests, a duplicate or nested member, an unreadable
-manifest, or hits the 10,000-manifest, 10,000-folder or depth-64 cap. `init` refuses an empty discovery and
-writes nothing; it validates the ID and name before writing, holds the workspace lock, writes
-one canonical document through an atomic replace, and only then reports success. A failed
-`--force` leaves the previous document intact; the backup is a byte copy, so a write failure
-cannot lose it. `compare` takes an optional `--run MEMBER#RUN` to restrict the metric rows to
-one run, and `leaderboard --top N` limits the ranking (default 10).
+manifest, hits the 10,000-manifest, 10,000-folder or depth-64 cap, or refuses a payload at
+either discover budget. The nesting budget is 200 MiB of predicted output, refused with
+`nested manifest output exceeds the discovery budget`; the construction budget is 137.33 MiB
+of retained path index, refused with `discovery path index exceeds the construction budget`.
+A refusal keeps the complete member list and every earlier error, adds or substitutes only
+the fixed text, and exits `2`. `--check` keeps its precedence: a member check error exits `1`
+even when discovery refused, and without one a refusal exits `2`. `init` refuses an empty
+discovery and writes nothing; it validates the ID and name before writing, holds the workspace
+lock, writes one canonical document through an atomic replace, and only then reports success.
+A failed `--force` leaves the previous document intact; the backup is a byte copy, so a write
+failure cannot lose it. `init --force` ignores discovery errors, including either budget
+refusal, and writes when members exist. `compare` takes an optional `--run MEMBER#RUN` to
+restrict the metric rows to one run, and `leaderboard --top N` limits the ranking (default 10).
 
 `discover` and `init` derive each member ID from the member path and print it. A member at
 `experiments/a` becomes `prov-experiments-a`, so the `impact` example above uses that
@@ -189,8 +196,8 @@ for a `rungraph-<command>` envelope with `version: "0.1"` and `exit_code`. `comp
 
 | Command | 0 | 1 | 2 |
 | --- | --- | --- | --- |
-| `discover` | listed | `--check` found errors | empty, duplicate/nested, limits, unreadable |
-| `init` | written or dry-run | — | refusal |
+| `discover` | listed | `--check` found errors | empty, duplicate/nested, limits, unreadable; `nested manifest output exceeds the discovery budget`; `discovery path index exceeds the construction budget` |
+| `init` | written or dry-run | — | refusal, including either discover budget, empty discovery |
 | `validate` | no errors | evidence errors or strict warnings | workspace/member load, usage |
 | `graph` | built | `--fail-on-unresolved` and unresolved | load/usage |
 | `report` | no errors | evidence errors or strict warnings | workspace/member load, usage |
@@ -235,3 +242,20 @@ and 10,000 relationships. Workspace claim states are evaluated with an explicit 
 valid 10,000-claim chain does not hit Python's recursion limit. Recursive file scans, including
 workspace discovery and the MLflow file-store walk, are bounded at depth 64, 10,000 folders and
 1,000,000 files; exceeding a cap refuses the scan instead of returning a partial list.
+
+`discover` adds two budgets on top of the scan caps:
+
+| Budget | Value | Refusal (exit `2`) |
+| --- | --- | --- |
+| Nesting output budget | 200 MiB predicted peak | `nested manifest output exceeds the discovery budget` |
+| Construction budget | 137.33 MiB retained path index | `discovery path index exceeds the construction budget` |
+
+The nesting budget applies only to a tree with at least one nested pair. A tree with no nested
+pair is not refused by it and keeps the delivered output. The construction budget checks each
+path-index write before it is retained, so it can refuse a tree with no nested pair whose
+resolved path index is huge, and the retained path index never exceeds the cap. A nesting refusal
+replaces the whole nested block with the fixed text; a construction refusal stops before the
+count and adds the fixed text. Both keep the complete member list and every earlier error and
+exit `2`. The 200 MiB claim covers a refused tree only when its post-refusal predicted payload
+is at or below 200 MiB, so a refusal does not remove retained member or earlier-error payload
+that is already above the cap.
