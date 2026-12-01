@@ -520,16 +520,22 @@ KEY_SLOT_BYTES = 8
 ERROR_SLOT_BYTES = 9
 ERROR_JSON_TOKEN_BYTES = 64
 PAIR_INDEX_BYTES = 4
-PAIR_INDEX_OVERALLOC = 1.06
-# RFC section 5.1 charges 64 B per outer bucket, an empty array object on the
-# measurement build. CPython 3.12 allocates an 80 B empty ``array('i')``, a
-# 16 B data block for the first item (96 B for a one-entry bucket) and an 8 B
-# outer-list slot, so the implementation charges 96 B per outer. The outer-list
-# slot and its overallocation come from the per-bucket surplus. This is an RFC
-# erratum for the docs unit, not a cap change: the 5,000-bucket shape measures
-# 965,176 B against 981,200 B charged, and the 19,999-entry row measures
-# 1,857,040 B against 2,004,796 B charged.
-BUCKET_BYTES = 96
+# The pair index is charged at its exact CPython allocation, not the RFC's
+# rounded ``4 B per pair, 1.06 overalloc`` plus ``64 B per outer`` terms. On a
+# 64-bit build an ``array('i')`` object is 80 B, and its data block holds
+# ``capacity(k) * 4`` bytes where an append-grown array steps 4, 8, 16, 25, 34,
+# 44, 54, 65, 77, 89, 102, ... (CPython ``array_resize`` allocates
+# ``newsize + (newsize >> 4) + (3 if size < 8 else 7)``). ``_pair_buckets``
+# pre-sizes the outer list so its exact allocation is 56 B plus 8 B per bucket.
+# This is an RFC erratum for the docs unit, not a cap change. The flat 96 B per
+# outer term missed the short-bucket capacity: 454 22-key chains retain
+# 1,425,616 B against the old 1,403,514 B charge, 909 chains 2,854,316 B
+# against 2,810,119 B, 400 25-key chains 1,481,656 B against 1,468,800 B, and
+# 11 nested directories 1,344 B against 1,289.20 B. The shortfall stayed inside
+# the 1.20 margin, but the model claim was false.
+ARRAY_OBJECT_BYTES = 80
+BUCKET_LIST_OVERHEAD_BYTES = 56
+BUCKET_LIST_SLOT_BYTES = 8
 COUNT_METADATA_BYTES = 640
 
 NESTED_PREFIX = "nested manifest: "
@@ -560,6 +566,42 @@ def _internal(text: str) -> int:
     width = _string_width(text)
     header = STRING_HEADER_ASCII if width == 1 else STRING_HEADER_WIDE
     return header + width * len(text)
+
+
+def _array_capacity(count: int) -> int:
+    """The allocated slot count of ``array('i')`` after ``count`` appends.
+
+    CPython ``array_resize`` bypasses reallocation while the allocated block
+    has unused slots. When it does grow, it sets the new capacity to
+    ``newsize + (newsize >> 4) + (3 if size < 8 else 7)``, so the growth points
+    are 4, 8, 16, 25, 34, 44, 54, 65, 77, 89, 102, ... (the sequence documented
+    in ``Modules/arraymodule.c``).
+    """
+    capacity = 0
+    while capacity < count:
+        newsize = capacity + 1
+        capacity = newsize + (newsize >> 4) + (3 if capacity < 8 else 7)
+    return capacity
+
+
+def _bucket_index_bytes(hits: list[int]) -> int:
+    """The exact retained size of the pair index for the ``hits`` bucket sizes.
+
+    One ``array('i')`` object plus its append-grown data block per outer, and
+    the pre-sized outer list at 56 B plus 8 B per slot. Called before ``hits``
+    is released, so the decision charges the storage the emission pass will
+    actually allocate.
+    """
+    n = len(hits)
+    total = BUCKET_LIST_OVERHEAD_BYTES + BUCKET_LIST_SLOT_BYTES * n
+    capacities: dict[int, int] = {}
+    for count in hits:
+        capacity = capacities.get(count)
+        if capacity is None:
+            capacity = _array_capacity(count)
+            capacities[count] = capacity
+        total += ARRAY_OBJECT_BYTES + PAIR_INDEX_BYTES * capacity
+    return total
 
 
 def _json_char_length(char: str) -> int:
@@ -805,7 +847,10 @@ class _PathIndex:
         if slot < 0:
             # The key slot and the cached path are one write: compute the
             # whole size, check it, and only then retain the slot and the
-            # path. A refused key leaves no half-record behind.
+            # path. A refused key leaves no half-record behind. RFC erratum
+            # for the docs unit: section 2.1 lists the slot and the cached
+            # path as separate writes, but the implementation checks and
+            # discards them together, which is the stronger guarantee.
             path_bytes = _internal(relative_path)
             if not self._grow(KEY_SLOT_BYTES + path_bytes, trie=False):
                 return False
@@ -848,7 +893,7 @@ class _Preflight:
     count_bytes: int
     error_bytes: int
     chars: int
-    pair_index_bytes: float
+    pair_index_bytes: int
     text_bytes: float
     json_bytes: float
     init_bytes: float
@@ -925,13 +970,15 @@ def _preflight(
             header = STRING_HEADER_ASCII if width == 1 else STRING_HEADER_WIDE
             nested_internal += header + width * length
     del metadata
-    # ``hits`` is part of the count metadata and is not needed after ``P`` is
-    # known. Release it before the emission pass allocates the buckets.
+    # The exact bucket storage is summed while every bucket size is known.
+    # ``hits`` is part of the count metadata and is released immediately after
+    # the charge, before the emission pass allocates the buckets.
+    pair_index = _bucket_index_bytes(hits)
     del hits
 
-    # ``Q`` is released here, before the pair index and before any serializer
-    # copy, so the accepted peak is max(count phase, serialization phase).
-    pair_index = PAIR_INDEX_OVERALLOC * PAIR_INDEX_BYTES * p + BUCKET_BYTES * n
+    # ``Q`` was released above (``del metadata``); ``pair_index`` is charged
+    # exactly from ``hits`` before that list is released, and no serializer
+    # copy exists yet.
 
     trie_bytes = index.trie_bytes
     cache_bytes = index.cache_bytes
@@ -1047,10 +1094,13 @@ def _pair_buckets(index: _PathIndex) -> list[array]:
 
     A list of Python ``int`` objects is 8 bytes of slot plus a 28-byte int
     per pair, far above the 4 P model. ``array('i')`` stores one 4-byte slot
-    per pair, and ``_preflight`` charges 96 B for each array object, the
-    small-array data minimum and the outer-list slot (see ``BUCKET_BYTES``).
+    per pair. The outer list is pre-sized rather than built by a comprehension,
+    so the charge in ``_preflight`` is the exact ``56 + 8 * n`` allocation
+    instead of the comprehension's overallocated list.
     """
-    buckets: list[array] = [array("i") for _ in range(index.n)]
+    buckets: list[array] = [None] * index.n  # type: ignore[list-item]
+    for slot in range(index.n):
+        buckets[slot] = array("i")
     for inner in range(index.n):
         for outer in index._ancestor_slots(inner):
             buckets[outer].append(inner)
