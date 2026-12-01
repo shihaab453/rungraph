@@ -55,6 +55,9 @@ CHILD_MARGIN_S = 30.0
 SKIP_EXIT = 77
 REQUIRED_ENV = "RUNEVIDENCE_SCALE_REQUIRED"
 WORKSPACE_FULL_ENV = "RUNEVIDENCE_SCALE_WORKSPACE_FULL"
+# Additive test-support seam: when set, the child imports the project from
+# this source root instead of this checkout. It is inert when unset.
+SOURCE_ROOT_ENV = "RUNEVIDENCE_SCALE_SOURCE_ROOT"
 
 LINUX_ONLY_REASON = "VmHWM and clear_refs are Linux-only"
 
@@ -233,7 +236,16 @@ def child_timeout(
 
 def child_environment() -> dict[str, str]:
     environment = dict(os.environ)
-    environment["PYTHONPATH"] = os.pathsep.join(str(path) for path in PROJECT_PATHS)
+    paths = list(PROJECT_PATHS)
+    override = os.environ.get(SOURCE_ROOT_ENV)
+    if override:
+        root = Path(override)
+        paths = [
+            root / "src",
+            root / "packages" / "runevidence-tensorboard" / "src",
+            *paths,
+        ]
+    environment["PYTHONPATH"] = os.pathsep.join(str(path) for path in paths)
     return environment
 
 
@@ -321,9 +333,11 @@ def _payload(stdout: str) -> dict[str, Any] | None:
 
 
 CHILD_SOURCE = r'''
+import os
 import sys
 import time
 import signal
+from pathlib import Path
 
 
 def _argument(name):
@@ -372,6 +386,32 @@ try:
     _limit = scale_harness.ADDRESS_SPACE_LIMIT
     resource.setrlimit(resource.RLIMIT_AS, (_limit, _limit))
     import scale_vectors
+    import runevidence
+
+    # Record the source tree that actually imported, never the requested one.
+    # A set override that did not win the import is a failure, not a fallback.
+    _package_file = str(Path(runevidence.__file__).resolve())
+    _requested = os.environ.get(scale_harness.SOURCE_ROOT_ENV, "")
+    _requested_path = str(Path(_requested).resolve()) if _requested else ""
+    if _requested:
+        _root_path = Path(_requested).resolve()
+        try:
+            _under = Path(_package_file).is_relative_to(_root_path)
+        except AttributeError:  # Python 3.8 fallback, not used here
+            _under = _root_path == Path(_package_file).parent or _root_path in Path(_package_file).parents
+        if not _under:
+            _emit(
+                {
+                    "outcome": "wrong-source-root",
+                    "error": (
+                        f"imported package {_package_file} is not under the "
+                        f"requested source root {_requested_path}"
+                    ),
+                    "imported_package": _package_file,
+                    "requested_source_root": _requested_path,
+                }
+            )
+            raise SystemExit(6)
 
     if _spec.get("mode") == "probe":
         _started = time.perf_counter()
@@ -379,6 +419,54 @@ try:
         _seconds = time.perf_counter() - _started
         signal.setitimer(signal.ITIMER_REAL, 0)
         _emit({"outcome": "ok", "seconds": _seconds, "facts": _facts})
+        raise SystemExit(0)
+
+    if _spec.get("mode") == "declared_probe":
+        # The named declared-load probes keep the preparation timer armed
+        # through prepare(), then replace it with the reset and operation
+        # timers. The sample and stdout byte length stay in the record.
+        _prepare_started = time.monotonic()
+        _plan = scale_vectors.prepare(_spec)
+        _prepare_seconds = time.monotonic() - _prepare_started
+        if time.monotonic() > _PREPARE_DEADLINE:
+            _emit({"outcome": "prepare-deadline", "prepare_seconds": _prepare_seconds})
+            raise SystemExit(4)
+        signal.signal(signal.SIGALRM, scale_harness._reset_expired)
+        signal.setitimer(signal.ITIMER_REAL, scale_harness.RESET_DEADLINE_S)
+        scale_harness.release_prepare()
+        scale_harness.reset_peak()
+        _baseline_rss, _baseline = scale_harness.read_vm()
+        _reset_gap = abs(_baseline - _baseline_rss)
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        if _reset_gap > scale_harness.RESET_TOLERANCE_KB:
+            _emit({"outcome": "clear-refs-did-not-reset", "reset_gap_kb": _reset_gap})
+            raise SystemExit(5)
+        _operation_deadline_s = float(_spec["operation_deadline_s"])
+        signal.signal(signal.SIGALRM, scale_harness._operation_expired)
+        signal.setitimer(signal.ITIMER_REAL, _operation_deadline_s)
+        _operation_started = time.perf_counter()
+        _result = _plan.operation()
+        _seconds = time.perf_counter() - _operation_started
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        _peak_rss, _peak = scale_harness.read_vm()
+        _facts = _plan.describe(_result)
+        _report = {
+            "outcome": "ok",
+            "delta_mb": (_peak - _baseline) / 1024.0,
+            "seconds": _seconds,
+            "prepare_seconds": _prepare_seconds,
+            "baseline_kb": _baseline,
+            "peak_kb": _peak,
+            "reset_gap_kb": _reset_gap,
+            "nproc": scale_harness.nproc(),
+            "mem_total_kb": scale_harness.mem_total_kb(),
+            "python": scale_harness.python_version(),
+            "kernel": scale_harness.kernel_release(),
+            "source_root": _package_file,
+            "requested_source_root": _requested_path,
+            "facts": _facts,
+        }
+        _emit(_report)
         raise SystemExit(0)
 
     _prepare_started = time.monotonic()
@@ -422,6 +510,8 @@ try:
         "mem_total_kb": scale_harness.mem_total_kb(),
         "python": scale_harness.python_version(),
         "kernel": scale_harness.kernel_release(),
+        "source_root": _package_file,
+        "requested_source_root": _requested_path,
         "facts": _facts,
     }
     if _post is not None:

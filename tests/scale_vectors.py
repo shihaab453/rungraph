@@ -286,6 +286,242 @@ def _document_bytes(document: dict[str, Any]) -> bytes:
     )
 
 
+# --- declared-load fixtures (docs/discover-declared-load-rfc.md section 7.1) --
+
+DECLARED_ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyz"
+ROW_A_DEPTH = 500
+ROW_A_DOCUMENT_BYTES = {2_000: 3_092_087, 4_000: 6_184_087, 10_000: 15_460_087}
+WIDE150_DOCUMENT_BYTES = 518_687
+CJK50_DOCUMENT_BYTES = 498_687
+D100W2_DOCUMENT_BYTES = 68_687
+D100W15_DOCUMENT_BYTES = 328_687
+DECLARED_WIDTH_MEMBERS = 200
+HEAVY_MEMBERS = 1_000
+HEAVY_MANIFEST_BYTES = 59_000
+HEAVY_MANIFEST_ROWS = 7_200
+HEAVY_DOCUMENT_BYTES = 38_087
+DECLARED_DOCUMENT_ROW_BYTES = 15_600_000
+
+
+def imported_package_file() -> str:
+    """The package file the child actually imported, never a requested path."""
+    import runevidence
+
+    return str(Path(runevidence.__file__).resolve())
+
+
+def _declared_component(index: int) -> str:
+    """A unique two-character ASCII component name for ``index``."""
+    first, second = divmod(index, len(DECLARED_ALPHABET))
+    if first >= len(DECLARED_ALPHABET):
+        raise ValueError("component index does not fit in two characters")
+    return DECLARED_ALPHABET[first] + DECLARED_ALPHABET[second]
+
+
+def _row_a_prefix() -> str:
+    return "node_modules/" + "/".join(
+        _declared_component(index) for index in range(ROW_A_DEPTH)
+    )
+
+
+def _declared_document(entries: list[dict[str, Any]], *, ensure_ascii: bool = True) -> bytes:
+    document = {
+        "format": "rungraph-workspace",
+        "version": "0.1",
+        "id": "study",
+        "name": "Study",
+        "members": entries,
+    }
+    return json.dumps(
+        document, separators=(",", ":"), ensure_ascii=ensure_ascii
+    ).encode("utf-8")
+
+
+def _declared_entries(
+    paths: list[str], *, start: int = 0, width: int = 5
+) -> list[dict[str, str]]:
+    return [
+        {"id": f"m{index:0{width}d}", "path": path}
+        for index, path in enumerate(paths, start=start)
+    ]
+
+
+def _write_declared_member(root: Path, relative: str, member_id: str) -> None:
+    folder = root / relative
+    folder.mkdir(parents=True)
+    (folder / "runevidence.json").write_text(
+        json.dumps(_member_manifest(member_id), sort_keys=True), encoding="utf-8"
+    )
+
+
+def _write_declared_document(
+    root: Path, entries: list[dict[str, Any]], expected_bytes: int, *,
+    ensure_ascii: bool = True,
+) -> None:
+    raw = _declared_document(entries, ensure_ascii=ensure_ascii)
+    if len(raw) != expected_bytes:
+        raise AssertionError(f"declared document is {len(raw)} bytes")
+    (root / WORKSPACE_FILENAME).write_bytes(raw)
+
+
+def build_declared_row_a(root: Path, members: int) -> None:
+    """Row A: 10,000-scale declared siblings under one 500-deep prefix."""
+    expected = ROW_A_DOCUMENT_BYTES[members]
+    root.mkdir(parents=True, exist_ok=True)
+    chain = root / "node_modules"
+    chain.mkdir()
+    for index in range(ROW_A_DEPTH):
+        chain = chain / _declared_component(index)
+        chain.mkdir()
+    paths = []
+    prefix = _row_a_prefix()
+    for index in range(members):
+        leaf = f"l{index:06d}"
+        folder = chain / leaf
+        folder.mkdir()
+        (folder / "runevidence.json").write_text(
+            json.dumps(_member_manifest(f"m{index:05d}"), sort_keys=True),
+            encoding="utf-8",
+        )
+        paths.append(f"{prefix}/{leaf}")
+    _write_declared_document(root, _declared_entries(paths), expected)
+
+
+def _build_declared_width(
+    root: Path, prefix: str, expected_bytes: int, *, ensure_ascii: bool = True
+) -> None:
+    root.mkdir(parents=True, exist_ok=True)
+    paths = []
+    for index in range(DECLARED_WIDTH_MEMBERS):
+        leaf = f"l{index:03d}"
+        _write_declared_member(root, f"{prefix}/{leaf}", f"m{index:05d}")
+        paths.append(f"{prefix}/{leaf}")
+    _write_declared_document(
+        root, _declared_entries(paths), expected_bytes, ensure_ascii=ensure_ascii
+    )
+
+
+def build_declared_wide150(root: Path) -> None:
+    prefix = "node_modules/" + "/".join(
+        f"w{index:015d}" for index in range(150)
+    )
+    _build_declared_width(root, prefix, WIDE150_DOCUMENT_BYTES)
+
+
+def build_declared_cjk50(root: Path) -> None:
+    components = []
+    for index in range(50):
+        components.append(
+            "".join(chr(0x4E00 + index * 16 + offset) for offset in range(16))
+        )
+    prefix = "node_modules/" + "/".join(components)
+    _build_declared_width(root, prefix, CJK50_DOCUMENT_BYTES, ensure_ascii=False)
+
+
+def build_declared_d100w2(root: Path) -> None:
+    prefix = "node_modules/" + "/".join(f"{index:02d}" for index in range(100))
+    _build_declared_width(root, prefix, D100W2_DOCUMENT_BYTES)
+
+
+def build_declared_d100w15(root: Path) -> None:
+    prefix = "node_modules/" + "/".join(
+        f"d{index:014d}" for index in range(100)
+    )
+    _build_declared_width(root, prefix, D100W15_DOCUMENT_BYTES)
+
+
+def _heavy_manifest_bytes(*, padded: bool) -> bytes:
+    document = {
+        "schema_version": "0.3",
+        "project": {"id": "p", "name": "P"},
+        "runs": [{"id": "r", "name": "R"}],
+        "artifacts": [],
+        "results": [
+            {
+                "id": "r",
+                "run_id": "r",
+                "name": "R",
+                "value": 1.0,
+                "metadata": {},
+            }
+        ],
+    }
+    entry = document["results"][0]
+    if padded:
+        entry["metadata"] = {"pad": ""}
+        base = json.dumps(document, separators=(",", ":")).encode("utf-8")
+        filler = HEAVY_MANIFEST_BYTES - len(base)
+        entry["metadata"]["pad"] = " " * filler
+        raw = json.dumps(document, separators=(",", ":")).encode("utf-8")
+    else:
+        entry["metadata"] = {"rows": [{"i": 0} for _ in range(HEAVY_MANIFEST_ROWS)]}
+        text = json.dumps(document, separators=(",", ":"))
+        marker = '"metadata":{'
+        index = text.index(marker) + len(marker)
+        padding = HEAVY_MANIFEST_BYTES - len(text.encode("utf-8"))
+        text = text[:index] + " " * padding + text[index:]
+        raw = text.encode("utf-8")
+    if len(raw) != HEAVY_MANIFEST_BYTES:
+        raise AssertionError(f"heavy manifest is {len(raw)} bytes")
+    return raw
+
+
+def build_declared_heavy(root: Path, *, padded: bool = False) -> None:
+    """1,000 depth-1 members, each with one exact 59,000-byte manifest."""
+    root.mkdir(parents=True, exist_ok=True)
+    source = _heavy_manifest_bytes(padded=padded)
+    entries = []
+    for index in range(HEAVY_MEMBERS):
+        folder = root / f"member-{index:05d}"
+        folder.mkdir()
+        (folder / "runevidence.json").write_bytes(source)
+        entries.append({"id": f"m{index:05d}", "path": f"member-{index:05d}"})
+    _write_declared_document(root, entries, HEAVY_DOCUMENT_BYTES)
+
+
+def build_declared_heavy_padded(root: Path) -> None:
+    build_declared_heavy(root, padded=True)
+
+
+def _declared_document_row_bytes(pad: str) -> bytes:
+    document = {
+        "format": "rungraph-workspace",
+        "version": "0.1",
+        "id": "study",
+        "name": "Study",
+        "members": [{"id": "m00000", "path": "member-00000"}],
+        "metadata": {"pad": pad},
+    }
+    return json.dumps(
+        document, separators=(",", ":"), ensure_ascii=False
+    ).encode("utf-8")
+
+
+def _build_declared_document_row(root: Path, pad: str) -> None:
+    root.mkdir(parents=True, exist_ok=True)
+    folder = root / "member-00000"
+    folder.mkdir()
+    (folder / "runevidence.json").write_text(
+        json.dumps(_member_manifest("m00000"), sort_keys=True), encoding="utf-8"
+    )
+    raw = _declared_document_row_bytes(pad)
+    if len(raw) != DECLARED_DOCUMENT_ROW_BYTES:
+        raise AssertionError(f"document row is {len(raw)} bytes")
+    (root / WORKSPACE_FILENAME).write_bytes(raw)
+
+
+def build_declared_doc_ascii(root: Path) -> None:
+    padding = DECLARED_DOCUMENT_ROW_BYTES - len(_declared_document_row_bytes(""))
+    _build_declared_document_row(root, "x" * padding)
+
+
+def build_declared_doc_astral(root: Path) -> None:
+    padding = DECLARED_DOCUMENT_ROW_BYTES - len(_declared_document_row_bytes(""))
+    characters = padding // 4
+    remainder = padding - characters * 4
+    _build_declared_document_row(root, "\U0001F600" * characters + "x" * remainder)
+
+
 # --- discover fixtures -----------------------------------------------------
 
 DISCOVER_CJK = "\u4e2d"
@@ -1155,6 +1391,147 @@ def _prepare_explain(spec: dict[str, Any]) -> Plan:
     return Plan(operation, describe)
 
 
+def _prepare_declared_discover(spec: dict[str, Any]) -> Plan:
+    """A no-op prepare: the parent already built the whole fixture.
+
+    Nothing is loaded, discovered or written before the reset. The measured
+    operation is the first and only load in the child.
+    """
+    root = Path(spec["root"]).resolve()
+    flow = spec.get("flow", "json")
+    # Only the JSON flow is a document the describe step can read. A text row
+    # would make the describe step json.loads plain text, so refuse it at
+    # prepare time instead of crashing after the measured run.
+    if flow != "json":
+        raise ValueError(
+            "declared_discover scale rows support flow='json' only, "
+            f"not {flow!r}"
+        )
+    arguments = ["discover", "--json", str(root)]
+    before = root.parent
+    fd, name = tempfile.mkstemp(
+        prefix=f"declared-{root.name}-{flow}-", suffix=".out", dir=before
+    )
+    os.close(fd)
+    output_path = Path(name)
+
+    def operation() -> int:
+        from runevidence.rungraph_cli import main
+
+        saved = sys.stdout
+        sink = open(output_path, "w", encoding="utf-8")
+        sys.stdout = sink
+        try:
+            code = main(arguments)
+        finally:
+            sys.stdout = saved
+            sink.close()
+        return code
+
+    def describe(code: int) -> dict[str, Any]:
+        output_bytes = output_path.stat().st_size
+        members = None
+        if output_bytes:
+            payload = json.loads(output_path.read_text(encoding="utf-8"))
+            if isinstance(payload, dict) and isinstance(payload.get("members"), list):
+                members = len(payload["members"])
+        output_path.unlink(missing_ok=True)
+        return {
+            "exit_code": code,
+            "flow": flow,
+            "members": members,
+            "output_bytes": output_bytes,
+            "source_root": imported_package_file(),
+        }
+
+    return Plan(operation, describe)
+
+
+def _prepare_declared_probe(spec: dict[str, Any]) -> Plan:
+    """One boundary sample inside the row's own load, after its own reset.
+
+    This does not use the delivered ``mode == "probe"`` branch, which runs
+    before the reset and inside the preparation timer.
+    """
+    from runevidence import workspace as workspace_module
+
+    root = Path(spec["root"]).resolve()
+    stage = spec["stage"]
+    state: dict[str, Any] = {"sample_kb": None}
+    counters = {
+        "read_member_manifest": 0,
+        "load_manifest": 0,
+        "resolve_members": 0,
+    }
+    fd, name = tempfile.mkstemp(
+        prefix=f"declared-probe-{root.name}-{stage}-", suffix=".out", dir=root.parent
+    )
+    os.close(fd)
+    output_path = Path(name)
+    real_read = workspace_module.read_member_manifest
+    real_load = workspace_module.load_manifest
+    real_resolve = workspace_module._resolve_members
+
+    def read_member_manifest(*args, **kwargs):
+        counters["read_member_manifest"] += 1
+        return real_read(*args, **kwargs)
+
+    def load_manifest(*args, **kwargs):
+        counters["load_manifest"] += 1
+        return real_load(*args, **kwargs)
+
+    def resolve_members(*args, **kwargs):
+        counters["resolve_members"] += 1
+        loaded = real_resolve(*args, **kwargs)
+        if stage == "resolve" and state["sample_kb"] is None:
+            state["sample_kb"] = scale_harness.read_vm()[1]
+        return loaded
+
+    workspace_module.read_member_manifest = read_member_manifest
+    workspace_module.load_manifest = load_manifest
+    workspace_module._resolve_members = resolve_members
+    if stage == "scan":
+        real_scan = workspace_module._iter_manifest_folders
+
+        def iter_manifest_folders(*args, **kwargs):
+            if state["sample_kb"] is None:
+                state["sample_kb"] = scale_harness.read_vm()[1]
+            return real_scan(*args, **kwargs)
+
+        workspace_module._iter_manifest_folders = iter_manifest_folders
+    elif stage != "resolve":
+        raise ValueError(f"unknown declared probe stage {stage!r}")
+
+    def operation() -> int:
+        from runevidence.rungraph_cli import main
+
+        saved = sys.stdout
+        sink = open(output_path, "w", encoding="utf-8")
+        sys.stdout = sink
+        try:
+            code = main(["discover", "--json", str(root)])
+        finally:
+            sys.stdout = saved
+            sink.close()
+        return code
+
+    def describe(code: int) -> dict[str, Any]:
+        if state["sample_kb"] is None:
+            raise AssertionError("the named probe took no sample")
+        output_bytes = output_path.stat().st_size
+        output_path.unlink(missing_ok=True)
+        return {
+            **counters,
+            "sample_kb": state["sample_kb"],
+            "output_bytes": output_bytes,
+            "stage": stage,
+            "exit_code": code,
+            "source_root": imported_package_file(),
+        }
+
+    return Plan(operation, describe)
+
+
 _PREPARE: dict[str, Callable[[dict[str, Any]], Plan]] = {
     "v1_check": _prepare_v1_check,
     "v1_adapter": _prepare_v1_adapter,
@@ -1175,6 +1552,8 @@ _PREPARE: dict[str, Callable[[dict[str, Any]], Plan]] = {
     "fingerprint_195k_compare": _prepare_fingerprint_compare,
     "fingerprint_depth_480": _prepare_fingerprint_depth,
     "explain_100k": _prepare_explain,
+    "declared_discover": _prepare_declared_discover,
+    "declared_probe": _prepare_declared_probe,
 }
 
 

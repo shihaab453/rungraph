@@ -438,7 +438,9 @@ def _resolve_members(root: Path, document: Workspace) -> dict[str, LoadedMember]
     return loaded
 
 
-def load_workspace(target: Path) -> LoadedWorkspace:
+def _load_workspace_core(
+    target: Path,
+) -> tuple[Path, Path, Workspace, dict[str, LoadedMember]]:
     root = target if target.is_dir() else target.parent
     path = root / WORKSPACE_FILENAME if target.is_dir() else target
     try:
@@ -456,6 +458,11 @@ def load_workspace(target: Path) -> LoadedWorkspace:
     except Exception as exc:
         raise WorkspaceError(f"invalid workspace document: {exc}") from None
     loaded = _resolve_members(root, document)
+    return root, path, document, loaded
+
+
+def load_workspace(target: Path) -> LoadedWorkspace:
+    root, path, document, loaded = _load_workspace_core(target)
     from .manifest import parse_manifest_source
 
     for item in loaded.values():
@@ -1165,7 +1172,7 @@ def discover(root: Path) -> Discovery:
     declared: dict[str, Member] = {}
     if (root / WORKSPACE_FILENAME).exists():
         try:
-            document = load_workspace(root).document
+            document = _load_workspace_core(root)[2]
             declared = {m.path: m for m in document.members}
         except WorkspaceError as exc:
             result.errors.append(str(exc))
