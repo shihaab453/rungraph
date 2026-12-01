@@ -738,12 +738,12 @@ def _connect_staging(path: Path) -> sqlite3.Connection:
 
 def _publish_existing(
     staging: Path, output: Path, staging_identity: tuple[int, int, int, int],
-    *, private: _PrivateStage | None = None,
+    *, private: _PrivateStage | None = None, raised_before: bool = False,
 ) -> None:
     """Replace an existing target; success is read from the disk, not the call."""
     if private is not None:
         _recheck_private_staging(private, staging_identity)
-    raised = False
+    raised = raised_before
     try:
         _replace(staging, output)
     except OSError:
@@ -779,7 +779,9 @@ def _publish_new_fallback(
         if private is not None:
             private.owned = False
         raise NoAbsenceClaim(EXPORT_APPEARED if existed_error else EXPORT_UNPROVEN) from None
-    _publish_existing(staging, output, staging_identity, private=private)
+    _publish_existing(
+        staging, output, staging_identity, private=private, raised_before=True
+    )
 
 
 def _publish_new(
