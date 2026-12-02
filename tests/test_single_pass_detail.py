@@ -73,6 +73,13 @@ posix_capped_stdout = pytest.mark.skipif(
         "Windows has no per-file size cap that raises a write OSError"
     ),
 )
+posix_broken_pipe = pytest.mark.skipif(
+    os.name != "posix",
+    reason=(
+        "Windows has no SIGPIPE; the delivered broken-pipe exit is POSIX pipe "
+        "semantics"
+    ),
+)
 CAPPED_STDOUT_LIMIT = 16_384
 
 ENVELOPE_KEYS = [
@@ -87,7 +94,8 @@ ENVELOPE_KEYS = [
     "exit_code",
 ]
 
-# The measured raw byte counts of docs/single-pass-detail-rfc.md section 2.
+# The measured LF-normalized byte counts of docs/single-pass-detail-rfc.md
+# section 2. Windows text-layer CRLF is normalized only for literal checks.
 EXPECTED_BYTES = {
     "basic6": 9_842,
     "cli-route": 5_984,
@@ -553,6 +561,36 @@ def _assert_equal(head: Result, base: Result) -> dict:
     return json.loads(head.stdout)
 
 
+def _lf(data: bytes, windows: bool | None = None) -> bytes:
+    """Normalize the child's Windows text-layer CRLF for literal byte checks.
+
+    CPython's Windows ``TextIOWrapper`` translates every ``\\n`` the child
+    writes to ``\\r\\n``, on both the head and the pinned base. Head-vs-base
+    equality stays raw; only literal LF counts and prefixes normalize. Pass
+    ``windows`` explicitly to exercise the branch off Windows.
+    """
+    if windows is None:
+        windows = os.name == "nt"
+    if windows:
+        return data.replace(b"\r\n", b"\n")
+    assert b"\r" not in data, "POSIX output must not contain CR"
+    return data
+
+
+def test_the_lf_helper_normalizes_windows_crlf_and_rejects_it_on_posix():
+    """The Windows text-layer branch runs in the default Linux suite."""
+    crlf = b'{\r\n  "format": "rungraph-graph"\r\n}'
+    lf = b'{\n  "format": "rungraph-graph"\n}'
+    assert _lf(crlf, windows=True) == lf
+    assert _lf(lf, windows=False) == lf
+    with pytest.raises(AssertionError, match="must not contain CR"):
+        _lf(crlf, windows=False)
+    if os.name == "nt":
+        assert _lf(crlf) == lf
+    else:
+        assert _lf(lf) == lf
+
+
 def _assert_first_read_snapshot(head: Result, base: Result) -> None:
     assert head.counts["first_read_sha256"] == base.counts["first_read_sha256"]
     assert head.counts["first_digest"] == base.counts["first_digest"]
@@ -610,7 +648,10 @@ def test_the_detail_route_matches_the_pinned_base(
         build, lambda root: ["graph", str(root), "--detail"], tmp_path
     )
     payload = _assert_equal(head, base)
-    assert len(head.stdout) == EXPECTED_BYTES[name], (name, len(head.stdout))
+    assert len(_lf(head.stdout)) == EXPECTED_BYTES[name], (
+        name,
+        len(_lf(head.stdout)),
+    )
     _assert_envelope(payload)
     _assert_first_read_snapshot(head, base)
     if name in SMALL_CELLS:
@@ -665,7 +706,7 @@ def test_the_inert_second_read_digest_cell(base_root: Path, tmp_path: Path):
     assert base.counts["reads_by_path"][target] == 2
     assert head.after == head.before
     assert base.after != base.before
-    assert len(head.stdout) == EXPECTED_BYTES["basic6"]
+    assert len(_lf(head.stdout)) == EXPECTED_BYTES["basic6"]
     assert payload["detail"] is True
 
 
@@ -694,7 +735,7 @@ def test_the_replacement_first_read_mutation_cell(base_root: Path, tmp_path: Pat
     assert base.after != base.before
     assert b'"value": 2.0' in head.stdout
     assert b'"value": 9.0' not in head.stdout
-    assert len(head.stdout) == EXPECTED_BYTES["basic6"]
+    assert len(_lf(head.stdout)) == EXPECTED_BYTES["basic6"]
 
 
 def test_detail_json_fail_on_unresolved_and_empty_tail_arrays(
@@ -779,7 +820,7 @@ def test_a_workspace_error_after_the_first_byte_is_reraises(tmp_path: Path):
     _basic(root, 6)
     head = _injected(REPO, root, tmp_path, mode="workspace", after=0, label="head")
     assert head.returncode == 1
-    assert head.stdout == b'{\n  "format": "rungraph-graph",\n  "version": "0.1",\n  "detail": true,\n  "nodes": ['
+    assert _lf(head.stdout) == b'{\n  "format": "rungraph-graph",\n  "version": "0.1",\n  "detail": true,\n  "nodes": ['
     assert b"detail stream failed after output began" in head.stderr
     assert b"Traceback (most recent call last)" in head.stderr
     assert b'"format": "rungraph-error"' not in head.stdout
@@ -862,6 +903,7 @@ def _read_exactly(handle, count: int) -> bytes:
     return b"".join(chunks)
 
 
+@posix_broken_pipe
 def test_broken_pipe_is_sigpipe_on_both_sides(base_root: Path, tmp_path: Path):
     """heavy 100 into a 4,096-byte reader: SIGPIPE, 141, empty stderr."""
     root = tmp_path / "fixture"
