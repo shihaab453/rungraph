@@ -338,9 +338,12 @@ read member manifests. The cache bytes, the `db-check` payload, stdout, stderr a
 unchanged. No memory bound is claimed.
 
 `db-import` is a separate writer outside these five routes. Its new-destination path encodes with
-`canonical_document` and stages the payload without a document-size check. On the
-existing-destination path it refuses an over-cap destination with the generic
-`db-import: destination is not a valid workspace document.`; the inner
+`canonical_document` and stages the payload without a document-size check, so it publishes the
+payload. On the existing-destination path the cache hash is verified before the destination size
+check: a cache that does not match the destination returns
+`db-import: cache does not match the destination.` even when the destination is over cap. Only
+after the hash matches does an over-cap existing destination return the generic
+`db-import: destination is not a valid workspace document.` The inner
 `workspace document is too large` check is caught and re-raised with `from None`, so it is not
 the delivered text. It is outside the write-side cap unit under the P7 hold and needs its own
 gate, so no universal no-writer guarantee is claimed. The five authoring routes above carry the

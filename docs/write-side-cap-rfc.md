@@ -210,16 +210,18 @@ exactly.
 ## 9. Scope and the db-import exception
 
 The unit covers the five authoring routes and does not claim that no writer anywhere can replace
-the authority with bytes the loader refuses. The known exception is `workspace db-import` to a
-new destination: `import_workspace` calls `_serialize(workspace)` at `workspace_db.py:412`, which
-calls `canonical_document`, and then `_private_stage` at `:425` with no document-size check
-between them. The delivered refusal on the existing-destination path is
+the authority with bytes the loader refuses. The known exception is `workspace db-import`: a new
+destination has no size check. `import_workspace` calls `_serialize(workspace)` at
+`workspace_db.py:412`, which calls `canonical_document`, and then `_private_stage` at `:425` with
+no document-size check between them, so the payload is published. On an existing destination the
+cache hash is verified before the destination size check (`workspace_db.py:397-404`): a cache
+that does not match the destination returns `db-import: cache does not match the destination.`
+even when the destination is over cap. Only after the hash matches does `_strict_document`
+(`:329-340`) check the over-cap destination and return the generic
 `db-import: destination is not a valid workspace document.` The inner
 `workspace document is too large` check at `:331-332` is caught and re-raised at `:339-340` with
-`from None`, so it is not the delivered text and must not be described as such. That path
-refuses an over-cap destination with the generic invalid-destination text, while the
-new-destination path has no size check. It is outside this unit under the P7 hold and needs its
-own gate after the P7 decision.
+`from None`, so it is not the delivered text and must not be described as such. It is outside
+this unit under the P7 hold and needs its own gate after the P7 decision.
 
 The RFC and the guide name this exception and do not claim a universal no-writer guarantee. The
 P7 hold stays verbatim: "S3P3P7 PARTIAL/SAFETY HOLD. Real directory writes and public activation
