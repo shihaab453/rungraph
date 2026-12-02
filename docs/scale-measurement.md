@@ -466,8 +466,9 @@ The admitted scope is `validate`, `report` without `--baseline`, `impact` and `g
 `--detail --format json`, including dot with or without `--detail`. Those routes run one streamed
 compact per-member index pass and the shared graph, check, state and report cores. `_author` drops
 its first parsed-model set and keeps id and duplicate sets, with its document and digest checks ahead
-of the single member pass. `report --baseline` and `graph --detail --format json` remain on the
-delivered full-model path as residuals.
+of the single member pass. `report --baseline` remains on the delivered full-model path as a
+residual. `graph --detail --format json` stays outside this indexed set; the single-pass path
+below replaces it when that feature lands.
 
 The fixtures are:
 
@@ -504,19 +505,26 @@ route.
 
 The residual rows and the rich-object arm were recorded rather than skipped or deleted:
 
-- `graph --detail --format json` keeps the full model and one dump per object, and it stays an
-  output-bound residual, not an admission. The recorded row ran with `tracemalloc` active in the
-  scale child under the 2.5 GiB address-space limit, so it is instrumented, not a product
-  measurement. A plain fresh-child re-measurement of the delivered fixture records 511.9 to 537.5
-  MiB VmHWM delta and 2.36 to 2.58 s at 100 heavy members with 36,166,576 output bytes, and 1,279.4
-  to 1,304.0 MiB and 7.0 to 8.1 s at 250 heavy members with 90,416,176 output bytes, exit 0 and no
-  out-of-memory. The tracer inflated the recorded 1,081.664 MiB and 16.7 s control at 100 members
-  by about 2.1x in memory and 6.5x in time. The recorded near-cap `graph` row is child exit 6 and
-  `MemoryError` under that instrumented ceiling; the plain fresh-child near-cap `graph` completes at
-  915.1 MiB in 8.2 s. The 250-member plain row still exceeds the 300 MiB budget by about 4x, so the
-  route remains output-bound and no bound is claimed. The 1,000-member plain row is not measured:
-  about 5 GiB linear against 4.6 GiB host headroom, so it may hit the real 2.5 GiB limit and the row
-  must record why it cannot run.
+- `graph --detail --format json` moves to the single-pass path designed in
+  [`docs/single-pass-detail-rfc.md`](single-pass-detail-rfc.md) when that feature lands: one
+  protected read per member, the graph block and detail rows from the same parsed model,
+  incremental emission and no check pass, with output, ordering, errors, exit codes and JSON
+  unchanged. The prototype's plain 9+1 cells are the nine that closed byte identity on raw
+  stdout, raw stderr and exit, plus the near-cap row, which records a 60 s deadline on the
+  delivered scan rather than a result. With the first-match lookup the near-cap row completes
+  in 30.3 s at 1,482.9 MiB with 507,914,167 bytes; the object-dense 10,000 shape stays a
+  residual of about 2.75 GiB. These are plain fresh-child VmHWM figures with `tracemalloc` off,
+  not bounds, and the route is not admitted. The delivered full-model path keeps the corrected
+  plain rows: 511.9 to 537.5 MiB VmHWM delta and 2.36 to 2.58 s at 100 heavy members with
+  36,166,576 output bytes, and 1,279.4 to 1,304.0 MiB and 7.0 to 8.1 s at 250 heavy members with
+  90,416,176 output bytes, exit 0 and no out-of-memory; those measure the pre-single-pass route.
+  The instrumented control at 100 members records 1,081.664 MiB and 16.7 s, inflated about 2.1x
+  in memory and 6.5x in time by the tracer. The recorded near-cap `graph` row is child exit 6 and
+  `MemoryError` under that instrumented ceiling; the plain fresh-child near-cap `graph` completes
+  at 915.1 MiB in 8.2 s. The 250-member plain row still exceeds the 300 MiB budget by about 4x,
+  so the route remains output-bound and no bound is claimed. The 1,000-member plain row is not
+  measured: about 5 GiB linear against 4.6 GiB host headroom, so it may hit the real 2.5 GiB
+  limit and the row must record why it cannot run.
 - Near-cap `validate` is the measured parse-transient row at 2,376.211 MiB.
 - The other full-set rows were also recorded with the tracer on, so their peaks are overstated; that
   errs on the safe side and no delivered unit is reopened.

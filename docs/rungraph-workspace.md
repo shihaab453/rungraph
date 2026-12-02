@@ -267,10 +267,17 @@ without `--detail` build one compact per-member index during a single streamed m
 read the graph, check, report and state views from it instead of retaining every parsed
 manifest; `graph --format dot` ignores `--detail`, so dot uses the indexed path either way.
 `_author` drops the first parsed-model set and keeps an id index of the patched members, with
-its document and digest checks ahead of the single member pass. `report --baseline` and
-`graph --detail --format json` still load the full member set as declared residuals. This
-changes I/O and memory only: the output, ordering, errors, exit codes and JSON are unchanged.
-No memory bound is claimed.
+its document and digest checks ahead of the single member pass. `report --baseline` remains on
+the full-model path as a declared residual. `graph --detail --format json` moves to a
+single-pass route (design: [`docs/single-pass-detail-rfc.md`](single-pass-detail-rfc.md)): one
+read per member through the protected read, the member's graph block and detail rows built from
+that same parsed model, node rows emitted incrementally, and no check pass. The output,
+ordering, errors, exit codes and JSON are unchanged. If a non-write unhandled failure occurs after
+the first byte, stdout keeps the partial document, stderr gets the traceback, the process exits `1`,
+and no error envelope is appended. If stdout itself fails (a write or flush `OSError`), the partial
+prefix stays, the traceback is printed, the interpreter exits nonzero (observed `120` on CPython
+3.12), and no error envelope is appended; exit `1` is not promised for a failed stdout. No memory
+bound is claimed.
 
 `compare`, `matrix`, `runs`, `stats` and `leaderboard` read, parse and release one member
 manifest at a time instead of retaining the full manifest set, so the initial member load is
