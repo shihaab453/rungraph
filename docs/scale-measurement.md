@@ -30,11 +30,16 @@ and **wall time of exactly one operation** at these limits:
   tiny fixtures at 250 and 1,000 members, `matrix` and `runs --metadata` over
   heavy at 250, the single-large arm, the compare near-cap pair, and the `runs`
   `params`, `conditions` and `--summaries` arms.
+- The full-set decomposition family: `validate`, `report` without `--baseline`,
+  `impact`, non-detail `graph` and `_author` over the heavy, padded, rich-object,
+  near-cap and small failed/duplicate fixtures, plus the `report --baseline`
+  residual and the non-detail `graph` control.
 
 The claim is deliberately narrow: on Linux, for these four families, peak
 additional resident memory stays under 300 MB and, where the input dominates,
-under 2.5 times the input. The V5 declared-load, V6 declared-db and V7 row-route
-families assert no peak or ratio bound and are not covered by that claim. The V7
+under 2.5 times the input. The V5 declared-load, V6 declared-db, V7 row-route
+and V8 full-set families assert no peak or ratio bound and are not covered by
+that claim. The V7
 row-route family does carry measured reduction medians for `stats`, `leaderboard`
 and canonical `compare`, labelled as medians on one host, not as bounds. This page
 makes no claim about 10,000-member wall time, macOS or Windows, a general
@@ -448,6 +453,70 @@ the manifests resident, and 0.316 and 0.297 KiB per result after the model is re
 KiB per result, which replaces the earlier 0.23 and 0.24 KiB per-result probes. The admitted
 routes rest on the three-run medians above; no route is admitted on the earlier figures.
 
+### V8: full-set decomposition (opt-in, record-only)
+
+These 48 nodes were added with the full-set decomposition
+([`docs/full-set-decomposition-rfc.md`](full-set-decomposition-rfc.md) sections 6 and 7). Every row is
+scale-marked. The 47 rows behind the guard are skipped unless `RUNEVIDENCE_SCALE_FULL_SET=1` is set;
+the measurement rows among them are record-only, and the remaining node asserts the RFC 7.2 band
+formula and measures nothing. A measurement row never calls `_assert_report` and never reads
+`PEAK_BUDGET_MB` or `RATIO_BUDGET`, so no full-set row asserts a peak or ratio bound.
+
+The admitted scope is `validate`, `report` without `--baseline`, `impact` and `graph` except
+`--detail --format json`, including dot with or without `--detail`. Those routes run one streamed
+compact per-member index pass and the shared graph, check, state and report cores. `_author` drops
+its first parsed-model set and keeps id and duplicate sets, with its document and digest checks ahead
+of the single member pass. `report --baseline` and `graph --detail --format json` remain on the
+delivered full-model path as residuals.
+
+The fixtures are:
+
+- **heavy**: N declared depth-1 members, paths `member-%05d`, one exact 59,000-byte dense schema 0.3
+  manifest each, with unique run and result ids so every member's object graph is built rather than
+  skipped as ambiguous. At 1,000 members the document is the same 38,087 bytes as the declared-load
+  and declared-db families.
+- **heavy-padded**: the same manifest bytes and object counts, with one `metadata.pad` string instead
+  of the 7,200 `{"i": 0}` rows, so a delta that tracks it attributes the term to per-object overhead
+  rather than retained metadata.
+- **rich-object**: 3 members, each with 40 runs, 40 artifacts, 120 results, 40 evidence records and 20
+  relationships, and little retained metadata. The 20-member arm exceeded the 120 s operation budget,
+  so this arm is 3 members.
+- **near-cap**: two members, where `member-00000` holds one about 44.2 MiB manifest with 800,000
+  results and `member-00001` holds a minimal manifest.
+- **small failed/duplicate**: 5 members, one invalid, one with duplicate ids, one with empty
+  collections and two readable.
+- **controls and baseline set**: one member, `members: []`, the zero-byte document, and the five
+  `report --baseline` variants (identical, changed, re-keyed, re-pathed, baseline-missing).
+
+The 1,000-member route rows and the seven marginal phase arms use a 900 s preparation budget and a
+300 s operation deadline; the 100-member detail control keeps the 900 s preparation budget with a
+120 s operation deadline, and the 250-member, small failed/duplicate, rich-object, near-cap and
+control rows use a 120 s operation deadline. A child that hits its deadline fails the row, never
+skips. The rows are head-only: no base child runs here, and the RFC section 2 figures are
+indicative one-run numbers, not a 1,000-member base differential.
+
+The single-run `validate` split at 1,000 heavy members recorded 6.67 MiB for the core-only arm, 13.98
+MiB with the stream, 13.88 MiB with the graph, 20.08 MiB with the check, 19.82 MiB with the state,
+19.90 MiB with the projection and 29.22 MiB for the full route, with 901,203 output bytes. That is
+one run's phase split, diagnosis only, and not a bound; it sits against the old 1,400.35 MiB
+`validate` indicative baseline, which was itself one run. The arms can neither admit nor withdraw a
+route.
+
+The residual rows and the rich-object arm were recorded rather than skipped or deleted:
+
+- `graph --detail --format json` keeps the full model and one dump per object. At the delivered 250
+  heavy members the unique-id fixture overflows the 2.5 GiB child address space and does not fit the
+  120 s row budget, so the control runs at 100 members and records 1,081.664 MiB delta in 16.7 s. It
+  is an output-bound residual, not an admission.
+- Near-cap `graph` runs out of memory over the 800,000-result member under the same ceiling; the row
+  records child exit 6 and `MemoryError` as the object-dense residual shape. Near-cap `validate` is
+  the measured parse-transient row at 2,376.211 MiB.
+- The rich-object arm's three `validate`, `report` and `graph` rows run in about 36 s each on this
+  host, inside the 120 s operation deadline.
+
+The band series (three fresh-child runs per route per revision) and every per-route admission decision
+are post-merge. No number in this family extends the four-family 300 MiB or 2.5x claim.
+
 ## 4. Budgets
 
 Every bound vector asserts `delta_mb <= 300` MiB, the delivered design budget
@@ -508,6 +577,12 @@ allowances do not change.
 The 19 row-route rows of V7 are a third opt-in set under `RUNEVIDENCE_SCALE_ROW_ROUTE=1`.
 Each has a 220 s or 280 s child allowance and is outside the 3,770 s default allocation, so
 the default selection and the 80-minute advisory job are unchanged.
+
+The 48 full-set nodes of V8 are a fourth opt-in set: 47 rows behind the
+`RUNEVIDENCE_SCALE_FULL_SET=1` guard and one band-formula node that measures nothing. The
+1,000-member rows use a 900 s preparation budget and a 300 s operation deadline, and the
+smaller arms use a 120 s operation deadline, so they are also outside the 3,770 s default
+allocation. The default selection and the 80-minute advisory job are unchanged.
 
 Session fixtures are paid once for the whole session against one cumulative
 300 s allowance, not once per vector: the 128 MiB event file, its +1 copy, the
@@ -604,6 +679,12 @@ Run only the opt-in row-route rows:
 RUNEVIDENCE_SCALE_ROW_ROUTE=1 python -m pytest -m scale -q -k row_route
 ```
 
+Run only the opt-in full-set rows:
+
+```
+RUNEVIDENCE_SCALE_FULL_SET=1 python -m pytest -m scale -q -k full_set
+```
+
 The advisory CI job `scale memory (advisory)` runs on `ubuntu-latest` with
 Python 3.12, an 80-minute timeout, `RUNEVIDENCE_SCALE_REQUIRED=1` and the
 single step `python -m pytest -m scale -q`. The `ubuntu-latest` pin is what
@@ -616,6 +697,8 @@ The default test job timeout is 15 minutes
 slowest job about 775 s, leaving about 125 s of the 900 s limit. No scale or
 operation deadline moved: the default module keeps its 120 s Ubuntu and 180 s
 Windows design targets, and the advisory job keeps its 80 minutes.
+The last Python 3.10 run recorded a 775.59 s test step, also inside the 900 s
+limit.
 
 ## 9. Known observations
 

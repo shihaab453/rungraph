@@ -39,11 +39,12 @@ platform bounds, F3 and B6, listed under Limitations.
 
 ## Verification evidence
 
-- **Full suite**: 7,660 passed, 167 skipped, 76 deselected and 7 subtests on Python 3.12 with both
-  differential bases active; the default suite deselects the 76 `scale` nodes: 23 earlier scale
-  nodes, 10 discover preflight nodes, 18 declared-load nodes, 6 declared-db nodes and 19
-  row-route nodes.
-  The last Python 3.10 run with pydantic 2.6.4 recorded 7,657 passed, 170 skipped, 76 deselected.
+- **Full suite**: 7,730 passed, 167 skipped, 124 deselected and 7 subtests on Python 3.12 with
+  all three differential bases active; the default suite deselects the 124 `scale` nodes: 23
+  earlier scale nodes, 10 discover preflight nodes, 18 declared-load nodes, 6 declared-db
+  nodes, 19 row-route nodes and 48 full-set nodes.
+  The last Python 3.10 run with pydantic 2.6.4 recorded 7,727 passed, 170 skipped, 124
+  deselected.
 - **Scale and memory (advisory)**: `tests/test_scale_memory.py` measures peak additional resident
   memory and wall time for an exact 128 MiB TensorBoard snapshot, its 128 MiB + 1 refusal, an exact
   50 MiB CSV snapshot and its +1 refusal, 10,000 TensorBoard results, a 16 MiB workspace document
@@ -58,6 +59,12 @@ platform bounds, F3 and B6, listed under Limitations.
   heavy and tiny fixtures, are opt-in and record-only under `RUNEVIDENCE_SCALE_ROW_ROUTE=1`.
   The `stats`, `leaderboard` and `compare` rows carry three-run median reductions, each inside
   the 8 MiB control band, and no row asserts or claims a bound.
+  The 48 full-set nodes, `validate`, `report` without `--baseline`, `impact`, non-detail
+  `graph`, the `_author` patch, the two residuals and the heavy, padded, rich-object, near-cap
+  and small failed/duplicate fixtures, are scale-marked. The 47 rows behind the guard are
+  opt-in under `RUNEVIDENCE_SCALE_FULL_SET=1`, the measurement rows among them are
+  record-only, and the remaining node checks the band formula only. No full-set row asserts a
+  peak or ratio bound.
   `docs/scale-measurement.md` records the method,
   its Linux-only limit and the budgets (F4 acceptance: `docs/product-completion.md:129`). The
   vectors run in the separate advisory `scale memory` job, not in the default suite.

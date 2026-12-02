@@ -262,9 +262,15 @@ that is already above the cap.
 
 `discover` reads each declared member manifest once, in its own folder scan, and does not retain
 the per-member model that the full load builds. The five row routes stream their initial member
-load (see the paragraph below), while `validate`, `graph`, `report`, `impact`, `_author` and the
-baseline load still load the full set. This changes I/O and memory only: the output, the member
-list, the error order, the JSON and the exit codes are unchanged. No memory bound is claimed.
+load (see the paragraph below). `validate`, `report` without `--baseline`, `impact` and `graph`
+without `--detail` build one compact per-member index during a single streamed member pass and
+read the graph, check, report and state views from it instead of retaining every parsed
+manifest; `graph --format dot` ignores `--detail`, so dot uses the indexed path either way.
+`_author` drops the first parsed-model set and keeps an id index of the patched members, with
+its document and digest checks ahead of the single member pass. `report --baseline` and
+`graph --detail --format json` still load the full member set as declared residuals. This
+changes I/O and memory only: the output, ordering, errors, exit codes and JSON are unchanged.
+No memory bound is claimed.
 
 `compare`, `matrix`, `runs`, `stats` and `leaderboard` read, parse and release one member
 manifest at a time instead of retaining the full manifest set, so the initial member load is
