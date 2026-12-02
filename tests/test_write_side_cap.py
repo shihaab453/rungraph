@@ -54,6 +54,13 @@ posix_only = pytest.mark.skipif(
     os.name == "nt",
     reason="the folder lock is an fcntl flock (POSIX only); Windows yields no lock",
 )
+byte_pathnames_only = pytest.mark.skipif(
+    os.name != "posix" or sys.platform == "darwin",
+    reason=(
+        "APFS rejects non-UTF-8 byte pathnames with EILSEQ; Windows cannot "
+        "represent one either"
+    ),
+)
 
 MANIFEST = {
     "schema_version": "0.1",
@@ -535,14 +542,15 @@ def test_real_force_init_with_a_preserved_surrogate_manifest_exits_one(tmp_path)
     assert (root / "rungraph.json.bak").read_bytes() == existing
 
 
-@posix_only
+@byte_pathnames_only
 def test_init_surrogate_directory_basename_keeps_its_dry_run_plan(tmp_path, capsys):
     """RFC section 5 init basename case: the default name is the root name.
 
-    On POSIX a raw ``0xff`` byte in the directory name arrives in the model as
-    a lone surrogate. The JSON dry-run plan escapes it and exits ``0``; the
-    real write raises ``UnicodeEncodeError`` in ``save_workspace`` and exits
-    ``1`` with no envelope.
+    On a POSIX filesystem that accepts raw non-UTF-8 byte pathnames (Linux,
+    but not APFS on Darwin) a raw ``0xff`` byte in the directory name arrives
+    in the model as a lone surrogate. The JSON dry-run plan escapes it and
+    exits ``0``; the real write raises ``UnicodeEncodeError`` in
+    ``save_workspace`` and exits ``1`` with no envelope.
     """
     root = tmp_path / ("bad" + "\udcff")
     root.mkdir()
