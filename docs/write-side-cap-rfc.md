@@ -129,17 +129,21 @@ or staging. When discovery succeeds and the existing document is loadable, `init
 line, and returns exit `2` with `command: "init"` and `error.code: "workspace"`. Without this
 check the dry run would report a plan that the real write cannot execute.
 
-The encode can fail before the comparison. A discovered folder name that is not valid UTF-8, for
-example `bad\xff`, arrives in the model as a surrogate and makes `canonical_document` raise
-`UnicodeEncodeError`. The init pre-check catches that error separately from the `WorkspaceError`
-mapping and skips the size comparison for that document; it does not map it to a new public error.
-A delivered `init --dry-run` on such a tree exits `0` with its success plan, and it keeps that
-output and exit because the next step is the unchanged dry-run return. A real `init` on the same
-tree still reaches `save_workspace`, whose encode raises the same `UnicodeEncodeError` after the
-lock and, with `--force`, after the `.bak` copy, exactly as delivered. The exception is uncaught,
-so the real `init` exits `1` with a traceback on stderr and no `rungraph-error` envelope. That
-real-write encoding failure is a separate residual outside the size cap, and the size cap adds no
-new error, text, code or exit for it.
+The canonical call can fail before the comparison, at either of two points. A discovered folder
+name that is not valid UTF-8, for example `bad\xff`, arrives in the model as a surrogate and makes
+the encode inside `canonical_document` raise `UnicodeEncodeError`. A model-valid metadata value
+nested beyond the serializer's limit, for example a `set-workspace` metadata value nested 300
+arrays deep, makes `model_dump(mode="json")` raise
+`ValueError: Maximum serialization depth exceeded` before the encode runs. The init pre-check
+catches that canonical serialization failure separately from the `WorkspaceError` mapping and
+skips the size comparison for that document; it does not map it to a new public error. A delivered
+`init --dry-run` on such a tree or model exits `0` with its success plan, and it keeps that output
+and exit because the next step is the unchanged dry-run return. A real `init` on the same tree or
+model still reaches `save_workspace`, whose serialization or encoding raises the same error after
+the lock and, with `--force`, after the `.bak` copy, exactly as delivered. The exception is
+uncaught, so the real `init` exits `1` with a traceback on stderr and no `rungraph-error` envelope.
+That real-write serialization or encoding failure is a separate residual outside the size cap, and
+the size cap adds no new error, text, code or exit for it.
 
 For `patch`, `member`, `claim` and `relationship`, `apply_patch` checks only in the dry-run arm,
 after `_validate_refs` and after the `if not dry_run` decision. It is never before that decision,
@@ -148,20 +152,28 @@ keeps the delivered under-lock compare and its text. A dry run of an over-cap re
 the command name, `error.code: "refused"`, exit `2`, and no success envelope and no "Would apply"
 line. A direct Python call raises `WorkspaceError` instead of producing an envelope.
 
-The dry-run size check calls `canonical_document` on both routes, and that call can raise
-`UnicodeEncodeError`: on `init` for a discovered folder name that is not valid UTF-8, and on
-authoring for a model with an escaped lone surrogate in metadata. A delivered `patch --dry-run`
-exits `0` for that model while the real save raises, and a delivered `init --dry-run` prints its
-success plan and exits `0` for the unencodable tree while the real `init` raises in
-`save_workspace`. The size check catches `UnicodeEncodeError` on both routes and keeps the
-delivered dry-run output and exit, so this unit introduces no new dry-run failure. The real-write
-encoding failure is a separate residual outside the size cap: the real `init` and the real
-authoring writes exit `1` with a traceback and no envelope on the uncaught `UnicodeEncodeError`,
-and the size cap adds no new error, text, code or exit for it. Exit `1` is the general
-unhandled-exception path, not encoding alone: the authoring commands catch only `WorkspaceError`,
-so a readable workspace in a non-writable directory leaves the staging-file `PermissionError`
-uncaught and exits `1` with a traceback and no envelope. `init` catches a staging `OSError`, so the
-same permissions report `init`/`workspace` and exit `2`.
+The dry-run size check calls `canonical_document` on both routes, and that call can raise before it
+returns bytes. The failures are a `UnicodeEncodeError` from the encode and the `ValueError` or
+`RecursionError` from `model_dump(mode="json")` for a value the serializer cannot reach, for
+example a maximum serialization depth. On `init` the tree case is a discovered folder name that is
+not valid UTF-8, and on authoring the model case is an escaped lone surrogate in metadata or a
+`set-workspace` metadata value nested 300 arrays deep. A delivered `patch --dry-run` exits `0` for
+that model while the real save raises, and a delivered `init --dry-run` prints its success plan
+and exits `0` for the unencodable tree while the real `init` raises in `save_workspace`. The size
+check catches the canonical serialization failure around the encode, both `UnicodeEncodeError` and
+the `ValueError` or `RecursionError` from `model_dump(mode="json")`, skips the size comparison for
+that document, and keeps the delivered dry-run output and exit, so this unit introduces no new
+dry-run failure for either class. Only a document that serialized and encoded successfully reaches
+the size helper, and a size refusal is never swallowed: the catch covers the canonical call only
+and then continues to the delivered dry-run plan. The helper does not catch `Exception` broadly
+and re-raises nothing new. The real-write serialization or encoding failure is a separate residual
+outside the size cap: the real `init` and the real authoring writes exit `1` with a traceback and
+no envelope on the uncaught serialization or encoding error, and the size cap adds no new error,
+text, code or exit for it. Exit `1` is the general unhandled-exception path, not serialization or
+encoding alone: the authoring commands catch only `WorkspaceError`, so a readable workspace in a
+non-writable directory leaves the staging-file `PermissionError` uncaught and exits `1` with a
+traceback and no envelope. `init` catches a staging `OSError`, so the same permissions report
+`init`/`workspace` and exit `2`.
 
 ## 6. Stale precedence
 
@@ -246,7 +258,11 @@ succeeds; `init --dry-run` at cap+1 with exit `2`, `init`/`workspace`, and no su
 `init --dry-run` over a discovered member path that is not valid UTF-8 (for example `bad\xff`,
 which the model holds as a surrogate) printing the delivered success plan and exit `0`, not a size
 refusal and not a crash; per-command dry-run envelopes for `patch`, `member`, `claim` and
-`relationship`; stale precedence, including under-lock stale plus over-cap; and a lone-surrogate
+`relationship`; stale precedence, including under-lock stale plus over-cap; a `patch --dry-run`
+row for a model-valid `set-workspace` metadata value nested 300 arrays deep, whose
+`model_dump(mode="json")` raises `ValueError: Maximum serialization depth exceeded`, keeping the
+delivered success plan and exit `0`, not a size refusal and not a crash, with the real write's
+`ValueError` recorded as a residual, not asserted as a new envelope; and a lone-surrogate
 metadata model whose `patch --dry-run` keeps its delivered output and exit `0` while the real save
 still raises an uncaught `UnicodeEncodeError` and the command exits `1` with no envelope, recorded
 as a separate residual with no new public text. The real `init` on the unencodable tree keeps its
@@ -256,13 +272,21 @@ a residual, not asserted as a new envelope.
 Every authoring route at or below the cap is compared raw against `8e47452` at the same absolute
 path, including file bytes, stdout, stderr and exit.
 
-The cap evidence uses the in-memory 10,000-member model. A real 10,000-distinct-leaf tree with
-its shared ancestors exceeds the 10,000-folder scan cap, so normal discovery cannot produce it.
-The opt-in on-disk `init` row therefore uses a fake `discover` that returns the over-cap member
-set (10,000 `DiscoveredMember` entries over the seven-component 223 or 224-character paths) and
-drives the real `cmd_init`; the fake returns before any scan, so no folder-cap row is attempted.
-No timeout is raised and no row asserts a bound. Mutation probes, each of which must fail at
-least one named row:
+The cheap cap evidence uses the in-memory 10,000-member model in the default suite. Two opt-in
+on-disk rows run the real save seam, one for `init` and one for `patch`, as gate condition 8
+requires. The opt-in 10,000-member `patch` row builds a hand-built 10,000-member document on disk,
+or an equivalent heavy real patch row stated exactly in the test, and drives `apply_patch` through
+the real `save_workspace` seam at the real path, with the previous document intact and no staging
+file after a refusal. A real 10,000-distinct-leaf tree with its shared ancestors exceeds the
+10,000-folder scan cap, so normal discovery cannot produce 10,000 equal-length seven-component
+paths. That makes the init leg impossible through normal discovery, and the opt-in on-disk `init`
+row therefore uses a fake `discover` that returns the over-cap member set (10,000
+`DiscoveredMember` entries over the seven-component 223 or 224-character paths) and drives the
+real `cmd_init`; the fake returns before any scan, so no folder-cap row is attempted. That faked
+`discover` is recorded as an amendment to gate condition 8, which names the real on-disk `init`
+and `patch` routes: the patch row keeps the real document and save seam, and the init row keeps
+the real `cmd_init` and `save_workspace` with discovery faked. No timeout is raised and no row
+asserts a bound. Mutation probes, each of which must fail at least one named row:
 
 | Probe | Row that must fail |
 | --- | --- |
@@ -294,9 +318,10 @@ figure is a bound and no row extends the 300 MiB or 2.5x claim.
   straddle writes cap-1 and cap byte-identically and refuses cap+1, leaving no staging.
 - All five authoring routes refuse an over-cap result with the envelope and exit in section 8. The
   dry-run acceptance is scoped to both routes: the `init` dry run refuses an over-cap document,
-  but an `init` dry run on a document that cannot be canonically encoded keeps the delivered
-  success plan and exit `0`; the authoring dry run refuses an over-cap result, but the
-  lone-surrogate authoring dry run keeps the delivered output. No other dry-run behavior changes.
+  but an `init` dry run on a document that cannot be canonically serialized or encoded keeps the
+  delivered success plan and exit `0`; the authoring dry run refuses an over-cap result, but the
+  lone-surrogate model and the model-valid 300-deep metadata model keep the delivered output and
+  exit `0`. No other dry-run behavior changes.
 - `init --force`, when discovery returns members, keeps the previous document and every existing
   backup, creates no new backup and no staging; a new path leaves no document and no staging. An
   existing over-cap document fails earlier in discovery: with `--force` it exits `2` with
@@ -306,14 +331,22 @@ figure is a bound and no row extends the 300 MiB or 2.5x claim.
   is size-first, per the matrix.
 - The read refusal on `validate`, `graph` and `report` stays raw byte-identical with exit `2`;
   `db-import` is named as the exception and no universal no-writer guarantee is claimed.
-- The dry-run size check catches `UnicodeEncodeError` on both routes and keeps the delivered
-  dry-run output and exit; the real-write encoding failure, including a real `init` that raises in
+- The dry-run size check catches the canonical serialization failure around the encode, both the
+  `UnicodeEncodeError` and the `ValueError` or `RecursionError` from `model_dump(mode="json")`, on
+  both routes, and keeps the delivered dry-run output and exit. Only a document that serialized
+  and encoded successfully reaches the size helper, and a size refusal is never swallowed. The
+  no-new-dry-run-failure claim therefore covers both serialization and encoding failures. The
+  real-write serialization or encoding failure, including a real `init` that raises in
   `save_workspace` after the lock and, with `--force`, after the `.bak` copy, stays a separate
-  residual outside this unit: the uncaught `UnicodeEncodeError` makes the real `init` and the real
-  authoring writes exit `1` with no envelope, and the size cap adds no new error, text, code or
-  exit for it. Exit `1` is the general unhandled-exception path, not encoding alone: the authoring
-  commands leave a staging `PermissionError` uncaught at exit `1` with a traceback and no envelope,
-  while `init` catches a staging `OSError` as `init`/`workspace` exit `2`.
+  residual outside this unit: the uncaught error makes the real `init` and the real authoring
+  writes exit `1` with no envelope, and the size cap adds no new error, text, code or exit for it.
+  Exit `1` is the general unhandled-exception path, not serialization or encoding alone: the
+  authoring commands leave a staging `PermissionError` uncaught at exit `1` with a traceback and no
+  envelope, while `init` catches a staging `OSError` as `init`/`workspace` exit `2`.
+- The opt-in on-disk 10,000-member `patch` run is retained, with the real document and save seam.
+  The opt-in on-disk 10,000-member `init` row uses the faked `discover`, recorded as an amendment to
+  gate condition 8 because the 10,000-folder scan cap makes 10,000 equal-length seven-component
+  paths impossible through normal discovery.
 - No cap, exit, text, db-import, budget or delivered assertion changes beyond the new write
   refusal; no silent trim. The docs PR lands first, the feature PR follows after the design
   confirmation, then the six required checks and a three-seat code gate, then the counts refresh.

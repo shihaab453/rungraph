@@ -46,13 +46,15 @@ command `init` with `error.code: "workspace"` and exits `2`. The check is before
 discovery succeeds and the existing document is loadable, `init` without `--force` reports
 `exists` before size; an existing over-cap document fails in discovery first.
 `init --dry-run` refuses the same way instead of printing a success plan. The check applies to a
-document that can be canonically encoded: a discovered path that is not valid UTF-8 makes the
-encode raise, and `init --dry-run` then keeps its delivered success plan and exit `0` instead of
-refusing, while the real write raises that encoding error after the lock and, with `--force`, the
-`.bak` copy, a separate residual outside the size cap. A real write at or
-below the cap holds the workspace lock, writes one canonical document through an atomic replace,
-and only then reports success. Until the write-side cap change lands, an over-cap authoring write
-still succeeds and the next loader refuses the result.
+document that the canonical serializer and encoder can handle: a discovered path that is not valid
+UTF-8 makes the encode raise, and a metadata value nested beyond the serializer's depth limit
+makes `model_dump(mode="json")` raise before the encode, as a `set-workspace` value nested 300
+arrays deep does on the authoring routes. In either case `init --dry-run` then keeps its delivered
+success plan and exit `0` instead of refusing, while the real write raises that serialization or
+encoding error after the lock and, with `--force`, the `.bak` copy, a separate residual outside
+the size cap. A real write at or below the cap holds the workspace lock, writes one canonical
+document through an atomic replace, and only then reports success. Until the write-side cap change
+lands, an over-cap authoring write still succeeds and the next loader refuses the result.
 A successful `--force` copy is kept if the subsequent write fails; a `copy2` failure can leave a
 partial `.bak` and is delivered behavior outside this change. An over-cap size refusal is not a
 write failure: it happens before the backup name is chosen, so it keeps the previous document and
@@ -225,22 +227,24 @@ for a `rungraph-<command>` envelope with `version: "0.1"` and `exit_code`. `comp
 | Command | 0 | 1 | 2 |
 | --- | --- | --- | --- |
 | `discover` | listed | `--check` found errors | empty, duplicate/nested, limits, unreadable; `nested manifest output exceeds the discovery budget`; `discovery path index exceeds the construction budget` |
-| `init` | written or dry-run | unhandled exception (exit 1, no envelope), for example an encoding failure | refusal, including either discover budget, empty discovery, over-cap document (write-side cap change); write failure, including a staging permission error, reported as `init`/`workspace` |
+| `init` | written or dry-run | unhandled exception (exit 1, no envelope), for example a serialization or encoding failure | refusal, including either discover budget, empty discovery, over-cap document (write-side cap change); write failure, including a staging permission error, reported as `init`/`workspace` |
 | `validate` | no errors | evidence errors or strict warnings | workspace/member load, usage |
 | `graph` | built | `--fail-on-unresolved` and unresolved | load/usage |
 | `report` | no errors | evidence errors or strict warnings | workspace/member load, usage |
 | `runs` | listed | — | unknown member, workspace load |
 | `impact` | object resolves | — | object/workspace load failure |
 | `compare`/`matrix`/`leaderboard`/`stats` | rendered | — | load/usage |
-| `patch`/`member`/`claim`/`relationship` | written or dry-run | unhandled exception (exit 1, no envelope), for example an encoding or staging permission failure | refusal, stale SHA, unreadable file, over-cap document (write-side cap change) |
+| `patch`/`member`/`claim`/`relationship` | written or dry-run | unhandled exception (exit 1, no envelope), for example a serialization or encoding failure, or a staging permission failure | refusal, stale SHA, unreadable file, over-cap document (write-side cap change) |
 
-The size refusal is exit `2` with a `rungraph-error` envelope. An uncaught
-canonical-encoding `UnicodeEncodeError` exits `1` with a traceback and no envelope for both `init`
-and the authoring commands; the encoding failure is the delivered residual, not the size cap.
-`init` catches a staging `OSError`, so a staging permission failure is reported as
-`init`/`workspace` and exits `2`. The authoring commands catch only `WorkspaceError`, so under the
-same permissions a staging `PermissionError` stays uncaught and exits `1` with a traceback and no
-envelope.
+The size refusal is exit `2` with a `rungraph-error` envelope. An uncaught canonical serialization
+or encoding failure exits `1` with a traceback and no envelope for both `init` and the authoring
+commands: a `UnicodeEncodeError` on the encode, or a `ValueError` or `RecursionError` from
+`model_dump(mode="json")` for a value nested beyond the serializer's depth, for example a
+`set-workspace` metadata value nested 300 arrays deep. That serialization or encoding failure is
+the delivered residual, not the size cap. `init` catches a staging `OSError`, so a staging
+permission failure is reported as `init`/`workspace` and exits `2`. The authoring commands catch
+only `WorkspaceError`, so under the same permissions a staging `PermissionError` stays uncaught
+and exits `1` with a traceback and no envelope.
 
 ## Authoring
 
@@ -260,8 +264,11 @@ before writing, and stages/fsyncs/replaces the document atomically. A refusal wr
 `--dry-run` prints the plan and writes nothing. The write-side cap change also refuses the
 dry-run plan when the result would exceed the 16 MiB write cap: the command name is reported with
 `error.code: "refused"` and exit `2`, with no success envelope and no `Would apply` line. A model
-whose canonical encoding already fails keeps its delivered dry-run output and exit, because that
-encoding failure is a separate residual outside the size cap. The non-dry path keeps the
+whose canonical serialization or encoding already fails keeps its delivered dry-run output and
+exit: a lone surrogate in metadata makes the encode raise, and a `set-workspace` metadata value
+nested 300 arrays deep makes `model_dump(mode="json")` raise `Maximum serialization depth
+exceeded`. That serialization or encoding failure is a separate residual outside the size cap,
+raised by the real write as a traceback with no envelope and exit `1`. The non-dry path keeps the
 under-lock stale check ahead of the save, so a stale caller still gets
 `stale workspace document; retry`; a document that is both stale and over-cap is refused as
 stale. `member rename` updates every qualified reference in the same transaction;
