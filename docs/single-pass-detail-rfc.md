@@ -100,16 +100,19 @@ members, out)` runs:
 
 Only steps 1 and 2 sit in the per-member `try`, exactly as `load_workspace` (`workspace.py:469-479`) and
 `_streamed_indexes` (`_workspace_index.py:194-207`) scope theirs. On `(ManifestLoadError, OSError, ValueError)` the
-except sets `source = None`, sets `digest = None`, sets `manifest = None` and builds `view = _failed_index(item, str(exc))`,
-then leaves the `try`. Setting `digest` is required, not cosmetic: a read failure after a good member leaves `digest`
-unbound, and step 8's `del digest` would raise `UnboundLocalError` and turn a per-member failure into a route failure.
-The member block and the emission never run inside the `except`. The rest of the member runs outside the `try`:
+except sets `source = None`, sets `digest = None`, sets `manifest = None`, sets `lookup = None` and builds
+`view = _failed_index(item, str(exc))`, then leaves the `try`. Setting `digest` is required, not cosmetic: a read
+failure after a good member leaves `digest` unbound, and step 8's `del digest` would raise `UnboundLocalError` and
+turn a per-member failure into a route failure. Setting `lookup` is required for the same reason, so step 7 never
+references an unbound name. The member block and the emission never run inside the `except`. The rest of the member
+runs outside the `try`:
 
 3. `view = _member_index(item, manifest, digest)` for a loaded member (`_workspace_index.py:118`), or the failed view
    from the except, and `views[member_id] = view`.
 4. Delete `source` for a loaded member; the parse transient is now the model.
 5. `node_keys = _build_member_block(graph, member_id, view)`, the only keys the block inserted, in insertion order.
-6. If the member is readable and not ambiguous, `lookup = _first_match_lookup(manifest)`.
+6. If the member is readable and not ambiguous, `lookup = _first_match_lookup(manifest)`; otherwise `lookup = None`
+   (a failed member already set it in the `except`), so step 7 never references an unbound name.
 7. Emit exactly `node_keys`, one row at a time, with `_node_detail_from(manifest, document, node, lookup)`.
 8. Delete `lookup`, `manifest`, `digest`, `view` and `node_keys`.
 
@@ -243,7 +246,9 @@ duplicate member parses successfully, so neither leaves `digest` unbound after a
 The near-cap cell is different: the base does not close inside the 60 s deadline and writes zero bytes, while the head
 with the lookup completes in 30.3 s with 507,914,167 bytes. It is a completion row plus the 16,000-result three-way
 identity row, not a base differential. The base deadline is recorded, not skipped and not raised; its expected outcome
-is exactly 0 bytes, exit 1 and the deadline row, never a generic failure.
+is exactly 0 bytes and the 60 s deadline, with no route exit code because the harness reaps the child: the delivered
+harness records the `operation-deadline` payload with child exit 6, or a launch `ScaleFailure` when the parent timeout
+fires first, never a generic failure.
 
 ### 4.2 Reads, parses and the trace prefix
 
@@ -346,8 +351,8 @@ The feature PR moves these, all disclosed here:
   comment describes the streamed route and the plain control's role, and the docstring names the change under test.
 - A docs-only PR lands first: it changes `docs/rungraph-workspace.md:270-271`, which still says `graph --detail
   --format json` loads the full member set, and adds a dated 2026-12-02 forward note to
-  `docs/full-set-decomposition-rfc.md` naming sections 1, 3.4, 5, 6, 12.2 and 12.6, which make the same `_loaded`
-  claim. The note points at this design and leaves the historical text in place. The same PR updates the
+  `docs/full-set-decomposition-rfc.md` naming sections 1, 3.4, 4.2, 4.3, 5, 6, 12.2 and 12.6, which make the same
+  `_loaded` claim. The note points at this design and leaves the historical text in place. The same PR updates the
   `docs/scale-measurement.md` V8 sentence; the feature PR moves the pins above.
 
 ## 5. Memory statement
@@ -382,9 +387,10 @@ Every cell here is a plain `VmHWM` delta with `tracemalloc` off. The section 2 i
 `tracemalloc` under the 2.5 GiB limit; they are not table rows and are not comparable without the about 2.1x factor.
 
 The near-cap detail row is 1,482.9 MiB, 567.9 MiB above the 915.0 MiB views-plus-graph row. The 567.9 MiB is the live
-co-resident near-cap model, the one member's parsed `Manifest`, plus its shared parse transient, not the per-member
-dump and string. The dump/string term is still one row. No run separates the model from its transient, so the difference
-stays a measured co-resident residual, not a charge to term 4.
+co-resident near-cap model, the one member's parsed `Manifest`, plus the 800,000-entry first-match lookup map built at
+step 6, not the parse transient, which step 4 releases, and not the per-member dump and string. The dump/string term is
+still one row. No run separates the model from the lookup map, so the difference stays a measured co-resident residual,
+not a charge to term 4.
 
 The delivered split at the same method was 140.5 MiB model set, 142.4 checks and states, 278.3 dump list and 513.7 dump
 plus string at heavy 100, and 349.1, 352.1, 694.8 and 1,280.3 at heavy 250; the prototype removes the co-binding set.
@@ -413,8 +419,10 @@ without a replacement.
   envelope. Each side is its own subprocess. The cells are the nine existing differential cells plus the new
   read-failure cell of section 4.1, and every differential, mutated, failure and near-cap row uses this one base. An
   unset variable skips locally; a set but invalid path or a HEAD other than `c699c12` fails.
-- The near-cap row declares its base outcome: exactly 0 bytes, exit 1 and the 60 s deadline record, never a generic
-  failed row and never a skip. The head row with the lookup asserts completion in 30.3 s with 507,914,167 bytes. The
+- The near-cap row declares its base outcome: exactly 0 bytes and the 60 s deadline record, with no route exit code
+  because the harness reaps the child, never a generic failed row and never a skip. The delivered harness records the
+  `operation-deadline` payload with child exit 6, or a launch `ScaleFailure` when the parent timeout fires first. The
+  head row with the lookup asserts completion in 30.3 s with 507,914,167 bytes. The
   16,000-result row uses the test-only `lookup=None` arm of `_node_detail_from` (section 3.3) and compares the base CLI
   scan, the head `lookup=None` scan and the head route lookup on raw bytes; the shipped comparison is base-scan against
   head-lookup, and the middle arm is the in-process control.
@@ -461,7 +469,8 @@ why, and the head row is 10.7 MiB. Rich 1,000 is head-only too, and a base child
 cannot-run, never skipped.
 
 The near-cap lookup row records 30.3 s, 1,482.9 MiB and 507,914,167 bytes with `tracemalloc` off. The base near-cap
-deadline is an explicit row with exactly 0 bytes, exit 1 and the 60 s outcome, not skipped and not a generic failure.
+deadline is an explicit row with exactly 0 bytes and the 60 s outcome, with no route exit code because the harness
+reaps the child, not skipped and not a generic failure.
 Heavy 10,000 is an attempted record-only row: 3.62 GB output with about 20 MiB graph (arithmetic), recording exit,
 signal and fixture on failure. Rich 10,000 is declared cannot-run and is not attempted: the fixture build alone exceeds
 the 300 s session build budget, so the expected node is `SessionBuildDeadline`, and a completed build would still
@@ -509,7 +518,7 @@ Each item needs its own design and gate; none is in this unit or may be folded i
   trailing newline, raw stderr, exit, node and edge order, the envelope and the first-read snapshot; the read-failure
   row asserts the failed member node with no data and exit 0 after a good member.
 - The near-cap completion row with the lookup and the 16,000-result row through the test-only `lookup=None` arm; the
-  base near-cap deadline is an explicit 0-byte, exit 1 record, not skipped.
+  base near-cap deadline is an explicit 0-byte, 60 s deadline record with no route exit code, not skipped.
 - The 12-to-6 pin, the exact-to-prefix trace, the digest-cell prefix, the four-stage seam list, the apparatus wraps and
   the four-name AST union at `tests/test_full_set_decomposition.py:1792-1796` in the same change, with
   `_build_member_block` and `_build_claim_block` pinned, `_graph_detail_body` in
