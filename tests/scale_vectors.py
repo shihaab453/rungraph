@@ -2193,7 +2193,9 @@ def _prepare_full_set(spec: dict[str, Any]) -> Plan:
             spec.get("source", "result:m00000#r"),
         ]
     elif route == "graph":
-        arguments = ["graph", str(run_root), "--json"]
+        arguments = ["graph", str(run_root)]
+    elif route == "graph-detail":
+        arguments = ["graph", str(run_root), "--detail"]
     elif route == "author":
         arguments = [
             "patch",
@@ -2246,6 +2248,10 @@ def _prepare_full_set(spec: dict[str, Any]) -> Plan:
         ("_run_member_checks_core", "check"),
         ("_claim_states_core", "state"),
         ("_report_data_core", "projection"),
+        # The delivered residual path calls the public adapters, not the cores.
+        ("build_graph", "graph"),
+        ("run_member_checks", "check"),
+        ("claim_states", "state"),
     ):
         wrap(cli_module, attribute, stage)
 

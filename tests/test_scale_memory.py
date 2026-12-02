@@ -1512,6 +1512,9 @@ def _full_set_stages(route: str, arms: tuple[str, ...]) -> list[str]:
                 "before_emit", "after_emit",
             ],
             "graph": ["core", "stream", "graph", "before_emit", "after_emit"],
+            "graph-detail": [
+                "core", "graph", "check", "state", "before_emit", "after_emit",
+            ],
             "author": ["core", "before_emit", "after_emit"],
             "report-baseline": [
                 "core", "graph", "check", "state", "core", "projection",
@@ -1618,6 +1621,28 @@ def test_full_set_phase_arms(scale_fixtures, arms):
     )
     _record_only_full_set(report, route="validate", members=1_000, arms=arms)
     assert report["seconds"] <= 300, report
+
+
+@full_set
+def test_full_set_graph_detail_control(scale_fixtures):
+    """detail JSON is an unchanged control: record its peak, admit nothing."""
+    root = scale_fixtures.discover_root(
+        "full-set-heavy-250",
+        lambda path: vectors.build_full_set_heavy(path, 250),
+    )
+    report = _full_set_measure(
+        scale_fixtures,
+        "full-set-graph-detail-250",
+        root,
+        route="graph-detail",
+        members=250,
+        prepare_budget_s=900,
+        operation_deadline_s=120,
+    )
+    _record_only_full_set(
+        report, route="graph-detail", members=250, arms=("full",)
+    )
+    assert report["seconds"] <= 120, report
 
 
 @full_set
