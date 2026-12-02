@@ -281,7 +281,7 @@ whose canonical serialization or encoding already fails keeps its delivered dry-
 exit: a lone surrogate in metadata makes the encode raise, and a `set-workspace` metadata value
 nested 300 arrays deep makes `model_dump(mode="json")` raise `ValueError: Maximum serialization
 depth exceeded`. The delivered `--dry-run` exits `0` with its success plan for that value, and the
-planned check catches the serialization failure and keeps that delivered plan and exit. The real
+check catches the serialization failure and keeps that delivered plan and exit. The real
 write raises the error as a traceback with no envelope and exit `1`, a separate residual outside
 the size cap. The non-dry path keeps the under-lock stale check ahead of the save, so a stale
 caller still gets `stale workspace document; retry`; a document that is both stale and over-cap is

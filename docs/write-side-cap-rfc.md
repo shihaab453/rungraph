@@ -270,11 +270,17 @@ The feature PR adds default-suite rows for the in-memory 10,000-member model at 
 identity at cap-1 and cap, and the exact text at cap+1; `init --force` at cap+1 with previous
 bytes and backups unchanged, no new backup and no staging (creation spy); `init` to a new path
 with no document and no staging; exists-without-force precedence over size once discovery
-succeeds; `init --dry-run` at cap+1 with exit `2`, `init`/`workspace`, and no success output;
+succeeds; an over-cap existing `rungraph.json` (CAP+1 bytes) beside a valid member manifest
+refusing in discovery at the `cmd_init` level, plain `init` with `init`/`discovery` and the loader
+text and `init --force` with `init`/`discovery` and `no manifests found`, both exit `2`, the
+document intact and no `.bak` or staging; `init` with a held `workspace_lock` reporting the size
+text and not `BUSY` (POSIX only, probe 6); `init --dry-run` at cap+1 with exit `2`,
+`init`/`workspace`, and no success output;
 `init --dry-run` over a discovered member path that is not valid UTF-8 (for example `bad\xff`,
 which the model holds as a surrogate) printing the delivered success plan and exit `0`, not a size
 refusal and not a crash; `init --dry-run` with a surrogate in `--name`; `init --dry-run` with a
-surrogate in the workspace directory basename used as the default name; and `init --force --dry-run`
+raw-byte surrogate in the workspace directory basename used as the default name, and the real
+write on that basename exiting `1` with `UnicodeEncodeError` and no envelope (POSIX only); and `init --force --dry-run`
 where a declared member's preserved manifest filename contains a surrogate, each printing the
 delivered success plan and exit `0`, with the exit-`0` assertion using the JSON plan under the
 default test environment; the real write's `UnicodeEncodeError`, traceback and exit `1` with no
@@ -285,7 +291,7 @@ envelopes for `patch`, `member`, `claim` and `relationship`; stale precedence, i
 stale plus over-cap; a `patch --dry-run`
 row for a model-valid `set-workspace` metadata value nested 300 arrays deep, whose
 `model_dump(mode="json")` raises `ValueError: Maximum serialization depth exceeded`, where the
-delivered command exits `0` with its success plan and the planned check keeps that delivered plan
+delivered command exits `0` with its success plan and the check keeps that delivered plan
 and exit, not a size refusal and not a crash, while the real `patch` exits `1` with the `ValueError`
 and no envelope, recorded as a residual and not asserted as a new envelope; and a lone-surrogate
 metadata model whose `patch --dry-run` keeps its delivered output and exit `0` while the real save
@@ -294,8 +300,14 @@ as a separate residual with no new public text. The real `init` on the unencodab
 name keeps its delivered `UnicodeEncodeError` in `save_workspace`, exits `1` with no envelope, and is
 recorded as a residual, not asserted as a new envelope.
 
-Every authoring route at or below the cap is compared raw against `8e47452` at the same absolute
-path, including file bytes, stdout, stderr and exit.
+Every authoring route at or below the cap was compared raw against `8e47452` at the same absolute
+path, including file bytes, stdout, stderr and exit, in an 11-cell manual differential: `init`
+new, `init` new `--dry-run`, `init --force`, `patch`, `patch --dry-run`, `member add`,
+`member add --dry-run`, `claim add`, `claim add --dry-run`, `relationship add` and
+`relationship add --dry-run`, all identical. A committed differential row is a residual: the
+existing pattern materializes a pinned base through CI, and `8e47452` is not one of the three
+materialized bases, so adding it would need a fourth CI base materialization that this fix does
+not add.
 
 The cheap cap evidence uses the in-memory 10,000-member model in the default suite. Two opt-in
 on-disk rows run the real save seam, one for `init` and one for `patch`, as gate condition 8
@@ -397,11 +409,11 @@ signatures and public behavior apart from the refusal described here.
 
 Delivered in `feat/write-side-cap` against `38a598f` (the squash merge of PR #165).
 
-- Feature PR: https://github.com/shihaab453/rungraph/pull/166, source and test head
-  `55f6b60dc0fffc1f4d5fa8d4e79e8c04427cb7a8`. This delivery note is a docs-only follow-up
-  commit on the same branch.
-- Merge: the feature merged in PR #166; the merge commit is recorded in the delivery log after
-  merge, not pinned in this note.
+- Feature PR: https://github.com/shihaab453/rungraph/pull/166, source head
+  `55f6b60dc0fffc1f4d5fa8d4e79e8c04427cb7a8`. Most of this note landed in that source and test
+  head; the later commits fill in the URL, the section 10 rows and the tested final head, so the
+  note is not a separate docs-only follow-up.
+- Merge: merged in PR #166; the merge commit is recorded in the delivery log after merge.
 - Source files: `src/runevidence/workspace.py` carries the private
   `_refuse_oversized_document` helper, the loader call in place of its inline check, the
   `save_workspace` call and the dry-run arm of `apply_patch`;
@@ -409,9 +421,13 @@ Delivered in `feat/write-side-cap` against `38a598f` (the squash merge of PR #16
   sites, with the same text and the delivered envelopes.
 - Tests: `tests/test_write_side_cap.py` carries the default rows and the two opt-in on-disk
   rows behind `RUNEVIDENCE_SCALE_WRITE_SIDE_CAP=1` (the real 10,000-member `patch` run and the
-  faked-discover `init` run recorded as the gate condition 8 amendment).
-- Mutation probes: each named row in section 10 fails under its probe, and the pairings are
-  recorded in the feature PR.
+  faked-discover `init` run recorded as the gate condition 8 amendment). The default rows
+  include the over-cap existing-document `init` precedence pair, the held-lock size-versus-`BUSY`
+  row (probe 6, POSIX only), the lone-surrogate `patch` dry-run and real-write pair, and the
+  raw-byte surrogate directory basename pair (POSIX only).
+- Mutation probes: all nine section 10 probes fail at their named rows, including probe 6 at
+  `test_init_size_refusal_precedes_busy_under_a_held_lock`; the pairings are recorded in the
+  feature PR and the gate record.
 - Measurement: one fresh Linux child per route, `VmHWM` reset through
   `/proc/self/clear_refs`, `tracemalloc` off, one run each. The rows are the encode-only
   control, the refused writer, the `init` at-cap success peak and time (the second encode) and

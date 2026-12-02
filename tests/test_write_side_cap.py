@@ -50,6 +50,10 @@ WRITE_SIDE_REASON = (
 write_side = pytest.mark.skipif(
     os.environ.get(WRITE_SIDE_ENV) != "1", reason=WRITE_SIDE_REASON
 )
+posix_only = pytest.mark.skipif(
+    os.name == "nt",
+    reason="the folder lock is an fcntl flock (POSIX only); Windows yields no lock",
+)
 
 MANIFEST = {
     "schema_version": "0.1",
@@ -301,6 +305,72 @@ def test_init_existing_document_without_force_reports_exists_before_size(
     assert (root / "rungraph.json").read_bytes() == existing
 
 
+def test_init_existing_over_cap_document_fails_in_discovery_first(tmp_path, capsys):
+    """RFC section 5/6 discovery precedence at the ``cmd_init`` level.
+
+    ``discover`` loads an existing workspace document to read its declared
+    members, so an over-cap document fails there before the size helper. A
+    plain ``init`` reports the loader text; ``--force`` skips the first
+    discovery mapping and reports ``no manifests found``. Neither creates a
+    backup or staging file.
+    """
+    root = tmp_path / "root"
+    root.mkdir()
+    _write_manifest(root / "a")
+    document = b"x" * (CAP + 1)
+    (root / "rungraph.json").write_bytes(document)
+    before = sorted(path.relative_to(root).as_posix() for path in root.rglob("*"))
+
+    capsys.readouterr()
+    assert main(["init", str(root), "--json"]) == 2
+    envelope = _envelope(capsys.readouterr().out)
+    assert envelope["command"] == "init"
+    assert envelope["error"]["code"] == "discovery"
+    assert envelope["error"]["message"] == REFUSAL
+    assert envelope["exit_code"] == 2
+    assert (root / "rungraph.json").read_bytes() == document
+    assert not (root / "rungraph.json.bak").exists()
+    assert not _staging(root / "rungraph.json").exists()
+
+    capsys.readouterr()
+    assert main(["init", str(root), "--force", "--json"]) == 2
+    envelope = _envelope(capsys.readouterr().out)
+    assert envelope["command"] == "init"
+    assert envelope["error"]["code"] == "discovery"
+    assert envelope["error"]["message"] == "no manifests found"
+    assert envelope["exit_code"] == 2
+    assert (root / "rungraph.json").read_bytes() == document
+    assert not (root / "rungraph.json.bak").exists()
+    assert not _staging(root / "rungraph.json").exists()
+    assert sorted(path.relative_to(root).as_posix() for path in root.rglob("*")) == before
+
+
+@posix_only
+def test_init_size_refusal_precedes_busy_under_a_held_lock(tmp_path):
+    """RFC section 10 probe 6: the delivered pre-check runs before the lock.
+
+    The parent holds ``workspace_lock(root)``; the child runs the real
+    ``cmd_init`` with a faked discovery over an over-cap member. A mutant that
+    moves the pre-check after ``workspace_lock`` reports ``BUSY`` instead of the
+    size text, so this row kills it.
+    """
+    root = tmp_path / "root"
+    root.mkdir()
+    cap = 400
+    with workspace.workspace_lock(root):
+        result = _init_child(root, member_path="a" * 600, cap=cap)
+
+    assert result.returncode == 2
+    out = result.stdout.decode("utf-8")
+    envelope = _envelope(out)
+    assert envelope["command"] == "init"
+    assert envelope["error"]["code"] == "workspace"
+    assert envelope["error"]["message"] == f"workspace document is larger than {cap} bytes"
+    assert envelope["exit_code"] == 2
+    assert "BUSY" not in out
+    assert b"BUSY" not in result.stderr
+
+
 def test_init_dry_run_refuses_an_over_cap_document(tmp_path, monkeypatch, capsys):
     cap = 400
     monkeypatch.setattr(workspace, "MAX_WORKSPACE_BYTES", cap)
@@ -390,16 +460,21 @@ def _init_child(
     member_path: str = "a",
     manifest: str = "runevidence.json",
     extra: tuple[str, ...] = (),
+    cap: int | None = None,
 ) -> subprocess.CompletedProcess:
     """Run ``cmd_init`` in a fresh child with a faked discovery result."""
     argv = ["init", str(root), "--json", *extra]
+    cap_line = (
+        f"workspace.MAX_WORKSPACE_BYTES = {cap!r}" if cap is not None else ""
+    )
     source = textwrap.dedent(
         f"""
         from pathlib import Path
 
-        from runevidence import rungraph_cli
+        from runevidence import rungraph_cli, workspace
         from runevidence.workspace import Discovery, DiscoveredMember
 
+        {cap_line}
         rungraph_cli.discover = lambda root: Discovery(
             Path(root),
             [
@@ -458,6 +533,48 @@ def test_real_force_init_with_a_preserved_surrogate_manifest_exits_one(tmp_path)
     # The delivered copy runs before the save, so the backup is retained.
     assert (root / "rungraph.json").read_bytes() == existing
     assert (root / "rungraph.json.bak").read_bytes() == existing
+
+
+@posix_only
+def test_init_surrogate_directory_basename_keeps_its_dry_run_plan(tmp_path, capsys):
+    """RFC section 5 init basename case: the default name is the root name.
+
+    On POSIX a raw ``0xff`` byte in the directory name arrives in the model as
+    a lone surrogate. The JSON dry-run plan escapes it and exits ``0``; the
+    real write raises ``UnicodeEncodeError`` in ``save_workspace`` and exits
+    ``1`` with no envelope.
+    """
+    root = tmp_path / ("bad" + "\udcff")
+    root.mkdir()
+    _write_manifest(root / "a")
+    capsys.readouterr()
+
+    assert main(["init", str(root), "--dry-run", "--json"]) == 0
+    out = capsys.readouterr().out
+    plan = json.loads(out)
+    assert plan["format"] == "rungraph-init"
+    assert plan["written"] is False
+    assert "\udcff" in plan["path"]
+    assert "\\udcff" in out
+    assert "rungraph-error" not in out
+    assert not (root / "rungraph.json").exists()
+
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "runevidence.rungraph_cli",
+            "init",
+            os.fsencode(root),
+            "--json",
+        ],
+        capture_output=True,
+    )
+
+    assert result.returncode == 1
+    assert b"UnicodeEncodeError" in result.stderr
+    assert b"rungraph-error" not in result.stdout
+    assert not (root / "rungraph.json").exists()
 
 
 # --- authoring dry-run and write refusals ----------------------------------
@@ -736,6 +853,58 @@ def test_real_patch_with_300_deep_metadata_exits_one(tmp_path):
 
     assert result.returncode == 1
     assert b"ValueError" in result.stderr
+    assert b"rungraph-error" not in result.stdout
+    assert (root / "rungraph.json").read_bytes() == before
+
+
+def test_patch_dry_run_keeps_the_plan_for_a_lone_surrogate(tmp_path, capsys):
+    """A lone surrogate in ``set-workspace`` metadata keeps the dry-run plan.
+
+    ``canonical_document`` raises ``UnicodeEncodeError`` in the dry-run arm;
+    the delivered catch keeps the success plan and exit ``0``. The real write
+    still exits ``1`` with the traceback and no envelope, leaving the previous
+    document bytes intact. This row kills removing the ``apply_patch`` dry-run
+    catch or narrowing it below ``UnicodeEncodeError``; deleting only that name
+    from the tuple is not a behavioral mutant because ``UnicodeEncodeError``
+    subclasses ``ValueError``.
+    """
+    root, sha = _base_root(tmp_path)
+    patch = {
+        "format": "rungraph-patch",
+        "version": "0.1",
+        "expected_sha256": sha,
+        "operations": [{"op": "set-workspace", "metadata": {"note": "bad\udcff"}}],
+    }
+    patch_file = tmp_path / "patch.json"
+    patch_file.write_text(json.dumps(patch), encoding="utf-8")
+    before = (root / "rungraph.json").read_bytes()
+    capsys.readouterr()
+
+    assert _patch_write(root, patch_file, "--dry-run", "--json") == 0
+    out = capsys.readouterr().out
+    plan = json.loads(out)
+    assert plan["format"] == "rungraph-patch"
+    assert plan["dry_run"] is True
+    assert plan["written"] is False
+    assert "rungraph-error" not in out
+    assert (root / "rungraph.json").read_bytes() == before
+
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "runevidence.rungraph_cli",
+            "patch",
+            str(root),
+            "--file",
+            str(patch_file),
+            "--json",
+        ],
+        capture_output=True,
+    )
+
+    assert result.returncode == 1
+    assert b"UnicodeEncodeError" in result.stderr
     assert b"rungraph-error" not in result.stdout
     assert (root / "rungraph.json").read_bytes() == before
 
