@@ -453,14 +453,15 @@ the manifests resident, and 0.316 and 0.297 KiB per result after the model is re
 KiB per result, which replaces the earlier 0.23 and 0.24 KiB per-result probes. The admitted
 routes rest on the three-run medians above; no route is admitted on the earlier figures.
 
-### V8: full-set decomposition (opt-in, record-only)
+### V8: full-set decomposition (opt-in)
 
 These 48 nodes were added with the full-set decomposition
 ([`docs/full-set-decomposition-rfc.md`](full-set-decomposition-rfc.md) sections 6 and 7). Every row is
 scale-marked. The 47 rows behind the guard are skipped unless `RUNEVIDENCE_SCALE_FULL_SET=1` is set;
-the measurement rows among them are record-only, and the remaining node asserts the RFC 7.2 band
-formula and measures nothing. A measurement row never calls `_assert_report` and never reads
-`PEAK_BUDGET_MB` or `RATIO_BUDGET`, so no full-set row asserts a peak or ratio bound.
+every measurement row among them is record-only except the five admitted 250-member cells below, and
+the remaining node asserts the RFC 7.2 band formula and measures nothing. A measurement row never
+calls `_assert_report` and never reads `PEAK_BUDGET_MB` or `RATIO_BUDGET`, so no full-set row asserts
+a peak or ratio bound.
 
 The admitted scope is `validate`, `report` without `--baseline`, `impact` and `graph` except
 `--detail --format json`, including dot with or without `--detail`. Those routes run one streamed
@@ -493,8 +494,9 @@ The 1,000-member route rows and the seven marginal phase arms use a 900 s prepar
 300 s operation deadline; the 100-member detail control keeps the 900 s preparation budget with a
 120 s operation deadline, and the 250-member, small failed/duplicate, rich-object, near-cap and
 control rows use a 120 s operation deadline. A child that hits its deadline fails the row, never
-skips. The rows are head-only: no base child runs here, and the RFC section 2 figures are
-indicative one-run numbers, not a 1,000-member base differential.
+skips. The head rows in the band series are head-only; the base comparator is a separate opt-in arm
+(`RUNEVIDENCE_SCALE_FULL_SET_BASE=1`) that ran at `c699c12` through the `21c4688` harness. The RFC
+section 2 figures remain indicative one-run numbers, not a 1,000-member base differential.
 
 The single-run `validate` split at 1,000 heavy members recorded 6.67 MiB for the core-only arm, 13.98
 MiB with the stream, 13.88 MiB with the graph, 20.08 MiB with the check, 19.82 MiB with the state,
@@ -559,17 +561,71 @@ The head-only formula is `H <= max(P + max(P_spread, 8.0), 2.0 * P)`, with every
 MiB. The threshold column is that maximum, so the 8 MiB floor binds at 250 members for every route
 except `graph`, and the 2.0x limb binds at 1,000 members for every route. All ten cells are within.
 
-The apparatus is head-only: `tests/test_scale_memory.py:1410-1414` records that no base child runs
-here and that the head-below-base comparison is synthetic. The base comparator is not measured, so
-no route is admitted, and the RFC's indicative base one-run figures are not a valid three-run
-comparator. Every per-route admission decision stays open. The delivered single-run rows above stay
-single-run; this table is their three-run head record only.
+The base comparator arm closes the base half of RFC 7.2 for the cells that could complete. The base
+tree is `c699c12`, run through the harness at `21c4688`; the head values are the frozen three-run
+values above, from `22e8c40` for runs 1 and 2 and `ebf796e` for run 3. Five 250-member cells are
+admitted as measured instrumented three-run reductions, per route and per member count, at 250
+members only. No route is admitted route-wide or at 1,000 members, and the admission covers no other
+fixture.
+
+| Route | Members | H_head | P_head | P_spread | Band threshold | H_base | Base spread | H_head < H_base | Band | Parity |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- | --- |
+| `validate` | 250 | 10.977 | 6.859 | 0.015 | 14.859 | 695.516 | 0.430 | yes | pass | ok |
+| `report` | 250 | 11.016 | 6.859 | 0.008 | 14.859 | 695.406 | 0.168 | yes | pass | ok |
+| `impact` | 250 | 11.012 | 5.035 | 0.094 | 13.035 | 695.062 | 0.223 | yes | pass | ok |
+| `graph` | 250 | 9.555 | 8.555 | 0.011 | 17.110 | 695.836 | 0.211 | yes | pass | ok |
+| `author` | 250 | 10.281 | 3.184 | 0.703 | 11.184 | 1,377.754 | 0.238 | yes | pass | ok |
+
+All values are delta MiB. `H_head` and `P_head` are the head heavy and heavy-padded medians,
+`P_spread` is the head padded three-run spread, and the band threshold is
+`max(P_head + max(P_spread, 8.0), 2.0 * P_head)`. `H_base` is the base heavy median and the base
+spread is its three-run spread. At 250 the head and base children are byte-identical on raw stdout,
+stderr and exit code. The `author` written document is 30,856 bytes with sha256
+`2b53df2c44ce5288430cc5fd8420c55e7a953010976ddff383c30c43b08fbb65` on both sides. Each of the five
+cells passes parity, the band and the head-below-base check, so each is admitted at its route and
+member count. The admission is cell-scoped: it does not extend to 1,000 members, to the near-cap or
+rich-object shapes, or to another route.
+
+At 1,000 members all five base cells are residuals. All 15 heavy instrumented base runs exit 6 with
+`MemoryError` under the exact `2_500_000 * 1024` byte address-space ceiling, and the `graph` parity
+repeat also records `OperationDeadline`. There is no `H_base` and no parity row, so no 1,000 cell can
+be admitted. The plain tracer-off arm is record-only: `validate` 1,397.680, `report` 1,397.770,
+`impact` 1,396.047 and `graph` 1,402.672 MiB at 1,000 members, while `author` exits 6. It is never an
+admission basis; it shows the first four 1,000 OOMs are tracer-driven, because those four complete
+without the tracer.
+
+The near-cap `validate` and `graph` rows exit 6 with signal `timeout` and `OperationDeadline` at the
+120 s operation deadline, with no peak. They are deadline failures, not OOMs, and stay record-only.
+
+The rich-object base `validate` and `report` rows measure 7.805 and 7.867 MiB and exit 1 with
+235,368 and 235,366 bytes; the bytes carry the fixture's conflicting-evidence findings and are
+identical on the head. Parity is unmeasured for these rows. The rich base `graph` row completes at
+10.805 MiB with exit 0. The head rich rows stay single-run context. The rich arm is one run per
+route at 3 members, so the three-run withdrawal rule is unevaluated and the object-dense regime
+remains a residual.
+
+Both trees ran on the same host, Linux 6.8.0-117-generic with 4 vCPU, 8,130,932 KiB MemTotal and
+CPython 3.12.3. The head and base memory sessions were separate; byte parity was measured in the same
+session at the same absolute fixture path. `tracemalloc` was on, so every figure is instrumented with
+the recorded about 2.1x memory and 6.5x time inflation. The 250 heavy rows use a 900 s preparation
+budget and a 120 s operation deadline; the 1,000 rows use 900 s and 300 s; the near-cap, rich-object
+and control rows use 120 s and 120 s. Each row is one fresh child with `VmHWM` reset through
+`/proc/self/clear_refs` and a 512 KiB reset tolerance.
+
+The base arm record's tree field is `7820c8c`, and `git diff --stat 7820c8c..21c4688 -- src packages`
+is empty. The frozen head runs were `22e8c40` and `ebf796e`. `ebf796e..21c4688` adds the write-side
+cap, +26 and -2 across `rungraph_cli.py` and `workspace.py`; the 1,000-member heavy document is
+38,087 bytes and the `author` documents are 30,856 and 122,356 bytes, all far below the 16 MiB
+`MAX_WORKSPACE_BYTES`, so the delta is inert on these fixtures.
+
+The delivered single-run rows above stay single-run; this table is their three-run head record and
+the base half of the admission. The 1,000, near-cap, rich-object and plain arms remain residuals.
+These are medians and spreads on one host and shape, not bounds. The admission is a measured
+reduction at five cells, and no number in this family extends the four-family 300 MiB or 2.5x
+claim.
 
 The `impact` rows now resolve and exit 0 with 146 B; the earlier selector refused at 164 B because
 the empty-claim document is smaller. The selector fix is PR #162.
-
-These are medians and spreads on one host and shape, not bounds. No number in this family extends
-the four-family 300 MiB or 2.5x claim.
 
 ## 4. Budgets
 
