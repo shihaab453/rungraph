@@ -833,10 +833,10 @@ def _scenarios() -> list[Scenario]:
                 arguments,
                 6,
                 "graph-detail" if detail else "graph",
-                head_reads=12 if detail else 6,
-                head_parses=12 if detail else 6,
+                head_reads=6,
+                head_parses=6,
                 head_documents=1,
-                trace="exact" if detail else "prefix",
+                trace="prefix",
             )
         )
     # five baseline fixtures on the delivered residual path
@@ -1163,7 +1163,7 @@ def test_digest_mismatch_between_the_index_and_check(
         arguments,
         6,
         "graph-detail" if name == "graph-detail" else "validate",
-        trace="prefix" if name in ("graph", "graph-dot") else "exact",
+        trace="prefix" if name in ("graph", "graph-dot", "graph-detail") else "exact",
         tree="mutated",
     )
     directory = tmp_path / "row"
@@ -1193,7 +1193,7 @@ def test_digest_mismatch_between_the_index_and_check(
         assert b"at-risk" in head.stdout
     else:
         assert b"member-check-failed" not in head.stdout
-    if name in ("graph", "graph-dot"):
+    if name in ("graph", "graph-dot", "graph-detail"):
         assert head.counts["read_member_manifest"] == 6
         assert base.counts["read_member_manifest"] == 12
         assert head.counts["trace"] == base.counts["trace"][: len(head.counts["trace"])]
@@ -1705,6 +1705,8 @@ def test_fixed_n_peak_is_the_single_manifest_transient(tmp_path: Path):
 PINNED_FUNCTIONS = {
     "workspace_graph": (
         "_build_graph_core",
+        "_build_member_block",
+        "_build_claim_block",
         "_claim_states_core",
         "_run_member_checks_core",
         "_claim_ref_target",
@@ -1712,7 +1714,11 @@ PINNED_FUNCTIONS = {
         "_member_state",
         "_local_labels",
     ),
-    "workspace_consumers": ("_report_data_core", "_claim_closure_core"),
+    "workspace_consumers": (
+        "_report_data_core",
+        "_claim_closure_core",
+        "_graph_detail_body",
+    ),
     "workspace": ("_indexed_loaded",),
     "rungraph_cli": (
         "_index_phases",
@@ -1738,10 +1744,16 @@ READER_NAMES = {
     "load_manifest",
     "load_workspace",
 }
-ALLOWED_READERS = {"_streamed_indexes", "_run_member_checks_core"}
+ALLOWED_READERS = {"_streamed_indexes", "_run_member_checks_core", "_graph_detail_body"}
 # ``_streamed_indexes`` reads ``parse_manifest_source(...).manifest``; the
-# adapter reads ``LoadedMember.manifest``. No other pinned function does.
-ALLOWED_MANIFEST_ATTRIBUTE = {"_streamed_indexes", "_model_views"}
+# adapter reads ``LoadedMember.manifest``; the detail body reads
+# ``parse_manifest_source(...).manifest`` for its one live model. No other
+# pinned function does.
+ALLOWED_MANIFEST_ATTRIBUTE = {
+    "_streamed_indexes",
+    "_model_views",
+    "_graph_detail_body",
+}
 
 
 def _module_function(module, name: str) -> ast.FunctionDef:
@@ -1776,7 +1788,7 @@ def _pinned_nodes():
 
 
 def test_the_cores_and_phases_never_read_a_manifest():
-    """Only the stream, the check core and the adapter may touch the model."""
+    """Only the stream, the check core, the adapter and the detail body may touch the model."""
     readers: set[str] = set()
     manifest_attributes: set[str] = set()
     for name, node in _pinned_nodes():
@@ -1793,6 +1805,7 @@ def test_the_cores_and_phases_never_read_a_manifest():
         "_streamed_indexes",
         "_run_member_checks_core",
         "_model_views",
+        "_graph_detail_body",
     }
 
 

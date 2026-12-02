@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
+from itertools import islice
 from pathlib import PurePosixPath
 from typing import Any, Iterable, Optional
 
@@ -115,66 +116,77 @@ def _local_labels(view: _MemberView) -> dict[tuple[str, str], str]:
     return labels
 
 
-def _build_graph_core(document, views: dict[str, _MemberView]) -> Graph:
-    graph = Graph()
-    for member_id, view in views.items():
-        graph.nodes[node_id("member", member_id)] = Node(
-            node_id("member", member_id), "member", member_id, None, label=member_id
+def _inserted_keys(graph: Graph, start: int) -> list[str]:
+    """The keys inserted after ``start``, in insertion order, in O(k)."""
+    return list(islice(reversed(graph.nodes), len(graph.nodes) - start))[::-1]
+
+
+def _build_member_block(graph: Graph, member_id: str, view: _MemberView) -> list[str]:
+    """Add one member's nodes and edges; return only the inserted keys."""
+    start = len(graph.nodes)
+    graph.nodes[node_id("member", member_id)] = Node(
+        node_id("member", member_id), "member", member_id, None, label=member_id
+    )
+    if view.readable is None:
+        return _inserted_keys(graph, start)
+    if view.duplicates:
+        graph.ambiguous_members.add(member_id)
+        return _inserted_keys(graph, start)
+    local_kinds = dict(view.objects)
+    labels = _local_labels(view)
+    for identifier, kind in view.objects:
+        graph.nodes[node_id(kind, member_id, identifier)] = Node(
+            node_id(kind, member_id, identifier), kind, member_id, identifier,
+            label=labels[(kind, identifier)],
         )
-        if view.readable is None:
-            continue
-        if view.duplicates:
-            graph.ambiguous_members.add(member_id)
-            continue
-        local_kinds = dict(view.objects)
-        labels = _local_labels(view)
-        for identifier, kind in view.objects:
-            graph.nodes[node_id(kind, member_id, identifier)] = Node(
-                node_id(kind, member_id, identifier), kind, member_id, identifier,
-                label=labels[(kind, identifier)],
+        graph.edges.append(
+            Edge(
+                node_id("member", member_id),
+                node_id(kind, member_id, identifier),
+                "contains",
+                "workspace",
             )
-            graph.edges.append(
-                Edge(
-                    node_id("member", member_id),
-                    node_id(kind, member_id, identifier),
-                    "contains",
-                    "workspace",
-                )
+        )
+    for identifier, run_id, artifact_id, _name in view.results:
+        source = node_id("result", member_id, identifier)
+        _add_edge(graph, source, node_id("run", member_id, run_id), T.result_of, "inline")
+        if artifact_id is not None:
+            _add_edge(
+                graph, source, node_id("artifact", member_id, artifact_id), T.reported_in, "inline"
             )
-        for identifier, run_id, artifact_id, _name in view.results:
-            source = node_id("result", member_id, identifier)
-            _add_edge(graph, source, node_id("run", member_id, run_id), T.result_of, "inline")
-            if artifact_id is not None:
-                _add_edge(
-                    graph, source, node_id("artifact", member_id, artifact_id), T.reported_in, "inline"
-                )
-        for identifier, run_id, _name in view.artifacts:
-            if run_id is not None:
-                _add_edge(
-                    graph,
-                    node_id("artifact", member_id, identifier),
-                    node_id("run", member_id, run_id),
-                    T.produced_by,
-                    "inline",
-                )
-        for source, target, relation in view.relationships:
+    for identifier, run_id, _name in view.artifacts:
+        if run_id is not None:
             _add_edge(
                 graph,
-                _resolve_local(graph, member_id, source, local_kinds),
+                node_id("artifact", member_id, identifier),
+                node_id("run", member_id, run_id),
+                T.produced_by,
+                "inline",
+            )
+    for source, target, relation in view.relationships:
+        _add_edge(
+            graph,
+            _resolve_local(graph, member_id, source, local_kinds),
+            _resolve_local(graph, member_id, target, local_kinds),
+            relation,
+            "member-relationship",
+        )
+    for identifier, _claim, supports, contradicts in view.evidence:
+        for target in list(supports) + list(contradicts):
+            relation = T.supports if target in supports else T.contradicts
+            _add_edge(
+                graph,
+                node_id("evidence", member_id, identifier),
                 _resolve_local(graph, member_id, target, local_kinds),
                 relation,
-                "member-relationship",
+                "member-evidence",
             )
-        for identifier, _claim, supports, contradicts in view.evidence:
-            for target in list(supports) + list(contradicts):
-                relation = T.supports if target in supports else T.contradicts
-                _add_edge(
-                    graph,
-                    node_id("evidence", member_id, identifier),
-                    _resolve_local(graph, member_id, target, local_kinds),
-                    relation,
-                    "member-evidence",
-                )
+    return _inserted_keys(graph, start)
+
+
+def _build_claim_block(graph: Graph, document, views: dict[str, _MemberView]) -> list[str]:
+    """Add the workspace claim nodes and relationships; return the inserted keys."""
+    start = len(graph.nodes)
     for claim in document.claims:
         claim_node = node_id("claim", document.id, claim.id)
         graph.nodes[claim_node] = Node(claim_node, "claim", document.id, claim.id, label=claim.id)
@@ -188,6 +200,14 @@ def _build_graph_core(document, views: dict[str, _MemberView]) -> Graph:
         source = _claim_ref_target(graph, document, views, relationship.source)
         target = _claim_ref_target(graph, document, views, relationship.target)
         _add_edge(graph, source, target, relationship.type, "workspace-relationship")
+    return _inserted_keys(graph, start)
+
+
+def _build_graph_core(document, views: dict[str, _MemberView]) -> Graph:
+    graph = Graph()
+    for member_id, view in views.items():
+        _build_member_block(graph, member_id, view)
+    _build_claim_block(graph, document, views)
     _provenance_conflicts(graph)
     graph.cycles = _cycles(graph)
     return graph

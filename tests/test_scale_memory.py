@@ -1420,12 +1420,13 @@ full_set = pytest.mark.skipif(
 )
 
 FULL_SET_BAND_FLOOR_MB = 8.0
-# With the unique-id heavy builder the detail dump includes the 7,200 metadata
-# rows per member. The 250-member control overflows the delivered 2.5 GiB child
-# address-space ceiling (measured ``MemoryError``) and does not fit the 120 s row
-# budget, so the control runs at 100 members: 1081.9 MiB delta, 36.2 MB of
-# detail output and 15.8 s on the reference host, inside the ceiling and the
-# budget. It still admits or withdraws nothing.
+# The single-pass detail route streams each member and keeps only the graph and
+# the compact views, so the 250-member shape no longer overflows the delivered
+# 2.5 GiB child ceiling. The delivered base still does, so the base differential
+# rows stay at the smaller shapes and the detail control runs at 100 members:
+# the delivered dump measured 1081.9 MiB delta and 36.2 MB of output, while the
+# streamed route is about 6.3 MiB at the same shape (RFC section 5). This row
+# still admits or withdraws nothing.
 FULL_SET_DETAIL_MEMBERS = 100
 FULL_SET_SEAMS = (
     "core",
@@ -1551,7 +1552,7 @@ def _full_set_stages(
             ],
             "graph": ["core", "stream", "graph", "before_emit", "after_emit"],
             "graph-detail": [
-                "core", "graph", "check", "state", "before_emit", "after_emit",
+                "core", "before_emit", "graph", "after_emit",
             ],
             "author": ["core", "before_emit", "after_emit"],
             "report-baseline": [
@@ -1721,7 +1722,7 @@ def test_full_set_phase_arms(scale_fixtures, arms):
 
 @full_set
 def test_full_set_graph_detail_control(scale_fixtures):
-    """detail JSON is an unchanged control: record its peak, admit nothing."""
+    """The streamed detail route: record its peak and output, admit nothing."""
     members = FULL_SET_DETAIL_MEMBERS
     root = scale_fixtures.discover_root(
         f"full-set-heavy-{members}",
@@ -1739,8 +1740,9 @@ def test_full_set_graph_detail_control(scale_fixtures):
     _record_only_full_set(
         report, route="graph-detail", members=members, arms=("full",)
     )
-    # The detail dump retains the full model and one dump per object, so the
-    # row must measure a real output-bound delta, not a failed or empty run.
+    # The streamed route keeps the graph and the compact views, never a model
+    # set, so the row must still measure a real output-bound delta, not a
+    # failed or empty run.
     assert report["delta_mb"] >= 1.0, report
     assert report["seconds"] <= 120, report
 

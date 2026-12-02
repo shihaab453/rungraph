@@ -30,6 +30,7 @@ from .workspace import (
 )
 from .workspace_consumers import (
     _compare_streamed,
+    _graph_detail_stream,
     _leaderboard_streamed,
     _matrix_streamed,
     _report_data_core,
@@ -278,23 +279,33 @@ def cmd_validate(args: argparse.Namespace) -> int:
 
 
 def cmd_graph(args: argparse.Namespace) -> int:
-    try:
-        if args.format == "dot" or not args.detail:
+    if args.format == "dot" or not args.detail:
+        try:
             loaded, graph = _graph_phases(args)
-        else:
-            loaded, graph, checks, states = _loaded(args)
+        except WorkspaceError as exc:
+            return _error("graph", "workspace", str(exc))
+        if args.format == "dot":
+            print("digraph rungraph {")
+            for edge in graph.edges:
+                print(f'  "{edge.source}" -> "{edge.target}" [label="{edge.relation}"];')
+            print("}")
+            return EXIT_EVIDENCE if args.fail_on_unresolved and graph.unresolved else EXIT_OK
+        data = graph_data(loaded, graph, detail=args.detail)
+        data["exit_code"] = EXIT_EVIDENCE if args.fail_on_unresolved and graph.unresolved else EXIT_OK
+        _print_json(data)
+        return data["exit_code"]
+    try:
+        root, _path, document, members = _load_workspace_core(Path(args.root))
     except WorkspaceError as exc:
         return _error("graph", "workspace", str(exc))
-    if args.format == "dot":
-        print("digraph rungraph {")
-        for edge in graph.edges:
-            print(f'  "{edge.source}" -> "{edge.target}" [label="{edge.relation}"];')
-        print("}")
-        return EXIT_EVIDENCE if args.fail_on_unresolved and graph.unresolved else EXIT_OK
-    data = graph_data(loaded, graph, detail=args.detail)
-    data["exit_code"] = EXIT_EVIDENCE if args.fail_on_unresolved and graph.unresolved else EXIT_OK
-    _print_json(data)
-    return data["exit_code"]
+    try:
+        return _graph_detail_stream(
+            root, document, members, fail_on_unresolved=args.fail_on_unresolved
+        )
+    except WorkspaceError as exc:
+        # ``_main`` still catches WorkspaceError and would append an error
+        # envelope after partial bytes; a non-WorkspaceError cannot match it.
+        raise RuntimeError("detail stream failed after output began") from exc
 
 
 _REPORT_TEXT_FINDINGS = 10
