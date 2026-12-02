@@ -39,22 +39,30 @@ A refusal keeps the complete member list and every earlier error, adds or substi
 the fixed text, and exits `2`. `--check` keeps its precedence: a member check error exits `1`
 even when discovery refused, and without one a refusal exits `2`. `init` refuses an empty
 discovery and writes nothing. It validates the ID and name, builds the document, validates the
-model, and checks the canonical document against the 16 MiB write cap before the workspace lock,
-the dry-run return, the backup or any write. A size refusal reuses the loader text
-`workspace document is larger than 16777216 bytes`, reports command `init` with
-`error.code: "workspace"` and exits `2`. The check is before `BUSY`, and an existing document
-without `--force` still reports `exists` first. `init --dry-run` refuses the same way instead of
-printing a success plan. A real write at or below the cap holds the workspace lock, writes one
-canonical document through an atomic replace, and only then reports success.
-A failed `--force` write leaves the previous document intact; the backup is a byte copy, so a
-write failure cannot lose it. A size refusal is not a write failure: it happens before the backup
-name is chosen, so it keeps the previous document and every existing backup, creates no new
-`.bak` or `.bak.N`, and leaves no staging file; on a new path it creates no `rungraph.json`.
+model, and, once the write-side cap change lands, checks the canonical UTF-8 document against the
+16 MiB write cap before the workspace lock, the dry-run return, the backup or any write. A size
+refusal reuses the loader text `workspace document is larger than 16777216 bytes`, reports
+command `init` with `error.code: "workspace"` and exits `2`. The check is before `BUSY`, and an
+existing document without `--force` still reports `exists` first once discovery succeeds.
+`init --dry-run` refuses the same way instead of printing a success plan. A real write at or
+below the cap holds the workspace lock, writes one canonical document through an atomic replace,
+and only then reports success. Until the write-side cap change lands, an over-cap authoring write
+still succeeds and the next loader refuses the result.
+A successful `--force` copy is kept if the subsequent write fails; a `copy2` failure can leave a
+partial `.bak` and is delivered behavior outside this change. An over-cap size refusal is not a
+write failure: it happens before the backup name is chosen, so it keeps the previous document and
+every existing backup, creates no new `.bak` or `.bak.N`, and leaves no staging file; on a new
+path it creates no `rungraph.json`.
 `init --force` ignores discovery errors, including either budget refusal, and writes when members
-exist. An existing over-cap document can be recovered with `init --force` from a smaller
-discovery; the authoring commands cannot load it. `compare` takes an optional
-`--run MEMBER#RUN` to restrict the metric rows to one run, and `leaderboard --top N` limits the
-ranking (default 10).
+exist. An existing over-cap document blocks `discover` and `init --force`: discovery runs first
+and tries to load the existing workspace document, the over-cap document returns no members, and
+`init --force` exits `2` with `discovery: no manifests found`, leaving the document intact and
+creating no backup. The recovery is manual: move the over-cap document out of the workspace root
+(for example rename it to `rungraph.json.bad`), run `init` from the smaller discovery, then
+restore claims, relationships, and any custom id or name by hand from the moved document. The
+authoring commands cannot load it, and `validate`, `graph` and `report` cannot load it either.
+`compare` takes an optional `--run MEMBER#RUN` to restrict the metric rows to one run, and
+`leaderboard --top N` limits the ranking (default 10).
 
 `discover` and `init` derive each member ID from the member path and print it. A member at
 `experiments/a` becomes `prov-experiments-a`, so the `impact` example above uses that
@@ -208,14 +216,14 @@ for a `rungraph-<command>` envelope with `version: "0.1"` and `exit_code`. `comp
 | Command | 0 | 1 | 2 |
 | --- | --- | --- | --- |
 | `discover` | listed | `--check` found errors | empty, duplicate/nested, limits, unreadable; `nested manifest output exceeds the discovery budget`; `discovery path index exceeds the construction budget` |
-| `init` | written or dry-run | not used | refusal, including either discover budget, empty discovery, over-cap document |
+| `init` | written or dry-run | not used | refusal, including either discover budget, empty discovery, over-cap document (write-side cap change) |
 | `validate` | no errors | evidence errors or strict warnings | workspace/member load, usage |
 | `graph` | built | `--fail-on-unresolved` and unresolved | load/usage |
 | `report` | no errors | evidence errors or strict warnings | workspace/member load, usage |
 | `runs` | listed | — | unknown member, workspace load |
 | `impact` | object resolves | — | object/workspace load failure |
 | `compare`/`matrix`/`leaderboard`/`stats` | rendered | — | load/usage |
-| `patch`/`member`/`claim`/`relationship` | written or dry-run | not used | refusal, stale SHA, unreadable file, over-cap document |
+| `patch`/`member`/`claim`/`relationship` | written or dry-run | not used | refusal, stale SHA, unreadable file, over-cap document (write-side cap change) |
 
 ## Authoring
 
@@ -232,10 +240,12 @@ rungraph patch path/to/project --file patch.json --expected-sha256 ...
 Every authoring command requires `--expected-sha256` once the document exists (the flag wins
 over the patch file's field), takes a cooperative POSIX folder lock, validates all references
 before writing, and stages/fsyncs/replaces the document atomically. A refusal writes nothing.
-`--dry-run` prints the plan and writes nothing. The dry-run plan is also refused when the result
-would exceed the 16 MiB cap: the command name is reported with `error.code: "refused"` and exit
-`2`, with no success envelope and no `Would apply` line. The non-dry path keeps the under-lock
-stale check ahead of the save, so a stale caller still gets
+`--dry-run` prints the plan and writes nothing. The write-side cap change also refuses the
+dry-run plan when the result would exceed the 16 MiB write cap: the command name is reported with
+`error.code: "refused"` and exit `2`, with no success envelope and no `Would apply` line. A model
+whose canonical encoding already fails keeps its delivered dry-run output and exit, because that
+encoding failure is a separate residual outside the size cap. The non-dry path keeps the
+under-lock stale check ahead of the save, so a stale caller still gets
 `stale workspace document; retry`; a document that is both stale and over-cap is refused as
 stale. `member rename` updates every qualified reference in the same transaction;
 `set-workspace` is available only through `patch`.
@@ -253,20 +263,23 @@ directory-check policy and the baseline diff; `--json` carries the same data in
 ## Limits and non-goals
 
 No manifest schema, locator or reader change; no network, server, database or GUI; no
-manifest rewrite. The workspace document is limited to 16 MiB: 16,777,216 bytes of the canonical
-UTF-8 document, inclusive, so the cap exactly passes. The limit is the encoded canonical
-document byte length, not the in-memory model, and a model-valid document can exceed it. It is
-enforced on load and on write, and there is no silent trim, truncation or member drop. A write
-that would exceed it is refused before any staging file, replacement or backup, with the loader
+manifest rewrite. The workspace document is limited to 16 MiB, 16,777,216 bytes, inclusive, so
+the cap exactly passes. It is a byte length, not the in-memory model, and a model-valid document
+can exceed it. On load the cap is the raw `rungraph.json` file byte length, checked before the
+document is decoded, so any file over the cap is refused whatever its JSON form. On write the cap
+is the canonical UTF-8 encoding byte length, which is the bytes the atomic replace would publish.
+There is no silent trim, truncation or member drop. The write-side cap change adds a write
+refusal before any staging file, replacement or backup, with the loader
 text `workspace document is larger than 16777216 bytes`; `init` reports command `init` with
 `error.code: "workspace"`, the four other authoring commands report their name with
 `error.code: "refused"`, and both exit `2` (design:
-[`docs/write-side-cap-rfc.md`](write-side-cap-rfc.md)). The 10,000 members, 10,000 claims and
-10,000 relationships limits are unchanged. Workspace claim states are evaluated with an explicit
-stack, so a valid 10,000-claim chain does not hit Python's recursion limit. Recursive file scans,
-including workspace discovery and the MLflow file-store walk, are bounded at depth 64, 10,000
-folders and 1,000,000 files; exceeding a cap refuses the scan instead of returning a partial
-list.
+[`docs/write-side-cap-rfc.md`](write-side-cap-rfc.md)). Until that change lands, an over-cap
+authoring write still succeeds and the next loader refuses the result. The 10,000 members, 10,000
+claims and 10,000 relationships limits are unchanged. Workspace claim states are evaluated with
+an explicit stack, so a valid 10,000-claim chain does not hit Python's recursion limit. Recursive
+file scans, including workspace discovery and the MLflow file-store walk, are bounded at depth
+64, 10,000 folders and 1,000,000 files; exceeding a cap refuses the scan instead of returning a
+partial list.
 
 `discover` adds two budgets on top of the scan caps:
 
@@ -316,12 +329,10 @@ read member manifests. The cache bytes, the `db-check` payload, stdout, stderr a
 unchanged. No memory bound is claimed.
 
 `db-import` is a separate writer outside these five routes. Its new-destination path encodes with
-`canonical_document` and stages the payload without a document-size check; its delivered
-invalid-destination text is `workspace document is too large`, not the loader text. It is outside
-the write-side cap unit under the P7 hold and needs its own gate, so no universal no-writer
-guarantee is claimed. The five authoring routes above do carry the write refusal.
-
-An existing over-cap `rungraph.json` cannot be loaded by `validate`, `graph`, `report`, the
-authoring commands or `init` without `--force`. `init --force` from a smaller discovery replaces
-it with a fresh, smaller document and keeps the over-cap document as a `.bak` generation; the
-authoring commands cannot load it, so they cannot repair it in place.
+`canonical_document` and stages the payload without a document-size check. On the
+existing-destination path it refuses an over-cap destination with the generic
+`db-import: destination is not a valid workspace document.`; the inner
+`workspace document is too large` check is caught and re-raised with `from None`, so it is not
+the delivered text. It is outside the write-side cap unit under the P7 hold and needs its own
+gate, so no universal no-writer guarantee is claimed. The five authoring routes above carry the
+write refusal once the write-side cap change lands.
