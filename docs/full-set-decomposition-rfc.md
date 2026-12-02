@@ -538,3 +538,94 @@ Each item needs its own design and gate; none is in this unit or may be folded i
 - The phase split is record-only at the eight seams and the band is the only admission test; the named residuals stay
   residuals; no cap, no claim extension, no delivered assertion weakened, and the full available-seat design gate
   closes on this text before implementation.
+
+## 12. Implementation notes (as built)
+
+This section records what shipped. It adds no new design and turns no figure above into a bound.
+
+### 12.1 The private index and the shared cores
+
+The private module is `src/runevidence/_workspace_index.py`, unexported and unimported by the public CLI sources. It
+holds `_MemberView`, the frozen `_MemberIndex`, `_member_index`, `_failed_index`, `_objects_and_duplicates`,
+`_streamed_indexes`, `_index_members`, `_model_views` and the `_locate` lookup. `_index_members` performs the one
+streamed read and parse pass and keeps the compact per-member records, never a parsed model.
+
+The four shared cores shipped as designed: `_build_graph_core`, `_claim_states_core` and
+`_run_member_checks_core` in `workspace_graph.py`, and `_report_data_core` in `workspace_consumers.py`. The public
+`build_graph`, `claim_states`, `run_member_checks` and `report_data` keep their exact signatures and build the
+model-backed view with `_model_views(loaded)`, so the delivered call sites exercise the same cores through the
+adapter. No public parameter, loader, type or export was added.
+
+### 12.2 The per-route phases as built
+
+The design's per-route phases shipped as built:
+
+- `cmd_validate`, `cmd_report` without `--baseline` and `cmd_impact` call `_validate_phases`, `_report_phases` and
+  `_impact_phases`. All three delegate to one shared `_index_phases`, which runs the core, the index, the graph, the
+  check and the state phases.
+- `cmd_graph` calls `_graph_phases` for dot and for non-detail JSON, so the check and state phases do not run; dot
+  ignores `--detail` and takes the same path. `--detail --format json` keeps the delivered `_loaded` path.
+- `cmd_report` keeps `_loaded` and `report_data(..., baseline_root=)` whenever `--baseline` is set.
+
+Two placement details differ from section 3.4. `_indexed_loaded`, with the section 3.5 `_read_document` seam, lives in
+`workspace.py` next to `_load_workspace_core`; the delivered public-surface boundary test forbids the public CLI
+sources from importing a private module. The three route-phase helpers share `_index_phases` instead of repeating the
+same five calls. Both are private, and the route behavior, output and read counts are the ones in section 4.3.
+
+### 12.3 The `_author` change
+
+`_author` now calls `_load_workspace_core` and builds its `LoadedWorkspace` from the four-tuple, so the first
+parsed-model set is never read. `apply_patch` reads the document and checks its digest before the single member loop,
+extracts the id and duplicate sets with `_manifest_index`, releases each model at the end of its iteration and passes
+the two sets to `_validate_refs`. A bad patch format still refuses before `_author`; empty operations and a stale
+document now read zero members; a successful patch reads one set, not two. The refusal texts, stdout, stderr and exit
+codes are unchanged, and the second stale check under the lock stays.
+
+### 12.4 Residuals
+
+`report --baseline` remains on the delivered `_loaded` plus `report_data(..., baseline_root=)` path, with its whole-object
+projection equality and its 2N + N_b read count. `graph --detail --format json` remains on the delivered `_loaded` path
+because it dumps every field of every object. The object-dense regime remains a residual shape. No indexed variant of
+either path was added.
+
+### 12.5 Counts and the phase split
+
+The full suite on Python 3.12 with all three differential bases active recorded 7,730 passed, 167 skipped, 124
+deselected and 7 subtests. The last Python 3.10 run with pydantic 2.6.4 recorded 7,727 passed, 170 skipped and 124
+deselected. The 124 scale nodes are 23 earlier scale, 10 discover preflight, 18 declared-load, 6 declared-db, 19
+row-route and 48 full-set.
+
+The 48 full-set nodes are scale-marked. The 47 rows behind the guard are opt-in under
+`RUNEVIDENCE_SCALE_FULL_SET=1`; the measurement rows among them are record-only, and the remaining
+node asserts the section 7.2 band formula and measures nothing. No full-set row asserts a peak or
+ratio bound.
+
+The single-run `validate` phase split at 1,000 heavy members recorded 6.67 MiB for the core-only arm, 13.98 MiB with
+the stream, 13.88 MiB with the graph, 20.08 MiB with the check, 19.82 MiB with the state, 19.90 MiB with the
+projection and 29.22 MiB for the full route, with 901,203 output bytes. That is one run's diagnosis, not a bound, and
+it sits against the old 1,400.35 MiB `validate` indicative baseline, which was also one run.
+
+### 12.6 Scale fixtures and the recorded residuals
+
+The full-set heavy builder keeps the exact 59,000-byte manifest and the 38,087-byte 1,000-member document but uses
+unique run and result ids (`run-0` and `result-0`), so every member's object graph is built instead of being skipped
+as ambiguous; the delivered `build_declared_heavy` used by the earlier units is unchanged. The heavy-padded builder
+keeps the same bytes and object counts with one pad string. The rich-object arm is 3 members, because the 20-member
+shape exceeded the 120 s operation budget; each member keeps 40 runs, 40 artifacts, 120 results, 40 evidence records
+and 20 relationships. The near-cap arm has one about 44.2 MiB member with 800,000 results plus a minimal peer, and the
+small failed/duplicate arm has 5 members: invalid, duplicate-id, empty and two readable.
+
+Two residual rows were recorded rather than skipped or deleted. `graph --detail --format json` at the delivered 250
+heavy members overflows the 2.5 GiB child address space and does not fit the 120 s row budget, so the control runs at
+100 members and records 1,081.664 MiB and 16.7 s. Near-cap `graph` records child exit 6 and `MemoryError` under the
+same ceiling; near-cap `validate` measures 2,376.211 MiB. The rich-object rows run in about 36 s each.
+
+### 12.7 Head-only scope and the post-merge series
+
+The full-set scale rows are head-only: no base child runs in `tests/test_scale_memory.py`, and the head-below-base
+formula is exercised on synthetic inputs. The section 2 base figures, 1,400.35 MiB for `validate` and 2,779.99 MiB
+for `_author`, are the memo's indicative one-run numbers, not a 1,000-member base differential. Byte identity against
+`c699c12` is the default module's differential, not a scale row.
+
+The three-run band series and every per-route admission decision are post-merge work. No figure in this section
+extends the four-family 300 MiB or 2.5x claim in `docs/scale-measurement.md`.
