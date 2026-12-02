@@ -225,18 +225,18 @@ for a `rungraph-<command>` envelope with `version: "0.1"` and `exit_code`. `comp
 | Command | 0 | 1 | 2 |
 | --- | --- | --- | --- |
 | `discover` | listed | `--check` found errors | empty, duplicate/nested, limits, unreadable; `nested manifest output exceeds the discovery budget`; `discovery path index exceeds the construction budget` |
-| `init` | written or dry-run | unhandled encoding failure only (exit 1, no envelope) | refusal, including either discover budget, empty discovery, over-cap document (write-side cap change) |
+| `init` | written or dry-run | unhandled exception (exit 1, no envelope), for example an encoding or staging permission failure | refusal, including either discover budget, empty discovery, over-cap document (write-side cap change) |
 | `validate` | no errors | evidence errors or strict warnings | workspace/member load, usage |
 | `graph` | built | `--fail-on-unresolved` and unresolved | load/usage |
 | `report` | no errors | evidence errors or strict warnings | workspace/member load, usage |
 | `runs` | listed | — | unknown member, workspace load |
 | `impact` | object resolves | — | object/workspace load failure |
 | `compare`/`matrix`/`leaderboard`/`stats` | rendered | — | load/usage |
-| `patch`/`member`/`claim`/`relationship` | written or dry-run | unhandled encoding failure only (exit 1, no envelope) | refusal, stale SHA, unreadable file, over-cap document (write-side cap change) |
+| `patch`/`member`/`claim`/`relationship` | written or dry-run | unhandled exception (exit 1, no envelope), for example an encoding or staging permission failure | refusal, stale SHA, unreadable file, over-cap document (write-side cap change) |
 
-The size refusal is exit `2` with a `rungraph-error` envelope; an uncaught `UnicodeEncodeError`
-from canonical encoding is exit `1` with no envelope and is the delivered encoding residual, not
-the size cap.
+The size refusal is exit `2` with a `rungraph-error` envelope. An uncaught exception, including
+the canonical-encoding `UnicodeEncodeError` and a staging permission error, exits `1` with a
+traceback and no envelope; the encoding failure is the delivered residual, not the size cap.
 
 ## Authoring
 

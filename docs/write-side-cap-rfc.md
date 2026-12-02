@@ -156,7 +156,10 @@ success plan and exits `0` for the unencodable tree while the real `init` raises
 delivered dry-run output and exit, so this unit introduces no new dry-run failure. The real-write
 encoding failure is a separate residual outside the size cap: the real `init` and the real
 authoring writes exit `1` with a traceback and no envelope on the uncaught `UnicodeEncodeError`,
-and the size cap adds no new error, text, code or exit for it.
+and the size cap adds no new error, text, code or exit for it. Exit `1` is the general
+unhandled-exception path, not encoding alone: a readable workspace in a non-writable directory also
+exits `1` when creating the staging file raises `PermissionError`, with a traceback and no
+envelope.
 
 ## 6. Stale precedence
 
@@ -306,7 +309,8 @@ figure is a bound and no row extends the 300 MiB or 2.5x claim.
   `save_workspace` after the lock and, with `--force`, after the `.bak` copy, stays a separate
   residual outside this unit: the uncaught `UnicodeEncodeError` makes the real `init` and the real
   authoring writes exit `1` with no envelope, and the size cap adds no new error, text, code or
-  exit for it.
+  exit for it. Exit `1` is the general unhandled-exception path, not encoding alone: a staging
+  permission failure also exits `1` with a traceback and no envelope.
 - No cap, exit, text, db-import, budget or delivered assertion changes beyond the new write
   refusal; no silent trim. The docs PR lands first, the feature PR follows after the design
   confirmation, then the six required checks and the code gate with Sol, Opus and DeepSeek, then
