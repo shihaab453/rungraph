@@ -29,11 +29,12 @@ jobs:
     name: pytest (${{ matrix.os }}, Python ${{ matrix.python-version }}, ${{ matrix.deps }} deps)
     runs-on: ${{ matrix.os }}
     # Fifteen minutes covers the slowest recorded test leg plus the new
-    # differential module. The worst recorded leg was about 671 s at 5255dd4,
-    # the docs-only head f6e3713 took 644 s, and this module targets under
-    # 120 s on windows-latest: about 671 + 120 = 791 s against 900 s, about
-    # 109 s of headroom (docs/db-check-export-load-rfc.md sections 7.4, 7.5).
-    # No scale or operation deadline changes.
+    # row-route differential module. The arithmetic recorded by
+    # docs/row-route-streamed-load-rfc.md section 6 is 573 s (the slowest
+    # measured default leg) + 120 s (the module target) + 60 s (setup) =
+    # 753 s of 900 s, about 147 s of headroom. The 18-minute fallback is
+    # taken only if the measured leg plus the module plus setup exceeds
+    # 900 s. No scale or operation deadline changes.
     timeout-minutes: 15
     strategy:
       # Let every combination finish, so one failure does not hide another.
