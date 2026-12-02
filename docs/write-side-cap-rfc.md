@@ -392,3 +392,29 @@ figure is a bound and no row extends the 300 MiB or 2.5x claim.
 `MAX_MEMBERS` (10,000), the nesting and construction caps and every timeout stay unmoved. P7
 stays verbatim. The five authoring routes, the loader and the direct Python callers keep their
 signatures and public behavior apart from the refusal described here.
+
+## Delivery note
+
+Delivered in `feat/write-side-cap` against `38a598f` (the squash merge of PR #165).
+
+- Feature PR: <feature-pr-url>, head `<feature-pr-head>`.
+- Merge commit: `<merge-commit>`, pending review at the time of writing.
+- Source files: `src/runevidence/workspace.py` carries the private
+  `_refuse_oversized_document` helper, the loader call in place of its inline check, the
+  `save_workspace` call and the dry-run arm of `apply_patch`;
+  `src/runevidence/rungraph_cli.py` carries the `init` pre-check. One helper and four call
+  sites, with the same text and the delivered envelopes.
+- Tests: `tests/test_write_side_cap.py` carries the default rows and the two opt-in on-disk
+  rows behind `RUNEVIDENCE_SCALE_WRITE_SIDE_CAP=1` (the real 10,000-member `patch` run and the
+  faked-discover `init` run recorded as the gate condition 8 amendment).
+- Mutation probes: each named row in section 10 fails under its probe, and the pairings are
+  recorded in the feature PR.
+- Measurement: one fresh Linux child per route, `VmHWM` reset through
+  `/proc/self/clear_refs`, `tracemalloc` off, one run each. The rows are the encode-only
+  control, the refused writer, the `init` at-cap success peak and time (the second encode) and
+  the raw read refusals on `validate`, `graph` and `report`. The numbers are one-run figures in
+  the feature PR and are not a bound.
+- Residuals: the `workspace db-import` new-destination path stays outside this unit under the
+  P7 hold; an unencodable `init` still exits `1` with no envelope after the lock and, under
+  `--force`, after the retained `.bak` copy; a real authoring write on the 300-deep value still
+  exits `1`. No bound is claimed, and no cap, budget, timeout or delivered assertion moved.
