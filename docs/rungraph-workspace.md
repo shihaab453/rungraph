@@ -42,8 +42,9 @@ discovery and writes nothing. It validates the ID and name, builds the document,
 model, and, once the write-side cap change lands, checks the canonical UTF-8 document against the
 16 MiB write cap before the workspace lock, the dry-run return, the backup or any write. A size
 refusal reuses the loader text `workspace document is larger than 16777216 bytes`, reports
-command `init` with `error.code: "workspace"` and exits `2`. The check is before `BUSY`, and an
-existing document without `--force` still reports `exists` first once discovery succeeds.
+command `init` with `error.code: "workspace"` and exits `2`. The check is before `BUSY`. When
+discovery succeeds and the existing document is loadable, `init` without `--force` reports
+`exists` before size; an existing over-cap document fails in discovery first.
 `init --dry-run` refuses the same way instead of printing a success plan. A real write at or
 below the cap holds the workspace lock, writes one canonical document through an atomic replace,
 and only then reports success. Until the write-side cap change lands, an over-cap authoring write
@@ -54,13 +55,17 @@ write failure: it happens before the backup name is chosen, so it keeps the prev
 every existing backup, creates no new `.bak` or `.bak.N`, and leaves no staging file; on a new
 path it creates no `rungraph.json`.
 `init --force` ignores discovery errors, including either budget refusal, and writes when members
-exist. An existing over-cap document blocks `discover` and `init --force`: discovery runs first
-and tries to load the existing workspace document, the over-cap document returns no members, and
-`init --force` exits `2` with `discovery: no manifests found`, leaving the document intact and
-creating no backup. The recovery is manual: move the over-cap document out of the workspace root
-(for example rename it to `rungraph.json.bad`), run `init` from the smaller discovery, then
-restore claims, relationships, and any custom id or name by hand from the moved document. The
-authoring commands cannot load it, and `validate`, `graph` and `report` cannot load it either.
+exist. An existing over-cap document blocks `discover`, plain `init` and `init --force`: discovery
+runs first and tries to load the existing workspace document, the over-cap document returns no
+members, and `init --force` exits `2` with `discovery: no manifests found`, leaving the document
+intact and creating no backup. Without `--force`, that same over-cap document returns command
+`init`, `error.code: "discovery"`, the loader text
+`workspace document is larger than 16777216 bytes`, and exit `2`; it does not report `exists` and
+does not reach the write-side check. The recovery is manual: move the over-cap document out of the
+workspace root (for example rename it to `rungraph.json.bad`), run `init` from the smaller
+discovery, then restore claims, relationships, and any custom id or name by hand from the moved
+document. The authoring commands cannot load it, and `validate`, `graph` and `report` cannot load
+it either.
 `compare` takes an optional `--run MEMBER#RUN` to restrict the metric rows to one run, and
 `leaderboard --top N` limits the ranking (default 10).
 

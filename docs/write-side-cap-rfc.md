@@ -3,15 +3,17 @@
 Status: design proposal, documentation only. Nothing is implemented by this document. It is
 written against `main` at `8e474527c4446a86662814bb13b81f20af51c4e6` (`8e47452`) and changes no
 source, test, schema, packaging or authority. This docs-first PR precedes the feature PR and the
-counts refresh; the design gate closes before implementation. No number below is a bound.
+counts refresh; the design gate closes before implementation. No measured figure below is a bound;
+the 16 MiB, 10,000-member and other caps are the delivered limits.
 
 ## 1. Summary and scope
 
 The loader refuses a workspace document larger than `MAX_WORKSPACE_BYTES` (`16,777,216` bytes) at
 `workspace.py:455-456` with
 `WorkspaceError("workspace document is larger than 16777216 bytes")`. The load comparison is the
-raw `rungraph.json` file byte length, before the UTF-8 decode. Every read route maps that
-to a `rungraph-error` envelope and exit `2`. The authoring writers encode with
+raw `rungraph.json` file byte length, before the UTF-8 decode. The read commands that surface the
+loader error directly (`validate`, `graph` and `report`) map it to a `rungraph-error` envelope and
+exit `2`; `discover` folds it into its `rungraph-discover` result. The authoring writers encode with
 `canonical_document` (`workspace.py:1295-1296`) and never compare the encoded length to the same
 constant. The write comparison below is the canonical UTF-8 encoding byte length, which is the
 bytes the atomic replace would publish. A model-valid `Workspace` can therefore be written
@@ -75,8 +77,8 @@ drift from the loader by inventing a second policy. The rejected options are:
 
 ## 4. The seam and exact order
 
-The helper is the only implementation of the comparison and the text: a private
-`_refuse_oversized_document(data: bytes)` that raises `WorkspaceError` with
+The helper is the only implementation of the comparison and the text in the five authoring routes:
+a private `_refuse_oversized_document(data: bytes)` that raises `WorkspaceError` with
 `f"workspace document is larger than {MAX_WORKSPACE_BYTES} bytes"` when
 `len(data) > MAX_WORKSPACE_BYTES`. The loader calls the same helper in place of its inline `if`
 at `workspace.py:455-456`, so there is one text. If an implementation keeps the loader inline
@@ -118,7 +120,9 @@ and `discover` loads an existing workspace document, so an over-cap existing doc
 discovery before the size check (section 6). When discovery returns members, size beats `BUSY`
 because size depends only on the model, not the lock or the filesystem. For `--force` the size
 refusal happens before the backup name, copy and expected read; for a new path, before any file
-or staging. An existing document without `--force` still reports `exists`, not size.
+or staging. When discovery succeeds and the existing document is loadable, `init` without
+`--force` reports `exists`, not size; an over-cap existing document fails in discovery first with
+`init`/`discovery` and the loader text, exit `2`.
 
 `init --dry-run` refuses symmetrically. It writes no success envelope, prints no "Would write"
 line, and returns exit `2` with `command: "init"` and `error.code: "workspace"`. Without this
@@ -145,7 +149,7 @@ over-cap is refused by whichever check runs first:
 | Route | First check | Result when both stale and over-cap |
 | --- | --- | --- |
 | `init` new path | Size, before the lock | Size refusal |
-| `init --force` existing | Size, before the backup, only when discovery returns members | Size refusal; an over-cap existing document fails earlier in discovery (exit `2`, `discovery: no manifests found`) |
+| `init --force` existing | Size, before the backup, only when discovery returns members | Size refusal; an over-cap existing document fails earlier in discovery (without `--force`: `init`/`discovery` with the loader text, exit `2`; with `--force`: `init`/`discovery`, `no manifests found`, exit `2`) |
 | Authoring non-dry | Initial `expected_sha256`, then the under-lock compare, then size inside `save_workspace` | `stale workspace document; retry` |
 | Authoring dry-run | Initial `expected_sha256`, then validation, then size in the dry-run arm | `stale workspace document; retry` on the SHA; size after a current SHA |
 | Direct `save_workspace` caller | Size, before `expected_bytes` | Size refusal |
@@ -154,9 +158,10 @@ Authoring is stale-first because both the initial SHA check at `workspace.py:148
 under-lock compare at `:1524-1525` run before `save_workspace`. `init --force` and a new `init`
 path are size-first when discovery returns members, because `cmd_init` itself does not load the
 existing document. `discover` does: it loads the existing workspace document to read the declared
-members, so an over-cap existing document fails in discovery before the size check and no
-`init --force` size-first row applies. A direct `save_workspace` caller is size-first because the
-helper precedes the `expected_bytes` comparison. The stale text and its exit are unchanged.
+members, so an over-cap existing document fails in discovery before the size check and neither a
+plain `init` `exists` row nor an `init --force` size-first row applies. A direct `save_workspace`
+caller is size-first because the helper precedes the `expected_bytes` comparison. The stale text
+and its exit are unchanged.
 
 ## 7. Backup guarantee
 
@@ -182,8 +187,10 @@ error code and no new exit. The existing `_error` mapping (`rungraph_cli.py:81-9
 | `patch`, `member`, `claim`, `relationship` | the command name | `refused` | 2 | `rungraph-error` envelope |
 | direct Python `save_workspace` or `apply_patch` | none | none | none | `WorkspaceError` |
 
-A dry-run refusal prints no success envelope and no "Would write" or "Would apply" line. The
-loader's read refusal keeps its bytes and exit exactly.
+A dry-run refusal prints no success envelope and no "Would write" or "Would apply" line. An
+over-cap existing document does not reach these codes for `init`: discovery fails first with
+`init`/`discovery`, exit `2` (section 5). The loader's read refusal keeps its bytes and exit
+exactly.
 
 ## 9. Scope and the db-import exception
 
@@ -229,7 +236,7 @@ least one named row:
 
 | Probe | Row that must fail |
 | --- | --- |
-| Delete the `save_workspace` check | cap+1 straddle |
+| Delete the helper call in `save_workspace` | cap+1 straddle |
 | Change `>` to `>=` | cap straddle |
 | Change the text | exact-text rows |
 | Delete the `init` check | `init --force` no-backup and `init --dry-run` rows; a new-path row still refuses through `save_workspace` |
@@ -259,8 +266,9 @@ figure is a bound and no row extends the 300 MiB or 2.5x claim.
   and both dry-run routes refuse instead of reporting a plan.
 - `init --force`, when discovery returns members, keeps the previous document and every existing
   backup, creates no new backup and no staging; a new path leaves no document and no staging. An
-  existing over-cap document fails earlier in discovery with exit `2` and
-  `discovery: no manifests found`, keeps the document intact and creates no backup.
+  existing over-cap document fails earlier in discovery: with `--force` it exits `2` with
+  `discovery: no manifests found`, and without `--force` it exits `2` with `init`/`discovery` and
+  the loader text, keeping the document intact and creating no backup.
 - Authoring non-dry stays stale-first, `init` is size-first, and a direct `save_workspace` caller
   is size-first, per the matrix.
 - The read refusal on `validate`, `graph` and `report` stays raw byte-identical with exit `2`;
