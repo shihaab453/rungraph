@@ -7,6 +7,7 @@ from typing import Any, Optional
 
 from pydantic import BaseModel
 
+from ._workspace_index import _MemberView, _model_views
 from .findings import Severity
 from .metric_steps import split_step_name
 from .models import Manifest
@@ -72,27 +73,32 @@ def graph_data(loaded: LoadedWorkspace, graph: Graph, *, detail: bool = False) -
     }
 
 
-def claim_closure(loaded: LoadedWorkspace, graph: Graph, state: ClaimState) -> set[str]:
+def _claim_closure_core(document, graph: Graph, state: ClaimState) -> set[str]:
     if state.member is not None:
         start = node_id("evidence", state.member, state.id)
         relations = {"supports"}
     else:
-        start = node_id("claim", loaded.document.id, state.id)
+        start = node_id("claim", document.id, state.id)
         relations = {"supports", "contradicts"}
     return claim_support_closure(graph, start, relations)
 
 
-def report_data(
-    loaded: LoadedWorkspace,
+def claim_closure(loaded: LoadedWorkspace, graph: Graph, state: ClaimState) -> set[str]:
+    return _claim_closure_core(loaded.document, graph, state)
+
+
+def _report_data_core(
+    document,
+    views: dict[str, _MemberView],
     graph: Graph,
     states: list[ClaimState],
     checks: dict[str, Any],
     *,
     directory_artifacts: bool = False,
-    baseline_root=None,
+    baseline: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
     members = []
-    for member_id, item in loaded.members.items():
+    for member_id, view in views.items():
         findings = checks["findings"].get(member_id, [])
         counts = {"error": 0, "warning": 0}
         for finding in findings:
@@ -103,9 +109,9 @@ def report_data(
         members.append(
             {
                 "id": member_id,
-                "path": item.member.path,
-                "schema_version": item.manifest.schema_version if item.manifest else None,
-                "load_error": item.error,
+                "path": view.path,
+                "schema_version": view.schema_version,
+                "load_error": view.error,
                 "counts": counts,
                 "findings": [
                     {
@@ -142,7 +148,9 @@ def report_data(
                     break
             if node is None:
                 continue
-            affected = [state.id for state in states if node in claim_closure(loaded, graph, state)]
+            affected = [
+                state.id for state in states if node in _claim_closure_core(document, graph, state)
+            ]
             impact.append(
                 {
                     "member": member_id,
@@ -156,12 +164,33 @@ def report_data(
         "format": "rungraph-report",
         "version": "0.1",
         "check_policy": {"directory_artifacts": directory_artifacts},
-        "baseline": baseline_diff(loaded, baseline_root) if baseline_root is not None else None,
+        "baseline": baseline,
         "members": members,
         "claims": claims,
         "impact": impact,
         "exit_code": 1 if any(m["counts"]["error"] or m["load_error"] for m in members) else 0,
     }
+
+
+def report_data(
+    loaded: LoadedWorkspace,
+    graph: Graph,
+    states: list[ClaimState],
+    checks: dict[str, Any],
+    *,
+    directory_artifacts: bool = False,
+    baseline_root=None,
+) -> dict[str, Any]:
+    baseline = baseline_diff(loaded, baseline_root) if baseline_root is not None else None
+    return _report_data_core(
+        loaded.document,
+        _model_views(loaded),
+        graph,
+        states,
+        checks,
+        directory_artifacts=directory_artifacts,
+        baseline=baseline,
+    )
 
 
 def impact_data(
