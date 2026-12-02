@@ -11,15 +11,16 @@ the 16 MiB, 10,000-member and other caps are the delivered limits.
 The loader refuses a workspace document larger than `MAX_WORKSPACE_BYTES` (`16,777,216` bytes) at
 `workspace.py:455-456` with
 `WorkspaceError("workspace document is larger than 16777216 bytes")`. The load comparison is the
-raw `rungraph.json` file byte length, before the UTF-8 decode. The read commands that surface the
-loader error directly (`validate`, `graph` and `report`) map it to a `rungraph-error` envelope and
-exit `2`; `discover` folds it into its `rungraph-discover` result. The authoring writers encode with
-`canonical_document` (`workspace.py:1295-1296`) and never compare the encoded length to the same
-constant. The write comparison below is the canonical UTF-8 encoding byte length, which is the
-bytes the atomic replace would publish. A model-valid `Workspace` can therefore be written
-through `save_workspace` (`workspace.py:1326-1347`) even though the next load refuses it. The
-tool reports success for a state its own loader rejects. That is a correctness asymmetry, not a
-performance residual and not a missing warning.
+raw `rungraph.json` file byte length, before the UTF-8 decode. The read commands, including
+`validate`, `graph`, `report`, `runs`, `impact`, `compare`, `matrix`, `stats`, `leaderboard`,
+`db-check` and `db-export`, surface the loader error as a `rungraph-error` envelope with error code
+`workspace` and exit `2`; `discover` folds it into its `rungraph-discover` result. The authoring
+writers encode with `canonical_document` (`workspace.py:1295-1296`) and never compare the encoded
+length to the same constant. The write comparison below is the canonical UTF-8 encoding byte
+length, which is the bytes the atomic replace would publish. A model-valid `Workspace` can
+therefore be written through `save_workspace` (`workspace.py:1326-1347`) even though the next load
+refuses it. The tool reports success for a state its own loader rejects. That is a correctness
+asymmetry, not a performance residual and not a missing warning.
 
 Direction A puts one private comparison and one text behind every authoring write. A private
 `_refuse_oversized_document(data: bytes)` in `workspace.py` checks `len(data) >
@@ -315,8 +316,7 @@ figure is a bound and no row extends the 300 MiB or 2.5x claim.
   while `init` catches a staging `OSError` as `init`/`workspace` exit `2`.
 - No cap, exit, text, db-import, budget or delivered assertion changes beyond the new write
   refusal; no silent trim. The docs PR lands first, the feature PR follows after the design
-  confirmation, then the six required checks and the code gate with Sol, Opus and DeepSeek, then
-  the counts refresh.
+  confirmation, then the six required checks and a three-seat code gate, then the counts refresh.
 
 `PEAK_BUDGET_MB = 300.0`, `RATIO_BUDGET = 2.5`, `MAX_WORKSPACE_BYTES` (16 MiB),
 `MAX_MEMBERS` (10,000), the nesting and construction caps and every timeout stay unmoved. P7
