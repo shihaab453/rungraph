@@ -504,13 +504,22 @@ route.
 
 The residual rows and the rich-object arm were recorded rather than skipped or deleted:
 
-- `graph --detail --format json` keeps the full model and one dump per object. At the delivered 250
-  heavy members the unique-id fixture overflows the 2.5 GiB child address space and does not fit the
-  120 s row budget, so the control runs at 100 members and records 1,081.664 MiB delta in 16.7 s. It
-  is an output-bound residual, not an admission.
-- Near-cap `graph` runs out of memory over the 800,000-result member under the same ceiling; the row
-  records child exit 6 and `MemoryError` as the object-dense residual shape. Near-cap `validate` is
-  the measured parse-transient row at 2,376.211 MiB.
+- `graph --detail --format json` keeps the full model and one dump per object, and it stays an
+  output-bound residual, not an admission. The recorded row ran with `tracemalloc` active in the
+  scale child under the 2.5 GiB address-space limit, so it is instrumented, not a product
+  measurement. A plain fresh-child re-measurement of the delivered fixture records 511.9 to 537.5
+  MiB VmHWM delta and 2.36 to 2.58 s at 100 heavy members with 36,166,576 output bytes, and 1,279.4
+  to 1,304.0 MiB and 7.0 to 8.1 s at 250 heavy members with 90,416,176 output bytes, exit 0 and no
+  out-of-memory. The tracer inflated the recorded 1,081.664 MiB and 16.7 s control at 100 members
+  by about 2.1x in memory and 6.5x in time. The recorded near-cap `graph` row is child exit 6 and
+  `MemoryError` under that instrumented ceiling; the plain fresh-child near-cap `graph` completes at
+  915.1 MiB in 8.2 s. The 250-member plain row still exceeds the 300 MiB budget by about 4x, so the
+  route remains output-bound and no bound is claimed. The 1,000-member plain row is not measured:
+  about 5 GiB linear against 4.6 GiB host headroom, so it may hit the real 2.5 GiB limit and the row
+  must record why it cannot run.
+- Near-cap `validate` is the measured parse-transient row at 2,376.211 MiB.
+- The other full-set rows were also recorded with the tracer on, so their peaks are overstated; that
+  errs on the safe side and no delivered unit is reopened.
 - The rich-object arm's three `validate`, `report` and `graph` rows run in about 36 s each on this
   host, inside the 120 s operation deadline.
 
