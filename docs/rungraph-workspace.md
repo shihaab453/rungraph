@@ -225,7 +225,7 @@ for a `rungraph-<command>` envelope with `version: "0.1"` and `exit_code`. `comp
 | Command | 0 | 1 | 2 |
 | --- | --- | --- | --- |
 | `discover` | listed | `--check` found errors | empty, duplicate/nested, limits, unreadable; `nested manifest output exceeds the discovery budget`; `discovery path index exceeds the construction budget` |
-| `init` | written or dry-run | unhandled exception (exit 1, no envelope), for example an encoding or staging permission failure | refusal, including either discover budget, empty discovery, over-cap document (write-side cap change) |
+| `init` | written or dry-run | unhandled exception (exit 1, no envelope), for example an encoding failure | refusal, including either discover budget, empty discovery, over-cap document (write-side cap change); write failure, including a staging permission error, reported as `init`/`workspace` |
 | `validate` | no errors | evidence errors or strict warnings | workspace/member load, usage |
 | `graph` | built | `--fail-on-unresolved` and unresolved | load/usage |
 | `report` | no errors | evidence errors or strict warnings | workspace/member load, usage |
@@ -234,9 +234,13 @@ for a `rungraph-<command>` envelope with `version: "0.1"` and `exit_code`. `comp
 | `compare`/`matrix`/`leaderboard`/`stats` | rendered | — | load/usage |
 | `patch`/`member`/`claim`/`relationship` | written or dry-run | unhandled exception (exit 1, no envelope), for example an encoding or staging permission failure | refusal, stale SHA, unreadable file, over-cap document (write-side cap change) |
 
-The size refusal is exit `2` with a `rungraph-error` envelope. An uncaught exception, including
-the canonical-encoding `UnicodeEncodeError` and a staging permission error, exits `1` with a
-traceback and no envelope; the encoding failure is the delivered residual, not the size cap.
+The size refusal is exit `2` with a `rungraph-error` envelope. An uncaught
+canonical-encoding `UnicodeEncodeError` exits `1` with a traceback and no envelope for both `init`
+and the authoring commands; the encoding failure is the delivered residual, not the size cap.
+`init` catches a staging `OSError`, so a staging permission failure is reported as
+`init`/`workspace` and exits `2`. The authoring commands catch only `WorkspaceError`, so under the
+same permissions a staging `PermissionError` stays uncaught and exits `1` with a traceback and no
+envelope.
 
 ## Authoring
 

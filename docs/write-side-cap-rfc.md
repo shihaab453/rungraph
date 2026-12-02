@@ -157,9 +157,10 @@ delivered dry-run output and exit, so this unit introduces no new dry-run failur
 encoding failure is a separate residual outside the size cap: the real `init` and the real
 authoring writes exit `1` with a traceback and no envelope on the uncaught `UnicodeEncodeError`,
 and the size cap adds no new error, text, code or exit for it. Exit `1` is the general
-unhandled-exception path, not encoding alone: a readable workspace in a non-writable directory also
-exits `1` when creating the staging file raises `PermissionError`, with a traceback and no
-envelope.
+unhandled-exception path, not encoding alone: the authoring commands catch only `WorkspaceError`,
+so a readable workspace in a non-writable directory leaves the staging-file `PermissionError`
+uncaught and exits `1` with a traceback and no envelope. `init` catches a staging `OSError`, so the
+same permissions report `init`/`workspace` and exit `2`.
 
 ## 6. Stale precedence
 
@@ -309,8 +310,9 @@ figure is a bound and no row extends the 300 MiB or 2.5x claim.
   `save_workspace` after the lock and, with `--force`, after the `.bak` copy, stays a separate
   residual outside this unit: the uncaught `UnicodeEncodeError` makes the real `init` and the real
   authoring writes exit `1` with no envelope, and the size cap adds no new error, text, code or
-  exit for it. Exit `1` is the general unhandled-exception path, not encoding alone: a staging
-  permission failure also exits `1` with a traceback and no envelope.
+  exit for it. Exit `1` is the general unhandled-exception path, not encoding alone: the authoring
+  commands leave a staging `PermissionError` uncaught at exit `1` with a traceback and no envelope,
+  while `init` catches a staging `OSError` as `init`/`workspace` exit `2`.
 - No cap, exit, text, db-import, budget or delivered assertion changes beyond the new write
   refusal; no silent trim. The docs PR lands first, the feature PR follows after the design
   confirmation, then the six required checks and the code gate with Sol, Opus and DeepSeek, then
