@@ -26,12 +26,17 @@ and **wall time of exactly one operation** at these limits:
 - The declared-db family: `db-check` and `db-export` over three fixtures, all
   reusing the same 38,087-byte workspace document with 1,000 declared members
   and `P = 0`.
+- The row-route family: `stats`, `leaderboard` and `compare` over the heavy and
+  tiny fixtures at 250 and 1,000 members, `matrix` and `runs --metadata` over
+  heavy at 250, the single-large arm, the compare near-cap pair, and the `runs`
+  `params`, `conditions` and `--summaries` arms.
 
 The claim is deliberately narrow: on Linux, for these four families, peak
 additional resident memory stays under 300 MB and, where the input dominates,
-under 2.5 times the input. The V5 declared-load and V6 declared-db families are
-record-only: they assert no peak or ratio bound and are not covered by that
-claim. This page
+under 2.5 times the input. The V5 declared-load, V6 declared-db and V7 row-route
+families assert no peak or ratio bound and are not covered by that claim. The V7
+row-route family does carry measured reduction medians for `stats`, `leaderboard`
+and canonical `compare`, labelled as medians on one host, not as bounds. This page
 makes no claim about 10,000-member wall time, macOS or Windows, a general
 memory profile, throughput, or CPU time.
 
@@ -376,6 +381,73 @@ figures (13,960 MiB at 1x and 27,920 MiB at 2x) stay indicative and arithmetic, 
 measured constant, and nothing here is a bound. The six rows are record-only, and the
 three-run series above is their acceptance record.
 
+### V7: row-route streamed load (opt-in, record-only)
+
+These 19 rows were added with the row-route streamed-load change
+([`docs/row-route-streamed-load-rfc.md`](row-route-streamed-load-rfc.md) sections 6 and 7).
+Every row is skipped unless `RUNEVIDENCE_SCALE_ROW_ROUTE=1` is set; no production flag is
+added. Each row runs one CLI route as a fresh child and asserts the report shape,
+`outcome == "ok"`, the reset gap, exit 0, the member count, the `read_member_manifest` and
+`parse_manifest_source` counts and non-zero output bytes. It never calls `_assert_report`
+and never reads `PEAK_BUDGET_MB` or `RATIO_BUDGET`, so no row asserts a peak or ratio bound.
+
+The fixtures are:
+
+- **heavy**: N declared depth-1 members, paths `member-%05d`, each holding one exact
+  59,000-byte dense schema 0.3 manifest, the same manifest the declared-load family uses.
+  **tiny**: the same N members with one minimal valid manifest each, which is the
+  same-route control.
+- **single large**: 20 members, where `member-00000` holds one 120,000-result schema 0.3
+  manifest and the other 19 hold a minimal manifest, for the one-parse transient at fixed N.
+- **near cap**: two members, where `member-00000` holds one about 44.2 MiB manifest with
+  800,000 results plus two matching `pair` rows and `member-00001` holds a minimal manifest,
+  so a same-manifest compare pair is live.
+- **payload**: 250 declared members, each recording one 131,072-byte blob in `run.params`,
+  in `run.conditions` or in a whitelisted `metadata.mlflow` field.
+
+The routes are `stats`, `leaderboard` and `compare` over heavy and tiny at 250 and 1,000
+members (four nodes each), `matrix` and `runs --metadata` over heavy at 250 (one node each),
+the single-large arm (`stats`, one node), the near-cap pair (`compare`, one node), and
+`runs` with the payload in `params`, in `conditions` and with `--summaries` at 250 (three
+nodes). The four-node rows use a 60 s preparation budget and a 120 s operation deadline; the
+single-large and near-cap rows use a 60 s preparation budget and a 180 s operation deadline,
+so the child allowance is 220 s or 280 s.
+
+`stats`, `leaderboard` and canonical `compare` carry measured reduction rows. The three-run
+medians on one Linux host with CPython 3.12 are:
+
+| Route | Members | Heavy (MiB) | Tiny (MiB) |
+| --- | ---: | ---: | ---: |
+| stats | 250 | 6.586 | 2.340 |
+| stats | 1,000 | 8.145 | 4.500 |
+| leaderboard | 250 | 6.629 | 2.352 |
+| leaderboard | 1,000 | 8.125 | 4.504 |
+| compare | 250 | 6.543 | 2.527 |
+| compare | 1,000 | 8.312 | 4.574 |
+
+Each point passes the control band: the heavy median is at or below the tiny median plus the
+larger of the tiny three-run spread and 8 MiB, or at or below 2.0 times the tiny median. The
+figures are three-run medians on one host and shape, not bounds. The `compare` rows are the
+canonical rows, which take the delivered `unavailable: too-many-pairs` short circuit with 0 pair
+loads, so they measure the streamed initial load, not the pair loop.
+
+Plain `runs` passes the band at both points, 7.344 MiB against 5.941 at 1,000 and 5.473 against
+2.777 at 250, but it stays record-only. The `params`, `conditions` and `--summaries` arms measure
+97.2 to 97.5 MiB against a 2.816 MiB no-payload control, so about 94.5 MiB is retained across the
+row and the emitter, and the route cannot carry the claim. `matrix` and both `runs --metadata`
+emitters are record-only as well.
+
+The compare near-cap pair is record-only at 1,502.453 MiB with 2 reads, 4 parses and 2 loads.
+The single-large arm measures 135.859 MiB at 20 members against 135.809 MiB at 1, which shows
+the one-parse transient rather than 20 times the manifest bytes. No bound is claimed, and the
+four-family 300 MiB or 2.5x claim is not extended to these routes.
+
+The row cost is re-derived on the canonical heavy shape: 0.277 and 0.274 KiB per result with
+the manifests resident, and 0.316 and 0.297 KiB per result after the model is released, with
+`stats` adding 0.0095 and 0.0007 KiB per result. The re-derived figure is about 0.28 to 0.32
+KiB per result, which replaces the earlier 0.23 and 0.24 KiB per-result probes. The admitted
+routes rest on the three-run medians above; no route is admitted on the earlier figures.
+
 ## 4. Budgets
 
 Every bound vector asserts `delta_mb <= 300` MiB, the delivered design budget
@@ -432,6 +504,10 @@ The six declared-db rows of V6 are a second opt-in set under the same guard.
 Each has a 190 s child allowance (`30 + 10 + 120 + 30`) and is also outside the
 3,770 s default allocation, so the default selection and its recorded
 allowances do not change.
+
+The 19 row-route rows of V7 are a third opt-in set under `RUNEVIDENCE_SCALE_ROW_ROUTE=1`.
+Each has a 220 s or 280 s child allowance and is outside the 3,770 s default allocation, so
+the default selection and the 80-minute advisory job are unchanged.
 
 Session fixtures are paid once for the whole session against one cumulative
 300 s allowance, not once per vector: the 128 MiB event file, its +1 copy, the
@@ -522,6 +598,12 @@ Run only the opt-in declared-db rows:
 RUNEVIDENCE_SCALE_DECLARED_LOAD=1 python -m pytest -m scale -q -k declared_db
 ```
 
+Run only the opt-in row-route rows:
+
+```
+RUNEVIDENCE_SCALE_ROW_ROUTE=1 python -m pytest -m scale -q -k row_route
+```
+
 The advisory CI job `scale memory (advisory)` runs on `ubuntu-latest` with
 Python 3.12, an 80-minute timeout, `RUNEVIDENCE_SCALE_REQUIRED=1` and the
 single step `python -m pytest -m scale -q`. The `ubuntu-latest` pin is what
@@ -530,9 +612,8 @@ into a failure. The job is advisory and is not part of the required ruleset or
 the test matrix.
 
 The default test job timeout is 15 minutes
-(`.github/workflows/ci.yml:37`). The measured reason is the worst recorded test
-leg at about 671 s plus the new differential module at under 120 s, which is
-about 791 s of the 900 s cap, leaving about 109 s of headroom. No scale or
+(`.github/workflows/ci.yml:37`). The measured slowest test step is 672 s and the
+slowest job about 775 s, leaving about 125 s of the 900 s limit. No scale or
 operation deadline moved: the default module keeps its 120 s Ubuntu and 180 s
 Windows design targets, and the advisory job keeps its 80 minutes.
 

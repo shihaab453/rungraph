@@ -261,9 +261,17 @@ is at or below 200 MiB, so a refusal does not remove retained member or earlier-
 that is already above the cap.
 
 `discover` reads each declared member manifest once, in its own folder scan, and does not retain
-the per-member model that the full load builds. The other routes still load the full member set.
-This changes I/O and memory only: the output, the member list, the error order, the JSON and the
-exit codes are unchanged. No memory bound is claimed.
+the per-member model that the full load builds. The five row routes stream their initial member
+load (see the paragraph below), while `validate`, `graph`, `report`, `impact`, `_author` and the
+baseline load still load the full set. This changes I/O and memory only: the output, the member
+list, the error order, the JSON and the exit codes are unchanged. No memory bound is claimed.
+
+`compare`, `matrix`, `runs`, `stats` and `leaderboard` read, parse and release one member
+manifest at a time instead of retaining the full manifest set, so the initial member load is
+streamed. `stats`, `leaderboard` and `compare` carry measured reduction rows as three-run medians
+on one Linux host, not bounds; plain `runs`, `matrix` and both `runs --metadata` emitters are
+unclaimed and record-only. The output, ordering, errors, exit codes and JSON are unchanged, and
+no memory bound is claimed.
 
 `db-check` and `db-export` read the workspace document and resolve member paths, but they do not
 read member manifests. The cache bytes, the `db-check` payload, stdout, stderr and exit codes are
