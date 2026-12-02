@@ -644,6 +644,216 @@ def build_row_route_payload(
     (root / WORKSPACE_FILENAME).write_bytes(_declared_document(entries))
 
 
+# --- full-set decomposition (docs/full-set-decomposition-rfc.md) -----------
+
+
+def _full_set_basic_document(index: int) -> dict[str, Any]:
+    return {
+        "schema_version": "0.2",
+        "project": {"id": "p", "name": "P"},
+        "runs": [{"id": "r0", "name": "Run"}],
+        "results": [
+            {
+                "id": f"loss-{index}",
+                "run_id": "r0",
+                "name": "loss",
+                "value": float(index),
+            }
+        ],
+    }
+
+
+def _full_set_workspace(root: Path, entries: list[dict[str, Any]], documents: list[Any]) -> None:
+    root.mkdir(parents=True, exist_ok=True)
+    rows = []
+    for entry, document in zip(entries, documents):
+        folder = root / entry["path"]
+        folder.mkdir(parents=True, exist_ok=True)
+        if isinstance(document, str):
+            (folder / "runevidence.json").write_text(document, encoding="utf-8")
+        else:
+            (folder / "runevidence.json").write_bytes(
+                json.dumps(document, separators=(",", ":")).encode("utf-8")
+            )
+        rows.append({"id": entry["id"], "path": entry["path"]})
+    (root / WORKSPACE_FILENAME).write_bytes(_declared_document(rows))
+
+
+def build_full_set_heavy(root: Path, members: int, *, padded: bool = False) -> None:
+    """``members`` depth-1 members with one exact 59,000-byte manifest each."""
+    root.mkdir(parents=True, exist_ok=True)
+    source = _heavy_manifest_bytes(padded=padded)
+    entries = []
+    for index in range(members):
+        folder = root / f"member-{index:05d}"
+        folder.mkdir()
+        (folder / "runevidence.json").write_bytes(source)
+        entries.append({"id": f"m{index:05d}", "path": f"member-{index:05d}"})
+    (root / WORKSPACE_FILENAME).write_bytes(_declared_document(entries))
+
+
+def build_full_set_heavy_padded(root: Path, members: int) -> None:
+    build_full_set_heavy(root, members, padded=True)
+
+
+def build_full_set_rich(root: Path, members: int = 20) -> None:
+    """Many objects per member and little retained metadata."""
+    entries = []
+    for index in range(members):
+        runs = [{"id": f"r{position}", "name": "R"} for position in range(40)]
+        artifacts = [
+            {"id": f"a{position}", "path": "data.txt", "run_id": "r0"}
+            for position in range(40)
+        ]
+        results = [
+            {
+                "id": f"x{position}",
+                "run_id": f"r{position % 40}",
+                "name": "loss",
+                "value": float(position),
+                "artifact_id": f"a{position % 40}",
+            }
+            for position in range(120)
+        ]
+        evidence = [
+            {
+                "id": f"e{position}",
+                "claim": "loss is recorded",
+                "supports": [f"x{position}"],
+                "contradicts": [],
+            }
+            for position in range(40)
+        ]
+        relationships = [
+            {
+                "source": f"a{position}",
+                "target": f"a{(position + 1) % 40}",
+                "type": "derived_from",
+            }
+            for position in range(20)
+        ]
+        document = {
+            "schema_version": "0.2",
+            "project": {"id": "p", "name": "P"},
+            "runs": runs,
+            "artifacts": artifacts,
+            "results": results,
+            "evidence": evidence,
+            "relationships": relationships,
+        }
+        entries.append({"id": f"m{index:05d}", "path": f"member-{index:05d}"})
+        folder = root / f"member-{index:05d}"
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "runevidence.json").write_bytes(
+            json.dumps(document, separators=(",", ":")).encode("utf-8")
+        )
+        (folder / "data.txt").write_text("data\n", encoding="utf-8")
+    root.mkdir(parents=True, exist_ok=True)
+    (root / WORKSPACE_FILENAME).write_bytes(_declared_document(entries))
+
+
+def build_full_set_near_cap(root: Path, *, result_count: int = 800_000) -> None:
+    """One member near the 50 MiB protected read cap, plus a tiny peer."""
+    root.mkdir(parents=True, exist_ok=True)
+    large = _row_route_large_document(result_count, extra_names=())
+    entries = []
+    for index, document in enumerate((large, _member_manifest("m00001"))):
+        folder = root / f"member-{index:05d}"
+        folder.mkdir()
+        (folder / "runevidence.json").write_bytes(
+            json.dumps(document, separators=(",", ":")).encode("utf-8")
+        )
+        entries.append({"id": f"m{index:05d}", "path": f"member-{index:05d}"})
+    (root / WORKSPACE_FILENAME).write_bytes(_declared_document(entries))
+
+
+def build_full_set_small_failed(root: Path) -> None:
+    """Five members: one invalid, one duplicate-id, one empty, two readable."""
+    entries = [
+        {"id": f"m{index:05d}", "path": f"member-{index:05d}"}
+        for index in range(5)
+    ]
+    duplicate = {
+        "schema_version": "0.2",
+        "project": {"id": "p", "name": "P"},
+        "runs": [{"id": "r0", "name": "Run"}],
+        "results": [
+            {"id": "dupe", "run_id": "r0", "name": "a", "value": 1.0},
+            {"id": "dupe", "run_id": "r0", "name": "b", "value": 2.0},
+        ],
+    }
+    empty = {
+        "schema_version": "0.2",
+        "project": {"id": "p", "name": "P"},
+        "runs": [],
+        "results": [],
+    }
+    documents = [
+        _full_set_basic_document(0),
+        "{not json",
+        duplicate,
+        empty,
+        _full_set_basic_document(4),
+    ]
+    _full_set_workspace(root, entries, documents)
+
+
+def build_full_set_one_member(root: Path) -> None:
+    _full_set_workspace(
+        root,
+        [{"id": "m00000", "path": "member-00000"}],
+        [_full_set_basic_document(0)],
+    )
+
+
+def build_full_set_empty_members(root: Path) -> None:
+    root.mkdir(parents=True, exist_ok=True)
+    (root / WORKSPACE_FILENAME).write_bytes(_declared_document([]))
+
+
+def build_full_set_zero_byte(root: Path) -> None:
+    root.mkdir(parents=True, exist_ok=True)
+    (root / WORKSPACE_FILENAME).write_bytes(b"")
+
+
+def _full_set_baseline(root: Path, variant: str, members: int = 5) -> None:
+    entries = [
+        {"id": f"m{index:05d}", "path": f"member-{index:05d}"}
+        for index in range(members)
+    ]
+    documents = [_full_set_basic_document(index) for index in range(members)]
+    _full_set_workspace(root, entries, documents)
+    base = root / "baseline"
+    if variant == "identical":
+        _full_set_workspace(base, entries, documents)
+    elif variant == "changed":
+        changed = [_full_set_basic_document(index) for index in range(members)]
+        changed[2]["results"][0]["value"] = 99.0
+        _full_set_workspace(base, entries, changed)
+    elif variant == "re-keyed":
+        rekeyed = [
+            {"id": f"b{index:05d}", "path": f"member-{index:05d}"}
+            for index in range(members)
+        ]
+        _full_set_workspace(base, rekeyed, documents)
+    elif variant == "re-pathed":
+        repathed = [
+            {"id": f"m{index:05d}", "path": f"base-{index:05d}"}
+            for index in range(members)
+        ]
+        _full_set_workspace(base, repathed, documents)
+    elif variant == "baseline-missing":
+        missing = [_full_set_basic_document(index) for index in range(members)]
+        missing[2] = "{not json"
+        _full_set_workspace(base, entries, missing)
+    else:  # pragma: no cover - parametrization is closed
+        raise ValueError(f"unknown baseline variant {variant!r}")
+
+
+def build_full_set_baseline(root: Path, variant: str) -> None:
+    _full_set_baseline(root, variant)
+
+
 def build_declared_db_cache(root: Path, cache_path: Path) -> str:
     """Build a db-check cache from the core, never from ``load_workspace``.
 
@@ -1886,6 +2096,254 @@ def _prepare_declared_probe(spec: dict[str, Any]) -> Plan:
     return Plan(operation, describe)
 
 
+def _prepare_full_set(spec: dict[str, Any]) -> Plan:
+    """One full-set row with the eight phase seams and seven marginal arms.
+
+    The split is record-only: diagnosis, never an admission test. The seams are
+    test-side wrappers; no seam, flag or variable ships in ``src``.
+    """
+    import tracemalloc
+
+    from runevidence import _workspace_index as index_module
+    from runevidence import manifest as manifest_module
+    from runevidence import rungraph_cli as cli_module
+    from runevidence import workspace as workspace_module
+    from runevidence.workspace import LoadedWorkspace
+
+    root = Path(spec["root"]).resolve()
+    route = spec["route"]
+    members = spec.get("members")
+    arms = list(spec.get("arms") or ["full"])
+    counters = {
+        "read_member_manifest": 0,
+        "parse_manifest_source": 0,
+        "document_reads": 0,
+    }
+    real_read = workspace_module.read_member_manifest
+    real_parse = manifest_module.parse_manifest_source
+    real_document = getattr(workspace_module, "_read_document", None)
+
+    def read_member_manifest(*args, **kwargs):
+        counters["read_member_manifest"] += 1
+        return real_read(*args, **kwargs)
+
+    def parse_manifest_source(*args, **kwargs):
+        counters["parse_manifest_source"] += 1
+        return real_parse(*args, **kwargs)
+
+    def read_document(*args, **kwargs):
+        counters["document_reads"] += 1
+        return real_document(*args, **kwargs)
+
+    workspace_module.read_member_manifest = read_member_manifest
+    manifest_module.parse_manifest_source = parse_manifest_source
+    if real_document is not None:
+        workspace_module._read_document = read_document
+
+    run_root = root
+    if route == "author":
+        # The author route writes the document; measure a private copy so the
+        # shared session fixture is never mutated.
+        run_root = root.parent / f"full-set-author-{root.name}"
+        if run_root.exists():
+            shutil.rmtree(run_root)
+        shutil.copytree(root, run_root)
+
+    payload_path = None
+    expected_sha = None
+    if route == "author":
+        expected_sha = hashlib.sha256(
+            (run_root / WORKSPACE_FILENAME).read_bytes()
+        ).hexdigest()
+        payload_path = run_root / "patch.json"
+        payload_path.write_text(
+            json.dumps(
+                {
+                    "format": "rungraph-patch",
+                    "version": "0.1",
+                    "expected_sha256": expected_sha,
+                    "operations": [
+                        {
+                            "op": "add-claim",
+                            "claim": {"id": "c-measured", "claim": "measured claim"},
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    if route == "validate":
+        arguments = ["validate", str(run_root), "--json"]
+    elif route == "report":
+        arguments = ["report", str(run_root), "--json"]
+    elif route == "report-baseline":
+        arguments = [
+            "report",
+            str(run_root),
+            "--json",
+            "--baseline",
+            str(run_root / spec["baseline"]),
+        ]
+    elif route == "impact":
+        arguments = [
+            "impact",
+            str(run_root),
+            "--from",
+            spec.get("source", "result:m00000#r"),
+        ]
+    elif route == "graph":
+        arguments = ["graph", str(run_root), "--json"]
+    elif route == "author":
+        arguments = [
+            "patch",
+            str(run_root),
+            "--file",
+            str(payload_path),
+            "--expected-sha256",
+            str(expected_sha),
+        ]
+    else:
+        raise ValueError(f"full-set route must be known, not {route!r}")
+
+    fd, name = tempfile.mkstemp(
+        prefix=f"full-set-{root.name}-{route}-", suffix=".out", dir=root.parent
+    )
+    os.close(fd)
+    output_path = Path(name)
+
+    stage_marks: list[dict[str, Any]] = []
+    tracing = {"on": False}
+
+    def mark(stage: str) -> None:
+        if tracing["on"]:
+            current, peak = tracemalloc.get_traced_memory()
+        else:
+            current, peak = 0, 0
+        stage_marks.append(
+            {
+                "stage": stage,
+                "trace_current": current,
+                "trace_peak": peak,
+                "vm_hwm_kb": scale_harness.read_vm()[1],
+            }
+        )
+
+    def wrap(module, name: str, stage: str) -> None:
+        original = getattr(module, name)
+
+        def wrapped(*args, **kwargs):
+            value = original(*args, **kwargs)
+            mark(stage)
+            return value
+
+        setattr(module, name, wrapped)
+
+    wrap(workspace_module, "_load_workspace_core", "core")
+    wrap(index_module, "_index_members", "stream")
+    for attribute, stage in (
+        ("_build_graph_core", "graph"),
+        ("_run_member_checks_core", "check"),
+        ("_claim_states_core", "state"),
+        ("_report_data_core", "projection"),
+    ):
+        wrap(cli_module, attribute, stage)
+
+    import builtins
+
+    emission = {"started": False}
+
+    def note_emission() -> None:
+        if not emission["started"]:
+            emission["started"] = True
+            mark("before_emit")
+
+    real_print_json = cli_module._print_json
+
+    def print_json(data):
+        note_emission()
+        return real_print_json(data)
+
+    cli_module._print_json = print_json
+    real_print = builtins.print
+
+    def printing(*args, **kwargs):
+        note_emission()
+        return real_print(*args, **kwargs)
+
+    builtins.print = printing
+
+    def arm_operation() -> int:
+        _root, path, document, member_map = workspace_module._load_workspace_core(
+            run_root
+        )
+        loaded = LoadedWorkspace(
+            root=_root, path=path, document=document, members=member_map
+        )
+        indexes = None
+        if "stream" in arms:
+            indexes = index_module._index_members(loaded.root, loaded.members)
+        graph = None
+        if "graph" in arms:
+            graph = cli_module._build_graph_core(loaded.document, indexes)
+        checks = None
+        if "check" in arms:
+            checks = cli_module._run_member_checks_core(loaded.root, indexes)
+        states = None
+        if "state" in arms:
+            states = cli_module._claim_states_core(
+                loaded.document,
+                indexes,
+                graph,
+                checks["findings"],
+                checks.get("failed", frozenset()),
+            )
+        if "projection" in arms:
+            cli_module._report_data_core(
+                loaded.document, indexes, graph, states, checks
+            )
+        return 0
+
+    def operation() -> int:
+        from runevidence.rungraph_cli import main
+
+        saved = sys.stdout
+        sink = open(output_path, "w", encoding="utf-8")
+        sys.stdout = sink
+        tracemalloc.start()
+        tracing["on"] = True
+        try:
+            if arms == ["full"]:
+                code = main(arguments)
+                mark("after_emit")
+            else:
+                code = arm_operation()
+        finally:
+            tracing["on"] = False
+            tracemalloc.stop()
+            sys.stdout = saved
+            sink.close()
+        return code
+
+    def describe(code: int) -> dict[str, Any]:
+        output_bytes = output_path.stat().st_size
+        output_path.unlink(missing_ok=True)
+        if route == "author" and run_root != root:
+            shutil.rmtree(run_root, ignore_errors=True)
+        return {
+            **counters,
+            "route": route,
+            "members": members,
+            "arms": arms,
+            "exit_code": code,
+            "output_bytes": output_bytes,
+            "stages": stage_marks,
+            "source_root": imported_package_file(),
+        }
+
+    return Plan(operation, describe)
+
+
 _PREPARE: dict[str, Callable[[dict[str, Any]], Plan]] = {
     "v1_check": _prepare_v1_check,
     "v1_adapter": _prepare_v1_adapter,
@@ -1910,6 +2368,7 @@ _PREPARE: dict[str, Callable[[dict[str, Any]], Plan]] = {
     "declared_probe": _prepare_declared_probe,
     "declared_db": _prepare_declared_db,
     "row_route": _prepare_row_route,
+    "full_set": _prepare_full_set,
 }
 
 
