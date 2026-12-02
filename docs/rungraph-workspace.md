@@ -268,7 +268,7 @@ read the graph, check, report and state views from it instead of retaining every
 manifest; `graph --format dot` ignores `--detail`, so dot uses the indexed path either way.
 `_author` drops the first parsed-model set and keeps an id index of the patched members, with
 its document and digest checks ahead of the single member pass. `report --baseline` remains on
-the full-model path as a declared residual. `graph --detail --format json` moves to a
+the full-model path as a declared residual. `graph --detail --format json` runs on the
 single-pass route (design: [`docs/single-pass-detail-rfc.md`](single-pass-detail-rfc.md)): one
 read per member through the protected read, the member's graph block and detail rows built from
 that same parsed model, node rows emitted incrementally, and no check pass. The output,

@@ -562,3 +562,16 @@ The P7 hold stays verbatim: "S3P3P7 PARTIAL/SAFETY HOLD. Real directory writes a
 pending a separately reviewed design and independent adjudication." `PEAK_BUDGET_MB = 300.0`, `RATIO_BUDGET = 2.5`,
 `MAX_WORKSPACE_BYTES` (16 MiB), `MAX_FILE_BYTES` (50 MiB), `MAX_MEMBERS` (10,000), both refusal texts and exit 2 stay
 unchanged.
+
+## Delivery note, 2026-12-02
+
+The design above is implemented and merged by PR #161, at `main` `88de5a4` from final head `f26fc32`.
+The change is nine files and delivers the one-read stream: each member is read once through the
+protected read, the graph block and detail rows come from that same parsed model, the node rows are
+emitted incrementally, and the route runs no check pass. It extracts `_build_member_block` and
+`_build_claim_block`, adds the first-match lookup, and keeps the four-stage seam (`core`,
+`before_emit`, `graph`, `after_emit`). It adds the explicit route flush after the closing brace and
+the two capped-stdout rows, the raw `TextIOWrapper` 16,000-result comparison, the base injection
+delivery counter, and the Windows literal normalization. The pytest job timeout moves to 25 minutes
+as a CI capacity guard. There is no public output, ordering, error or exit change on Linux, and no
+memory bound is claimed.

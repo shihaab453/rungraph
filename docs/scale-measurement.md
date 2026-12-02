@@ -505,26 +505,24 @@ route.
 
 The residual rows and the rich-object arm were recorded rather than skipped or deleted:
 
-- `graph --detail --format json` moves to the single-pass path designed in
-  [`docs/single-pass-detail-rfc.md`](single-pass-detail-rfc.md) when that feature lands: one
-  protected read per member, the graph block and detail rows from the same parsed model,
-  incremental emission and no check pass, with output, ordering, errors, exit codes and JSON
-  unchanged. The prototype's plain 9+1 cells are the nine that closed byte identity on raw
-  stdout, raw stderr and exit, plus the near-cap row, which records a 60 s deadline on the
-  delivered scan rather than a result. With the first-match lookup the near-cap row completes
-  in 30.3 s at 1,482.9 MiB with 507,914,167 bytes; the object-dense 10,000 shape stays a
-  residual of about 2.75 GiB. These are plain fresh-child VmHWM figures with `tracemalloc` off,
-  not bounds, and the route is not admitted. The delivered full-model path keeps the corrected
-  plain rows: 511.9 to 537.5 MiB VmHWM delta and 2.36 to 2.58 s at 100 heavy members with
+- `graph --detail --format json` runs on the delivered single-pass route
+  ([`docs/single-pass-detail-rfc.md`](single-pass-detail-rfc.md)): one protected read per
+  member, the graph block and detail rows from the same parsed model, incremental emission and
+  no check pass, with output, ordering, errors, exit codes and JSON unchanged. The delivered
+  route recorded these plain fresh-child VmHWM figures, one run each with `tracemalloc` off:
+  heavy 100 at 6.727 MiB in 1.7 s with 36,166,576 output bytes, heavy 250 at 7.488 MiB in 3.8 s
+  with 90,416,176 bytes, heavy 1,000 at 11.172 MiB in 16.0 s with 361,664,176 bytes, rich
+  1,000 at 281.852 MiB in 9.8 s with 167,475,176 bytes, and the near-cap lookup at 1,439.309
+  MiB in 30.7 s with 507,914,167 bytes. The instrumented heavy-100 control with `tracemalloc`
+  on recorded 14.379 MiB in 11.1 s separately, inflated about 2.1x in memory and 6.5x in time
+  by the tracer. These are single-run figures, not medians or bounds, and the route is not
+  admitted. The rich 10,000 object-dense shape stays a declared cannot-run `SessionBuildDeadline`
+  row at about 2.75 GiB arithmetic residual. The corrected pre-single-pass plain rows are
+  historical: 511.9 to 537.5 MiB VmHWM delta and 2.36 to 2.58 s at 100 heavy members with
   36,166,576 output bytes, and 1,279.4 to 1,304.0 MiB and 7.0 to 8.1 s at 250 heavy members with
-  90,416,176 output bytes, exit 0 and no out-of-memory; those measure the pre-single-pass route.
-  The instrumented control at 100 members records 1,081.664 MiB and 16.7 s, inflated about 2.1x
-  in memory and 6.5x in time by the tracer. The recorded near-cap `graph` row is child exit 6 and
-  `MemoryError` under that instrumented ceiling; the plain fresh-child near-cap `graph` completes
-  at 915.1 MiB in 8.2 s. The 250-member plain row still exceeds the 300 MiB budget by about 4x,
-  so the route remains output-bound and no bound is claimed. The 1,000-member plain row is not
-  measured: about 5 GiB linear against 4.6 GiB host headroom, so it may hit the real 2.5 GiB
-  limit and the row must record why it cannot run.
+  90,416,176 output bytes, exit 0 and no out-of-memory; the 250-member row was above the 300 MiB
+  budget by about 4x before the change. The plain non-detail near-cap `graph` reference anchor
+  stays at 915.1 MiB in 8.2 s. No bound is claimed.
 - Near-cap `validate` is the measured parse-transient row at 2,376.211 MiB.
 - The other full-set rows were also recorded with the tracer on, so their peaks are overstated; that
   errs on the safe side and no delivered unit is reopened.
@@ -532,7 +530,8 @@ The residual rows and the rich-object arm were recorded rather than skipped or d
   host, inside the 120 s operation deadline.
 
 The band series (three fresh-child runs per route per revision) and every per-route admission decision
-are post-merge. No number in this family extends the four-family 300 MiB or 2.5x claim.
+are running at main `22e8c40` and will be recorded separately. No number in this family extends the
+four-family 300 MiB or 2.5x claim.
 
 ## 4. Budgets
 
@@ -709,12 +708,13 @@ guarantees `/proc`; the environment variable only turns an unavailable counter
 into a failure. The job is advisory and is not part of the required ruleset or
 the test matrix.
 
-The default test job timeout is 15 minutes
-(`.github/workflows/ci.yml:37`). The measured slowest test step is 672 s and the
-slowest job about 775 s, leaving about 125 s of the 900 s limit. No scale or
-operation deadline moved: the default module keeps its 120 s Ubuntu and 180 s
-Windows design targets, and the advisory job keeps its 80 minutes.
-The last Python 3.10 run recorded a 775.59 s test step, also inside the 900 s
+The default test job timeout is 25 minutes
+(`.github/workflows/ci.yml:37`). That pytest job wrapper is a CI capacity guard,
+distinct from the scale and operation deadlines. The measured slowest test step
+is 672 s and the slowest job about 775 s, leaving about 725 s of the 1,500 s
+limit. The 120 s Ubuntu and 180 s Windows design targets and the advisory
+80-minute job are unchanged.
+The last Python 3.10 run recorded a 775.59 s test step, also inside the 1,500 s
 limit.
 
 ## 9. Known observations
