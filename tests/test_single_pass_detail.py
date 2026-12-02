@@ -3,8 +3,17 @@
 The design is ``docs/single-pass-detail-rfc.md``. This module is the
 default-suite proof of sections 3, 4 and 6 plus the opt-in memory rows of
 section 5. It compares raw stdout, stderr, exit, node and edge order and the
-first-read snapshot against the pinned ``c699c12`` CLI, pins the mid-stream and
-broken-pipe contracts, and records memory rows without asserting a bound.
+first-read snapshot against the pinned ``c699c12`` CLI, pins the non-write
+mid-stream, capped-stdout write-failure and broken-pipe contracts, and records
+memory rows without asserting a bound.
+
+The mid-stream contract is scoped by the 2026-12-02 erratum in the design. A
+non-write unhandled failure after the first byte keeps the partial document,
+prints a stderr traceback, exits ``1`` and appends no error envelope. A failed
+stdout write or flush is the write-failure case: the partial prefix and the
+traceback stay, no envelope is appended, and the observed exit is ``120`` on
+CPython 3.12 (never ``1``), because CPython retries the failed flush during
+shutdown. Exit ``1`` is not promised for a failed stdout.
 
 Each differential row runs the head CLI in a fresh child and the pinned base
 CLI in a second fresh child at the same absolute fixture path. The base is
@@ -57,6 +66,14 @@ SINGLE_PASS_REASON = f"set {SINGLE_PASS_ENV}=1 to run the single-pass scale rows
 single_pass = pytest.mark.skipif(
     os.environ.get(SINGLE_PASS_ENV) != "1", reason=SINGLE_PASS_REASON
 )
+posix_capped_stdout = pytest.mark.skipif(
+    os.name != "posix",
+    reason=(
+        "the capped-stdout write-failure row needs POSIX RLIMIT_FSIZE; "
+        "Windows has no per-file size cap that raises a write OSError"
+    ),
+)
+CAPPED_STDOUT_LIMIT = 16_384
 
 ENVELOPE_KEYS = [
     "format",
@@ -705,7 +722,7 @@ def test_detail_json_fail_on_unresolved_and_empty_tail_arrays(
     assert payload["exit_code"] == 0
 
 
-# --- mid-stream and broken-pipe contract ----------------------------------
+# --- mid-stream, capped-stdout and broken-pipe contract -------------------
 
 
 def _injected(
@@ -734,7 +751,7 @@ def _injected(
 
 
 def test_a_mid_stream_failure_keeps_partial_stdout_and_no_envelope(tmp_path: Path):
-    """An unhandled failure after the first byte: partial JSON, exit 1, no envelope."""
+    """A non-write failure after the first byte: partial JSON, exit 1, no envelope."""
     root = tmp_path / "fixture"
     _reset(root)
     _basic(root, 6)
@@ -766,6 +783,71 @@ def test_a_workspace_error_after_the_first_byte_is_reraises(tmp_path: Path):
     assert b"detail stream failed after output began" in head.stderr
     assert b"Traceback (most recent call last)" in head.stderr
     assert b'"format": "rungraph-error"' not in head.stdout
+
+
+@posix_capped_stdout
+def test_a_capped_stdout_write_failure_keeps_partial_stdout_and_no_envelope(
+    tmp_path: Path,
+):
+    """A failed row write: partial JSON, stderr traceback, no envelope, exit 120.
+
+    The 2026-12-02 erratum scopes exit ``1`` to non-write failures. Under a
+    16,384-byte stdout cap the row write raises ``OSError`` (EFBIG), so the
+    partial prefix and the traceback stay, no error envelope is appended, and
+    the observed exit is ``120`` on CPython 3.12, not ``1``.
+    """
+    import resource
+
+    root = tmp_path / "fixture"
+    _reset(root)
+    _basic(root, 20)
+    output = tmp_path / "capped-stdout.json"
+
+    def cap_stdout() -> None:
+        resource.setrlimit(
+            resource.RLIMIT_FSIZE, (CAPPED_STDOUT_LIMIT, CAPPED_STDOUT_LIMIT)
+        )
+
+    with output.open("wb") as stream:
+        completed = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                "-m",
+                "runevidence.rungraph_cli",
+                "graph",
+                str(root),
+                "--detail",
+            ],
+            cwd=str(root.parent),
+            env=_environment(REPO),
+            stdout=stream,
+            stderr=subprocess.PIPE,
+            preexec_fn=cap_stdout,
+            timeout=120,
+            check=False,
+        )
+
+    partial = output.read_bytes()
+    stderr = completed.stderr
+    assert partial, "the capped stdout keeps a non-empty partial prefix"
+    assert len(partial) == CAPPED_STDOUT_LIMIT, len(partial)
+    assert partial.startswith(b'{\n  "format": "rungraph-graph"')
+    assert not partial.endswith(b"}\n")
+    with pytest.raises(json.JSONDecodeError):
+        json.loads(partial)
+    assert b"Traceback (most recent call last)" in stderr
+    assert b"OSError" in stderr
+    assert b"File too large" in stderr
+    assert b'"format": "rungraph-error"' not in partial
+    # CPython 3.12 reports the shutdown flush retry as 120. Older CPythons
+    # surface the propagated write OSError with their own nonzero code; the
+    # scoped contract promises the observed nonzero, never exit 1 on 3.12.
+    if sys.version_info[:2] == (3, 12):
+        assert completed.returncode == 120
+        assert completed.returncode != 1
+    else:
+        assert completed.returncode != 0
 
 
 def _read_exactly(handle, count: int) -> bytes:
