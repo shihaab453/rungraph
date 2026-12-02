@@ -139,9 +139,13 @@ metadata, so a value the serializer cannot reach is not an `init` case: the 300-
 failure stays in the authoring and `patch` paragraph below. The init pre-check catches that
 canonical encoding failure separately from the `WorkspaceError` mapping and skips the size
 comparison for that document; it does not map it to a new public error.
-A delivered `init --dry-run` on such a tree, member or name exits `0` with its success plan, and it
-keeps that output and exit because the next step is the unchanged dry-run return. A real `init` on
-the same input still reaches `save_workspace`, whose encode raises the same `UnicodeEncodeError`
+Under the default stdout encoding, a delivered `init --dry-run` on such a tree, member or name keeps
+its delivered success plan and exit `0` instead of refusing, because the next step is the unchanged
+dry-run return; the JSON plan escapes the surrogate and is the stable exit-`0` case under the
+default test environment. A plan that itself carries that surrogate and is printed to a strict UTF-8
+stdout fails at the print with the delivered output-layer error and exit `1`, not a size-cap
+refusal, and the cap adds no new error, text, code or exit for it. A real `init` on the same input
+still reaches `save_workspace`, whose encode raises the same `UnicodeEncodeError`
 after the lock and, with `--force`, after the `.bak` copy, which is retained, exactly as
 delivered. The exception is uncaught, so the real `init` exits `1` with the `UnicodeEncodeError`
 traceback on stderr and no `rungraph-error` envelope. That real-write encoding failure is a
@@ -164,16 +168,21 @@ manifest filename (including one preserved under `--force`), the `--name` value 
 directory basename. On the authoring and `patch` routes the model case is an escaped lone
 surrogate in metadata or a `set-workspace` metadata value nested 300 arrays deep, which makes
 `model_dump(mode="json")` raise `ValueError: Maximum serialization depth exceeded`. A delivered
-`patch --dry-run` on the 300-deep value exits `0` with its success plan, and a delivered
-`init --dry-run` prints its success plan and exits `0` for the unencodable tree, member or name.
+`patch --dry-run` on the 300-deep value exits `0` with its success plan. Under the default stdout
+encoding, a delivered `init --dry-run` prints its success plan and exits `0` for the unencodable
+tree, member or name, and the JSON plan is the stable exit-`0` case because it escapes the
+surrogate. A plan that itself carries the surrogate and is printed to a strict UTF-8 stdout fails
+at the print with the delivered output-layer error and exit `1`, not a size-cap refusal, and the
+cap adds no new error, text, code or exit for it.
 The size check catches the canonical failure around the encode, both `UnicodeEncodeError` and the
 `ValueError` or `RecursionError` from `model_dump(mode="json")`, skips the size comparison for
-that document, and keeps the delivered dry-run output and exit, so this unit introduces no new
-dry-run failure for
-either class. Only a document that serialized and encoded successfully reaches the size helper,
-and a size refusal is never swallowed: the catch covers the canonical call only and then continues
-to the delivered dry-run plan. The helper does not catch `Exception` broadly and re-raises nothing
-new. The real-write serialization or encoding failure is a separate residual outside the size cap:
+that document, and keeps the delivered dry-run output and exit in every case, including the
+strict-stdout print failure, so this unit introduces no new dry-run failure for either class. Only
+a document that serialized and encoded successfully reaches the size helper, and a size refusal is
+never swallowed: the catch covers the canonical call only and then continues to the delivered
+dry-run plan print, whose success or strict-stdout failure stays delivered behavior. The helper
+does not catch `Exception` broadly and re-raises nothing new. The real-write serialization or
+encoding failure is a separate residual outside the size cap:
 a real `patch` on the 300-deep value exits `1` with the `ValueError` and no envelope, and a real
 `init` on the unencodable tree, member or name exits `1` with a traceback and no envelope, exactly as
 delivered. The size cap adds no new error, text, code or exit for either. Exit `1` is the general
