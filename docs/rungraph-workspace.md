@@ -50,9 +50,13 @@ document that the canonical serializer and encoder can handle. On `init` such a 
 string in the document that is not valid UTF-8, such as a discovered path, a declared manifest
 filename (including one preserved under `--force`), the workspace name passed with `--name`, or the
 default workspace directory basename; each becomes a surrogate and makes the encode raise.
-`init --dry-run` then keeps its delivered success plan and exit `0` instead of refusing, while a
-real `init` raises that `UnicodeEncodeError` after the lock and, with `--force`, the `.bak` copy,
-a separate residual outside the size cap. `init` builds a fresh document from discovery and does
+`init --dry-run` then keeps its delivered success plan and exit `0` instead of refusing under the
+default stdout encoding, while a real `init` raises that `UnicodeEncodeError` after the lock and,
+with `--force`, the `.bak` copy, a separate residual outside the size cap. Printing the plan is
+delivered output behavior: if the plan itself carries that surrogate and stdout is strict UTF-8,
+printing it can fail with the delivered output-layer error and exit `1` even though the size check
+passed, not as a size-cap refusal, and the cap unit adds no new error, text, code or exit for that
+output failure. `init` builds a fresh document from discovery and does
 not carry over workspace metadata, so the serializer depth case is an authoring and `patch`
 failure, not an `init` one; the Authoring section states it. A real write at or below the cap
 holds the workspace lock, writes one canonical document through an atomic replace, and only then

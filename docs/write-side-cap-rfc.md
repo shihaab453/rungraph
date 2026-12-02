@@ -335,9 +335,12 @@ figure is a bound and no row extends the 300 MiB or 2.5x claim.
 - All five authoring routes refuse an over-cap result with the envelope and exit in section 8. The
   dry-run acceptance is scoped to both routes: the `init` dry run refuses an over-cap document,
   but an `init` dry run on a document, member or name that cannot be canonically encoded keeps the
-  delivered success plan and exit `0`; the authoring dry run refuses an over-cap result, but the
-  lone-surrogate model and the model-valid 300-deep metadata model keep the delivered output and
-  exit `0`. No other dry-run behavior changes.
+  delivered success plan and exit `0` under the default stdout encoding, where the exit-`0`
+  assertion is the JSON plan under the default test environment. A plan that itself carries the
+  surrogate can fail to print on a strict UTF-8 stdout, which is the delivered output-layer
+  residual with exit `1`, not a size-cap refusal. The authoring dry run refuses an over-cap result,
+  but the lone-surrogate model and the model-valid 300-deep metadata model keep the delivered
+  output and exit `0`. No other dry-run behavior changes.
 - `init --force`, when discovery returns members, keeps the previous document and every existing
   backup, creates no new backup and no staging; a new path leaves no document and no staging. An
   existing over-cap document fails earlier in discovery: with `--force` it exits `2` with
@@ -361,6 +364,9 @@ figure is a bound and no row extends the 300 MiB or 2.5x claim.
   after the `.bak` copy, which is retained, stays a separate residual outside this unit: the
   uncaught error makes the real `init` and
   the real authoring writes exit `1` with no envelope, and the size cap adds no new error, text,
+  code or exit for it.
+  Printing a dry-run plan that itself carries a surrogate can fail on a strict stdout; that
+  output-layer failure is equally delivered behavior, and the size cap adds no new error, text,
   code or exit for it.
   Exit `1` is the general unhandled-exception path, not serialization or encoding alone: the
   authoring commands leave a staging `PermissionError` uncaught at exit `1` with a traceback and no
