@@ -39,13 +39,14 @@ platform bounds, F3 and B6, listed under Limitations.
 
 ## Verification evidence
 
-- **Full suite**: 7,785 passed, 167 skipped, 133 deselected and 7 subtests on Python 3.12 with
+- **Full suite**: 7,785 passed, 167 skipped, 223 deselected and 7 subtests on Python 3.12 with
   all three differential bases active; the local run at the final head also matches the CI
-  ubuntu 3.10 latest count. The default suite deselects the 133 `scale` nodes: 23 earlier scale
+  ubuntu 3.10 latest count. The default suite deselects the 223 `scale` nodes: 23 earlier scale
   nodes, 10 discover preflight nodes, 18 declared-load nodes, 6 declared-db nodes, 19 row-route
-  nodes, 48 full-set nodes, 7 single-pass nodes and 2 write-side cap nodes.
+  nodes, 48 full-set nodes, 7 single-pass nodes, 2 write-side cap nodes and 90 full-set base arm
+  nodes, 223 in total.
   The last Python 3.10 minimum-deps run with pydantic 2.6.4 recorded 7,782 passed, 170 skipped,
-  133 deselected and 7 subtests; the CI ubuntu 3.14 latest run also recorded 7,782 / 170 / 133.
+  223 deselected and 7 subtests; the CI ubuntu 3.14 latest run also recorded 7,782 / 170 / 223.
 - **Scale and memory (advisory)**: `tests/test_scale_memory.py` measures peak additional resident
   memory and wall time for an exact 128 MiB TensorBoard snapshot, its 128 MiB + 1 refusal, an exact
   50 MiB CSV snapshot and its +1 refusal, 10,000 TensorBoard results, a 16 MiB workspace document
