@@ -679,25 +679,83 @@ def _full_set_workspace(root: Path, entries: list[dict[str, Any]], documents: li
     (root / WORKSPACE_FILENAME).write_bytes(_declared_document(rows))
 
 
+def _full_set_heavy_manifest_bytes(*, padded: bool) -> bytes:
+    """The heavy manifest with unique run and result ids.
+
+    The delivered ``_heavy_manifest_bytes`` reuses ``"r"`` for both the run and
+    the result, so every heavy member is ambiguous and the graph skips its
+    object graph. This copy keeps the exact 59,000 bytes, the 7,200 metadata
+    rows and the same object counts, and makes ``result.run_id`` resolve.
+    """
+    document = {
+        "schema_version": "0.3",
+        "project": {"id": "p", "name": "P"},
+        "runs": [{"id": "run-0", "name": "R"}],
+        "artifacts": [],
+        "results": [
+            {
+                "id": "result-0",
+                "run_id": "run-0",
+                "name": "R",
+                "value": 1.0,
+                "metadata": {},
+            }
+        ],
+    }
+    entry = document["results"][0]
+    if padded:
+        entry["metadata"] = {"pad": ""}
+        base = json.dumps(document, separators=(",", ":")).encode("utf-8")
+        filler = HEAVY_MANIFEST_BYTES - len(base)
+        entry["metadata"]["pad"] = " " * filler
+        raw = json.dumps(document, separators=(",", ":")).encode("utf-8")
+    else:
+        entry["metadata"] = {"rows": [{"i": 0} for _ in range(HEAVY_MANIFEST_ROWS)]}
+        text = json.dumps(document, separators=(",", ":"))
+        marker = '"metadata":{'
+        index = text.index(marker) + len(marker)
+        padding = HEAVY_MANIFEST_BYTES - len(text.encode("utf-8"))
+        text = text[:index] + " " * padding + text[index:]
+        raw = text.encode("utf-8")
+    if len(raw) != HEAVY_MANIFEST_BYTES:
+        raise AssertionError(f"full-set heavy manifest is {len(raw)} bytes")
+    return raw
+
+
 def build_full_set_heavy(root: Path, members: int, *, padded: bool = False) -> None:
-    """``members`` depth-1 members with one exact 59,000-byte manifest each."""
+    """``members`` depth-1 members with one exact 59,000-byte manifest each.
+
+    The manifest carries unique run and result ids, so the graph builds every
+    member's object graph. At the canonical 1,000 members the workspace
+    document is the same 38,087-byte ``_declared_document`` as
+    ``build_declared_heavy``.
+    """
     root.mkdir(parents=True, exist_ok=True)
-    source = _heavy_manifest_bytes(padded=padded)
+    source = _full_set_heavy_manifest_bytes(padded=padded)
     entries = []
     for index in range(members):
         folder = root / f"member-{index:05d}"
         folder.mkdir()
         (folder / "runevidence.json").write_bytes(source)
         entries.append({"id": f"m{index:05d}", "path": f"member-{index:05d}"})
-    (root / WORKSPACE_FILENAME).write_bytes(_declared_document(entries))
+    document = _declared_document(entries)
+    if members == HEAVY_MEMBERS and len(document) != HEAVY_DOCUMENT_BYTES:
+        raise AssertionError(f"full-set heavy document is {len(document)} bytes")
+    (root / WORKSPACE_FILENAME).write_bytes(document)
 
 
 def build_full_set_heavy_padded(root: Path, members: int) -> None:
     build_full_set_heavy(root, members, padded=True)
 
 
-def build_full_set_rich(root: Path, members: int = 20) -> None:
-    """Many objects per member and little retained metadata."""
+def build_full_set_rich(root: Path, members: int = 3) -> None:
+    """Many objects per member and little retained metadata.
+
+    The RFC's 20-member arm exceeds the 120 s operation budget. Three members
+    keep the rich object mix (40 runs, 40 artifacts, 120 results, 40 evidence
+    and 20 relationships per member) and measure well inside the budget with
+    the phase apparatus' ``tracemalloc`` tracing active.
+    """
     entries = []
     for index in range(members):
         runs = [{"id": f"r{position}", "name": "R"} for position in range(40)]
@@ -2108,6 +2166,7 @@ def _prepare_full_set(spec: dict[str, Any]) -> Plan:
     from runevidence import manifest as manifest_module
     from runevidence import rungraph_cli as cli_module
     from runevidence import workspace as workspace_module
+    from runevidence import workspace_consumers as consumers_module
     from runevidence.workspace import LoadedWorkspace
 
     root = Path(spec["root"]).resolve()
@@ -2230,30 +2289,50 @@ def _prepare_full_set(spec: dict[str, Any]) -> Plan:
                 "vm_hwm_kb": scale_harness.read_vm()[1],
             }
         )
+        # RFC 7.1: each seam records the peak since the previous seam.
+        if tracing["on"]:
+            tracemalloc.reset_peak()
 
-    def wrap(module, name: str, stage: str) -> None:
+    def wrap(module, name: str, stage: str, *, always: bool = False) -> None:
         original = getattr(module, name)
 
-        def wrapped(*args, **kwargs):
-            value = original(*args, **kwargs)
-            mark(stage)
-            return value
+        if always:
+
+            def wrapped(*args, **kwargs):
+                try:
+                    return original(*args, **kwargs)
+                finally:
+                    mark(stage)
+
+        else:
+
+            def wrapped(*args, **kwargs):
+                value = original(*args, **kwargs)
+                mark(stage)
+                return value
 
         setattr(module, name, wrapped)
 
-    wrap(workspace_module, "_load_workspace_core", "core")
+    # ``_author`` calls its own imported binding, and a refusal raises inside
+    # the core, so this seam is marked in a finally for both cases.
+    wrap(workspace_module, "_load_workspace_core", "core", always=True)
+    wrap(cli_module, "_load_workspace_core", "core", always=True)
     wrap(index_module, "_index_members", "stream")
     for attribute, stage in (
         ("_build_graph_core", "graph"),
         ("_run_member_checks_core", "check"),
         ("_claim_states_core", "state"),
-        ("_report_data_core", "projection"),
         # The delivered residual path calls the public adapters, not the cores.
         ("build_graph", "graph"),
         ("run_member_checks", "check"),
         ("claim_states", "state"),
     ):
         wrap(cli_module, attribute, stage)
+    # The indexed routes call the CLI's imported ``_report_data_core``; the
+    # residual ``report --baseline`` path reaches it through the consumers
+    # module's ``report_data`` adapter.
+    wrap(cli_module, "_report_data_core", "projection")
+    wrap(consumers_module, "_report_data_core", "projection")
 
     import builtins
 

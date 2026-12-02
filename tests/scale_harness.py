@@ -118,6 +118,30 @@ class PrepareDeadlineExceeded(RuntimeError):
     """The parent noticed the absolute deadline before launching a child."""
 
 
+# The child reports a caught ``BaseException`` as
+# ``{"outcome": "error", "error": "<Class>: <text>"}`` and exits 6. A child
+# ``MemoryError`` is the one accepted record-only residual; a deadline, a
+# wrong source root or any other error is still a failed row.
+OOM_EXIT_CODE = 6
+
+
+def memory_failure(exc: ScaleFailure) -> dict[str, Any] | None:
+    """Return the recorded OOM outcome when ``exc`` is a child MemoryError.
+
+    Returns ``None`` for every other failure shape so a caller that accepts
+    the pre-declared OOM residual can re-raise anything else.
+    """
+    payload = exc.payload or {}
+    if payload.get("outcome") != "error":
+        return None
+    error = payload.get("error") or ""
+    if not error.startswith("MemoryError"):
+        return None
+    if not str(exc).startswith(f"child exited {OOM_EXIT_CODE}:"):
+        return None
+    return {"outcome": "oom", "exit_code": OOM_EXIT_CODE, "error": error}
+
+
 class SessionBuildDeadline(RuntimeError):
     """The cumulative session fixture build exceeded its allowance."""
 

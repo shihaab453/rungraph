@@ -1879,6 +1879,36 @@ def test_the_public_surface_is_unchanged():
     assert not hasattr(runevidence, "_read_document")
 
 
+def test_the_oom_residual_record_accepts_only_a_child_memory_error():
+    """Only child exit 6 with ``MemoryError`` is the accepted residual record."""
+    import scale_harness as harness
+
+    oom = harness.ScaleFailure(
+        "child exited 6: MemoryError: ",
+        payload={"outcome": "error", "error": "MemoryError: "},
+    )
+    assert harness.memory_failure(oom) == {
+        "outcome": "oom",
+        "exit_code": 6,
+        "error": "MemoryError: ",
+    }
+    deadline = harness.ScaleFailure(
+        "child exited 6: OperationDeadline: the measured operation exceeded its deadline",
+        payload={
+            "outcome": "operation-deadline",
+            "error": "OperationDeadline: the measured operation exceeded its deadline",
+        },
+    )
+    assert harness.memory_failure(deadline) is None
+    wrong_exit = harness.ScaleFailure(
+        "child exited 5: MemoryError: ",
+        payload={"outcome": "error", "error": "MemoryError: "},
+    )
+    assert harness.memory_failure(wrong_exit) is None
+    no_payload = harness.ScaleFailure("child exceeded its 150.0 s launch timeout")
+    assert harness.memory_failure(no_payload) is None
+
+
 def test_author_early_refusals_drop_the_first_member_set(head_for, base_for):
     """The stale check precedes every member read; refusals read no member."""
     bad = SCENARIO_BY_NAME["author-bad-format"]
