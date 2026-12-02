@@ -350,7 +350,7 @@ import full_set_child_bootstrap as bootstrap
 counts = bootstrap.install()
 mode = os.environ.get("RUNEVIDENCE_SINGLE_PASS_INJECT", "")
 after = int(os.environ.get("RUNEVIDENCE_SINGLE_PASS_INJECT_AFTER", "9"))
-state = {"calls": 0}
+state = {"calls": 0, "delivered": 0}
 
 
 def boom():
@@ -374,12 +374,18 @@ if real is not None:
 
     consumers._node_detail_from = wrapped
 else:
+    # Capture the delivered function before rebinding it. Calling
+    # ``consumers._node_detail`` inside ``wrapped`` would reach this wrapper
+    # again and recurse to the call threshold instead of the real base body.
+    real = getattr(consumers, "_node_detail", None)
+    assert real is not None, "the base has no _node_detail to inject into"
 
     def wrapped(loaded, node):
         state["calls"] += 1
         if state["calls"] > after:
             boom()
-        return consumers._node_detail(loaded, node)
+        state["delivered"] += 1
+        return real(loaded, node)
 
     consumers._node_detail = wrapped
 
@@ -388,6 +394,8 @@ try:
 
     _code = cli_module.main(sys.argv[1:])
 finally:
+    counts["node_detail_calls"] = state["calls"]
+    counts["node_detail_delivered"] = state["delivered"]
     bootstrap.finish(counts)
 raise SystemExit(_code)
 """
@@ -825,6 +833,14 @@ def test_a_mid_stream_failure_keeps_partial_stdout_and_no_envelope(tmp_path: Pat
     assert base.stdout == b""
     assert b"Traceback (most recent call last)" in base.stderr
     assert b'"format": "rungraph-error"' not in base.stdout
+    # The base wrapper must reach the delivered ``_node_detail`` on every call
+    # before the injected threshold. A recursive wrapper would deliver none and
+    # still exit 1 with no bytes, so this count is the actual fix proof.
+    base_trace = json.loads(
+        (tmp_path / "trace-base.json").read_text(encoding="utf-8")
+    )
+    assert base_trace["node_detail_calls"] == 7
+    assert base_trace["node_detail_delivered"] == 6
 
 
 def test_a_workspace_error_after_the_first_byte_is_reraises(tmp_path: Path):
