@@ -2,29 +2,49 @@
 
 from __future__ import annotations
 
+import json
 import math
+import sys
 from typing import Any, Optional
 
 from pydantic import BaseModel
 
-from ._workspace_index import _MemberView, _model_views
+from ._workspace_index import (
+    _MemberView,
+    _failed_index,
+    _member_index,
+    _model_views,
+)
 from .findings import Severity
 from .metric_steps import split_step_name
 from .models import Manifest
 from .workspace import LoadedWorkspace
-from .workspace_graph import ClaimState, Graph, claim_support_closure, node_id
+from .workspace_graph import (
+    ClaimState,
+    Graph,
+    _build_claim_block,
+    _build_member_block,
+    _cycles,
+    _provenance_conflicts,
+    claim_support_closure,
+    node_id,
+)
 
 
-def _node_detail(loaded: LoadedWorkspace, node) -> Optional[dict[str, Any]]:
-    item = loaded.members.get(node.member) if node.member is not None else None
-    manifest = item.manifest if item is not None else None
+def _node_detail_from(
+    manifest, document, node, lookup: Optional[dict[str, dict[str, Any]]] = None
+) -> Optional[dict[str, Any]]:
+    """The delivered per-node detail, from a live model or a first-match map."""
     if node.kind == "claim":
-        claim = next((entry for entry in loaded.document.claims if entry.id == node.local), None)
+        claim = next((entry for entry in document.claims if entry.id == node.local), None)
         return claim.model_dump(mode="json") if claim is not None else None
     if manifest is None:
         return None
     if node.kind == "project":
         return manifest.project.model_dump(mode="json")
+    if lookup is not None:
+        entry = lookup.get(node.kind, {}).get(node.local)
+        return entry.model_dump(mode="json") if entry is not None else None
     collections = {
         "run": manifest.runs,
         "artifact": manifest.artifacts,
@@ -36,6 +56,146 @@ def _node_detail(loaded: LoadedWorkspace, node) -> Optional[dict[str, Any]]:
         return None
     entry = next((value for value in entries if value.id == node.local), None)
     return entry.model_dump(mode="json") if entry is not None else None
+
+
+def _node_detail(loaded: LoadedWorkspace, node) -> Optional[dict[str, Any]]:
+    item = loaded.members.get(node.member) if node.member is not None else None
+    manifest = item.manifest if item is not None else None
+    return _node_detail_from(manifest, loaded.document, node)
+
+
+def _first_match_lookup(manifest) -> dict[str, dict[str, Any]]:
+    """One first-occurrence map per object kind, exactly what ``next`` returns."""
+    lookup: dict[str, dict[str, Any]] = {}
+    for kind, entries in (
+        ("run", manifest.runs),
+        ("artifact", manifest.artifacts),
+        ("result", manifest.results),
+        ("evidence", manifest.evidence),
+    ):
+        by_id: dict[str, Any] = {}
+        for value in entries:
+            by_id.setdefault(value.id, value)
+        lookup[kind] = by_id
+    return lookup
+
+
+def _write_node_rows(out, keys, graph, manifest, document, lookup, first: bool) -> bool:
+    """Write the rows for one key slice, one row dict and two strings at a time."""
+    for key in keys:
+        node = graph.nodes[key]
+        row: dict[str, Any] = {
+            "id": node.id,
+            "kind": node.kind,
+            "member": node.member,
+            "status": node.status,
+            "label": node.label,
+        }
+        data = _node_detail_from(manifest, document, node, lookup)
+        if data is not None:
+            row["data"] = data
+        if not first:
+            out.write(",")
+        out.write("\n    ")
+        text = json.dumps(row, indent=2, sort_keys=False)
+        out.write(text.replace("\n", "\n    "))
+        first = False
+    return first
+
+
+def _write_array(out, items) -> None:
+    """One JSON array, each item serialized as ``json.dumps(..., indent=2)``."""
+    out.write("[")
+    first = True
+    for item in items:
+        if not first:
+            out.write(",")
+        out.write("\n    ")
+        text = json.dumps(item, indent=2, sort_keys=False)
+        out.write(text.replace("\n", "\n    "))
+        first = False
+    if not first:
+        out.write("\n  ")
+    out.write("]")
+
+
+def _graph_detail_body(root, document, members, out) -> Graph:
+    """One read, one parse and one model per member; emit its rows and release it."""
+    from .manifest import ManifestLoadError, parse_manifest_source
+    from .workspace import read_member_manifest
+
+    graph = Graph()
+    views: dict[str, _MemberView] = {}
+    first = True
+    for item in members.values():
+        member_id = item.member.id
+        lookup = None
+        try:
+            source, digest = read_member_manifest(root, item)
+            manifest = parse_manifest_source(item.manifest_path, source).manifest
+        except (ManifestLoadError, OSError, ValueError) as exc:
+            source = None
+            digest = None
+            manifest = None
+            lookup = None
+            view = _failed_index(item, str(exc))
+        else:
+            view = _member_index(item, manifest, digest)
+            del source
+        views[member_id] = view
+        node_keys = _build_member_block(graph, member_id, view)
+        if manifest is not None and view.readable and not view.duplicates:
+            lookup = _first_match_lookup(manifest)
+        else:
+            lookup = None
+        first = _write_node_rows(out, node_keys, graph, manifest, document, lookup, first)
+        del lookup, manifest, digest, view, node_keys
+    node_keys = _build_claim_block(graph, document, views)
+    first = _write_node_rows(out, node_keys, graph, None, document, None, first)
+    del node_keys
+    out.write("]" if first else "\n  ]")
+    _provenance_conflicts(graph)
+    graph.cycles = _cycles(graph)
+    return graph
+
+
+def _graph_detail_stream(
+    root, document, members, *, fail_on_unresolved: bool = False, out=None
+) -> int:
+    """Stream the delivered ``graph --detail`` JSON envelope and return its exit code."""
+    stream = sys.stdout if out is None else out
+    stream.write(
+        "{\n"
+        '  "format": "rungraph-graph",\n'
+        '  "version": "0.1",\n'
+        '  "detail": true,\n'
+        '  "nodes": ['
+    )
+    graph = _graph_detail_body(root, document, members, stream)
+    stream.write(',\n  "edges": ')
+    _write_array(
+        stream,
+        (
+            {
+                "source": edge.source,
+                "target": edge.target,
+                "relation": edge.relation,
+                "origin": edge.origin,
+            }
+            for edge in graph.edges
+        ),
+    )
+    stream.write(',\n  "context": ')
+    _write_array(stream, graph.context)
+    stream.write(',\n  "cycles": ')
+    _write_array(stream, graph.cycles)
+    stream.write(',\n  "unresolved": ')
+    _write_array(stream, graph.unresolved)
+    exit_code = 1 if fail_on_unresolved and graph.unresolved else 0
+    stream.write(',\n  "exit_code": ')
+    stream.write("1" if exit_code else "0")
+    stream.write("\n}\n")
+    return exit_code
 
 
 def graph_data(loaded: LoadedWorkspace, graph: Graph, *, detail: bool = False) -> dict[str, Any]:
