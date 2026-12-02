@@ -430,7 +430,7 @@ documents the document format, claim states and exit codes.
 | Command | What it does |
 | --- | --- |
 | `rungraph discover ROOT` | List every manifest under a root with stable or provisional member IDs (`--check`, `--directory-artifacts`, `--json`). Exit `2` on empty discovery, duplicates, nested members, unreadable manifests or limits. |
-| `rungraph init ROOT` | Write `rungraph.json` from discovery (`--id`, `--name`, `--force`, `--dry-run`, `--json`). Refuses an empty discovery or an invalid ID/name. Pending the feature PR, the write-side cap change in [docs/write-side-cap-rfc.md](https://github.com/shihaab453/rungraph/blob/main/docs/write-side-cap-rfc.md) adds a 16 MiB document refusal (raw file bytes on load, canonical UTF-8 bytes on write) before the lock, backup or write, and refuses an over-cap `--dry-run` instead of printing a plan; a document that cannot be canonically serialized or encoded keeps the delivered dry-run plan and exit, while the real write raises that serialization or encoding error as a separate residual. A successful `--force` copy is kept if the subsequent write fails (a `copy2` failure can leave a partial `.bak`); an over-cap refusal happens before the copy and creates no new backup. An existing over-cap document blocks discovery, plain `init` and `--force`: `--force` exits `2` with `discovery: no manifests found`, plain `init` exits `2` with `init`/`discovery` and the loader text, and neither reports `exists`; move it aside and rerun `init`, then restore claims, relationships, and any custom id or name by hand. |
+| `rungraph init ROOT` | Write `rungraph.json` from discovery (`--id`, `--name`, `--force`, `--dry-run`, `--json`). Refuses an empty discovery or an invalid ID/name. Pending the feature PR, the write-side cap change in [docs/write-side-cap-rfc.md](https://github.com/shihaab453/rungraph/blob/main/docs/write-side-cap-rfc.md) adds a 16 MiB document refusal (raw file bytes on load, canonical UTF-8 bytes on write) before the lock, backup or write, and refuses an over-cap `--dry-run` instead of printing a plan; a document `init` cannot encode, such as a discovered path that is not valid UTF-8, keeps the delivered dry-run plan and exit, while the real write raises that `UnicodeEncodeError` as a separate residual. `init` builds its document from discovery and carries no workspace metadata, so a 300-deep `set-workspace` metadata value is not an `init` case. A successful `--force` copy is kept if the subsequent write fails (a `copy2` failure can leave a partial `.bak`); an over-cap refusal happens before the copy and creates no new backup. An existing over-cap document blocks discovery, plain `init` and `--force`: `--force` exits `2` with `discovery: no manifests found`, plain `init` exits `2` with `init`/`discovery` and the loader text, and neither reports `exists`; move it aside and rerun `init`, then restore claims, relationships, and any custom id or name by hand. |
 | `rungraph validate ROOT` | Validate every member and the workspace layer (`--strict`, `--directory-artifacts`, `--json`). Exit `1` on evidence errors or strict warnings, `2` on load or usage failure. |
 | `rungraph graph ROOT` | Print the graph as JSON or DOT (`--format json\|dot`), optionally with recorded object data on JSON nodes (`--detail`), and fail on unresolved references with `--fail-on-unresolved`. |
 | `rungraph report ROOT` | Consolidated evidence, claim states and impact (`--baseline`, `--strict`, `--directory-artifacts`, `--json`, `--markdown`). |
@@ -452,9 +452,14 @@ The write-side cap change, pending the feature PR, covers the `member`, `claim` 
 results as well as `init` and `patch`: a result over the 16 MiB write cap refuses with the loader's
 message and exit `2`; `init` reports `command: "init"` with `error.code: "workspace"`, and `patch`,
 `member`, `claim` and `relationship` report their command name with `error.code: "refused"`. A
-`--dry-run` refuses an over-cap result instead of printing a plan; a document that cannot be
-canonically serialized or encoded keeps the delivered dry-run output and exit, while the real
-write raises that serialization or encoding error as a separate residual.
+`--dry-run` refuses an over-cap result instead of printing a plan. `init` can fail to encode a
+discovered path that is not valid UTF-8, and the authoring commands can fail to serialize or
+encode a value such as 300-deep metadata or an escaped lone surrogate. For `init`, the unencodable
+path keeps the delivered dry-run plan and exit, and the real write raises that
+`UnicodeEncodeError` as a separate residual; `init` carries no workspace metadata, so the 300-deep
+serialization case is not an `init` one. For the authoring commands, a value that fails to
+serialize or encode keeps the delivered dry-run output and exit, and the real write raises that
+`ValueError` or `UnicodeEncodeError` as a separate residual.
 
 `PATH` can be the experiment folder or the manifest file. `validate` and
 `inspect` accept `--json` (machine-readable) and `--strict` (warnings fail too).
