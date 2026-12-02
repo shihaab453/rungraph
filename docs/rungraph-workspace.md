@@ -45,7 +45,11 @@ refusal reuses the loader text `workspace document is larger than 16777216 bytes
 command `init` with `error.code: "workspace"` and exits `2`. The check is before `BUSY`. When
 discovery succeeds and the existing document is loadable, `init` without `--force` reports
 `exists` before size; an existing over-cap document fails in discovery first.
-`init --dry-run` refuses the same way instead of printing a success plan. A real write at or
+`init --dry-run` refuses the same way instead of printing a success plan. The check applies to a
+document that can be canonically encoded: a discovered path that is not valid UTF-8 makes the
+encode raise, and `init --dry-run` then keeps its delivered success plan and exit `0` instead of
+refusing, while the real write raises that encoding error after the lock and, with `--force`, the
+`.bak` copy, a separate residual outside the size cap. A real write at or
 below the cap holds the workspace lock, writes one canonical document through an atomic replace,
 and only then reports success. Until the write-side cap change lands, an over-cap authoring write
 still succeeds and the next loader refuses the result.

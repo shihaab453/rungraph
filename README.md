@@ -430,7 +430,7 @@ documents the document format, claim states and exit codes.
 | Command | What it does |
 | --- | --- |
 | `rungraph discover ROOT` | List every manifest under a root with stable or provisional member IDs (`--check`, `--directory-artifacts`, `--json`). Exit `2` on empty discovery, duplicates, nested members, unreadable manifests or limits. |
-| `rungraph init ROOT` | Write `rungraph.json` from discovery (`--id`, `--name`, `--force`, `--dry-run`, `--json`). Refuses an empty discovery or an invalid ID/name. The write-side cap change adds a 16 MiB document refusal (raw file bytes on load, canonical UTF-8 bytes on write) before the lock, backup or write, and refuses `--dry-run` instead of printing a plan. A successful `--force` copy is kept if the subsequent write fails (a `copy2` failure can leave a partial `.bak`); an over-cap refusal happens before the copy and creates no new backup. An existing over-cap document blocks discovery, plain `init` and `--force`: `--force` exits `2` with `discovery: no manifests found`, plain `init` exits `2` with `init`/`discovery` and the loader text, and neither reports `exists`; move it aside and rerun `init`, then restore claims and relationships by hand. |
+| `rungraph init ROOT` | Write `rungraph.json` from discovery (`--id`, `--name`, `--force`, `--dry-run`, `--json`). Refuses an empty discovery or an invalid ID/name. Pending the feature PR, the write-side cap change in [docs/write-side-cap-rfc.md](https://github.com/shihaab453/rungraph/blob/main/docs/write-side-cap-rfc.md) adds a 16 MiB document refusal (raw file bytes on load, canonical UTF-8 bytes on write) before the lock, backup or write, and refuses an over-cap `--dry-run` instead of printing a plan; a document that cannot be canonically encoded keeps the delivered dry-run plan and exit. A successful `--force` copy is kept if the subsequent write fails (a `copy2` failure can leave a partial `.bak`); an over-cap refusal happens before the copy and creates no new backup. An existing over-cap document blocks discovery, plain `init` and `--force`: `--force` exits `2` with `discovery: no manifests found`, plain `init` exits `2` with `init`/`discovery` and the loader text, and neither reports `exists`; move it aside and rerun `init`, then restore claims, relationships, and any custom id or name by hand. |
 | `rungraph validate ROOT` | Validate every member and the workspace layer (`--strict`, `--directory-artifacts`, `--json`). Exit `1` on evidence errors or strict warnings, `2` on load or usage failure. |
 | `rungraph graph ROOT` | Print the graph as JSON or DOT (`--format json\|dot`), optionally with recorded object data on JSON nodes (`--detail`), and fail on unresolved references with `--fail-on-unresolved`. |
 | `rungraph report ROOT` | Consolidated evidence, claim states and impact (`--baseline`, `--strict`, `--directory-artifacts`, `--json`, `--markdown`). |
@@ -443,15 +443,16 @@ documents the document format, claim states and exit codes.
 | `rungraph matrix ROOT` | Member-by-metric matrix of recorded values (`--latest`, `--text`, `--json`). |
 | `rungraph leaderboard ROOT --metric NAME --direction max\|min` | Rank finite numeric values with ties sharing a rank (`--top`, `--latest`, `--text`, `--json`). |
 | `rungraph stats ROOT` | Per-metric counts and distribution statistics: rows, numeric, missing, non-numeric, ambiguous, min, max, mean, median and population standard deviation (`--metric`, `--latest`, `--text`, `--json`). |
-| `rungraph patch ROOT --file PATCH` | Apply an all-or-nothing `rungraph-patch` 0.1 document (`--expected-sha256`, `--dry-run`, `--json`). The write-side cap change adds a refusal for a result over the 16 MiB write cap (canonical UTF-8 bytes) with the loader's message and exit `2`; the non-dry path keeps the stale check first, and `--dry-run` refuses an over-cap result instead of printing a plan. |
+| `rungraph patch ROOT --file PATCH` | Apply an all-or-nothing `rungraph-patch` 0.1 document (`--expected-sha256`, `--dry-run`, `--json`). The write-side cap change, pending the feature PR and designed in [docs/write-side-cap-rfc.md](https://github.com/shihaab453/rungraph/blob/main/docs/write-side-cap-rfc.md), adds a refusal for a result over the 16 MiB write cap (canonical UTF-8 bytes) with the loader's message and exit `2`; the non-dry path keeps the stale check first, and `--dry-run` refuses an over-cap result instead of printing a plan. |
 | `rungraph member add\|remove\|move\|rename ROOT ...` | Edit membership without regenerating the document (`--id`, `--path`, `--expected-sha256`, `--dry-run`, `--json`). |
 | `rungraph claim add\|edit\|remove ROOT ...` | Edit workspace claims (`--file`, `--id`, `--expected-sha256`, `--dry-run`, `--json`). |
 | `rungraph relationship add\|remove ROOT ...` | Edit workspace relationships (`--file`, `--id`, `--expected-sha256`, `--dry-run`, `--json`). |
 
-The write-side cap change covers the `member`, `claim` and `relationship` results as well as
-`init` and `patch`: a result over the 16 MiB write cap refuses with the loader's message, exit
-`2` and `error.code: "refused"`, and a `--dry-run` refuses an over-cap result instead of printing
-a plan.
+The write-side cap change, pending the feature PR, covers the `member`, `claim` and `relationship`
+results as well as `init` and `patch`: a result over the 16 MiB write cap refuses with the loader's
+message, exit `2` and `error.code: "refused"`, and a `--dry-run` refuses an over-cap result instead
+of printing a plan; a document that cannot be canonically encoded keeps the delivered dry-run
+output.
 
 `PATH` can be the experiment folder or the manifest file. `validate` and
 `inspect` accept `--json` (machine-readable) and `--strict` (warnings fail too).

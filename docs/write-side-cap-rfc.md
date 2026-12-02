@@ -128,6 +128,17 @@ or staging. When discovery succeeds and the existing document is loadable, `init
 line, and returns exit `2` with `command: "init"` and `error.code: "workspace"`. Without this
 check the dry run would report a plan that the real write cannot execute.
 
+The encode can fail before the comparison. A discovered folder name that is not valid UTF-8, for
+example `bad\xff`, arrives in the model as a surrogate and makes `canonical_document` raise
+`UnicodeEncodeError`. The init pre-check catches that error separately from the `WorkspaceError`
+mapping and skips the size comparison for that document; it does not map it to a new public error.
+A delivered `init --dry-run` on such a tree exits `0` with its success plan, and it keeps that
+output and exit because the next step is the unchanged dry-run return. A real `init` on the same
+tree still reaches `save_workspace`, whose encode raises the same `UnicodeEncodeError` after the
+lock and, with `--force`, after the `.bak` copy, exactly as delivered. That real-write encoding
+failure is a separate residual outside the size cap, and this unit adds no text, error code or
+exit for it.
+
 For `patch`, `member`, `claim` and `relationship`, `apply_patch` checks only in the dry-run arm,
 after `_validate_refs` and after the `if not dry_run` decision. It is never before that decision,
 because a pre-branch check would make size beat the under-lock stale check. The non-dry path
@@ -135,11 +146,15 @@ keeps the delivered under-lock compare and its text. A dry run of an over-cap re
 the command name, `error.code: "refused"`, exit `2`, and no success envelope and no "Would apply"
 line. A direct Python call raises `WorkspaceError` instead of producing an envelope.
 
-The dry-run check calls `canonical_document`, which can raise `UnicodeEncodeError` on a model with
-an escaped lone surrogate in metadata. A delivered `patch --dry-run` exits `0` for that model
-while the real save raises. The size check catches `UnicodeEncodeError` and keeps the delivered
-dry-run output and exit, so this unit introduces no new dry-run failure. The real-write encoding
-failure is a separate residual outside the size cap: it adds no public text or error here.
+The dry-run size check calls `canonical_document` on both routes, and that call can raise
+`UnicodeEncodeError`: on `init` for a discovered folder name that is not valid UTF-8, and on
+authoring for a model with an escaped lone surrogate in metadata. A delivered `patch --dry-run`
+exits `0` for that model while the real save raises, and a delivered `init --dry-run` prints its
+success plan and exits `0` for the unencodable tree while the real `init` raises in
+`save_workspace`. The size check catches `UnicodeEncodeError` on both routes and keeps the
+delivered dry-run output and exit, so this unit introduces no new dry-run failure. The real-write
+encoding failure is a separate residual outside the size cap: it adds no public text or error
+here.
 
 ## 6. Stale precedence
 
@@ -218,10 +233,14 @@ identity at cap-1 and cap, and the exact text at cap+1; `init --force` at cap+1 
 bytes and backups unchanged, no new backup and no staging (creation spy); `init` to a new path
 with no document and no staging; exists-without-force precedence over size once discovery
 succeeds; `init --dry-run` at cap+1 with exit `2`, `init`/`workspace`, and no success output;
-per-command dry-run envelopes for `patch`, `member`, `claim` and `relationship`; stale
-precedence, including under-lock stale plus over-cap; and a lone-surrogate metadata model whose
-`patch --dry-run` keeps its delivered output and exit `0` while the real save still raises
-`UnicodeEncodeError`, recorded as a separate residual with no new public text.
+`init --dry-run` over a discovered member path that is not valid UTF-8 (for example `bad\xff`,
+which the model holds as a surrogate) printing the delivered success plan and exit `0`, not a size
+refusal and not a crash; per-command dry-run envelopes for `patch`, `member`, `claim` and
+`relationship`; stale precedence, including under-lock stale plus over-cap; and a lone-surrogate
+metadata model whose `patch --dry-run` keeps its delivered output and exit `0` while the real save
+still raises `UnicodeEncodeError`, recorded as a separate residual with no new public text. The
+real `init` on the unencodable tree keeps its delivered `UnicodeEncodeError` in `save_workspace`
+and is recorded as a residual, not asserted as a new envelope.
 
 Every authoring route at or below the cap is compared raw against `8e47452` at the same absolute
 path, including file bytes, stdout, stderr and exit.
@@ -262,8 +281,11 @@ figure is a bound and no row extends the 300 MiB or 2.5x claim.
 - The 10,000-member model validates and encodes to 18,130,184 bytes at 1,703 characters, or
   16,780,184 bytes at 1,568 characters, both over the cap and both refused; the `save_workspace`
   straddle writes cap-1 and cap byte-identically and refuses cap+1, leaving no staging.
-- All five authoring routes refuse an over-cap result with the envelope and exit in section 8,
-  and both dry-run routes refuse instead of reporting a plan.
+- All five authoring routes refuse an over-cap result with the envelope and exit in section 8. The
+  dry-run acceptance is scoped to both routes: the `init` dry run refuses an over-cap document,
+  but an `init` dry run on a document that cannot be canonically encoded keeps the delivered
+  success plan and exit `0`; the authoring dry run refuses an over-cap result, but the
+  lone-surrogate authoring dry run keeps the delivered output. No other dry-run behavior changes.
 - `init --force`, when discovery returns members, keeps the previous document and every existing
   backup, creates no new backup and no staging; a new path leaves no document and no staging. An
   existing over-cap document fails earlier in discovery: with `--force` it exits `2` with
@@ -273,8 +295,10 @@ figure is a bound and no row extends the 300 MiB or 2.5x claim.
   is size-first, per the matrix.
 - The read refusal on `validate`, `graph` and `report` stays raw byte-identical with exit `2`;
   `db-import` is named as the exception and no universal no-writer guarantee is claimed.
-- The dry-run size check catches `UnicodeEncodeError` and keeps the delivered dry-run output and
-  exit; the real-write encoding failure stays a separate residual outside this unit.
+- The dry-run size check catches `UnicodeEncodeError` on both routes and keeps the delivered
+  dry-run output and exit; the real-write encoding failure, including a real `init` that raises in
+  `save_workspace` after the lock and, with `--force`, after the `.bak` copy, stays a separate
+  residual outside this unit.
 - No cap, exit, text, db-import, budget or delivered assertion changes beyond the new write
   refusal; no silent trim. The docs PR lands first, the feature PR follows after the design
   confirmation, then the six required checks and the code gate with Sol, Opus and DeepSeek, then
