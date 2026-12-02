@@ -4,8 +4,8 @@ The design is ``docs/single-pass-detail-rfc.md``. This module is the
 default-suite proof of sections 3, 4 and 6 plus the opt-in memory rows of
 section 5. It compares raw stdout, stderr, exit, node and edge order and the
 first-read snapshot against the pinned ``c699c12`` CLI, pins the non-write
-mid-stream, capped-stdout write-failure and broken-pipe contracts, and records
-memory rows without asserting a bound.
+mid-stream, capped-stdout write- and flush-failure and broken-pipe contracts, and
+records memory rows without asserting a bound.
 
 The mid-stream contract is scoped by the 2026-12-02 erratum in the design. A
 non-write unhandled failure after the first byte keeps the partial document,
@@ -81,6 +81,10 @@ posix_broken_pipe = pytest.mark.skipif(
     ),
 )
 CAPPED_STDOUT_LIMIT = 16_384
+# A one-member detail document is 1,787 bytes, so it fits the TextIOWrapper
+# buffer. At 600 bytes the row writes succeed into the buffer and the explicit
+# route flush is the first failure, which is the shutdown-flush case.
+SMALL_CAPPED_STDOUT_LIMIT = 600
 
 ENVELOPE_KEYS = [
     "format",
@@ -792,21 +796,31 @@ def _injected(
 
 
 def test_a_mid_stream_failure_keeps_partial_stdout_and_no_envelope(tmp_path: Path):
-    """A non-write failure after the first byte: partial JSON, exit 1, no envelope."""
+    """A non-write failure on the third member: two member rows, exit 1, no envelope.
+
+    The RFC injects the failure on the third member after two complete member
+    blocks. This fixture calls ``_basic(root, 6)`` and injects on the third
+    member's first node, so the prefix carries exactly two member rows. The
+    LF-normalized byte count on this fixture is 1,553; the exact bytes are
+    fixture-specific and are not the RFC's 2,177, which came from a different
+    fixture.
+    """
     root = tmp_path / "fixture"
     _reset(root)
     _basic(root, 6)
-    head = _injected(REPO, root, tmp_path, mode="runtime", after=9, label="head")
+    head = _injected(REPO, root, tmp_path, mode="runtime", after=6, label="head")
     assert head.returncode == 1
     assert head.stdout
     assert b'"format": "rungraph-graph"' in head.stdout
+    assert _lf(head.stdout).count(b'"kind": "member"') == 2
+    assert len(_lf(head.stdout)) == 1_553
     assert not head.stdout.endswith(b"}\n")
     with pytest.raises(json.JSONDecodeError):
         json.loads(head.stdout)
     assert b"Traceback (most recent call last)" in head.stderr
     assert b'"format": "rungraph-error"' not in head.stdout
 
-    base = _injected(_base_root(), root, tmp_path, mode="runtime", after=9, label="base")
+    base = _injected(_base_root(), root, tmp_path, mode="runtime", after=6, label="base")
     assert base.returncode == 1
     assert base.stdout == b""
     assert b"Traceback (most recent call last)" in base.stderr
@@ -891,6 +905,70 @@ def test_a_capped_stdout_write_failure_keeps_partial_stdout_and_no_envelope(
         assert completed.returncode != 0
 
 
+@posix_capped_stdout
+def test_a_capped_stdout_flush_failure_keeps_partial_stdout_and_no_envelope(
+    tmp_path: Path,
+):
+    """A flush-time failure: the route flush surfaces the OSError with a traceback.
+
+    A one-member detail document is 1,787 bytes, so it fits the
+    ``TextIOWrapper`` buffer. Under a 600-byte stdout cap every row write
+    succeeds into the buffer and the first failure is the explicit route flush
+    after the closing brace. Without that flush the failure would land in
+    CPython's interpreter-shutdown flush, where stderr carries only
+    ``Exception ignored in`` and the ``OSError``, not a full traceback.
+    """
+    import resource
+
+    root = tmp_path / "fixture"
+    _reset(root)
+    _basic(root, 1)
+    output = tmp_path / "capped-flush-stdout.json"
+
+    def cap_stdout() -> None:
+        resource.setrlimit(
+            resource.RLIMIT_FSIZE,
+            (SMALL_CAPPED_STDOUT_LIMIT, SMALL_CAPPED_STDOUT_LIMIT),
+        )
+
+    with output.open("wb") as stream:
+        completed = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                "-m",
+                "runevidence.rungraph_cli",
+                "graph",
+                str(root),
+                "--detail",
+            ],
+            cwd=str(root.parent),
+            env=_environment(REPO),
+            stdout=stream,
+            stderr=subprocess.PIPE,
+            preexec_fn=cap_stdout,
+            timeout=120,
+            check=False,
+        )
+
+    partial = output.read_bytes()
+    stderr = completed.stderr
+    assert len(partial) == SMALL_CAPPED_STDOUT_LIMIT, len(partial)
+    assert partial.startswith(b'{\n  "format": "rungraph-graph"')
+    assert not partial.endswith(b"}\n")
+    with pytest.raises(json.JSONDecodeError):
+        json.loads(partial)
+    assert b"Traceback (most recent call last)" in stderr
+    assert b"OSError" in stderr
+    assert b"File too large" in stderr
+    assert b'"format": "rungraph-error"' not in partial
+    if sys.version_info[:2] == (3, 12):
+        assert completed.returncode == 120
+        assert completed.returncode != 1
+    else:
+        assert completed.returncode != 0
+
+
 def _read_exactly(handle, count: int) -> bytes:
     chunks = []
     remaining = count
@@ -935,7 +1013,13 @@ def test_broken_pipe_is_sigpipe_on_both_sides(base_root: Path, tmp_path: Path):
 def test_the_16000_result_row_is_byte_identical_three_ways(
     base_root: Path, tmp_path: Path, monkeypatch
 ):
-    """Base scan, head scan (lookup=None) and head lookup emit the same bytes."""
+    """Base scan, head scan (lookup=None) and head lookup emit the same bytes.
+
+    The in-process control writes through an ``io.TextIOWrapper`` over
+    ``io.BytesIO`` with ``newline=None``, the same text-layer behavior as
+    ``sys.stdout``, so the raw comparison holds on Windows too. No LF
+    normalization enters this three-way equality.
+    """
     root = tmp_path / "fixture"
     _reset(root)
     vectors.build_full_set_near_cap(root, result_count=16_000)
@@ -955,12 +1039,14 @@ def test_the_16000_result_row_is_byte_identical_three_ways(
     assert head.stdout == base.stdout
 
     monkeypatch.setattr(consumers_module, "_first_match_lookup", lambda manifest: None)
-    buffer = io.StringIO()
-    with contextlib.redirect_stdout(buffer):
+    raw = io.BytesIO()
+    wrapper = io.TextIOWrapper(raw, encoding="utf-8", newline=None)
+    with contextlib.redirect_stdout(wrapper):
         _root, _path, document, members = workspace_module._load_workspace_core(root)
         code = _graph_detail_stream(_root, document, members)
     assert code == 0
-    middle = buffer.getvalue().encode("utf-8")
+    wrapper.flush()
+    middle = raw.getvalue()
     assert middle == base.stdout == head.stdout
 
 

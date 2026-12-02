@@ -195,6 +195,9 @@ def _graph_detail_stream(
     stream.write(',\n  "exit_code": ')
     stream.write("1" if exit_code else "0")
     stream.write("\n}\n")
+    # Flush here so a write or flush failure surfaces inside the route with a
+    # traceback, rather than during CPython's interpreter-shutdown flush.
+    stream.flush()
     return exit_code
 
 
