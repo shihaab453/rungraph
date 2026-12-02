@@ -450,9 +450,10 @@ documents the document format, claim states and exit codes.
 
 The write-side cap change, pending the feature PR, covers the `member`, `claim` and `relationship`
 results as well as `init` and `patch`: a result over the 16 MiB write cap refuses with the loader's
-message, exit `2` and `error.code: "refused"`, and a `--dry-run` refuses an over-cap result instead
-of printing a plan; a document that cannot be canonically encoded keeps the delivered dry-run
-output.
+message and exit `2`; `init` reports `command: "init"` with `error.code: "workspace"`, and `patch`,
+`member`, `claim` and `relationship` report their command name with `error.code: "refused"`. A
+`--dry-run` refuses an over-cap result instead of printing a plan; a document that cannot be
+canonically encoded keeps the delivered dry-run output.
 
 `PATH` can be the experiment folder or the manifest file. `validate` and
 `inspect` accept `--json` (machine-readable) and `--strict` (warnings fail too).
