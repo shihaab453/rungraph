@@ -28,10 +28,9 @@ jobs:
   test:
     name: pytest (${{ matrix.os }}, Python ${{ matrix.python-version }}, ${{ matrix.deps }} deps)
     runs-on: ${{ matrix.os }}
-    # Fifteen minutes. The measured slowest test step is 672 s and the
-    # slowest job about 775 s, leaving about 125 s of the 900 s limit. No
-    # 18-minute raise is needed. No scale or operation deadline changes.
-    timeout-minutes: 15
+    # Windows runners are slower; the job timeout is a capacity guard, not a
+    # performance budget. Windows minimum deps recently took 14m36s.
+    timeout-minutes: 25
     strategy:
       # Let every combination finish, so one failure does not hide another.
       fail-fast: false
