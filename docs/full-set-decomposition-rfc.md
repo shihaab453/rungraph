@@ -620,6 +620,18 @@ heavy members overflows the 2.5 GiB child address space and does not fit the 120
 100 members and records 1,081.664 MiB and 16.7 s. Near-cap `graph` records child exit 6 and `MemoryError` under the
 same ceiling; near-cap `validate` measures 2,376.211 MiB. The rich-object rows run in about 36 s each.
 
+Correction, 2026-12-02. The `graph --detail` row and the near-cap `graph` row above describe runs taken with
+`tracemalloc` active in the scale child under the 2.5 GiB address-space limit, so they are instrumented, not product
+measurements; the tracer inflated memory about 2.1x and time about 6.5x. A plain fresh-child re-measurement of the
+delivered fixture records
+511.9 to 537.5 MiB VmHWM delta and 2.36 to 2.58 s at 100 heavy members with 36,166,576 output bytes, and 1,279.4 to
+1,304.0 MiB and 7.0 to 8.1 s at 250 heavy members with 90,416,176 output bytes, exit 0 and no out-of-memory. Near-cap
+plain `graph` completes at 915.1 MiB in 8.2 s. The 250-member plain row still exceeds the 300 MiB budget by about 4x,
+so the route remains output-bound and no bound is claimed. The 1,000-member plain row is not measured: about 5 GiB
+linear against 4.6 GiB host headroom, so it may hit the real 2.5 GiB limit and the row must record why it cannot run.
+The other full-set rows also carry the tracer, so their peaks are overstated; that errs on the safe side and no
+delivered unit is reopened.
+
 ### 12.7 Head-only scope and the post-merge series
 
 The full-set scale rows are head-only: no base child runs in `tests/test_scale_memory.py`, and the head-below-base
