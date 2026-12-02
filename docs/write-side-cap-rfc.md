@@ -397,8 +397,11 @@ signatures and public behavior apart from the refusal described here.
 
 Delivered in `feat/write-side-cap` against `38a598f` (the squash merge of PR #165).
 
-- Feature PR: <feature-pr-url>, head `<feature-pr-head>`.
-- Merge commit: `<merge-commit>`, pending review at the time of writing.
+- Feature PR: https://github.com/shihaab453/rungraph/pull/166, source and test head
+  `55f6b60dc0fffc1f4d5fa8d4e79e8c04427cb7a8`. This delivery note is a docs-only follow-up
+  commit on the same branch.
+- Merge commit: `<merge-commit>`, filled after review; the PR is open and unmerged at the time
+  of writing.
 - Source files: `src/runevidence/workspace.py` carries the private
   `_refuse_oversized_document` helper, the loader call in place of its inline check, the
   `save_workspace` call and the dry-run arm of `apply_patch`;
