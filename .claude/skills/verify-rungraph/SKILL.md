@@ -1,0 +1,114 @@
+---
+name: verify-rungraph
+description: "Drive the runevidence and rungraph command-line tools from this checkout the way a user does (offline CLI: commands, stdout, exit codes, manifests and workspace files written) and capture transcript evidence. Use to prove a CLI behavior change end to end, to reproduce a user-visible bug, or before claiming a rungraph/runevidence feature works. Not a replacement for pytest."
+---
+
+# Verify rungraph (runevidence + rungraph CLIs)
+
+This repo ships two console commands from one Python package (`runevidence` in `pyproject.toml`):
+
+- `runevidence`: checks one ML experiment folder against its `runevidence.json` manifest (missing files, changed sha256, broken claims, wrong recorded values) and authors that manifest (`init`, `rehash`, `add`, ...).
+- `rungraph`: composes several experiment folders into a `rungraph.json` workspace (`discover`, `init`, `validate`, `report`, `impact`, `compare`, ...).
+
+Both are short-lived, offline CLIs. There is no server, port, login or database to keep alive. A user "touches" them by typing a command and reading stdout, stderr, the exit code, and the files it wrote. Optional adapter packages live in `packages/runevidence-*` and are a secondary surface. The Python library (`import runevidence`) is internal; verify through the CLI.
+
+Everything here goes through one helper: `.claude/skills/verify-rungraph/scripts/rgverify.py` (standard library only, executable, also works as `python .claude/skills/verify-rungraph/scripts/rgverify.py ...` on Windows). Run it from the repo root. Below, `RGV` means that path.
+
+```bash
+RGV=.claude/skills/verify-rungraph/scripts/rgverify.py
+export RGVERIFY_ROOT=/tmp/rungraph-verify    # parent of all runs (default: system temp dir + /rungraph-verify)
+RUN=verify-$(date +%Y%m%d-%H%M%S)
+RUN_DIR=$RGVERIFY_ROOT/$RUN                   # holds run.json, venv/, work/, evidence/
+```
+
+## Launch
+
+```bash
+$RGV launch --run-id "$RUN"              # core only
+$RGV launch --run-id "$RUN" --adapters   # core plus the seven adapter packages
+```
+
+What it does: creates `$RUN_DIR` (the parent comes from `--root DIR`, else `RGVERIFY_ROOT`, else the system temp dir plus `/rungraph-verify`), builds a fresh venv there, and does a regular (not editable) `pip install` of this checkout, the same kind of install CI and users get. It writes a `run.json` marker recording the checkout path, git HEAD, branch, expected version and a fingerprint of uncommitted source edits.
+
+Ready means the last line is `READY: runevidence <version> installed from <sha> (<branch>)`, preceded by `RUN_ID=`, `RUN_DIR=` and `EVIDENCE_DIR=` lines. Any other ending is a failed launch: run cleanup for that run id, fix, relaunch. A launch takes roughly 20 to 60 seconds (pydantic download is cached by pip after the first time).
+
+Isolation: every run has its own venv, scratch `work/` folder and `evidence/` folder, so two agents can verify side by side with different run ids. Nothing is installed into the repo `.venv` or the system Python, and the CLIs never touch the network. `launch` refuses an existing run id.
+
+Teardown is the Cleanup section. There is no process to stop: each `cli` call starts and finishes its own process.
+
+## Doctor
+
+```bash
+$RGV doctor --run-id "$RUN"
+```
+
+Read-only. Prints one `PASS`/`FAIL` line per check and ends with `DOCTOR: healthy` (exit 0) or `DOCTOR: NOT healthy, do not drive this run` (exit 1). It checks: the marker belongs to `rgverify`; the run was built from this checkout; both binaries exist; `runevidence --version` equals the version in `pyproject.toml`; `rungraph --help` exits 0; the imported package lives inside the run venv (not an editable or leaked install); git HEAD has not moved since launch; no source edits under `src/`, `packages/` or `pyproject.toml` since launch. A `FAIL` on the last two means the install is stale: launch a new run to test the current code.
+
+Run doctor first, and again whenever an output looks impossible.
+
+## Drive
+
+Seed a scratch copy of a checked-in example, then run real commands against it. Never drive the files under `examples/` directly: several commands write the manifest, and those fixtures are byte-exact (see `.gitattributes`).
+
+```bash
+$RGV seed --run-id "$RUN" generic-experiment                 # copies examples/generic-experiment to work/generic-experiment
+$RGV seed --run-id "$RUN" ws --from examples/workspace-study  # copies to work/ws
+$RGV cli  --run-id "$RUN" --label validate-clean --expect-exit 0 -- runevidence validate generic-experiment
+$RGV files --run-id "$RUN" --label after-init mine            # sha256 + size listing of work/mine
+```
+
+- `cli` runs the command with `cwd=work/`, so paths are relative to `work/`. A leading `runevidence` or `rungraph` is always replaced by the binary inside the run venv, never whatever is first on your PATH. Shell features (pipes, `>`, `&&`) are not interpreted; for file edits that set up a scenario (deleting a file, changing a metric), do them with ordinary shell commands on `$RUN_DIR/work/...`, then prove the effect through `cli`.
+- `--expect-exit N` turns the step into an assertion: the helper exits 0 when the command's exit code equals N, else prints `EXPECTATION FAILED` and exits 1. Without it the helper exits with the command's own exit code.
+- `files` lists every file under a `work/` subfolder with sha256 and size. Take one before and one after a writing command to prove what was (and was not) written.
+- Stable handles to assert on, from real output: the summary line `OK: 0 errors, 0 warnings (exit 0)` / `FAIL: N errors, M warnings (exit 1)` / `INVALID: manifest could not be checked (exit 2)`; finding lines `ERROR <code> [<subject>]: ...` where `<code>` is a public, never-renamed finding code (README "What it checks"); with `--json`, the keys `ok`, `exit_code`, `counts`, `findings[].code`. Workspace: `OK: exit 0` / `FAIL: exit 1` and `claim <id>: supported|at-risk`.
+
+Exit-code contract (README "Exit codes"): `0` no errors, `1` evidence problems (or warnings under `--strict`), `2` could not decide (missing or invalid manifest, bad arguments, a refused write). Writing commands that exit `2` write nothing.
+
+The feature map in [`features/README.md`](features/README.md) is the recipe book: pick the feature, follow its steps literally.
+
+## Evidence
+
+Every `cli` and `files` call writes one numbered file to `$RUN_DIR/evidence/` (`001-<label>.txt`, `002-<label>.files.txt`, ...). A `cli` transcript holds the label, cwd, exact command, exit code, expected exit and verdict, full stdout and full stderr. Print the index with:
+
+```bash
+$RGV summary --run-id "$RUN"   # exit 0 only if every --expect-exit was met
+```
+
+Proof standards:
+
+- Drive the real user path: the installed console scripts with the arguments a user types. Do not import internals, call test helpers, or edit a manifest by hand to make a step pass.
+- Capture the action and the resulting state: the command transcript plus a second, read-only view of the state (for example `validate` after `rehash`, or a `files` listing after `init`).
+- Verify side effects alongside output: files created, manifest bytes changed or unchanged (`files` sha256 before and after), backups written.
+- Dry runs: prove `--dry-run` writes nothing by comparing `files` listings before and after, not by trusting the `Dry run: nothing was written.` line.
+- No mocks are needed: the tools are offline and read only local files.
+- Label every step with the feature ID and entry point from the map (for example `--label validate-broken-json`).
+- If a step cannot be reached (missing adapter, unmet precondition), report the attempted command and the unmet precondition. Never report an entry point as verified through a different one.
+
+## Cleanup
+
+```bash
+$RGV cleanup --run-id "$RUN"
+ls "$RUN_DIR/evidence"   # proof survives: transcripts are still here
+```
+
+Cleanup refuses any folder without an `rgverify` marker, removes only `venv/` and `work/` of that one run, and keeps `evidence/` and `run.json`. It never kills processes by name (there are none to kill). Run it after every failed iteration too. Delete an old run's evidence yourself with `rm -rf <root>/<run-id>` once it is no longer needed.
+
+## Helpers
+
+`scripts/rgverify.py` subcommands, all taking `--run-id ID` (required except `launch`) and `--root DIR`:
+
+| Subcommand | Purpose | Exit |
+| --- | --- | --- |
+| `launch [--adapters]` | Fresh venv + regular install of this checkout | 0 ready, non-zero on failure |
+| `doctor` | Read-only health and staleness check | 0 healthy, 1 not |
+| `seed NAME [--from DIR]` | Copy a repo folder (default `examples/NAME`) into `work/NAME` | 0, or refuses outside repo / existing |
+| `cli --label L [--expect-exit N] -- CMD...` | Run one command in `work/`, record transcript | see Drive |
+| `files --label L [DIR]` | sha256 listing of `work/DIR` | 0, 1 if missing |
+| `summary` | Index of the evidence with verdicts | 0 all met, 1 otherwise |
+| `cleanup` | Remove venv and work, keep evidence | 0 |
+
+Tests are separate: the fast suite is `.venv/bin/python -m pytest -q` (scale tests are excluded by default; the three differential base arms skip unless their `RUNEVIDENCE_DIFF_BASE*` worktrees exist, see `.github/workflows/ci.yml`).
+
+## Keeping this skill honest
+
+This skill lives in `.claude/skills/verify-rungraph/`, which both Claude Code and OpenCode discover as a project skill, so there is one copy. When a CLI command, message, exit code or example changes, update the matching file in `features/` in the same pull request and re-run that feature. `/maintain-verification-skill` (pstack) walks that loop.
