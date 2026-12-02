@@ -384,8 +384,9 @@ else:
         state["calls"] += 1
         if state["calls"] > after:
             boom()
+        result = real(loaded, node)
         state["delivered"] += 1
-        return real(loaded, node)
+        return result
 
     consumers._node_detail = wrapped
 
