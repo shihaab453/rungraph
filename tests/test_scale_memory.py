@@ -1680,7 +1680,7 @@ def test_full_set_route_rows(scale_fixtures, members, fixture, builder, route):
     source = {
         "validate": None,
         "report": None,
-        "impact": "result:m00000#r",
+        "impact": "result:m00000#result-0",
         "graph": None,
         "author": None,
     }[route]
@@ -1694,7 +1694,16 @@ def test_full_set_route_rows(scale_fixtures, members, fixture, builder, route):
         prepare_budget_s=900,
         operation_deadline_s=300 if members == 1_000 else 120,
     )
-    _record_only_full_set(report, route=route, members=members, arms=("full",))
+    facts = _record_only_full_set(
+        report, route=route, members=members, arms=("full",)
+    )
+    if route == "impact":
+        # A drifted selector exits 2 with the source under "unresolved". The
+        # resolved empty-claim document is 146 B (the old refusal was 164 B),
+        # so the exit code is the refusal guard and the byte floor only
+        # catches a truncated document.
+        assert facts["exit_code"] == 0, facts
+        assert facts["output_bytes"] > 120, facts
     assert report["seconds"] <= (300 if members == 1_000 else 120), report
 
 

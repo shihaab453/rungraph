@@ -2250,7 +2250,7 @@ def _prepare_full_set(spec: dict[str, Any]) -> Plan:
             "impact",
             str(run_root),
             "--from",
-            spec.get("source", "result:m00000#r"),
+            spec.get("source", "result:m00000#result-0"),
         ]
     elif route == "graph":
         arguments = ["graph", str(run_root)]
