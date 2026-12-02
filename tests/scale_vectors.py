@@ -602,6 +602,48 @@ def build_row_route_near_cap_pair(root: Path, *, result_count: int = 800_000) ->
     (root / WORKSPACE_FILENAME).write_bytes(_declared_document(entries))
 
 
+def build_row_route_payload(
+    root: Path, members: int, *, placement: str, payload_bytes: int = 131_072
+) -> None:
+    """``members`` manifests with one large payload in the named placement.
+
+    ``params`` is held by reference, ``conditions`` is copied by
+    ``inventory_rows``, and ``summaries`` is a whitelisted ``mlflow`` copy.
+    """
+    if placement not in {"params", "conditions", "summaries"}:
+        raise ValueError(f"payload placement must be known, not {placement!r}")
+    root.mkdir(parents=True, exist_ok=True)
+    blob = "x" * payload_bytes
+    entries = []
+    for index in range(members):
+        document = {
+            "schema_version": "0.2",
+            "project": {"id": "p", "name": "P"},
+            "runs": [{"id": "r", "name": "R"}],
+            "results": [{"id": "r", "run_id": "r", "name": "R", "value": 1.0}],
+        }
+        run = document["runs"][0]
+        if placement == "params":
+            run["params"] = {"blob": blob}
+        elif placement == "conditions":
+            run["conditions"] = {"environment": {"blob": blob}}
+        else:
+            run["metadata"] = {
+                "mlflow": {
+                    "run_id": f"ml-{index:05d}",
+                    "experiment_id": "e1",
+                    "experiment_name": blob,
+                }
+            }
+        folder = root / f"member-{index:05d}"
+        folder.mkdir()
+        (folder / "runevidence.json").write_bytes(
+            json.dumps(document, separators=(",", ":")).encode("utf-8")
+        )
+        entries.append({"id": f"m{index:05d}", "path": f"member-{index:05d}"})
+    (root / WORKSPACE_FILENAME).write_bytes(_declared_document(entries))
+
+
 def build_declared_db_cache(root: Path, cache_path: Path) -> str:
     """Build a db-check cache from the core, never from ``load_workspace``.
 
@@ -1685,6 +1727,20 @@ def _prepare_row_route(spec: dict[str, Any]) -> Plan:
         arguments = ["matrix", str(root), "--json"]
     elif route == "compare":
         arguments = ["compare", str(root), "--metric", metric, "--json"]
+    elif route == "leaderboard":
+        arguments = [
+            "leaderboard",
+            str(root),
+            "--metric",
+            metric,
+            "--direction",
+            "max",
+            "--json",
+        ]
+    elif route == "runs":
+        arguments = ["runs", str(root), "--json"]
+    elif route == "runs-summaries":
+        arguments = ["runs", str(root), "--summaries", "--json"]
     elif route == "runs-metadata":
         arguments = ["runs", str(root), "--metadata", "--json"]
     else:

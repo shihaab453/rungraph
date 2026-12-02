@@ -1217,6 +1217,68 @@ def test_row_route_heavy_and_tiny(scale_fixtures, members, fixture, builder):
 
 
 @row_route
+@pytest.mark.parametrize("members", [250, 1_000])
+@pytest.mark.parametrize("fixture,builder", [
+    ("heavy", vectors.build_row_route_heavy),
+    ("tiny", vectors.build_row_route_tiny),
+])
+def test_row_route_leaderboard_heavy_and_tiny(scale_fixtures, members, fixture, builder):
+    root = scale_fixtures.discover_root(
+        f"row-route-leaderboard-{fixture}-{members}",
+        lambda path, count=members: builder(path, count),
+    )
+    report = _row_route_measure(
+        scale_fixtures,
+        f"row-route-leaderboard-{fixture}-{members}",
+        root,
+        route="leaderboard",
+        members=members,
+        metric="R",
+        prepare_budget_s=60,
+        operation_deadline_s=120,
+    )
+    _record_only_row_route(
+        report,
+        route="leaderboard",
+        members=members,
+        reads=members,
+        parses=members,
+    )
+    assert report["seconds"] <= 120, report
+
+
+@row_route
+@pytest.mark.parametrize("members", [250, 1_000])
+@pytest.mark.parametrize("fixture,builder", [
+    ("heavy", vectors.build_row_route_heavy),
+    ("tiny", vectors.build_row_route_tiny),
+])
+def test_row_route_compare_heavy_and_tiny(scale_fixtures, members, fixture, builder):
+    root = scale_fixtures.discover_root(
+        f"row-route-compare-{fixture}-{members}",
+        lambda path, count=members: builder(path, count),
+    )
+    report = _row_route_measure(
+        scale_fixtures,
+        f"row-route-compare-{fixture}-{members}",
+        root,
+        route="compare",
+        members=members,
+        metric="R",
+        prepare_budget_s=60,
+        operation_deadline_s=120,
+    )
+    _record_only_row_route(
+        report,
+        route="compare",
+        members=members,
+        reads=members,
+        parses=members,
+    )
+    assert report["seconds"] <= 120, report
+
+
+@row_route
 def test_row_route_single_large_manifest(scale_fixtures):
     root = scale_fixtures.discover_root(
         "row-route-single-large",
@@ -1298,6 +1360,34 @@ def test_row_route_runs_metadata_record_only(scale_fixtures):
     _record_only_row_route(
         report, route="runs-metadata", members=250, reads=250, parses=250
     )
+    assert report["seconds"] <= 120, report
+
+
+@row_route
+@pytest.mark.parametrize("placement,route", [
+    ("params", "runs"),
+    ("conditions", "runs"),
+    ("summaries", "runs-summaries"),
+])
+def test_row_route_runs_payload_record_only(scale_fixtures, placement, route):
+    name = f"row-route-runs-{placement}-250"
+    root = scale_fixtures.discover_root(
+        name,
+        lambda path: vectors.build_row_route_payload(path, 250, placement=placement),
+    )
+    report = _row_route_measure(
+        scale_fixtures,
+        name,
+        root,
+        route=route,
+        members=250,
+        prepare_budget_s=60,
+        operation_deadline_s=120,
+    )
+    facts = _record_only_row_route(
+        report, route=route, members=250, reads=250, parses=250
+    )
+    assert facts["output_bytes"] > 0, facts
     assert report["seconds"] <= 120, report
 
 

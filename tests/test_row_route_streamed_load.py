@@ -49,7 +49,9 @@ TRACE_FUNCTIONS = ("read_member_manifest", "parse_manifest_source", "load_manife
 # --- fixture builders ------------------------------------------------------
 
 
-def _manifest_document(index: int, *, stepped: bool = True, large: bool = False):
+def _manifest_document(
+    index: int, *, stepped: bool = True, large: bool = False, payload: int = 0
+):
     results = [
         {"id": "loss-a", "run_id": "run-a", "name": "loss", "value": 1.0 + index},
         {"id": "loss-b", "run_id": "run-b", "name": "loss", "value": 2.0 + index},
@@ -98,6 +100,7 @@ def _manifest_document(index: int, *, stepped: bool = True, large: bool = False)
                     },
                     "wandb": {"run_id": f"wb-{index:05d}", "summary": "s"},
                     "sacred": {"status": "COMPLETED"},
+                    "blob": "x" * payload,
                 },
             },
             {"id": "run-b", "name": "Run B", "params": {}},
@@ -132,12 +135,22 @@ def _write_workspace(root: Path, entries: list[dict], documents: list[dict]) -> 
     (root / WORKSPACE_FILENAME).write_bytes(_document_bytes(payload))
 
 
-def _rows_fixture(root: Path, count: int = 6, *, large_first: bool = False) -> None:
+def _rows_fixture(
+    root: Path,
+    count: int = 6,
+    *,
+    large_first: bool = False,
+    payload: int = 0,
+) -> None:
     entries = [
         {"id": f"m{index:05d}", "path": f"member-{index:05d}"} for index in range(count)
     ]
     documents = [
-        _manifest_document(index, large=large_first and index == 0)
+        _manifest_document(
+            index,
+            large=large_first and index == 0,
+            payload=payload,
+        )
         for index in range(count)
     ]
     _write_workspace(root, entries, documents)
@@ -211,12 +224,18 @@ counts = {
     "refs_alive_after": None,
     "trac_parse_peak": None,
     "trac_route_peak": None,
+    "trac_retain_peak": None,
+    "trac_retain_count": 0,
+    "alias_params": None,
+    "alias_metadata": None,
+    "alias_summaries": None,
 }
 
 import runevidence
 import runevidence.manifest as manifest_module
 import runevidence.rungraph_cli as cli_module
 import runevidence.workspace as workspace_module
+import runevidence.workspace_consumers as consumers_module
 from runevidence.models import Manifest
 
 counts["package_file"] = str(Path(runevidence.__file__).resolve())
@@ -227,6 +246,8 @@ _refs = []
 _pin = os.environ.get("RUNEVIDENCE_ROW_PIN") == "1"
 _memory = os.environ.get("RUNEVIDENCE_ROW_TRACEMALLOC") == "1"
 _large = os.environ.get("RUNEVIDENCE_ROW_LARGE_MANIFEST")
+_retain = os.environ.get("RUNEVIDENCE_ROW_RETAIN_ROOT")
+_alias = os.environ.get("RUNEVIDENCE_ROW_ALIAS") == "1"
 
 
 def _live_manifests():
@@ -279,8 +300,57 @@ if os.environ.get("RUNEVIDENCE_ROW_FORBID_LOAD") == "1":
 if _pin:
     gc.disable()
 
-if os.environ.get("RUNEVIDENCE_ROW_POSITIVE") == "1":
+if _alias:
+    _alias_root = Path(os.environ["RUNEVIDENCE_ROW_ROOT"])
+    _alias_root, _alias_path, _alias_document, _alias_members = (
+        workspace_module._load_workspace_core(_alias_root)
+    )
+    _alias_entries = []
+    _alias_refs = []
+
+    def _alias_parse(path, source):
+        counts["entry_live"].append(len(_live_manifests()))
+        loaded = _real_parse(path, source)
+        run = loaded.manifest.runs[0]
+        _alias_entries.append((run.params, run.metadata))
+        _alias_refs.append(weakref.ref(loaded.manifest))
+        return loaded
+
+    manifest_module.parse_manifest_source = _alias_parse
+    gc.disable()
+    _alias_envelope = consumers_module._runs_streamed(
+        _alias_root, _alias_members, include_metadata=True, include_summaries=True
+    )
+    gc.enable()
+    _alias_rows = _alias_envelope["runs"]
+    counts["refs_alive_after"] = sum(1 for ref in _alias_refs if ref() is not None)
+    counts["alias_params"] = any(
+        row["params"] is params
+        for row in _alias_rows
+        if row.get("params")
+        for params, _metadata in _alias_entries
+    )
+    counts["alias_metadata"] = any(
+        row.get("metadata") is metadata
+        for row in _alias_rows
+        for _params, metadata in _alias_entries
+    )
+    counts["alias_summaries"] = any(row.get("summaries") for row in _alias_rows)
+    _code = 0
+elif os.environ.get("RUNEVIDENCE_ROW_POSITIVE") == "1":
     workspace_module.load_workspace(Path(os.environ["RUNEVIDENCE_ROW_ROOT"]))
+    _code = 0
+elif _retain:
+    # Negative control: keep every parsed model in one list, the retention
+    # shape the fixed-N band must reject.
+    _kept = []
+    tracemalloc.start()
+    for _path in sorted(Path(_retain).glob("*/runevidence.json")):
+        _source = _path.read_bytes()
+        _kept.append(_real_parse(_path, _source))
+    _current, counts["trac_retain_peak"] = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+    counts["trac_retain_count"] = len(_kept)
     _code = 0
 else:
     if _memory:
@@ -358,6 +428,8 @@ def _invoke(
     memory: bool = False,
     large: Path | None = None,
     positive: bool = False,
+    retain_root: Path | None = None,
+    alias: bool = False,
 ) -> Result:
     if count_path.exists():
         count_path.unlink()
@@ -373,6 +445,11 @@ def _invoke(
         environment["RUNEVIDENCE_ROW_LARGE_MANIFEST"] = str(large)
     if positive:
         environment["RUNEVIDENCE_ROW_POSITIVE"] = "1"
+        environment["RUNEVIDENCE_ROW_ROOT"] = str(root)
+    if retain_root is not None:
+        environment["RUNEVIDENCE_ROW_RETAIN_ROOT"] = str(retain_root)
+    if alias:
+        environment["RUNEVIDENCE_ROW_ALIAS"] = "1"
         environment["RUNEVIDENCE_ROW_ROOT"] = str(root)
     completed = subprocess.run(
         [sys.executable, "-c", _CHILD, *arguments],
@@ -528,29 +605,41 @@ def _scenarios() -> tuple[Scenario, ...]:
     stats = lambda root: ["stats", str(root)]
     latest_stats = lambda root: ["stats", str(root), "--latest"]
     leaderboard = lambda root: ["leaderboard", str(root), "--metric", "loss", "--direction", "max"]
+    leaderboard_min = lambda root: ["leaderboard", str(root), "--metric", "loss", "--direction", "min"]
     latest_leaderboard = lambda root: [
         "leaderboard", str(root), "--metric", "loss", "--direction", "max", "--latest"
     ]
+    run_member = lambda root, *flags: ["runs", str(root), "--member", "m00002", *flags]
     rows_fixture = lambda path: _rows_fixture(path, SCENARIO_ROWS)
     scenarios = [
         Scenario("compare-text", rows_fixture, lambda root: compare(root) + ["--text"], SCENARIO_ROWS, SCENARIO_ROWS + 132, 132),
         Scenario("compare-json-run", rows_fixture, lambda root: compare(root) + ["--run", "m00001#run-a", "--json"], SCENARIO_ROWS, SCENARIO_ROWS, 0),
         Scenario("compare-latest", rows_fixture, lambda root: latest_compare(root) + ["--json"], SCENARIO_ROWS, SCENARIO_ROWS + 132, 132),
+        Scenario("compare-latest-text", rows_fixture, lambda root: latest_compare(root) + ["--text"], SCENARIO_ROWS, SCENARIO_ROWS + 132, 132),
         Scenario("matrix-text", rows_fixture, lambda root: matrix(root) + ["--text"], SCENARIO_ROWS, SCENARIO_ROWS),
         Scenario("matrix-json", rows_fixture, lambda root: matrix(root) + ["--json"], SCENARIO_ROWS, SCENARIO_ROWS),
         Scenario("matrix-latest", rows_fixture, lambda root: latest_matrix(root) + ["--json"], SCENARIO_ROWS, SCENARIO_ROWS),
+        Scenario("matrix-latest-text", rows_fixture, lambda root: latest_matrix(root) + ["--text"], SCENARIO_ROWS, SCENARIO_ROWS),
         Scenario("stats-text", rows_fixture, lambda root: stats(root) + ["--text"], SCENARIO_ROWS, SCENARIO_ROWS),
         Scenario("stats-json-metric", rows_fixture, lambda root: stats(root) + ["--metric", "loss", "--json"], SCENARIO_ROWS, SCENARIO_ROWS),
         Scenario("stats-latest", rows_fixture, lambda root: latest_stats(root) + ["--json"], SCENARIO_ROWS, SCENARIO_ROWS),
+        Scenario("stats-latest-text", rows_fixture, lambda root: latest_stats(root) + ["--text"], SCENARIO_ROWS, SCENARIO_ROWS),
         Scenario("leaderboard-text", rows_fixture, lambda root: leaderboard(root) + ["--text"], SCENARIO_ROWS, SCENARIO_ROWS),
         Scenario("leaderboard-json", rows_fixture, lambda root: leaderboard(root) + ["--top", "3", "--json"], SCENARIO_ROWS, SCENARIO_ROWS),
+        Scenario("leaderboard-min", rows_fixture, lambda root: leaderboard_min(root) + ["--json"], SCENARIO_ROWS, SCENARIO_ROWS),
         Scenario("leaderboard-latest", rows_fixture, lambda root: latest_leaderboard(root) + ["--json"], SCENARIO_ROWS, SCENARIO_ROWS),
+        Scenario("leaderboard-latest-text", rows_fixture, lambda root: latest_leaderboard(root) + ["--text"], SCENARIO_ROWS, SCENARIO_ROWS),
         Scenario("runs-text", rows_fixture, lambda root: rows(root), SCENARIO_ROWS, SCENARIO_ROWS),
         Scenario("runs-json", rows_fixture, lambda root: rows(root) + ["--json"], SCENARIO_ROWS, SCENARIO_ROWS),
-        Scenario("runs-member", rows_fixture, lambda root: rows(root) + ["--member", "m00002"], SCENARIO_ROWS, SCENARIO_ROWS),
+        Scenario("runs-member", rows_fixture, lambda root: run_member(root), SCENARIO_ROWS, SCENARIO_ROWS),
+        Scenario("runs-member-json", rows_fixture, lambda root: run_member(root, "--json"), SCENARIO_ROWS, SCENARIO_ROWS),
+        Scenario("runs-member-metadata", rows_fixture, lambda root: run_member(root, "--metadata"), SCENARIO_ROWS, SCENARIO_ROWS),
+        Scenario("runs-member-summaries", rows_fixture, lambda root: run_member(root, "--summaries"), SCENARIO_ROWS, SCENARIO_ROWS),
         Scenario("runs-member-unknown", rows_fixture, lambda root: rows(root) + ["--member", "nope"], SCENARIO_ROWS, SCENARIO_ROWS),
+        Scenario("runs-member-unknown-json", rows_fixture, lambda root: rows(root) + ["--member", "nope", "--json"], SCENARIO_ROWS, SCENARIO_ROWS),
         Scenario("runs-metadata", rows_fixture, lambda root: rows(root) + ["--metadata"], SCENARIO_ROWS, SCENARIO_ROWS),
         Scenario("runs-summaries", rows_fixture, lambda root: rows(root) + ["--summaries", "--json"], SCENARIO_ROWS, SCENARIO_ROWS),
+        Scenario("runs-summaries-text", rows_fixture, lambda root: rows(root) + ["--summaries"], SCENARIO_ROWS, SCENARIO_ROWS),
         Scenario("runs-metadata-json", rows_fixture, lambda root: rows(root) + ["--metadata", "--json"], SCENARIO_ROWS, SCENARIO_ROWS),
         Scenario(
             "compare-50",
@@ -699,22 +788,74 @@ def test_positive_control_the_patch_targets_are_real(tmp_path: Path):
 # --- the between-member release pin ----------------------------------------
 
 
-def test_streamed_routes_release_before_the_next_parse(tmp_path: Path):
+PIN_ROUTES = (
+    ("compare", lambda root: ["compare", str(root), "--metric", "loss"], True),
+    ("matrix", lambda root: ["matrix", str(root)], False),
+    ("runs", lambda root: ["runs", str(root), "--metadata", "--summaries", "--json"], False),
+    ("stats", lambda root: ["stats", str(root)], False),
+    (
+        "leaderboard",
+        lambda root: ["leaderboard", str(root), "--metric", "loss", "--direction", "max"],
+        False,
+    ),
+)
+
+
+@pytest.mark.parametrize(
+    "route,arguments,pair_phase", PIN_ROUTES, ids=[item[0] for item in PIN_ROUTES]
+)
+def test_streamed_routes_release_before_the_next_parse(
+    route: str,
+    arguments: Callable[[Path], list[str]],
+    pair_phase: bool,
+    tmp_path: Path,
+):
     """Zero earlier Manifest referents at every stream parse entry, gc disabled."""
     root = tmp_path / "fixture"
     _reset(root)
     _rows_fixture(root, SCENARIO_ROWS)
     result = _invoke(
         REPO,
-        ["matrix", str(root)],
+        arguments(root),
         root=root,
-        count_path=tmp_path / "counts-pin.json",
+        count_path=tmp_path / f"counts-pin-{route}.json",
         forbid_load=True,
         pin=True,
     )
+    assert result.returncode == 0, (route, result.stderr)
+    live = result.counts["entry_live"]
+    assert live[:SCENARIO_ROWS] == [0] * SCENARIO_ROWS, (route, live)
+    if pair_phase:
+        pair_entries = live[SCENARIO_ROWS:]
+        assert pair_entries, (route, live)
+        for index, count in enumerate(pair_entries):
+            expected = 1 if index % 2 else 0
+            assert count == expected, (route, index, count, expected, live[:20])
+    else:
+        assert live == [0] * SCENARIO_ROWS, (route, live)
+    assert result.counts["refs_alive_after"] == 0, (route, result.counts)
+
+
+def test_runs_rows_keep_the_alias_after_the_manifest_dies(tmp_path):
+    """A runs row holds params and metadata by reference while the model is dead."""
+    root = tmp_path / "fixture"
+    _reset(root)
+    _rows_fixture(root, SCENARIO_ROWS)
+    result = _invoke(
+        REPO,
+        ["runs", str(root), "--metadata", "--summaries", "--json"],
+        root=root,
+        count_path=tmp_path / "counts-alias.json",
+        forbid_load=True,
+        alias=True,
+    )
     assert result.returncode == 0, result.stderr
-    assert result.counts["entry_live"] == [0] * SCENARIO_ROWS, result.counts["entry_live"]
-    assert result.counts["refs_alive_after"] == 0, result.counts
+    counts = result.counts
+    assert counts["entry_live"] == [0] * SCENARIO_ROWS, counts["entry_live"]
+    assert counts["refs_alive_after"] == 0, counts
+    assert counts["alias_params"] is True, counts
+    assert counts["alias_metadata"] is True, counts
+    assert counts["alias_summaries"] is True, counts
 
 
 def test_compare_target_parse_holds_one_baseline(tmp_path: Path):
@@ -778,10 +919,11 @@ def _memory_row(root: Path, directory: Path, label: str, large: Path) -> dict:
 
 
 def test_fixed_n_peak_is_the_single_manifest_transient(tmp_path: Path):
-    """One large manifest plus small ones stays within the one-parse band."""
+    """Every member carries the large manifest, yet only one parse is live."""
     large_root = tmp_path / "large"
     _reset(large_root)
-    _rows_fixture(large_root, 10, large_first=True)
+    members = 8
+    _rows_fixture(large_root, members, payload=2_500_000)
     large = large_root / "member-00000" / "runevidence.json"
 
     counts = _memory_row(large_root, tmp_path, "fixed-n", large)
@@ -790,6 +932,20 @@ def test_fixed_n_peak_is_the_single_manifest_transient(tmp_path: Path):
     assert parse_peak and route_peak
     band = max(parse_peak + PIN_BAND_BYTES, 2 * parse_peak)
     assert route_peak <= band, (route_peak, parse_peak, band)
+
+    # Negative control: the same band must reject a stream that keeps every
+    # model in one list, which retention of N large manifests would do.
+    retained = _invoke(
+        REPO,
+        ["stats", str(large_root), "--json"],
+        root=large_root,
+        count_path=tmp_path / "counts-retain.json",
+        forbid_load=True,
+        retain_root=large_root,
+    )
+    assert retained.returncode == 0, retained.stderr
+    assert retained.counts["trac_retain_count"] == members, retained.counts
+    assert retained.counts["trac_retain_peak"] > band, retained.counts
 
     wide_root = tmp_path / "wide"
     _reset(wide_root)
@@ -921,6 +1077,57 @@ def test_every_streamed_route_shares_the_row_builder_and_seam():
     ):
         assert len(_calls(_function(source, name), "_finalize_rows")) == 1, name
     assert len(_calls(_function(source, "_runs_streamed"), "_finalize_rows")) == 0
+
+
+def _mentions_manifest_directly(node: ast.AST) -> bool:
+    """True when a container or name stores the model itself, not a row copy."""
+    if isinstance(node, ast.Name):
+        return node.id == "manifest"
+    if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+        return any(_mentions_manifest_directly(item) for item in node.elts)
+    if isinstance(node, ast.Dict):
+        return any(_mentions_manifest_directly(value) for value in node.values)
+    return False
+
+
+def test_runs_stream_keeps_no_manifest_in_a_container():
+    """The runs stream drops the model each iteration and never stores it."""
+    source = _module_source()
+    function = _function(source, "_runs_streamed")
+    storing = {"append", "extend", "insert", "add", "update", "setdefault"}
+    for node in ast.walk(function):
+        if isinstance(node, ast.Call):
+            name = (
+                node.func.id
+                if isinstance(node.func, ast.Name)
+                else getattr(node.func, "attr", "")
+            )
+            if name in storing:
+                for argument in node.args:
+                    assert not _mentions_manifest_directly(argument), ast.dump(node)
+        if isinstance(node, (ast.Assign, ast.AnnAssign)):
+            assert not _mentions_manifest_directly(node.value), ast.dump(node)
+        if isinstance(node, ast.Return) and node.value is not None:
+            assert not _mentions_manifest_directly(node.value), ast.dump(node)
+        if isinstance(node, (ast.Yield, ast.YieldFrom)):
+            assert not _mentions_manifest_directly(node.value), ast.dump(node)
+    loops = [node for node in ast.walk(function) if isinstance(node, ast.For)]
+    assert any(
+        isinstance(loop.iter, ast.Call)
+        and isinstance(loop.iter.func, ast.Name)
+        and loop.iter.func.id == "_streamed_manifests"
+        for loop in loops
+    ), ast.dump(function)
+    deletes = [
+        node
+        for node in ast.walk(function)
+        if isinstance(node, ast.Delete)
+        and any(
+            isinstance(target, ast.Name) and target.id == "manifest"
+            for target in node.targets
+        )
+    ]
+    assert deletes, "the runs stream must drop the model each iteration"
 
 
 @pytest.mark.parametrize(
