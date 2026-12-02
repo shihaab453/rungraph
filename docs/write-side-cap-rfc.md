@@ -33,9 +33,9 @@ it.
 
 The five authoring routes are `init`, `patch`, `member`, `claim` and `relationship`. The
 `workspace db-import` new-destination path at `workspace_db.py:412-431` is a known fifth writer
-outside this unit (section 9). There is no new cap, text, code or exit; `MAX_WORKSPACE_BYTES`
-stays `16 * 1024 * 1024`, the model limit stays 10,000 members, and no document is trimmed,
-truncated or silently rewritten.
+outside this unit (section 9). There is no new cap, text, code or exit for the size refusal;
+`MAX_WORKSPACE_BYTES` stays `16 * 1024 * 1024`, the model limit stays 10,000 members, and no
+document is trimmed, truncated or silently rewritten.
 
 ## 2. Reproduction
 
@@ -135,9 +135,10 @@ mapping and skips the size comparison for that document; it does not map it to a
 A delivered `init --dry-run` on such a tree exits `0` with its success plan, and it keeps that
 output and exit because the next step is the unchanged dry-run return. A real `init` on the same
 tree still reaches `save_workspace`, whose encode raises the same `UnicodeEncodeError` after the
-lock and, with `--force`, after the `.bak` copy, exactly as delivered. That real-write encoding
-failure is a separate residual outside the size cap, and this unit adds no text, error code or
-exit for it.
+lock and, with `--force`, after the `.bak` copy, exactly as delivered. The exception is uncaught,
+so the real `init` exits `1` with a traceback on stderr and no `rungraph-error` envelope. That
+real-write encoding failure is a separate residual outside the size cap, and the size cap adds no
+new error, text, code or exit for it.
 
 For `patch`, `member`, `claim` and `relationship`, `apply_patch` checks only in the dry-run arm,
 after `_validate_refs` and after the `if not dry_run` decision. It is never before that decision,
@@ -153,8 +154,9 @@ exits `0` for that model while the real save raises, and a delivered `init --dry
 success plan and exits `0` for the unencodable tree while the real `init` raises in
 `save_workspace`. The size check catches `UnicodeEncodeError` on both routes and keeps the
 delivered dry-run output and exit, so this unit introduces no new dry-run failure. The real-write
-encoding failure is a separate residual outside the size cap: it adds no public text or error
-here.
+encoding failure is a separate residual outside the size cap: the real `init` and the real
+authoring writes exit `1` with a traceback and no envelope on the uncaught `UnicodeEncodeError`,
+and the size cap adds no new error, text, code or exit for it.
 
 ## 6. Stale precedence
 
@@ -194,7 +196,8 @@ backup", not "a failed init leaves no backup".
 
 The text is the loader text verbatim, with the constant interpolated:
 `workspace document is larger than 16777216 bytes`. There is no writer-specific text, no new
-error code and no new exit. The existing `_error` mapping (`rungraph_cli.py:81-91`) produces:
+error code and no new exit for the size refusal. The existing `_error` mapping
+(`rungraph_cli.py:81-91`) produces:
 
 | Route | `command` | `error.code` | Exit | Output |
 | --- | --- | --- | --- | --- |
@@ -240,9 +243,10 @@ which the model holds as a surrogate) printing the delivered success plan and ex
 refusal and not a crash; per-command dry-run envelopes for `patch`, `member`, `claim` and
 `relationship`; stale precedence, including under-lock stale plus over-cap; and a lone-surrogate
 metadata model whose `patch --dry-run` keeps its delivered output and exit `0` while the real save
-still raises `UnicodeEncodeError`, recorded as a separate residual with no new public text. The
-real `init` on the unencodable tree keeps its delivered `UnicodeEncodeError` in `save_workspace`
-and is recorded as a residual, not asserted as a new envelope.
+still raises an uncaught `UnicodeEncodeError` and the command exits `1` with no envelope, recorded
+as a separate residual with no new public text. The real `init` on the unencodable tree keeps its
+delivered `UnicodeEncodeError` in `save_workspace`, exits `1` with no envelope, and is recorded as
+a residual, not asserted as a new envelope.
 
 Every authoring route at or below the cap is compared raw against `8e47452` at the same absolute
 path, including file bytes, stdout, stderr and exit.
@@ -300,7 +304,9 @@ figure is a bound and no row extends the 300 MiB or 2.5x claim.
 - The dry-run size check catches `UnicodeEncodeError` on both routes and keeps the delivered
   dry-run output and exit; the real-write encoding failure, including a real `init` that raises in
   `save_workspace` after the lock and, with `--force`, after the `.bak` copy, stays a separate
-  residual outside this unit.
+  residual outside this unit: the uncaught `UnicodeEncodeError` makes the real `init` and the real
+  authoring writes exit `1` with no envelope, and the size cap adds no new error, text, code or
+  exit for it.
 - No cap, exit, text, db-import, budget or delivered assertion changes beyond the new write
   refusal; no silent trim. The docs PR lands first, the feature PR follows after the design
   confirmation, then the six required checks and the code gate with Sol, Opus and DeepSeek, then
