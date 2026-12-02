@@ -280,7 +280,9 @@ text and not `BUSY` (POSIX only, probe 6); `init --dry-run` at cap+1 with exit `
 which the model holds as a surrogate) printing the delivered success plan and exit `0`, not a size
 refusal and not a crash; `init --dry-run` with a surrogate in `--name`; `init --dry-run` with a
 raw-byte surrogate in the workspace directory basename used as the default name, and the real
-write on that basename exiting `1` with `UnicodeEncodeError` and no envelope (POSIX only); and `init --force --dry-run`
+write on that basename exiting `1` with `UnicodeEncodeError` and no envelope (requires a
+filesystem that accepts non-UTF-8 byte pathnames, so it runs on Linux and is skipped on APFS and
+Windows); and `init --force --dry-run`
 where a declared member's preserved manifest filename contains a surrogate, each printing the
 delivered success plan and exit `0`, with the exit-`0` assertion using the JSON plan under the
 default test environment; the real write's `UnicodeEncodeError`, traceback and exit `1` with no
@@ -413,7 +415,7 @@ Delivered in `feat/write-side-cap` against `38a598f` (the squash merge of PR #16
   `55f6b60dc0fffc1f4d5fa8d4e79e8c04427cb7a8`. Most of this note landed in that source and test
   head; the later commits fill in the URL, the section 10 rows and the tested final head, so the
   note is not a separate docs-only follow-up.
-- Merge: merged in PR #166; the merge commit is recorded in the delivery log after merge.
+- Merge: merged in PR #166; the merge commit is recorded after merge.
 - Source files: `src/runevidence/workspace.py` carries the private
   `_refuse_oversized_document` helper, the loader call in place of its inline check, the
   `save_workspace` call and the dry-run arm of `apply_patch`;
@@ -424,7 +426,8 @@ Delivered in `feat/write-side-cap` against `38a598f` (the squash merge of PR #16
   faked-discover `init` run recorded as the gate condition 8 amendment). The default rows
   include the over-cap existing-document `init` precedence pair, the held-lock size-versus-`BUSY`
   row (probe 6, POSIX only), the lone-surrogate `patch` dry-run and real-write pair, and the
-  raw-byte surrogate directory basename pair (POSIX only).
+  raw-byte surrogate directory basename pair (requires a filesystem that accepts non-UTF-8 byte
+  pathnames, so it runs on Linux and is skipped on APFS and Windows).
 - Mutation probes: all nine section 10 probes fail at their named rows, including probe 6 at
   `test_init_size_refusal_precedes_busy_under_a_held_lock`; the pairings are recorded in the
   feature PR and the gate record.
