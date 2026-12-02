@@ -277,7 +277,7 @@ Five module-private functions take the root and the resolved member map: `_compa
 
 The three-run admission series is complete. `stats`, `leaderboard` and canonical `compare` carry
 measured reduction rows: three-run medians on one Linux host with CPython 3.12, each inside the
-control band of the tiny median plus the larger of its three-run spread and 8 MiB, and 2.0 times
+control band of the tiny median plus the larger of its three-run spread and 8 MiB, or 2.0 times
 the tiny median. `stats` measures 8.145 MiB against 4.500 at 1,000 members and 6.586 against
 2.340 at 250; `leaderboard` 8.125 against 4.504 and 6.629 against 2.352; `compare` 8.312 against
 4.574 and 6.543 against 2.527. Plain `runs` passes the band, 7.344 against 5.941 at 1,000 and

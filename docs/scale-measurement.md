@@ -426,7 +426,7 @@ medians on one Linux host with CPython 3.12 are:
 | compare | 1,000 | 8.312 | 4.574 |
 
 Each point passes the control band: the heavy median is at or below the tiny median plus the
-larger of the tiny three-run spread and 8 MiB, and at or below 2.0 times the tiny median. The
+larger of the tiny three-run spread and 8 MiB, or at or below 2.0 times the tiny median. The
 figures are three-run medians on one host and shape, not bounds. The `compare` rows are the
 canonical rows, which take the delivered `unavailable: too-many-pairs` short circuit with 0 pair
 loads, so they measure the streamed initial load, not the pair loop.
