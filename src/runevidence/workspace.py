@@ -452,8 +452,7 @@ def _load_workspace_core(
         data = _read_document(path)
     except OSError as exc:
         raise WorkspaceError(f"cannot read {path}: {exc.strerror or exc}") from None
-    if len(data) > MAX_WORKSPACE_BYTES:
-        raise WorkspaceError(f"workspace document is larger than {MAX_WORKSPACE_BYTES} bytes")
+    _refuse_oversized_document(data)
     try:
         raw = json.loads(data.decode("utf-8"), object_pairs_hook=_no_duplicate_keys, parse_constant=_no_constants)
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -1296,6 +1295,11 @@ def canonical_document(document: Workspace) -> bytes:
     return (json.dumps(document.model_dump(mode="json"), indent=2, ensure_ascii=False) + "\n").encode("utf-8")
 
 
+def _refuse_oversized_document(data: bytes) -> None:
+    if len(data) > MAX_WORKSPACE_BYTES:
+        raise WorkspaceError(f"workspace document is larger than {MAX_WORKSPACE_BYTES} bytes")
+
+
 @contextmanager
 def workspace_lock(root: Path):
     try:
@@ -1325,6 +1329,7 @@ def workspace_lock(root: Path):
 
 def save_workspace(document: Workspace, path: Path, expected_bytes: Optional[bytes]) -> None:
     data = canonical_document(document)
+    _refuse_oversized_document(data)
     if expected_bytes is not None:
         try:
             current = path.read_bytes()
@@ -1524,4 +1529,11 @@ def apply_patch(
             if _read_document(loaded.path) != current:
                 raise _patch_error("stale workspace document; retry")
             save_workspace(document, loaded.path, current)
+    else:
+        try:
+            data = canonical_document(document)
+        except (UnicodeEncodeError, ValueError, RecursionError):
+            pass
+        else:
+            _refuse_oversized_document(data)
     return document

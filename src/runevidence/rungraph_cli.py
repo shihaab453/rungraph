@@ -22,7 +22,9 @@ from .workspace import (
     WorkspaceError,
     _indexed_loaded,
     _load_workspace_core,
+    _refuse_oversized_document,
     apply_patch,
+    canonical_document,
     discover,
     load_workspace,
     save_workspace,
@@ -168,6 +170,16 @@ def cmd_init(args: argparse.Namespace) -> int:
         workspace = Workspace.model_validate(document)
     except Exception as exc:
         return _error("init", "invalid", f"invalid workspace document: {exc}")
+    try:
+        prechecked = canonical_document(workspace)
+    except (UnicodeEncodeError, ValueError, RecursionError):
+        prechecked = None
+    else:
+        try:
+            _refuse_oversized_document(prechecked)
+        except WorkspaceError as exc:
+            return _error("init", "workspace", str(exc))
+    del prechecked
     if args.dry_run:
         if args.json:
             _print_json({"format": "rungraph-init", "version": "0.1", "path": str(path), "members": document["members"], "backup": None, "written": False, "exit_code": 0})
