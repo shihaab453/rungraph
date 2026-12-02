@@ -129,20 +129,23 @@ or staging. When discovery succeeds and the existing document is loadable, `init
 line, and returns exit `2` with `command: "init"` and `error.code: "workspace"`. Without this
 check the dry run would report a plan that the real write cannot execute.
 
-The canonical call can fail before the comparison. The only such failure `init` can hit is a
-discovered member path that is not valid UTF-8, for example `bad\xff`, which arrives in the model
-as a surrogate and makes the encode inside `canonical_document` raise `UnicodeEncodeError`. `init`
-builds a fresh document from discovery and does not carry over workspace metadata, so a value the
-serializer cannot reach is not an `init` case: the authoring and `patch` paragraph below carries
-it. The init pre-check catches that canonical encoding failure separately from the `WorkspaceError`
-mapping and skips the size comparison for that document; it does not map it to a new public error.
-A delivered `init --dry-run` on such a tree exits `0` with its success plan, and it keeps that
-output and exit because the next step is the unchanged dry-run return. A real `init` on the same
-tree still reaches `save_workspace`, whose encode raises the same `UnicodeEncodeError` after the
-lock and, with `--force`, after the `.bak` copy, exactly as delivered. The exception is uncaught,
-so the real `init` exits `1` with a traceback on stderr and no `rungraph-error` envelope. That
-real-write encoding failure is a separate residual outside the size cap, and the size cap adds no
-new error, text, code or exit for it.
+The canonical call can fail before the comparison. Three inputs make `init` hit that failure: a
+discovered member path that is not valid UTF-8, for example `bad\xff`; the workspace name passed
+with `--name`; or the workspace directory basename that `init` uses as the default name when
+`--name` is absent. A non-UTF-8 value in any of the three arrives in the model as a surrogate and
+makes the encode inside `canonical_document` raise `UnicodeEncodeError`. `init` builds a fresh
+document from discovery plus the ID and name and does not carry over workspace metadata, so a
+value the serializer cannot reach is not an `init` case: the 300-deep serialization failure stays
+in the authoring and `patch` paragraph below. The init pre-check catches that canonical encoding
+failure separately from the `WorkspaceError` mapping and skips the size comparison for that
+document; it does not map it to a new public error.
+A delivered `init --dry-run` on such a tree or with such a name exits `0` with its success plan,
+and it keeps that output and exit because the next step is the unchanged dry-run return. A real
+`init` on the same tree or name still reaches `save_workspace`, whose encode raises the same
+`UnicodeEncodeError` after the lock and, with `--force`, after the `.bak` copy, exactly as
+delivered. The exception is uncaught, so the real `init` exits `1` with a traceback on stderr and
+no `rungraph-error` envelope. That real-write encoding failure is a separate residual outside the
+size cap, and the size cap adds no new error, text, code or exit for it.
 
 For `patch`, `member`, `claim` and `relationship`, `apply_patch` checks only in the dry-run arm,
 after `_validate_refs` and after the `if not dry_run` decision. It is never before that decision,
@@ -154,13 +157,14 @@ line. A direct Python call raises `WorkspaceError` instead of producing an envel
 The dry-run size check calls `canonical_document` on both routes, and that call can raise before it
 returns bytes. The failures are a `UnicodeEncodeError` from the encode and the `ValueError` or
 `RecursionError` from `model_dump(mode="json")` for a value the serializer cannot reach, for
-example a maximum serialization depth. On `init` the only reachable case is a discovered member
-path that is not valid UTF-8. On the authoring and `patch` routes the model case is an escaped
-lone surrogate in metadata or a `set-workspace` metadata value nested 300 arrays deep, which makes
+example a maximum serialization depth. On `init` the reachable case is the encoding failure: a
+discovered member path, the `--name` value or the default directory basename that is not valid
+UTF-8. On the authoring and `patch` routes the model case is an escaped lone surrogate in
+metadata or a `set-workspace` metadata value nested 300 arrays deep, which makes
 `model_dump(mode="json")` raise `ValueError: Maximum serialization depth exceeded`. A delivered
 `patch --dry-run` on the 300-deep value exits `0` with its success plan, and a delivered
-`init --dry-run` prints its success plan and exits `0` for the unencodable tree. The size check
-catches the canonical failure around the encode, both `UnicodeEncodeError` and the `ValueError` or
+`init --dry-run` prints its success plan and exits `0` for the unencodable tree or name. The size
+check catches the canonical failure around the encode, both `UnicodeEncodeError` and the `ValueError` or
 `RecursionError` from `model_dump(mode="json")`, skips the size comparison for that document, and
 keeps the delivered dry-run output and exit, so this unit introduces no new dry-run failure for
 either class. Only a document that serialized and encoded successfully reaches the size helper,
@@ -168,8 +172,8 @@ and a size refusal is never swallowed: the catch covers the canonical call only 
 to the delivered dry-run plan. The helper does not catch `Exception` broadly and re-raises nothing
 new. The real-write serialization or encoding failure is a separate residual outside the size cap:
 a real `patch` on the 300-deep value exits `1` with the `ValueError` and no envelope, and a real
-`init` on the unencodable tree exits `1` with a traceback and no envelope, exactly as delivered.
-The size cap adds no new error, text, code or exit for either. Exit `1` is the general
+`init` on the unencodable tree or name exits `1` with a traceback and no envelope, exactly as
+delivered. The size cap adds no new error, text, code or exit for either. Exit `1` is the general
 unhandled-exception path, not serialization or encoding alone: the authoring commands catch only
 `WorkspaceError`, so a readable workspace in a non-writable directory leaves the staging-file
 `PermissionError` uncaught and exits `1` with a traceback and no envelope. `init` catches a staging
@@ -257,7 +261,10 @@ with no document and no staging; exists-without-force precedence over size once 
 succeeds; `init --dry-run` at cap+1 with exit `2`, `init`/`workspace`, and no success output;
 `init --dry-run` over a discovered member path that is not valid UTF-8 (for example `bad\xff`,
 which the model holds as a surrogate) printing the delivered success plan and exit `0`, not a size
-refusal and not a crash; per-command dry-run envelopes for `patch`, `member`, `claim` and
+refusal and not a crash; `init --dry-run` with a surrogate in `--name`, and optionally in the
+workspace directory basename used as the default name, printing the delivered success plan and
+exit `0`, with the real write's `UnicodeEncodeError`, traceback and exit `1` with no envelope
+recorded as a residual; per-command dry-run envelopes for `patch`, `member`, `claim` and
 `relationship`; stale precedence, including under-lock stale plus over-cap; a `patch --dry-run`
 row for a model-valid `set-workspace` metadata value nested 300 arrays deep, whose
 `model_dump(mode="json")` raises `ValueError: Maximum serialization depth exceeded`, where the
@@ -319,7 +326,7 @@ figure is a bound and no row extends the 300 MiB or 2.5x claim.
   straddle writes cap-1 and cap byte-identically and refuses cap+1, leaving no staging.
 - All five authoring routes refuse an over-cap result with the envelope and exit in section 8. The
   dry-run acceptance is scoped to both routes: the `init` dry run refuses an over-cap document,
-  but an `init` dry run on a document that cannot be canonically encoded keeps the
+  but an `init` dry run on a document or name that cannot be canonically encoded keeps the
   delivered success plan and exit `0`; the authoring dry run refuses an over-cap result, but the
   lone-surrogate model and the model-valid 300-deep metadata model keep the delivered output and
   exit `0`. No other dry-run behavior changes.
@@ -337,9 +344,10 @@ figure is a bound and no row extends the 300 MiB or 2.5x claim.
   both routes, and keeps the delivered dry-run output and exit. Only a document that serialized
   and encoded successfully reaches the size helper, and a size refusal is never swallowed. The
   no-new-dry-run-failure claim therefore covers both serialization and encoding failures, scoped
-  by route: `init` reaches only the encoding failure, because it builds the document from
-  discovery and carries no workspace metadata, and authoring and `patch` reach both. The
-  real-write serialization or encoding failure, including a real `init` that raises the
+  by route: `init` reaches only the encoding failure, from a discovered path, the `--name` value
+  or the default directory basename that is not valid UTF-8, because it builds the document from
+  discovery and the name and carries no workspace metadata, and authoring and `patch` reach both.
+  The real-write serialization or encoding failure, including a real `init` that raises the
   `UnicodeEncodeError` in `save_workspace` after the lock and, with `--force`, after the `.bak`
   copy, stays a separate residual outside this unit: the uncaught error makes the real `init` and
   the real authoring writes exit `1` with no envelope, and the size cap adds no new error, text,

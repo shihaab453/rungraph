@@ -46,14 +46,16 @@ command `init` with `error.code: "workspace"` and exits `2`. The check is before
 discovery succeeds and the existing document is loadable, `init` without `--force` reports
 `exists` before size; an existing over-cap document fails in discovery first.
 `init --dry-run` refuses the same way instead of printing a success plan. The check applies to a
-document that the canonical serializer and encoder can handle. On `init` the only such failure is a
-discovered path that is not valid UTF-8, which makes the encode raise; `init --dry-run` then keeps
-its delivered success plan and exit `0` instead of refusing, while a real `init` raises that
-`UnicodeEncodeError` after the lock and, with `--force`, the `.bak` copy, a separate residual
-outside the size cap. `init` builds a fresh document from discovery and does not carry over
-workspace metadata, so the serializer depth case is an authoring and `patch` failure, not an `init`
-one; the Authoring section states it. A real write at or below the cap holds the workspace lock,
-writes one canonical document through an atomic replace, and only then reports success. Until the
+document that the canonical serializer and encoder can handle. On `init` such a failure is a
+discovered path, the workspace name passed with `--name`, or the workspace directory basename used
+as the default name, that is not valid UTF-8; each becomes a surrogate and makes the encode raise.
+`init --dry-run` then keeps its delivered success plan and exit `0` instead of refusing, while a
+real `init` raises that `UnicodeEncodeError` after the lock and, with `--force`, the `.bak` copy,
+a separate residual outside the size cap. `init` builds a fresh document from discovery and does
+not carry over workspace metadata, so the serializer depth case is an authoring and `patch`
+failure, not an `init` one; the Authoring section states it. A real write at or below the cap
+holds the workspace lock, writes one canonical document through an atomic replace, and only then
+reports success. Until the
 write-side cap change lands, an over-cap authoring write still succeeds and the next loader refuses
 the result.
 A successful `--force` copy is kept if the subsequent write fails; a `copy2` failure can leave a
@@ -238,9 +240,10 @@ for a `rungraph-<command>` envelope with `version: "0.1"` and `exit_code`. `comp
 | `patch`/`member`/`claim`/`relationship` | written or dry-run | unhandled exception (exit 1, no envelope), for example a serialization or encoding failure, or a staging permission failure | refusal, stale SHA, unreadable file, over-cap document (write-side cap change) |
 
 The size refusal is exit `2` with a `rungraph-error` envelope. An uncaught canonical encoding
-failure exits `1` with a traceback and no envelope for `init`: a discovered member path that is
-not valid UTF-8 becomes a surrogate and raises `UnicodeEncodeError` on the encode. The authoring
-commands can also fail to serialize a value: a `ValueError` or `RecursionError` from
+failure exits `1` with a traceback and no envelope for `init`: a discovered member path, the
+`--name` value, or the default directory basename, that is not valid UTF-8 becomes a surrogate and
+raises `UnicodeEncodeError` on the encode. The authoring commands can also fail to serialize a
+value: a `ValueError` or `RecursionError` from
 `model_dump(mode="json")` for a value nested beyond the serializer's depth, for example a
 `set-workspace` metadata value nested 300 arrays deep, exits `1` with a traceback and no
 envelope. `init` builds its document from discovery and carries no workspace metadata, so that
