@@ -268,9 +268,10 @@ list, the error order, the JSON and the exit codes are unchanged. No memory boun
 
 `compare`, `matrix`, `runs`, `stats` and `leaderboard` read, parse and release one member
 manifest at a time instead of retaining the full manifest set, so the initial member load is
-streamed. Only `stats` carries a measured reduction row in this unit, and it is one run, not a
-bound; the other four routes are unclaimed and record-only. The output, ordering, errors, exit
-codes and JSON are unchanged, and no memory bound is claimed.
+streamed. `stats`, `leaderboard` and `compare` carry measured reduction rows as three-run medians
+on one Linux host, not bounds; plain `runs`, `matrix` and both `runs --metadata` emitters are
+unclaimed and record-only. The output, ordering, errors, exit codes and JSON are unchanged, and
+no memory bound is claimed.
 
 `db-check` and `db-export` read the workspace document and resolve member paths, but they do not
 read member manifests. The cache bytes, the `db-check` payload, stdout, stderr and exit codes are

@@ -56,8 +56,8 @@ platform bounds, F3 and B6, listed under Limitations.
   peak or ratio bound.
   The 19 row-route nodes, `stats`, `leaderboard`, `compare`, `matrix` and `runs` over the
   heavy and tiny fixtures, are opt-in and record-only under `RUNEVIDENCE_SCALE_ROW_ROUTE=1`.
-  Only the `stats` rows carry a one-run measured reduction, inside the 8 MiB band, and no
-  row asserts or claims a bound.
+  The `stats`, `leaderboard` and `compare` rows carry three-run median reductions, each inside
+  the 8 MiB control band, and no row asserts or claims a bound.
   `docs/scale-measurement.md` records the method,
   its Linux-only limit and the budgets (F4 acceptance: `docs/product-completion.md:129`). The
   vectors run in the separate advisory `scale memory` job, not in the default suite.

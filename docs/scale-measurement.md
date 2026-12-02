@@ -34,8 +34,9 @@ and **wall time of exactly one operation** at these limits:
 The claim is deliberately narrow: on Linux, for these four families, peak
 additional resident memory stays under 300 MB and, where the input dominates,
 under 2.5 times the input. The V5 declared-load, V6 declared-db and V7 row-route
-families are record-only: they assert no peak or ratio bound and are not covered
-by that claim. This page
+families assert no peak or ratio bound and are not covered by that claim. The V7
+row-route family does carry measured reduction medians for `stats`, `leaderboard`
+and canonical `compare`, labelled as medians on one host, not as bounds. This page
 makes no claim about 10,000-member wall time, macOS or Windows, a general
 memory profile, throughput, or CPU time.
 
@@ -412,29 +413,40 @@ nodes). The four-node rows use a 60 s preparation budget and a 120 s operation d
 single-large and near-cap rows use a 60 s preparation budget and a 180 s operation deadline,
 so the child allowance is 220 s or 280 s.
 
-Only `stats` carries measured reduction rows in this unit, and they are one run, not a
-three-run median:
+`stats`, `leaderboard` and canonical `compare` carry measured reduction rows. The three-run
+medians on one Linux host with CPython 3.12 are:
 
-| Route | Fixture | Members | Delta (MiB) |
-| --- | --- | ---: | ---: |
-| stats | heavy | 1,000 | 7.918 |
-| stats | tiny | 1,000 | 4.578 |
+| Route | Members | Heavy (MiB) | Tiny (MiB) |
+| --- | ---: | ---: | ---: |
+| stats | 250 | 6.586 | 2.340 |
+| stats | 1,000 | 8.145 | 4.500 |
+| leaderboard | 250 | 6.629 | 2.352 |
+| leaderboard | 1,000 | 8.125 | 4.504 |
+| compare | 250 | 6.543 | 2.527 |
+| compare | 1,000 | 8.312 | 4.574 |
 
-The heavy row sits inside the RFC 6 band against its same-route control: `4.578 + 8.000 =
-12.578` MiB, and 2.0 times the control is 9.156 MiB. Both limbs hold. The figure is one run
-on this fixture, it is labelled one-run, and it is not a bound. `compare`, `leaderboard` and
-plain `runs` are streamed and parity-proven but unclaimed and record-only; this page records
-no reduction for them. `matrix` and both `runs --metadata` emitters are record-only as well.
-The three payload rows record about 97 MiB with about 32.8 MB of output, which is why plain
-`runs` stays out of the claim until its own three-run series passes. The near-cap pair
-records 1,503.793 MiB in one run, below the about 1,690 MiB cap arithmetic and not a
-measurement of that arithmetic.
+Each point passes the control band: the heavy median is at or below the tiny median plus the
+larger of the tiny three-run spread and 8 MiB, and at or below 2.0 times the tiny median. The
+figures are three-run medians on one host and shape, not bounds. The `compare` rows are the
+canonical rows, which take the delivered `unavailable: too-many-pairs` short circuit with 0 pair
+loads, so they measure the streamed initial load, not the pair loop.
+
+Plain `runs` passes the band at both points, 7.344 MiB against 5.941 at 1,000 and 5.473 against
+2.777 at 250, but it stays record-only. The `params`, `conditions` and `--summaries` arms measure
+97.2 to 97.5 MiB against a 2.816 MiB no-payload control, so about 94.5 MiB is retained across the
+row and the emitter, and the route cannot carry the claim. `matrix` and both `runs --metadata`
+emitters are record-only as well.
+
+The compare near-cap pair is record-only at 1,502.453 MiB with 2 reads, 4 parses and 2 loads.
+The single-large arm measures 135.859 MiB at 20 members against 135.809 MiB at 1, which shows
+the one-parse transient rather than 20 times the manifest bytes. No bound is claimed, and the
+four-family 300 MiB or 2.5x claim is not extended to these routes.
 
 The row cost is re-derived on the canonical heavy shape: 0.277 and 0.274 KiB per result with
 the manifests resident, and 0.316 and 0.297 KiB per result after the model is released, with
 `stats` adding 0.0095 and 0.0007 KiB per result. The re-derived figure is about 0.28 to 0.32
-KiB per result, which replaces the earlier 0.23 and 0.24 KiB per-result probes. Only `stats`
-is admitted on these probes; no route is admitted on the earlier figures.
+KiB per result, which replaces the earlier 0.23 and 0.24 KiB per-result probes. The admitted
+routes rest on the three-run medians above; no route is admitted on the earlier figures.
 
 ## 4. Budgets
 

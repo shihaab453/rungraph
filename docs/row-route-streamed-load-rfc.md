@@ -275,10 +275,21 @@ Five module-private functions take the root and the resolved member map: `_compa
 
 ### 11.5 Claim, record-only rows and row cost
 
-Only `stats` carries a measured reduction row in this unit: at 1,000 members the heavy fixture measures 7.918 MiB against 4.578 MiB on the matching tiny fixture, one run, inside the 8 MiB band, labelled one-run and not a bound. `compare`, `leaderboard` and plain `runs` are streamed and parity-proven but unclaimed and record-only; `matrix` and both `runs --metadata` emitters are record-only. The 19 row-route scale rows are opt-in under `RUNEVIDENCE_SCALE_ROW_ROUTE=1` and assert no peak or ratio bound. The row cost re-derived on the canonical heavy shape is about 0.28 to 0.32 KiB per result, replacing the earlier 0.23 and 0.24 KiB probes.
+The three-run admission series is complete. `stats`, `leaderboard` and canonical `compare` carry
+measured reduction rows: three-run medians on one Linux host with CPython 3.12, each inside the
+control band of the tiny median plus the larger of its three-run spread and 8 MiB, and 2.0 times
+the tiny median. `stats` measures 8.145 MiB against 4.500 at 1,000 members and 6.586 against
+2.340 at 250; `leaderboard` 8.125 against 4.504 and 6.629 against 2.352; `compare` 8.312 against
+4.574 and 6.543 against 2.527. Plain `runs` passes the band, 7.344 against 5.941 at 1,000 and
+5.473 against 2.777 at 250, but stays record-only: its `params`, `conditions` and `--summaries`
+arms measure 97.2 to 97.5 MiB against a 2.816 MiB control, about 94.5 MiB retained, so the route
+cannot carry the claim. `matrix` and both `runs --metadata` emitters are record-only. The 19
+row-route scale rows are opt-in under `RUNEVIDENCE_SCALE_ROW_ROUTE=1` and assert no peak or ratio
+bound. The row cost re-derived on the canonical heavy shape is about 0.28 to 0.32 KiB per result,
+replacing the earlier 0.23 and 0.24 KiB probes.
 
 ### 11.6 CI budget and queued qualification
 
 The 753 s arithmetic in section 6 is superseded by the measured figures: the slowest test step is 672 s and the slowest job about 775 s, leaving about 125 s of the 900 s default job limit. The job stays at 15 minutes, and the 80-minute advisory job and its 3,770 s of 4,800 s allocation are unchanged.
 
-The three-run series and the payload-arm qualification are queued post-merge. `compare`, `leaderboard` and plain `runs` remain unclaimed until their own measurements pass, and no route is claimed by analogy or by parity alone. The four-family 300 MiB or 2.5x claim in `docs/scale-measurement.md` is not extended to these routes.
+The three-run admission series is complete (section 11.5). `stats`, `leaderboard` and canonical `compare` are admitted; plain `runs` stays record-only because its payload arms block it; and no route is claimed by analogy or by parity alone. The four-family 300 MiB or 2.5x claim in `docs/scale-measurement.md` is not extended to these routes.
