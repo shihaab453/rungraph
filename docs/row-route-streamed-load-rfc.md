@@ -6,9 +6,9 @@ Status: design proposal, documentation only. Nothing is implemented by this docu
 
 This is one RFC for direction A, progressive per-route admission. The streamed initial load is applied to all five row routes (`compare`, `matrix`, `runs`, `stats`, `leaderboard`), so the code change is uniform. The measured memory-reduction claim is narrower than the code change: it is carried only by `stats`, `leaderboard`, `compare` and plain `runs`. Plain `runs` joins the claim last, only after the `params` and `conditions` placement arms in section 7. `matrix` is record-only, with its groups times distinct metric names cell term named and left unbounded. Both `runs --metadata` emitters are record-only, with the alias-plus-emitter term named and left unbounded.
 
-The change is a call-site and private-helper change. Each route calls the existing private `_load_workspace_core`, iterates the resolved members in declaration order, reads and parses one member manifest at a time, builds that route's rows, and releases the model before the next member. No route retains the full `Manifest` mapping. The resolved member map stays complete because `compare` needs `manifest_path` for its pairwise rereads and `runs` needs the ids for its member check.
+The change is a call-site and private-helper change. Each route calls the existing private `_load_workspace_core`, iterates the resolved members in declaration order, reads and parses one member manifest at a time, builds that route's rows, and releases the model and its source bytes before the next member is read. The generator drops the yielded model and source after the yield, and the caller drops its loop variable at the end of each iteration, so the previous model is dead before the next parse begins. The memory term is one resident model plus one parse transient, not one parsed manifest (section 5). No route retains the full `Manifest` mapping. The resolved member map stays complete because `compare` needs `manifest_path` for its pairwise rereads and `runs` needs the ids for its member check.
 
-There is no cap, refusal, refusal text, exit-code change, flag, schema, cache, export, writer, release, authority or public API change. `load_workspace` and `LoadedWorkspace` keep their signature, return type and shape. `docs/scale-measurement.md` keeps its four-family claim and this document does not extend it to these routes.
+A route that fails parity keeps its `load_workspace` call in this unit and is not shipped as a parity-broken streamed route (sections 4.1 and 7). There is no cap, refusal, refusal text, exit-code change, flag, schema, cache, export, writer, release, authority or public API change. `load_workspace` and `LoadedWorkspace` keep their signature, return type and shape. `docs/scale-measurement.md` keeps its four-family claim and this document does not extend it to these routes.
 
 ## 2. Evidence
 
@@ -20,7 +20,6 @@ The canonical heavy fixture is 1,000 declared members at depth 1, paths `member-
 | The same routes at 250 members | about 349.3 | Measured, three-run medians |
 | 1,000 to 250 ratio | 3.984 to 3.987 against 4.000 | Measured, derived |
 | Payload-free 175-byte arm at 1,000: compare, matrix, stats, leaderboard, runs | 7.48, 7.39, 6.49, 6.44, 8.21 MiB | Measured, three-run medians |
-| Row cost per result | about 0.23 KiB, plus about 0.24 KiB per result for `stats` | Measured and derived, to be re-derived on the canonical shape |
 | One 37 MiB, 600,000-result manifest | 609 MiB peak | Measured, one-run |
 | Arithmetic at the 50 MiB `MAX_FILE_BYTES` cap | about 820 MiB | Arithmetic |
 | Matrix cell | about 1.05 KiB per value cell, about 193 B per missing cell | Measured from the control |
@@ -33,7 +32,7 @@ The canonical heavy fixture is 1,000 declared members at depth 1, paths `member-
 
 The uniform 1.385 MiB per member term is the retained `Manifest` model, not the route. The payload-free arm is the core-plus-rows class and is the basis for expecting a streamed route to land near it, but it is an inference about the streamed route, not a measurement of it. Section 7 measures the streamed code itself.
 
-Two falsifier shapes constrain what the evidence means. At fixed N, a row-heavy manifest set must show a peak set by the largest single manifest parse, not by N times manifest bytes; if it scales with N times bytes, the mapping is still retained. The single-large-manifest arm uses a manifest near the 50 MiB file cap with many results, and the near-cap `compare` arm uses at least two matching metric rows from that same manifest, so a pair is live and two parsed models can be resident. The near-cap compare figure is arithmetic until it is measured.
+Two falsifier shapes constrain what the evidence means. At fixed N, a row-heavy manifest set must show a peak set by the largest single manifest parse, not by N times manifest bytes; if it scales with N times bytes, the mapping is still retained. Section 6 names the metric and the pass rule. The single-large-manifest arm uses a manifest near the 50 MiB file cap with many results, and the near-cap `compare` arm uses at least two matching metric rows from that same manifest, so a pair is live. The pair term is a resident baseline model plus the target's full parse transient plus the bridge projection, not two parsed models. The near-cap pair total is not computed (section 4.2).
 
 ## 3. Mechanism
 
@@ -53,9 +52,20 @@ def _streamed_manifests(root, members):
         except (ManifestLoadError, OSError, ValueError):
             continue
         yield item, manifest
+        del manifest, source, _digest
+```
+
+The caller consumes it with a matching release:
+
+```
+for item, manifest in _streamed_manifests(root, members):
+    rows.extend(_manifest_rows(item.member, manifest))
+    del manifest, item
 ```
 
 `members` is the resolved map returned by `_load_workspace_core`. Its insertion order is the document's declaration order, because `_resolve_members` walks `document.members` in that order. The generator makes exactly one `read_member_manifest` and one `parse_manifest_source` call per resolved member, in that order. The caught tuple is the same `(ManifestLoadError, OSError, ValueError)` as `load_workspace`. A member whose manifest fails is skipped, exactly as `value_rows` and `runs_data` skip `item.manifest is None` today.
+
+The `del` after the yield runs when the caller asks for the next member, and the caller's `del` runs at the end of each iteration, so both references to the previous model and its source bytes are gone before the next read and parse begin. Without those two releases the generator would keep `manifest` and `source` alive across the yield and the caller would keep its loop variable, so the previous model and source would be resident during the next parse.
 
 Each resolved `LoadedMember` keeps `member`, `folder`, `manifest_path`, a `None` manifest, a `None` digest and a `None` error. The core already returns them that way. The streamed pass never writes `item.manifest`, so the map holds no model and no digest.
 
@@ -63,33 +73,33 @@ Each resolved `LoadedMember` keeps `member`, `folder`, `manifest_path`, a `None`
 
 Add one private function per route, all in `workspace_consumers.py`, each taking `root` and `members`:
 
-- `_compare_streamed(root, members, metric, run, *, latest)` collects the same six-scalar `value_rows` dicts member by member, applies `_latest_rows` when requested, then runs the existing post-filter body of `compare_data` over the rows and the full `members` map. The pairwise loop is unchanged and uses `left_member.manifest_path` and `right_member.manifest_path`.
-- `_matrix_streamed(root, members, *, latest)` collects the same rows, then runs the existing `matrix_data` body: `metrics = sorted({row["name"] ...})`, `grouped` by `(member, run)`, then `sorted(grouped.items())` and `for metric in metrics`.
-- `_stats_streamed(root, members, metric, *, latest)` collects the same rows, filters `metric`, then calls `stats_from_rows`.
-- `_leaderboard_streamed(root, members, metric, direction, top, *, latest)` collects the same rows, filters, sorts, ranks and slices to `top`.
-- `_runs_streamed(root, members, member, *, include_metadata, include_summaries)` reads and parses every one of the N members, calls `inventory_rows` for each, keeps rows only for the requested member when `member` is set, then sorts by `(member, run)`.
+- `_compare_streamed(root, members, metric, run, *, latest)` collects the same six-scalar `value_rows` dicts member by member, applies `_latest_rows` first on the full row list when requested, then filters by `metric` and optional `run`, then runs the existing post-filter body of `compare_data` over the rows and the full `members` map. The pairwise loop is unchanged and uses `left_member.manifest_path` and `right_member.manifest_path`.
+- `_matrix_streamed(root, members, *, latest)` collects the same rows, applies `_latest_rows` first on the full row list when requested, then runs the existing `matrix_data` body: `metrics = sorted({row["name"] ...})`, `grouped` by `(member, run)`, then `sorted(grouped.items())` and `for metric in metrics`.
+- `_stats_streamed(root, members, metric, *, latest)` collects the same rows, applies `_latest_rows` first on the full row list when requested, filters `metric`, then calls `stats_from_rows`.
+- `_leaderboard_streamed(root, members, metric, direction, top, *, latest)` collects the same rows, applies `_latest_rows` first on the full row list when requested, then filters `metric`, sorts, ranks and slices to `top`.
+- `_runs_streamed(root, members, member, *, include_metadata, include_summaries)` reads and parses every one of the N members, calls `inventory_rows` only for members that pass the member filter, keeps the resulting rows, then sorts by `(member, run)`.
 
-The public `value_rows`, `compare_data`, `matrix_data`, `stats_data`, `leaderboard_data` and `runs_data` keep their signatures and behavior. Factor the row-to-envelope bodies into private helpers that both the public function and the streamed function call, so there is one row-shape body per route and no copied emitter logic. The CLI `cmd_compare`, `cmd_matrix`, `cmd_runs`, `cmd_stats` and `cmd_leaderboard` bodies change only at the loader call: call `_load_workspace_core(Path(args.root))`, then the route's private streamed function.
+The public `value_rows`, `compare_data`, `matrix_data`, `stats_data`, `leaderboard_data` and `runs_data` keep their signatures and behavior. Factor the six-key per-result dict body at `workspace_consumers.py:244-255` into one private per-manifest builder that both `value_rows` and the streamed functions call, and factor the row-to-envelope bodies into private helpers that both the public function and the streamed function call. That gives one per-result body and one row-shape body per route, with no copied emitter logic. The CLI `cmd_compare`, `cmd_matrix`, `cmd_runs`, `cmd_stats` and `cmd_leaderboard` bodies change only at the loader call: call `_load_workspace_core(Path(args.root))`, then the route's private streamed function. `cmd_runs` performs the unknown-member check after the stream and before emission.
 
 ### 3.3 Exact rows and release point
 
 | Route | Row built from one member | Retained after release |
 | --- | --- | --- |
-| `compare` | one six-scalar dict per result, filter by metric and optional run, then `_latest_rows` if asked; pair dicts are built later from rereads | rows and pair dicts; no model |
-| `matrix` | one six-scalar dict per result, then `(member, run)` groups and one cell per metric, missing combinations included | rows and cells; no model |
-| `stats` | one six-scalar dict per result, then `stats_from_rows` aggregates | rows and aggregates; no model |
-| `leaderboard` | one six-scalar dict per result, filtered, sorted, ranked and sliced to `top` | rows up to `top`; no model |
-| `runs` | one `inventory_rows` row per run, with counts and the declared fields | rows, plus `params` and optional `metadata` by reference |
+| `compare` | one six-scalar dict per result; `_latest_rows` first on the full row list, then filter by metric and optional run; pair dicts are built later from rereads | rows and pair dicts; no model |
+| `matrix` | one six-scalar dict per result; `_latest_rows` first on the full row list if asked, then `(member, run)` groups and one cell per metric, missing combinations included | rows and cells; no model |
+| `stats` | one six-scalar dict per result; `_latest_rows` first on the full row list if asked, then the metric filter, then `stats_from_rows` aggregates | rows and aggregates; no model |
+| `leaderboard` | one six-scalar dict per result; `_latest_rows` first on the full row list if asked, then the metric filter, sort, rank and slice to `top` | rows up to `top`; no model |
+| `runs` | one `inventory_rows` row per run for each member that passes the member filter, with counts and the declared fields | rows, plus `params` and optional `metadata` by reference |
 
 ### 3.4 Where the model is released
 
-The route function does not store the model in any list, dict, closure or return value. `compare`, `matrix`, `stats` and `leaderboard` rows hold copies: `_json_value(result.value)` and five scalar fields. `runs` rows hold `params` by reference, a `model_dump` copy of `conditions`, the `started_at` string, and `metadata` by reference only when `--metadata` is set. The loop variable is deleted and the generator exhausted before the route's emission or `compare`'s pairwise pass, so no parsed model survives into output. Sub-objects aliased by a `runs` row can survive; the `Manifest` object itself does not. That distinction is what the alias-aware pin in section 6 tests.
+The route function does not store the model in any list, dict, closure or return value. `compare`, `matrix`, `stats` and `leaderboard` rows hold copies: `_json_value(result.value)` and five scalar fields. `runs` rows hold `params` by reference, a `model_dump` copy of `conditions`, the `started_at` string, and `metadata` by reference only when `--metadata` is set. The generator deletes `manifest`, `source` and `_digest` after the yield, and the caller deletes `manifest` and `item` at the end of each iteration, so the model and its source bytes are dead before the next member is read and parsed. The loop variable is deleted and the generator exhausted before the route's emission or `compare`'s pairwise pass, so no parsed model survives into output. Sub-objects aliased by a `runs` row can survive; the `Manifest` object itself does not. The between-member pin in section 6 wraps `parse_manifest_source` and asserts at each call that every `Manifest` returned earlier is already dead, with gc disabled and no `gc.collect()`. That distinction is what the alias-aware target tests.
 
 ### 3.5 Route rules that do not change
 
 - `compare` keeps 1,225 pair calls, 2,450 `load_manifest` and 2,500 parses at 50 rows, the `len(out) > 50` short circuit that emits `unavailable: too-many-pairs`, baseline-before-target rereads, and the per-pair exception swallow.
-- `runs --member` reads all N members and parses all N, then filters, then performs the unknown-member check. Skipping members would change the read count and the I/O trace, so it is forbidden.
-- `--latest` is member-local. `_latest_rows` groups on `(member, run, base name)`, so no group spans members; applying it per member or once after the stream gives identical rows.
+- `runs --member` reads and parses all N members, calls `inventory_rows` only for members that pass the member filter, then `cmd_runs` performs the unknown-member check after the stream and before emission. Skipping reads would change the read count and the I/O trace, so it is forbidden.
+- `--latest` is member-local. `_latest_rows` runs on the full row list before the metric and optional run filters for `compare`, `stats` and `leaderboard`, and before grouping for `matrix`, matching `value_rows(latest=...)` followed by the filter in the current code. `_latest_rows` groups on `(member, run, base name)`, so no group spans members; applying it per member or once after the stream gives identical rows.
 - `matrix` uses the same stream but remains record-only for the claim because its cells are `groups times distinct metric names`, with a cell for every missing combination.
 
 ## 4. Behavior preservation
@@ -98,6 +108,8 @@ The route function does not store the model in any list, dict, closure or return
 
 For every route and flag combination that completes on the base, the head must be byte-identical in raw stdout, raw stderr and exit code, at the same absolute fixture path. "Raw" means bytes, not decoded text, so newline translation and encoding are exercised. The definition also covers ordered I/O traces and unchanged input bytes. These routes write no files, so no written-byte comparison is in scope.
 
+Byte identity is scoped to runs that do not exhaust resources. `MemoryError` is a subclass of `Exception`, and both the `compare` pair loop in `workspace_consumers.py` and the comparability boundary in `run_comparability.py` swallow it into `unavailable`. A base run that emits `unavailable` under memory pressure may therefore print real statuses on the head, because the streamed load leaves enough memory for the pair to complete. That difference is a disclosed removal of a resource-exhaustion symptom, not a parity failure, and it is outside the byte-identity scope.
+
 The comparison preserves:
 
 - the core-first refusal order: document read, `MAX_WORKSPACE_BYTES` check, JSON decode and hooks, validation, `_resolve_members`, then member reads;
@@ -105,26 +117,26 @@ The comparison preserves:
 - the resolved map, including ids, `member`, `folder` and `manifest_path`, in declaration order;
 - declaration read order and per-route emit order, including JSON key order through the untouched `_print_json`.
 
-A row that fails parity stops that route's admission. A row that completes on the base but crashes on the head is a regression, not a disclosed removal.
+A row that fails parity stops that route's admission. That route keeps its `load_workspace` call in this unit and is not shipped as a parity-broken streamed route; no other route inherits its claim or its scope. A row that completes on the base but crashes on the head is a regression, not a disclosed removal.
 
 ### 4.2 Compare and runs specifics
 
-`compare` keeps the 50-row pairwise arm and the 51-row unavailable boundary. At 50 rows it still makes 1,225 pairs, 2,450 baseline and target loads, and 2,500 parses; the 51st matching row still short-circuits before any pair call. Baseline is loaded before target, and a baseline load failure still short-circuits the target load. The near-cap row uses a manifest near the 50 MiB cap with at least two matching rows from the same manifest, so the pair term and two parsed models are live.
+`compare` keeps the 50-row pairwise arm and the 51-row unavailable boundary. At 50 rows it still makes 1,225 pairs, 2,450 baseline and target loads, and 2,500 parses; the 51st matching row still short-circuits before any pair call. Baseline is loaded before target, and a baseline load failure still short-circuits the target load. The near-cap row uses a manifest near the 50 MiB cap with at least two matching rows from the same manifest, so a pair is live. The pair term is a resident baseline model, plus the target's full parse transient, plus the bridge projection, not two parsed models. Pair rereads go through `load_manifest`, whose `Path.read_bytes()` has no size cap; `MAX_FILE_BYTES` limits the pair term only by inference from the earlier capped read in the stream, not by a check on the reread. The near-cap pair total is not computed: the target parse transient alone is about 820 MiB arithmetic at the cap, and the resident baseline model and the bridge projection have no measured split, so no total is stated.
 
-`runs` keeps N member reads, then the unknown-member check, then the rows. The `--member`, `--metadata`, `--summaries`, `--json` and text combinations keep their current output, including the 240 and 80 character text truncations and the full-object serialization before truncation.
+`runs` keeps N member reads and N parses, calls `inventory_rows` only for members that pass the member filter, then performs the unknown-member check after the stream and before emission, then emits. The `--member`, `--metadata`, `--summaries`, `--json` and text combinations keep their current output, including the 240 and 80 character text truncations and the full-object serialization before truncation.
 
 ### 4.3 Matrix cell order and the removed crash class
 
 `matrix` cell order is the byte-identity trap: cells are emitted by `sorted(grouped.items())` and then by the sorted metric list, with a cell for a missing combination. The streamed pass must feed the same row order and the same metric universe. Because this RFC does not admit `matrix` to the memory claim, a matrix ordering failure stops matrix parity but does not stop the other routes. It is still a parity failure for matrix.
 
-The removed crash class is the uncaught resource-exhaustion class, of which `MemoryError` is the example, not the whole list. `parse_manifest_source` converts `RecursionError` to `ManifestLoadError`, so a deeply nested manifest is caught by the loop and is not an example of this class. On the streamed routes those allocations do not occur, so a shape that crashed on the base may now complete. The class does not include the output-bound cases: a high-metric matrix and `runs --metadata --json` can still exhaust memory at emission, before or after the change, and they are not claimed.
+The removed crash class is the uncaught resource-exhaustion class, of which `MemoryError` is the example, not the whole list. `parse_manifest_source` converts `RecursionError` to `ManifestLoadError`, so a deeply nested manifest is caught by the loop and is not an example of this class. On the streamed routes those allocations do not occur, so a shape that crashed on the base may now complete. The same resource-exhaustion scope applies to `compare`: a base run that emits `unavailable` because the pair loop swallowed a `MemoryError` may print real statuses on the head, and byte identity covers only runs that do not exhaust resources. This is a disclosed symptom removal, not a matrix ordering or parity issue. The class does not include the output-bound cases: a high-metric matrix and `runs --metadata --json` can still exhaust memory at emission, before or after the change, and they are not claimed.
 
 ## 5. Memory statement
 
-The structural statement is O(document + resolved members + one parsed manifest, two during a compare pair + route rows + emitted bytes). There is no retained `Manifest` mapping. The three unbounded terms are named and measured:
+The structural statement is O(document + resolved members + one resident model + one parse transient, two during a compare pair + route rows + emitted bytes). There is no retained `Manifest` mapping. The release in section 3.1 removes the second resident model and the retained source bytes that a naive generator would keep across the yield, so the stream does not carry two models. The three unbounded terms are named and measured:
 
-1. The per-manifest parse transient. The input file is capped by `MAX_FILE_BYTES` at 50 MiB, but the parsed model is larger: one 37 MiB, 600,000-result manifest peaks at 609 MiB (measured, one-run), and the arithmetic at the 50 MiB cap is about 820 MiB. One model is resident per parse, two during a compare pair. This term is not capped by this RFC.
-2. Route rows. `compare`, `matrix`, `stats` and `leaderboard` rows are O(total results), measured at about 0.23 KiB per result plus about 0.24 KiB per result for `stats` aggregates, to be re-derived on the canonical shape. `leaderboard` keeps one ranked row per selected entry up to `--top`. `runs` rows add `params`, a `conditions` copy and, on request, `metadata`; the `params` and `metadata` references keep their sub-objects alive.
+1. The per-manifest parse transient. The input file is capped by `MAX_FILE_BYTES` at 50 MiB, but the parsed model is larger: one 37 MiB, 600,000-result manifest peaks at 609 MiB (measured, one-run), and the arithmetic at the 50 MiB cap is about 820 MiB. The stream holds one resident model plus one parse transient, not one parsed manifest, because the parse carries source bytes, a decoded string and validation intermediates on top of the finished model. During a compare pair the term is a resident baseline model plus the target's full parse transient plus the bridge projection (section 4.2). This term is not capped by this RFC.
+2. Route rows. `compare`, `matrix`, `stats` and `leaderboard` rows are O(total results). An earlier shape measured about 0.23 KiB per result plus about 0.24 KiB per result for `stats` aggregates; the canonical-shape figure is a required pre-admission measurement in section 7 and is not used as a number here. `leaderboard` keeps one ranked row per selected entry up to `--top`. `runs` rows add `params`, a `conditions` copy and, on request, `metadata`; the `params` and `metadata` references keep their sub-objects alive.
 3. Emitted bytes. The multiplier is measured at 7.5x the printed bytes on one shape and 8.6x on a variant, and it is never treated as a constant. `runs --metadata --json` measured 921.2 MiB at 250 against 349.0 for text and 349.0 for plain runs, with 317,075,146 output bytes at 1,000.
 
 `matrix` cells are `groups times distinct metric names`, with a cell for every missing combination, at about 1.05 KiB per value cell and about 193 B per missing cell. That term is unbounded here and is why matrix is record-only. Both `runs --metadata` emitters are record-only because the alias plus emitter term is unbounded.
@@ -136,16 +148,17 @@ The claim is per route and measured, not a bound. Nothing in this document exten
 Add `tests/test_row_route_streamed_load.py`, default-suite and not scale-marked, with additive rows only. It covers:
 
 - Differential rows per route against `2391037` on Linux, Windows and macOS at the same absolute fixture path. Each side is a subprocess of its own tree's CLI; the comparison is raw stdout, raw stderr, exit code and ordered I/O traces. The trace is a child-side record of `(function, absolute path)` in call order for `read_member_manifest`, `parse_manifest_source` and `load_manifest`, compared as data. Each child records `runevidence.__file__`, and the test asserts the head resolves under the head `src` and the base under the base `src`, so a `PYTHONPATH` miss cannot compare a tree against itself. The fixture tree is hashed before and after each run and must be unchanged.
+- `--latest` differential arms on `compare`, `stats`, `leaderboard` and `matrix`, with stepped names such as `loss @ 5` and a lower `loss @ 3`, so the latest-first order, the base-name rewrite, the `step` field and the post-latest metric and run filters are compared against the base.
 - Counters: `read_member_manifest = N` and `parse_manifest_source = N` on every route, `load_manifest = 0` except `compare`, where the 50-row arm records 2,450 pair loads and 2,500 parses. A positive control runs `load_workspace` on the same fixture and shows N reads and N parses, so a wrong patch target cannot pass vacuously.
-- An alias-aware weakref or reachability pin. A test-only child wraps `parse_manifest_source`, records a `weakref.ref` to each returned `Manifest`, and asserts every referent is dead after the route function returns and before emission. The pin targets the `Manifest` object only, so a `runs` row legitimately holding `params` or `metadata` does not trip it. A control `load_workspace` run on the same fixture shows live referents, proving the pin can fail.
-- Fixed-N varying-results and single-large-manifest fixtures. At fixed N, the peak must be set by the largest single parse, not by N times manifest bytes. The single-large arm uses a manifest near the 50 MiB cap.
+- An alias-aware between-member pin. A test-only child wraps `parse_manifest_source`, records a `weakref.ref` to each returned `Manifest`, and at each later call asserts that every earlier referent is already dead before the next parse starts. The child runs with `gc.disable()` and never calls `gc.collect()`, so a pass proves refcount release, not a collection. The pin targets the `Manifest` object only, so a `runs` row legitimately holding `params` or `metadata` does not trip it. A control `load_workspace` run on the same fixture shows live referents at the second call, proving the pin can fail. The same child also asserts every referent is dead after the route function returns and before emission.
+- Fixed-N varying-results and single-large-manifest fixtures. The default module measures an in-child `tracemalloc` peak (`tracemalloc.get_traced_memory()` maximum) at a fixed N, with one large manifest and the rest small; the opt-in scale rows use `VmHWM` from `/proc/self/status` on Linux. At fixed N, the peak must be within the larger of the single-manifest arm's three-run spread and 8 MiB of the largest single-manifest parse peak, or at most 2.0 times that peak. It must not scale with N times manifest bytes. The single-large arm uses a manifest near the 50 MiB cap.
 - `compare` 50/51 boundary and near-cap arms, the latter with at least two matching rows from the same manifest, baseline-before-target order and the short circuit.
-- `runs` member and flag combinations: `--member` known and unknown, with and without `--metadata` and `--summaries`, text and `--json`. The unknown-member row must still show N reads before the error.
+- `runs` member and flag combinations: `--member` known and unknown, with and without `--metadata` and `--summaries`, text and `--json`. The unknown-member row must still show N reads and N parses before the error.
 - `matrix` record-only: cell order and counts are asserted, but no memory threshold is asserted.
 
 No delivered assertion is changed or weakened. The new module is additive.
 
-The default suite budget is under 40 s on `ubuntu-latest` and under 60 s on `windows-latest` for the new module. The default fixtures are small: 51 members with manifests for the `compare` 50/51 boundary, and at most 20 for the other default rows. This is designed to fit the existing 15-minute test-job timeout alongside the delivered db differential module. The implementation records the measured test leg before merge; if the measured leg plus this module exceeds the delivered 900 s cap, the same test-only change raises the job to 18 minutes and records the arithmetic, as the db unit did. No production timeout, flag or public behavior changes.
+The default suite budget is under 40 s on `ubuntu-latest` and under 60 s on `windows-latest` for the new module. The default fixtures are small: 51 members with manifests for the `compare` 50/51 boundary, and at most 20 for the other default rows. The slowest measured test leg at `2391037` is 573 s of the 900 s cap. The new module is budgeted under 120 s, so the arithmetic is about 693 s with about 207 s of headroom. The implementation records the measured test leg before merge. The conditional 18-minute raise stays a fallback that current evidence says will not trigger; it is taken only if the measured leg plus this module exceeds 900 s, and then the arithmetic is recorded as the db unit did. No production timeout, flag or public behavior changes.
 
 The third pinned base, `RUNEVIDENCE_DIFF_BASE_ROW` at `239103726594bf3ec7b64f27d4dfa7029e5e1084`, is materialized by one additive test-only workflow step with the same no-fallback HEAD assertion as the delivered steps. Unset locally, the base arm skips; in CI the step sets it unconditionally, so a skipped base arm cannot go green there and a set but invalid path fails rather than skipping. The 1,000-member differential, the 250 and 1,000 scale arms, the single-large and near-cap fixtures are opt-in under one test-only `RUNEVIDENCE_SCALE_ROW_ROUTE=1` guard and are record-only. The fixed-N varying-results arm runs at small sizes in the default module; its near-cap variant is opt-in.
 
@@ -157,13 +170,15 @@ The same-route control is the matching tiny-fixture arm in the same session. A c
 
 Additional arms:
 
-- The single-large-manifest arm at fixed N, to show the peak is the one-parse transient and not N times manifest bytes.
-- `compare`'s near-cap arm with at least two matching rows from the same manifest. The pair peak is arithmetic until measured.
+- The single-large-manifest arm at fixed N, to show the peak is the one-parse transient and not N times manifest bytes. The arm passes only when the peak is within the band in section 6 of the largest single-manifest parse; a peak that grows with N times manifest bytes fails the route.
+- `compare`'s near-cap arm with at least two matching rows from the same manifest. The pair peak is not computed: the target parse transient alone is about 820 MiB arithmetic at the cap, and the resident baseline model and the bridge projection have no measured split. The arm still runs and records the measured peak; no arithmetic total is stated.
 - Record-only `matrix` and `runs --metadata` rows, including both emitters and the 317,075,146-byte output shape at 1,000.
+
+Before any route is admitted, the row cost is re-derived on the canonical heavy fixture at 250 and 1,000 members, with and without `stats`, and the derived per-result figure replaces the earlier shape's 0.23 and 0.24 KiB. No route is admitted on the earlier figure.
 
 The row-route scale arms are record-only. They do not read or compare `PEAK_BUDGET_MB` or `RATIO_BUDGET`; they assert only the report shape, reset gap, exit code and row facts.
 
-If a route fails its measurement, that route is not admitted to the claim, and the remaining claim routes carry their own claims independently. If all claim routes fail, this RFC makes no memory claim and the change may proceed only as a parity-only change if the gate permits; no route inherits a claim by analogy.
+If a route fails its measurement, that route is not admitted to the claim, and the remaining claim routes carry their own claims independently. If a route fails parity, it keeps its `load_workspace` call in this unit and is not shipped as a parity-broken streamed route; no other route inherits its claim. If all claim routes fail, this RFC makes no memory claim and the change may proceed only as a parity-only change if the gate permits; no route inherits a claim by analogy.
 
 ## 8. Queued residuals
 
@@ -182,11 +197,11 @@ Each item below needs its own design and its own gate. None is part of this unit
 
 | Risk | Mitigation |
 | --- | --- |
-| A copied body instead of the private streamed path | The AST pin asserts each route function calls the private streamed helper, contains no `load_workspace` call and no model-retaining loop |
+| A copied body instead of the private streamed path | The AST pin asserts each route function calls the private streamed helper, contains no `load_workspace` call and no model-retaining loop. A model-retaining loop is one whose body keeps a `Manifest` alive across iterations, for example by appending it to a list, storing it in a dict, closing over it, or yielding it to a caller that does; a loop that parses one manifest, copies scalars into rows and drops the model at the end of the iteration is not model-retaining |
 | An accidental public seam | No signature change, no new public type, no `manifests=False` parameter, and a pin that `_load_workspace_core` stays private and unexported |
-| A retained alias mistaken for a retained model | The alias-aware pin targets the `Manifest` object, not the sub-objects a `runs` row may hold |
-| The compare near-cap pair is not measured with two models | The arm requires two matching rows from the same manifest so baseline and target models overlap |
-| `runs --member` skips reads | The rule is read all N, then filter, then check; the counter and I/O trace pin it |
+| A retained alias mistaken for a retained model | The between-member pin targets the `Manifest` object, not the sub-objects a `runs` row may hold, and runs with gc disabled |
+| The compare near-cap pair is not measured with two models | The arm requires two matching rows from the same manifest so baseline and target models overlap; the pair total is labelled not computed rather than arithmetic until measured |
+| `runs --member` skips reads | The rule is read and parse all N, call `inventory_rows` only for the filtered member, then check; the counter and I/O trace pin it |
 | Matrix ordering drifts | Matrix is compared byte for byte and remains record-only, so an ordering failure cannot be hidden by a memory claim |
 | The emitter multiplier is treated as a constant | No constant is adopted; both metadata emitters are record-only and each measured row records its own output bytes |
 | Host variance | Base, control and head run in one session on the same host, filesystem and absolute fixture path, with three fresh children and reset proof |
@@ -197,9 +212,10 @@ Each item below needs its own design and its own gate. None is part of this unit
 
 - One private streamed path per route, each calling `_load_workspace_core`, with no public parameter, no second public loader and no change to `load_workspace` or `LoadedWorkspace`.
 - No public change: no cap, refusal, text, flag, schema, cache, export, writer, release, authority or public API change.
-- Byte identity is defined against `2391037` for raw stdout, stderr, exit, ordering, I/O traces and unchanged input bytes, for rows that complete on the base.
-- Counters and alias-aware pins are defined: N reads and N parses per route, zero `load_manifest` except compare's 2,450 pair loads, and a weakref pin that can fail.
-- The three unbounded terms are named and measured: the per-manifest parse transient, route rows and emitted bytes. Matrix cells and the alias-plus-emitter term are named for the record-only routes.
+- Byte identity is defined against `2391037` for raw stdout, stderr, exit, ordering, I/O traces and unchanged input bytes, for rows that complete on the base and do not exhaust resources.
+- Counters and pins are defined: N reads and N parses per route, zero `load_manifest` except compare's 2,450 pair loads, an alias-aware between-member pin that runs with gc disabled and can fail, and the fixed-N band in section 6.
+- The three unbounded terms are named and measured: the per-manifest parse transient, route rows and emitted bytes. Matrix cells and the alias-plus-emitter term are named for the record-only routes. The canonical-shape row cost is a required pre-admission measurement in section 7.
+- A route that fails parity keeps its `load_workspace` call in this unit and is not shipped as a parity-broken streamed route.
 - No bound is claimed, every figure is labelled, and no sentence extends the four-family 300 MiB or 2.5x claim to these routes.
 - Constants stay verbatim: `PEAK_BUDGET_MB = 300.0`, `RATIO_BUDGET = 2.5`, `MAX_WORKSPACE_BYTES`, `MAX_MEMBERS`, `NESTING_BUDGET_MB = 200.0`, `CONSTRUCTION_LIMIT_BYTES = 144_004_437` and `MAX_FILE_BYTES`.
 - No delivered test assertion is changed or weakened, and all new tests are additive.
