@@ -505,6 +505,145 @@ def build_declared_small(root: Path) -> None:
     _write_declared_document(root, entries, HEAVY_DOCUMENT_BYTES)
 
 
+# --- row-route streamed load (docs/row-route-streamed-load-rfc.md) ----------
+
+
+def build_row_route_heavy(root: Path, members: int) -> None:
+    """``members`` depth-1 members, each one exact 59,000-byte manifest."""
+    root.mkdir(parents=True, exist_ok=True)
+    source = _heavy_manifest_bytes(padded=False)
+    entries = []
+    for index in range(members):
+        folder = root / f"member-{index:05d}"
+        folder.mkdir()
+        (folder / "runevidence.json").write_bytes(source)
+        entries.append({"id": f"m{index:05d}", "path": f"member-{index:05d}"})
+    (root / WORKSPACE_FILENAME).write_bytes(_declared_document(entries))
+
+
+def build_row_route_tiny(root: Path, members: int) -> None:
+    """The matching tiny control: same member count, minimal manifests."""
+    root.mkdir(parents=True, exist_ok=True)
+    entries = []
+    for index in range(members):
+        folder = root / f"member-{index:05d}"
+        folder.mkdir()
+        (folder / "runevidence.json").write_bytes(
+            json.dumps(
+                _member_manifest(f"m{index:05d}"),
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode("utf-8")
+        )
+        entries.append({"id": f"m{index:05d}", "path": f"member-{index:05d}"})
+    (root / WORKSPACE_FILENAME).write_bytes(_declared_document(entries))
+
+
+def _row_route_large_document(result_count: int, *, extra_names: tuple[str, ...]) -> dict:
+    results = [
+        {
+            "id": f"r{index:06d}",
+            "run_id": "r",
+            "name": "loss",
+            "value": float(index % 1_000),
+        }
+        for index in range(result_count)
+    ]
+    for position, name in enumerate(extra_names):
+        results.append(
+            {
+                "id": f"x{position:06d}",
+                "run_id": "r",
+                "name": name,
+                "value": float(position),
+            }
+        )
+    return {
+        "schema_version": "0.3",
+        "project": {"id": "p", "name": "P"},
+        "runs": [{"id": "r", "name": "R"}],
+        "results": results,
+    }
+
+
+def build_row_route_single_large(root: Path, *, members: int = 20, result_count: int = 120_000) -> None:
+    """Fixed N with one large manifest and small peers, for the parse transient."""
+    root.mkdir(parents=True, exist_ok=True)
+    entries = []
+    for index in range(members):
+        folder = root / f"member-{index:05d}"
+        folder.mkdir()
+        if index == 0:
+            document = _row_route_large_document(result_count, extra_names=())
+        else:
+            document = _member_manifest(f"m{index:05d}")
+        (folder / "runevidence.json").write_bytes(
+            json.dumps(document, separators=(",", ":")).encode("utf-8")
+        )
+        entries.append({"id": f"m{index:05d}", "path": f"member-{index:05d}"})
+    (root / WORKSPACE_FILENAME).write_bytes(_declared_document(entries))
+
+
+def build_row_route_near_cap_pair(root: Path, *, result_count: int = 800_000) -> None:
+    """One near-cap manifest with two matching rows, plus a tiny peer."""
+    root.mkdir(parents=True, exist_ok=True)
+    large = _row_route_large_document(result_count, extra_names=("loss",))
+    # Two matching rows in the same manifest make a same-manifest pair live.
+    large["results"].insert(0, {"id": "pair-a", "run_id": "r", "name": "pair", "value": 1.0})
+    large["results"].insert(1, {"id": "pair-b", "run_id": "r", "name": "pair", "value": 2.0})
+    entries = []
+    for index, document in enumerate((large, _member_manifest("m00001"))):
+        folder = root / f"member-{index:05d}"
+        folder.mkdir()
+        (folder / "runevidence.json").write_bytes(
+            json.dumps(document, separators=(",", ":")).encode("utf-8")
+        )
+        entries.append({"id": f"m{index:05d}", "path": f"member-{index:05d}"})
+    (root / WORKSPACE_FILENAME).write_bytes(_declared_document(entries))
+
+
+def build_row_route_payload(
+    root: Path, members: int, *, placement: str, payload_bytes: int = 131_072
+) -> None:
+    """``members`` manifests with one large payload in the named placement.
+
+    ``params`` is held by reference, ``conditions`` is copied by
+    ``inventory_rows``, and ``summaries`` is a whitelisted ``mlflow`` copy.
+    """
+    if placement not in {"params", "conditions", "summaries"}:
+        raise ValueError(f"payload placement must be known, not {placement!r}")
+    root.mkdir(parents=True, exist_ok=True)
+    blob = "x" * payload_bytes
+    entries = []
+    for index in range(members):
+        document = {
+            "schema_version": "0.2",
+            "project": {"id": "p", "name": "P"},
+            "runs": [{"id": "r", "name": "R"}],
+            "results": [{"id": "r", "run_id": "r", "name": "R", "value": 1.0}],
+        }
+        run = document["runs"][0]
+        if placement == "params":
+            run["params"] = {"blob": blob}
+        elif placement == "conditions":
+            run["conditions"] = {"environment": {"blob": blob}}
+        else:
+            run["metadata"] = {
+                "mlflow": {
+                    "run_id": f"ml-{index:05d}",
+                    "experiment_id": "e1",
+                    "experiment_name": blob,
+                }
+            }
+        folder = root / f"member-{index:05d}"
+        folder.mkdir()
+        (folder / "runevidence.json").write_bytes(
+            json.dumps(document, separators=(",", ":")).encode("utf-8")
+        )
+        entries.append({"id": f"m{index:05d}", "path": f"member-{index:05d}"})
+    (root / WORKSPACE_FILENAME).write_bytes(_declared_document(entries))
+
+
 def build_declared_db_cache(root: Path, cache_path: Path) -> str:
     """Build a db-check cache from the core, never from ``load_workspace``.
 
@@ -1574,6 +1713,94 @@ def _prepare_declared_db(spec: dict[str, Any]) -> Plan:
     return Plan(operation, describe)
 
 
+def _prepare_row_route(spec: dict[str, Any]) -> Plan:
+    """One row-route scale row with read, parse and pair-load counters."""
+    from runevidence import manifest as manifest_module
+    from runevidence import workspace as workspace_module
+
+    root = Path(spec["root"]).resolve()
+    route = spec["route"]
+    metric = spec.get("metric", "loss")
+    if route == "stats":
+        arguments = ["stats", str(root), "--json"]
+    elif route == "matrix":
+        arguments = ["matrix", str(root), "--json"]
+    elif route == "compare":
+        arguments = ["compare", str(root), "--metric", metric, "--json"]
+    elif route == "leaderboard":
+        arguments = [
+            "leaderboard",
+            str(root),
+            "--metric",
+            metric,
+            "--direction",
+            "max",
+            "--json",
+        ]
+    elif route == "runs":
+        arguments = ["runs", str(root), "--json"]
+    elif route == "runs-summaries":
+        arguments = ["runs", str(root), "--summaries", "--json"]
+    elif route == "runs-metadata":
+        arguments = ["runs", str(root), "--metadata", "--json"]
+    else:
+        raise ValueError(f"row-route route must be known, not {route!r}")
+
+    counters = {"read_member_manifest": 0, "parse_manifest_source": 0, "load_manifest": 0}
+    real_read = workspace_module.read_member_manifest
+    real_parse = manifest_module.parse_manifest_source
+    real_load = manifest_module.load_manifest
+
+    def read_member_manifest(*args, **kwargs):
+        counters["read_member_manifest"] += 1
+        return real_read(*args, **kwargs)
+
+    def parse_manifest_source(*args, **kwargs):
+        counters["parse_manifest_source"] += 1
+        return real_parse(*args, **kwargs)
+
+    def load_manifest(*args, **kwargs):
+        counters["load_manifest"] += 1
+        return real_load(*args, **kwargs)
+
+    workspace_module.read_member_manifest = read_member_manifest
+    manifest_module.parse_manifest_source = parse_manifest_source
+    manifest_module.load_manifest = load_manifest
+
+    fd, name = tempfile.mkstemp(
+        prefix=f"row-route-{root.name}-{route}-", suffix=".out", dir=root.parent
+    )
+    os.close(fd)
+    output_path = Path(name)
+
+    def operation() -> int:
+        from runevidence.rungraph_cli import main
+
+        saved = sys.stdout
+        sink = open(output_path, "w", encoding="utf-8")
+        sys.stdout = sink
+        try:
+            code = main(arguments)
+        finally:
+            sys.stdout = saved
+            sink.close()
+        return code
+
+    def describe(code: int) -> dict[str, Any]:
+        output_bytes = output_path.stat().st_size
+        output_path.unlink(missing_ok=True)
+        return {
+            **counters,
+            "route": route,
+            "exit_code": code,
+            "output_bytes": output_bytes,
+            "members": spec.get("members"),
+            "source_root": imported_package_file(),
+        }
+
+    return Plan(operation, describe)
+
+
 def _prepare_declared_probe(spec: dict[str, Any]) -> Plan:
     """One boundary sample inside the row's own load, after its own reset.
 
@@ -1682,6 +1909,7 @@ _PREPARE: dict[str, Callable[[dict[str, Any]], Plan]] = {
     "declared_discover": _prepare_declared_discover,
     "declared_probe": _prepare_declared_probe,
     "declared_db": _prepare_declared_db,
+    "row_route": _prepare_row_route,
 }
 
 

@@ -1119,6 +1119,278 @@ def test_declared_probe_heavy(scale_fixtures, label, fixture, builder, stage):
         assert facts["read_member_manifest"] == 0, facts
 
 
+# --- row-route streamed load (docs/row-route-streamed-load-rfc.md) ----------
+#
+# Opt-in record-only rows. Each row records baseline, peak, delta, wall, exit,
+# output bytes and counters. These rows never call _assert_report and never
+# read or compare PEAK_BUDGET_MB or RATIO_BUDGET.
+
+ROW_ROUTE_ENV = "RUNEVIDENCE_SCALE_ROW_ROUTE"
+ROW_ROUTE_REASON = f"set {ROW_ROUTE_ENV}=1 to run the row-route scale rows"
+row_route = pytest.mark.skipif(
+    os.environ.get(ROW_ROUTE_ENV) != "1", reason=ROW_ROUTE_REASON
+)
+
+
+def _row_route_measure(
+    scale_fixtures,
+    name: str,
+    root: Path,
+    *,
+    route: str,
+    members: int,
+    metric: str = "loss",
+    prepare_budget_s: float = 30,
+    operation_deadline_s: float,
+) -> dict:
+    return _measure(
+        scale_fixtures,
+        name,
+        root,
+        vector="row_route",
+        prepare_budget_s=prepare_budget_s,
+        operation_deadline_s=operation_deadline_s,
+        extra={"route": route, "members": members, "metric": metric},
+    )
+
+
+def _record_only_row_route(
+    report: dict,
+    *,
+    route: str,
+    members: int,
+    reads: int,
+    parses: int,
+    loads: int = 0,
+) -> dict:
+    assert harness.REPORT_KEYS <= set(report), sorted(report)
+    assert report["outcome"] == "ok", report
+    assert report["reset_gap_kb"] <= harness.RESET_TOLERANCE_KB, report
+    assert report["peak_kb"] >= report["baseline_kb"] - harness.RESET_TOLERANCE_KB, report
+    facts = report["facts"]
+    assert facts["route"] == route, facts
+    assert facts["exit_code"] == 0, facts
+    assert facts["members"] == members, facts
+    assert facts["read_member_manifest"] == reads, facts
+    assert facts["parse_manifest_source"] == parses, facts
+    assert facts["load_manifest"] == loads, facts
+    assert facts["output_bytes"] > 0, facts
+    assert facts["source_root"], facts
+    print(
+        f"row-route {route} m={members}: baseline {report['baseline_kb']} KiB, "
+        f"peak {report['peak_kb']} KiB, delta {report['delta_mb']:.3f} MiB, "
+        f"{report['seconds']:.1f} s, exit {facts['exit_code']}, "
+        f"out {facts['output_bytes']} B, reads {reads}, parses {parses}, "
+        f"loads {loads}, source {facts['source_root']}"
+    )
+    return facts
+
+
+@row_route
+@pytest.mark.parametrize("members", [250, 1_000])
+@pytest.mark.parametrize("fixture,builder", [
+    ("heavy", vectors.build_row_route_heavy),
+    ("tiny", vectors.build_row_route_tiny),
+])
+def test_row_route_heavy_and_tiny(scale_fixtures, members, fixture, builder):
+    root = scale_fixtures.discover_root(
+        f"row-route-{fixture}-{members}",
+        lambda path, count=members: builder(path, count),
+    )
+    report = _row_route_measure(
+        scale_fixtures,
+        f"row-route-{fixture}-{members}",
+        root,
+        route="stats",
+        members=members,
+        prepare_budget_s=60,
+        operation_deadline_s=120,
+    )
+    _record_only_row_route(
+        report,
+        route="stats",
+        members=members,
+        reads=members,
+        parses=members,
+    )
+    assert report["seconds"] <= 120, report
+
+
+@row_route
+@pytest.mark.parametrize("members", [250, 1_000])
+@pytest.mark.parametrize("fixture,builder", [
+    ("heavy", vectors.build_row_route_heavy),
+    ("tiny", vectors.build_row_route_tiny),
+])
+def test_row_route_leaderboard_heavy_and_tiny(scale_fixtures, members, fixture, builder):
+    root = scale_fixtures.discover_root(
+        f"row-route-leaderboard-{fixture}-{members}",
+        lambda path, count=members: builder(path, count),
+    )
+    report = _row_route_measure(
+        scale_fixtures,
+        f"row-route-leaderboard-{fixture}-{members}",
+        root,
+        route="leaderboard",
+        members=members,
+        metric="R",
+        prepare_budget_s=60,
+        operation_deadline_s=120,
+    )
+    _record_only_row_route(
+        report,
+        route="leaderboard",
+        members=members,
+        reads=members,
+        parses=members,
+    )
+    assert report["seconds"] <= 120, report
+
+
+@row_route
+@pytest.mark.parametrize("members", [250, 1_000])
+@pytest.mark.parametrize("fixture,builder", [
+    ("heavy", vectors.build_row_route_heavy),
+    ("tiny", vectors.build_row_route_tiny),
+])
+def test_row_route_compare_heavy_and_tiny(scale_fixtures, members, fixture, builder):
+    root = scale_fixtures.discover_root(
+        f"row-route-compare-{fixture}-{members}",
+        lambda path, count=members: builder(path, count),
+    )
+    report = _row_route_measure(
+        scale_fixtures,
+        f"row-route-compare-{fixture}-{members}",
+        root,
+        route="compare",
+        members=members,
+        metric="R",
+        prepare_budget_s=60,
+        operation_deadline_s=120,
+    )
+    _record_only_row_route(
+        report,
+        route="compare",
+        members=members,
+        reads=members,
+        parses=members,
+    )
+    assert report["seconds"] <= 120, report
+
+
+@row_route
+def test_row_route_single_large_manifest(scale_fixtures):
+    root = scale_fixtures.discover_root(
+        "row-route-single-large",
+        vectors.build_row_route_single_large,
+    )
+    report = _row_route_measure(
+        scale_fixtures,
+        "row-route-single-large",
+        root,
+        route="stats",
+        members=20,
+        prepare_budget_s=60,
+        operation_deadline_s=180,
+    )
+    _record_only_row_route(
+        report, route="stats", members=20, reads=20, parses=20
+    )
+    assert report["seconds"] <= 180, report
+
+
+@row_route
+def test_row_route_compare_near_cap_pair(scale_fixtures):
+    root = scale_fixtures.discover_root(
+        "row-route-near-cap",
+        vectors.build_row_route_near_cap_pair,
+    )
+    report = _row_route_measure(
+        scale_fixtures,
+        "row-route-near-cap",
+        root,
+        route="compare",
+        members=2,
+        metric="pair",
+        prepare_budget_s=60,
+        operation_deadline_s=180,
+    )
+    _record_only_row_route(
+        report, route="compare", members=2, reads=2, parses=4, loads=2
+    )
+    assert report["seconds"] <= 180, report
+
+
+@row_route
+def test_row_route_matrix_record_only(scale_fixtures):
+    root = scale_fixtures.discover_root(
+        "row-route-matrix-250",
+        lambda path: vectors.build_row_route_heavy(path, 250),
+    )
+    report = _row_route_measure(
+        scale_fixtures,
+        "row-route-matrix-250",
+        root,
+        route="matrix",
+        members=250,
+        prepare_budget_s=60,
+        operation_deadline_s=120,
+    )
+    _record_only_row_route(
+        report, route="matrix", members=250, reads=250, parses=250
+    )
+    assert report["seconds"] <= 120, report
+
+
+@row_route
+def test_row_route_runs_metadata_record_only(scale_fixtures):
+    root = scale_fixtures.discover_root(
+        "row-route-runs-metadata-250",
+        lambda path: vectors.build_row_route_heavy(path, 250),
+    )
+    report = _row_route_measure(
+        scale_fixtures,
+        "row-route-runs-metadata-250",
+        root,
+        route="runs-metadata",
+        members=250,
+        prepare_budget_s=60,
+        operation_deadline_s=120,
+    )
+    _record_only_row_route(
+        report, route="runs-metadata", members=250, reads=250, parses=250
+    )
+    assert report["seconds"] <= 120, report
+
+
+@row_route
+@pytest.mark.parametrize("placement,route", [
+    ("params", "runs"),
+    ("conditions", "runs"),
+    ("summaries", "runs-summaries"),
+])
+def test_row_route_runs_payload_record_only(scale_fixtures, placement, route):
+    name = f"row-route-runs-{placement}-250"
+    root = scale_fixtures.discover_root(
+        name,
+        lambda path: vectors.build_row_route_payload(path, 250, placement=placement),
+    )
+    report = _row_route_measure(
+        scale_fixtures,
+        name,
+        root,
+        route=route,
+        members=250,
+        prepare_budget_s=60,
+        operation_deadline_s=120,
+    )
+    facts = _record_only_row_route(
+        report, route=route, members=250, reads=250, parses=250
+    )
+    assert facts["output_bytes"] > 0, facts
+    assert report["seconds"] <= 120, report
+
+
 def test_declared_source_root_guard_rejects_a_head_fallback(
     scale_fixtures, monkeypatch, tmp_path
 ):
