@@ -39,10 +39,11 @@ platform bounds, F3 and B6, listed under Limitations.
 
 ## Verification evidence
 
-- **Full suite**: 7,592 passed, 167 skipped, 57 deselected and 7 subtests on Python 3.12 with both
-  differential bases active; the default suite deselects the 57 `scale` nodes: 23 earlier scale
-  nodes, 10 discover preflight nodes, 18 declared-load nodes and 6 declared-db nodes.
-  The last Python 3.10 run with pydantic 2.6.4 recorded 7,589 passed, 170 skipped, 57 deselected.
+- **Full suite**: 7,660 passed, 167 skipped, 76 deselected and 7 subtests on Python 3.12 with both
+  differential bases active; the default suite deselects the 76 `scale` nodes: 23 earlier scale
+  nodes, 10 discover preflight nodes, 18 declared-load nodes, 6 declared-db nodes and 19
+  row-route nodes.
+  The last Python 3.10 run with pydantic 2.6.4 recorded 7,657 passed, 170 skipped, 76 deselected.
 - **Scale and memory (advisory)**: `tests/test_scale_memory.py` measures peak additional resident
   memory and wall time for an exact 128 MiB TensorBoard snapshot, its 128 MiB + 1 refusal, an exact
   50 MiB CSV snapshot and its +1 refusal, 10,000 TensorBoard results, a 16 MiB workspace document
@@ -53,6 +54,10 @@ platform bounds, F3 and B6, listed under Limitations.
   The six declared-db nodes, `db-check` and `db-export` over the heavy, heavy-padded
   and small fixtures, are opt-in and record-only under the same guard: they assert no
   peak or ratio bound.
+  The 19 row-route nodes, `stats`, `leaderboard`, `compare`, `matrix` and `runs` over the
+  heavy and tiny fixtures, are opt-in and record-only under `RUNEVIDENCE_SCALE_ROW_ROUTE=1`.
+  Only the `stats` rows carry a one-run measured reduction, inside the 8 MiB band, and no
+  row asserts or claims a bound.
   `docs/scale-measurement.md` records the method,
   its Linux-only limit and the budgets (F4 acceptance: `docs/product-completion.md:129`). The
   vectors run in the separate advisory `scale memory` job, not in the default suite.

@@ -1,6 +1,6 @@
 # Row-route streamed load (design RFC): direction A, progressive admission
 
-Status: design proposal, documentation only. Nothing is implemented by this document. It is written against `main` at `239103726594bf3ec7b64f27d4dfa7029e5e1084` (`2391037`). It changes no source, test, schema, cache, export, flag, writer, release or authority. No number below is a bound. Every figure is labelled measured, one-run, median, indicative, probe or arithmetic where it appears, and section 2 labels each figure by source.
+Status: design proposal, documentation only. Nothing is implemented by this document. It is written against `main` at `239103726594bf3ec7b64f27d4dfa7029e5e1084` (`2391037`). It changes no source, test, schema, cache, export, flag, writer, release or authority. No number below is a bound. Every figure is labelled measured, one-run, median, indicative, probe or arithmetic where it appears, and section 2 labels each figure by source. Section 11, added after the change landed, records the implementation as built on `main` at `2fc841a`; it does not rewrite sections 1 to 10, and it says where a design figure is superseded.
 
 ## 1. Summary and scope
 
@@ -250,3 +250,35 @@ Each item below needs its own design and its own gate. None is part of this unit
 - Constants stay verbatim: `PEAK_BUDGET_MB = 300.0`, `RATIO_BUDGET = 2.5`, `MAX_WORKSPACE_BYTES`, `MAX_MEMBERS`, `NESTING_BUDGET_MB = 200.0`, `CONSTRUCTION_LIMIT_BYTES = 144_004_437` and `MAX_FILE_BYTES`.
 - No delivered test assertion is changed or weakened, and all new tests are additive.
 - The full available-seat design gate closes before implementation starts, on this text and no earlier revision.
+
+## 11. Implementation notes (as built)
+
+This section records the delivered implementation after the row-route unit on `main` at `2fc841a`. It describes what shipped, not a new design, and it does not change the acceptance criteria above.
+
+### 11.1 The private streamed generator
+
+One module-private generator lives in `src/runevidence/workspace_consumers.py`: `_streamed_manifests(root, members)`. For each resolved member in declaration order it calls `read_member_manifest` once, then `parse_manifest_source` once, yields `(item, manifest)`, and after the yield deletes `manifest`, `source` and `_digest`. `source` starts as `None` before the `try`, and the `except (ManifestLoadError, OSError, ValueError)` arm sets `source = None` before `continue`. A member whose read or parse fails therefore binds no source bytes across the skip, and it contributes no row, exactly as the design required. The value-route collector `_stream_rows` and `_runs_streamed` both iterate the generator and delete `manifest` and `item` at the end of each iteration, so the previous model is dead before the next read and parse begin.
+
+### 11.2 The shared row seams
+
+`_manifest_rows(member_id, result)` is the one six-scalar row builder; both `value_rows` and every streamed value route call it, so there is no copied row body. `_finalize_rows(rows, latest, metric=None, run=None)` is the one row seam: it applies `_latest_rows` once to the full row list when `--latest` is set, then the metric filter and the optional compare run filter. `_latest_rows` now has that one call site in the row layer.
+
+### 11.3 The five streamed routes and their call sites
+
+Five module-private functions take the root and the resolved member map: `_compare_streamed`, `_matrix_streamed`, `_leaderboard_streamed`, `_stats_streamed` and `_runs_streamed`. `cmd_compare`, `cmd_matrix`, `cmd_runs`, `cmd_stats` and `cmd_leaderboard` call `_load_workspace_core(Path(args.root))` and then the route's streamed function. The public `load_workspace`, `LoadedWorkspace`, `value_rows`, `compare_data`, `matrix_data`, `stats_data`, `leaderboard_data` and `runs_data` keep their signatures and behavior, and `_load_workspace_core` stays private and unexported. `_runs_streamed` reads and parses all N members, applies the member filter after the parse and before `inventory_rows`, and `cmd_runs` keeps the unknown-member check after the stream and before emission.
+
+### 11.4 The release, alias and AST pins
+
+- The release pin wraps `parse_manifest_source`. With `gc.disable()` and no `gc.collect()`, it asserts at every stream parse entry that zero `Manifest` referents from earlier members are live, and on a compare target parse that exactly one baseline referent is live. It also asserts every referent is dead after the route function returns, and a `load_workspace` control proves the pin can fail.
+- The alias pin shows that a `runs --metadata --summaries` row still holds `params` and `metadata` by reference and a summaries copy after the `Manifest` itself is dead, which is the disclosed alias term.
+- The AST pin asserts each CLI route calls its private stream rather than `load_workspace`, and that `_runs_streamed` keeps no `Manifest` in a list, dict, closure or return value. A mutant that appends every manifest to a list fails both the AST pin and the release pin.
+
+### 11.5 Claim, record-only rows and row cost
+
+Only `stats` carries a measured reduction row in this unit: at 1,000 members the heavy fixture measures 7.918 MiB against 4.578 MiB on the matching tiny fixture, one run, inside the 8 MiB band, labelled one-run and not a bound. `compare`, `leaderboard` and plain `runs` are streamed and parity-proven but unclaimed and record-only; `matrix` and both `runs --metadata` emitters are record-only. The 19 row-route scale rows are opt-in under `RUNEVIDENCE_SCALE_ROW_ROUTE=1` and assert no peak or ratio bound. The row cost re-derived on the canonical heavy shape is about 0.28 to 0.32 KiB per result, replacing the earlier 0.23 and 0.24 KiB probes.
+
+### 11.6 CI budget and queued qualification
+
+The 753 s arithmetic in section 6 is superseded by the measured figures: the slowest test step is 672 s and the slowest job about 775 s, leaving about 125 s of the 900 s default job limit. The job stays at 15 minutes, and the 80-minute advisory job and its 3,770 s of 4,800 s allocation are unchanged.
+
+The three-run series and the payload-arm qualification are queued post-merge. `compare`, `leaderboard` and plain `runs` remain unclaimed until their own measurements pass, and no route is claimed by analogy or by parity alone. The four-family 300 MiB or 2.5x claim in `docs/scale-measurement.md` is not extended to these routes.
