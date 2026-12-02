@@ -116,10 +116,24 @@ jobs:
           git worktree add --detach "$base" 194ebf470ef9d3a1489338d6f57b1f3581746661
           test "$(git -C "$base" rev-parse HEAD)" = "194ebf470ef9d3a1489338d6f57b1f3581746661"
 
+      # The full-set differential arm compares the head against the pinned
+      # base in docs/full-set-decomposition-rfc.md. It is a third, independent
+      # fetch and worktree; a failed fetch, worktree or HEAD check fails the
+      # job with no fallback.
+      - name: Materialize the pinned full-set base
+        shell: bash
+        run: |
+          set -euo pipefail
+          base="${{ runner.temp }}/rungraph-base-full-set"
+          git fetch --no-tags --depth=1 origin c699c1277def97aa15eba313b0901631b5f376f8
+          git worktree add --detach "$base" c699c1277def97aa15eba313b0901631b5f376f8
+          test "$(git -C "$base" rev-parse HEAD)" = "c699c1277def97aa15eba313b0901631b5f376f8"
+
       - name: Run tests
         env:
           RUNEVIDENCE_DIFF_BASE: ${{ runner.temp }}/rungraph-base
           RUNEVIDENCE_DIFF_BASE_DB: ${{ runner.temp }}/rungraph-base-db
+          RUNEVIDENCE_DIFF_BASE_FULL_SET: ${{ runner.temp }}/rungraph-base-full-set
         run: python -m pytest
 
   # Advisory Linux scale and memory measurements. This is NOT a required

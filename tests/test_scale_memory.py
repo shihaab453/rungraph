@@ -14,6 +14,7 @@ skipping.
 from __future__ import annotations
 
 import inspect
+import json
 import os
 import platform
 import time
@@ -40,6 +41,7 @@ def _child(
     operation_deadline_s: float,
     *,
     fixed_timeout_s: float | None = None,
+    allow_failure: bool = False,
 ) -> dict:
     try:
         return harness.run_child(
@@ -55,6 +57,10 @@ def _child(
             )
         pytest.skip(f"scale measurement unavailable: {exc}")
     except (harness.ScaleFailure, harness.PrepareDeadlineExceeded) as exc:
+        # Only a caller that explicitly accepts the pre-declared OOM residual
+        # sees a ScaleFailure; a deadline stays a failed row either way.
+        if allow_failure and isinstance(exc, harness.ScaleFailure):
+            raise
         pytest.fail(str(exc))
 
 
@@ -68,6 +74,7 @@ def _measure(
     operation_deadline_s: float,
     extra: dict | None = None,
     fixed_timeout_s: float | None = None,
+    allow_failure: bool = False,
 ) -> dict:
     prepare_deadline = time.monotonic() + prepare_budget_s
     spec = {
@@ -82,6 +89,7 @@ def _measure(
         prepare_deadline,
         operation_deadline_s,
         fixed_timeout_s=fixed_timeout_s,
+        allow_failure=allow_failure,
     )
 
 
@@ -1388,6 +1396,486 @@ def test_row_route_runs_payload_record_only(scale_fixtures, placement, route):
         report, route=route, members=250, reads=250, parses=250
     )
     assert facts["output_bytes"] > 0, facts
+    assert report["seconds"] <= 120, report
+
+
+# --- full-set decomposition (docs/full-set-decomposition-rfc.md) -----------
+#
+# Opt-in, record-only rows. Each row records baseline, peak, delta, wall time,
+# exit code, output bytes, counters and the eight phase stage marks. These rows
+# never call _assert_report and never read or compare PEAK_BUDGET_MB or
+# RATIO_BUDGET. The band below is the only admission test; the split is
+# diagnosis and can neither admit nor withdraw a route.
+#
+# The rows are head-only: no base child runs here. The RFC 7.2 band compares the
+# head heavy median against the head heavy-padded (tiny-metadata) median, and
+# the head-below-base formula below is exercised synthetically. The RFC's base
+# figures, 1,400.35 MiB for validate and 2,779.99 MiB for _author, are the
+# memo's indicative one-run numbers, not a 1,000-member base differential.
+
+FULL_SET_ENV = "RUNEVIDENCE_SCALE_FULL_SET"
+FULL_SET_REASON = f"set {FULL_SET_ENV}=1 to run the full-set scale rows"
+full_set = pytest.mark.skipif(
+    os.environ.get(FULL_SET_ENV) != "1", reason=FULL_SET_REASON
+)
+
+FULL_SET_BAND_FLOOR_MB = 8.0
+# With the unique-id heavy builder the detail dump includes the 7,200 metadata
+# rows per member. The 250-member control overflows the delivered 2.5 GiB child
+# address-space ceiling (measured ``MemoryError``) and does not fit the 120 s row
+# budget, so the control runs at 100 members: 1081.9 MiB delta, 36.2 MB of
+# detail output and 15.8 s on the reference host, inside the ceiling and the
+# budget. It still admits or withdraws nothing.
+FULL_SET_DETAIL_MEMBERS = 100
+FULL_SET_SEAMS = (
+    "core",
+    "stream",
+    "graph",
+    "check",
+    "state",
+    "projection",
+    "before_emit",
+    "after_emit",
+)
+FULL_SET_ARMS = (
+    ("core",),
+    ("stream",),
+    ("stream", "graph"),
+    ("stream", "graph", "check"),
+    ("stream", "graph", "check", "state"),
+    ("stream", "graph", "check", "state", "projection"),
+    ("full",),
+)
+FULL_SET_ROUTES = ("validate", "report", "impact", "graph", "author")
+
+
+def full_set_band(
+    head_heavy_delta: float,
+    head_padded_delta: float,
+    padded_spread: float = 0.0,
+) -> bool:
+    """The section 7.2 band: head heavy against the head tiny-metadata control."""
+    return head_heavy_delta <= max(
+        head_padded_delta + max(padded_spread, FULL_SET_BAND_FLOOR_MB),
+        2.0 * head_padded_delta,
+    )
+
+
+def full_set_head_below_base(head_heavy_delta: float, base_heavy_delta: float) -> bool:
+    """The head-below-base formula, exercised on synthetic inputs.
+
+    The opt-in rows are head-only and do not run a base child, so this is the
+    rule and not a measured 1,000-member base comparison.
+    """
+    return head_heavy_delta < base_heavy_delta
+
+
+def full_set_rich_withdrawn(
+    head_delta: float, base_delta: float, base_spread: float
+) -> bool:
+    """The one rich-object withdrawal rule."""
+    return head_delta > base_delta + max(base_spread, FULL_SET_BAND_FLOOR_MB)
+
+
+def test_full_set_band_formula_is_the_section_7_rule():
+    assert full_set_band(10.0, 9.0) is True
+    assert full_set_band(18.1, 9.0) is False
+    assert full_set_band(18.0, 9.0) is True
+    assert full_set_band(40.0, 15.0) is False
+    assert full_set_band(29.0, 15.0) is True
+    assert full_set_head_below_base(10.0, 10.0) is False
+    assert full_set_head_below_base(9.9, 10.0) is True
+    assert full_set_rich_withdrawn(20.0, 9.0, 2.0) is True
+    assert full_set_rich_withdrawn(16.9, 9.0, 2.0) is False
+
+
+def _full_set_measure(
+    scale_fixtures,
+    name: str,
+    root: Path,
+    *,
+    route: str,
+    members: int | None,
+    arms: tuple[str, ...] | list[str] | None = None,
+    source: str | None = None,
+    baseline: str | None = None,
+    prepare_budget_s: float = 900,
+    operation_deadline_s: float = 300,
+    allow_oom: bool = False,
+) -> dict:
+    extra: dict = {"route": route, "members": members}
+    if arms is not None:
+        extra["arms"] = list(arms)
+    if source is not None:
+        extra["source"] = source
+    if baseline is not None:
+        extra["baseline"] = baseline
+    try:
+        return _measure(
+            scale_fixtures,
+            name,
+            root,
+            vector="full_set",
+            prepare_budget_s=prepare_budget_s,
+            operation_deadline_s=operation_deadline_s,
+            extra=extra,
+            allow_failure=allow_oom,
+        )
+    except harness.ScaleFailure as exc:
+        # A child that runs out of memory fails the row and is recorded; it
+        # never skips. Only the caller of a pre-declared residual row may
+        # accept the recorded OOM, and it asserts the exit and class itself.
+        if not allow_oom:
+            print(f"full-set row {name} FAILED: {exc} payload={exc.payload}")
+        raise
+
+
+# The two empty-document controls refuse inside the core, before any later
+# seam: the core finally still records it, then the route's error is emitted.
+FULL_SET_REFUSAL_STAGES = ("core", "before_emit", "after_emit")
+
+
+def _full_set_stages(
+    route: str, arms: tuple[str, ...], *, refused: bool = False
+) -> list[str]:
+    """The seam order each route and arm must produce."""
+    if refused:
+        return list(FULL_SET_REFUSAL_STAGES)
+    if arms == ("full",):
+        mapping = {
+            "validate": list(FULL_SET_SEAMS),
+            "report": list(FULL_SET_SEAMS),
+            "impact": [
+                "core", "stream", "graph", "check", "state",
+                "before_emit", "after_emit",
+            ],
+            "graph": ["core", "stream", "graph", "before_emit", "after_emit"],
+            "graph-detail": [
+                "core", "graph", "check", "state", "before_emit", "after_emit",
+            ],
+            "author": ["core", "before_emit", "after_emit"],
+            "report-baseline": [
+                "core", "graph", "check", "state", "core", "projection",
+                "before_emit", "after_emit",
+            ],
+        }
+        return mapping[route]
+    return ["core", *[stage for stage in arms if stage != "core"]]
+
+
+def _record_only_full_set(
+    report: dict,
+    *,
+    route: str,
+    members: int,
+    arms: tuple[str, ...],
+    refused: bool = False,
+) -> dict:
+    assert harness.REPORT_KEYS <= set(report), sorted(report)
+    assert report["outcome"] == "ok", report
+    assert report["reset_gap_kb"] <= harness.RESET_TOLERANCE_KB, report
+    assert report["peak_kb"] >= report["baseline_kb"] - harness.RESET_TOLERANCE_KB, report
+    facts = report["facts"]
+    assert facts["route"] == route, facts
+    assert facts["members"] == members, facts
+    if arms == ("full",):
+        assert facts["output_bytes"] >= 1, facts
+    if refused:
+        assert facts["exit_code"] == 2, facts
+    assert facts["source_root"], facts
+    stages = facts.get("stages") or []
+    expected = _full_set_stages(route, arms, refused=refused)
+    assert [item["stage"] for item in stages] == expected, (route, arms, stages)
+    for item in stages:
+        assert item["vm_hwm_kb"] >= report["baseline_kb"], item
+        assert item["trace_peak"] >= item["trace_current"], item
+    print(
+        f"full-set {route} m={members} arms={'+'.join(arms)}: "
+        f"baseline {report['baseline_kb']} KiB, peak {report['peak_kb']} KiB, "
+        f"delta {report['delta_mb']:.3f} MiB, {report['seconds']:.1f} s, "
+        f"exit {facts['exit_code']}, out {facts['output_bytes']} B, "
+        f"reads {facts['read_member_manifest']}, "
+        f"parses {facts['parse_manifest_source']}, "
+        f"docs {facts['document_reads']}, source {facts['source_root']}"
+    )
+    if arms == ("full",):
+        for item in stages:
+            print(
+                f"  seam {item['stage']}: VmHWM {item['vm_hwm_kb']} KiB, "
+                f"traced current {item['trace_current']} B, "
+                f"peak {item['trace_peak']} B"
+            )
+    return facts
+
+
+def _record_full_set_oom(
+    exc: harness.ScaleFailure, *, fixture: str, route: str, members: int
+) -> dict:
+    """Assert and print the one accepted record: a residual child OOM.
+
+    The record pins the child outcome ``error``, the ``MemoryError`` class and
+    exit 6. Any deadline, source-root or other failure is not this shape and
+    fails through the caller's re-raise or this assertion.
+    """
+    record = harness.memory_failure(exc)
+    assert record is not None, (fixture, route, members, str(exc), exc.payload)
+    print(
+        f"full-set {route} m={members} fixture={fixture}: recorded OOM residual "
+        f"(child exit {record['exit_code']}, {record['error']}), record-only"
+    )
+    return record
+
+
+@full_set
+def test_full_set_heavy_builder_is_unambiguous_and_exact(scale_fixtures):
+    """The full-set heavy builder keeps 59,000 bytes and unique run/result ids.
+
+    The delivered ``_heavy_manifest_bytes`` reuses ``"r"`` for the run and the
+    result, so every heavy member is ambiguous and the graph skips its object
+    graph. The full-set copy must keep the exact bytes and the canonical
+    document size while resolving ``result.run_id``.
+    """
+    from runevidence import _workspace_index as index_module
+    from runevidence import workspace as workspace_module
+
+    root = scale_fixtures.discover_root(
+        "full-set-heavy-builder",
+        lambda path: vectors.build_full_set_heavy(path, vectors.HEAVY_MEMBERS),
+    )
+    document = (root / "rungraph.json").read_bytes()
+    assert len(document) == vectors.HEAVY_DOCUMENT_BYTES, len(document)
+    manifest = (root / "member-00000" / "runevidence.json").read_bytes()
+    assert len(manifest) == vectors.HEAVY_MANIFEST_BYTES, len(manifest)
+    parsed = json.loads(manifest)
+    assert parsed["runs"][0]["id"] != parsed["results"][0]["id"], parsed
+    assert parsed["results"][0]["run_id"] == parsed["runs"][0]["id"], parsed
+    assert (
+        len(parsed["results"][0]["metadata"]["rows"])
+        == vectors.HEAVY_MANIFEST_ROWS
+    ), parsed
+    _root, _path, _document, members = workspace_module._load_workspace_core(root)
+    indexes = index_module._index_members(root, members)
+    ambiguous = [member for member, item in indexes.items() if item.duplicates]
+    assert not ambiguous, ambiguous
+
+
+@full_set
+@pytest.mark.parametrize("members", [250, 1_000])
+@pytest.mark.parametrize(
+    "fixture,builder",
+    [
+        ("heavy", vectors.build_full_set_heavy),
+        ("heavy-padded", vectors.build_full_set_heavy_padded),
+    ],
+    ids=["heavy", "heavy-padded"],
+)
+@pytest.mark.parametrize("route", FULL_SET_ROUTES)
+def test_full_set_route_rows(scale_fixtures, members, fixture, builder, route):
+    """The route-by-fixture matrix at 250 and 1,000 members."""
+    root = scale_fixtures.discover_root(
+        f"full-set-{fixture}-{members}",
+        lambda path: builder(path, members),
+    )
+    source = {
+        "validate": None,
+        "report": None,
+        "impact": "result:m00000#r",
+        "graph": None,
+        "author": None,
+    }[route]
+    report = _full_set_measure(
+        scale_fixtures,
+        f"full-set-{fixture}-{members}-{route}",
+        root,
+        route=route,
+        members=members,
+        source=source,
+        prepare_budget_s=900,
+        operation_deadline_s=300 if members == 1_000 else 120,
+    )
+    _record_only_full_set(report, route=route, members=members, arms=("full",))
+    assert report["seconds"] <= (300 if members == 1_000 else 120), report
+
+
+@full_set
+@pytest.mark.parametrize("arms", FULL_SET_ARMS, ids=["+".join(item) for item in FULL_SET_ARMS])
+def test_full_set_phase_arms(scale_fixtures, arms):
+    """Seven marginal arms, each in its own fresh child at 1,000 members."""
+    root = scale_fixtures.discover_root(
+        "full-set-heavy-1000",
+        lambda path: vectors.build_full_set_heavy(path, 1_000),
+    )
+    report = _full_set_measure(
+        scale_fixtures,
+        f"full-set-phase-{'-'.join(arms)}",
+        root,
+        route="validate",
+        members=1_000,
+        arms=arms,
+        prepare_budget_s=900,
+        operation_deadline_s=300,
+    )
+    _record_only_full_set(report, route="validate", members=1_000, arms=arms)
+    assert report["seconds"] <= 300, report
+
+
+@full_set
+def test_full_set_graph_detail_control(scale_fixtures):
+    """detail JSON is an unchanged control: record its peak, admit nothing."""
+    members = FULL_SET_DETAIL_MEMBERS
+    root = scale_fixtures.discover_root(
+        f"full-set-heavy-{members}",
+        lambda path: vectors.build_full_set_heavy(path, members),
+    )
+    report = _full_set_measure(
+        scale_fixtures,
+        f"full-set-graph-detail-{members}",
+        root,
+        route="graph-detail",
+        members=members,
+        prepare_budget_s=900,
+        operation_deadline_s=120,
+    )
+    _record_only_full_set(
+        report, route="graph-detail", members=members, arms=("full",)
+    )
+    # The detail dump retains the full model and one dump per object, so the
+    # row must measure a real output-bound delta, not a failed or empty run.
+    assert report["delta_mb"] >= 1.0, report
+    assert report["seconds"] <= 120, report
+
+
+@full_set
+@pytest.mark.parametrize("route", ["validate", "report", "graph"])
+def test_full_set_rich_object(scale_fixtures, route):
+    """Rich-object arm: many objects, little metadata; withdrawal rule applies."""
+    root = scale_fixtures.discover_root(
+        "full-set-rich-3", lambda path: vectors.build_full_set_rich(path, 3)
+    )
+    report = _full_set_measure(
+        scale_fixtures,
+        f"full-set-rich-{route}",
+        root,
+        route=route,
+        members=3,
+        source="result:m00000#x0",
+        prepare_budget_s=120,
+        operation_deadline_s=120,
+    )
+    _record_only_full_set(report, route=route, members=3, arms=("full",))
+    assert report["seconds"] <= 120, report
+
+
+@full_set
+@pytest.mark.parametrize("route", ["validate", "graph"])
+def test_full_set_near_cap(scale_fixtures, route):
+    """Near-cap arm: one member near the 50 MiB protected read cap.
+
+    The object-dense regime is a pre-declared residual (RFC section 2), so the
+    ``graph`` child runs out of memory over the 800,000-result member under the
+    2.5 GiB harness. That outcome is recorded as the residual: child exit 6,
+    ``MemoryError``, never a skip and never a deleted row. ``validate`` stays a
+    measured parse-transient row. On a host with more address space the graph
+    child completes and the measured record is used instead.
+    """
+    root = scale_fixtures.discover_root(
+        "full-set-near-cap", vectors.build_full_set_near_cap
+    )
+    allow_oom = route == "graph"
+    try:
+        report = _full_set_measure(
+            scale_fixtures,
+            f"full-set-near-cap-{route}",
+            root,
+            route=route,
+            members=2,
+            prepare_budget_s=120,
+            operation_deadline_s=120,
+            allow_oom=allow_oom,
+        )
+    except harness.ScaleFailure as exc:
+        assert allow_oom, (route, exc)
+        record = _record_full_set_oom(
+            exc, fixture="full-set-near-cap", route=route, members=2
+        )
+        assert record["outcome"] == "oom"
+        assert record["exit_code"] == harness.OOM_EXIT_CODE
+        return
+    _record_only_full_set(report, route=route, members=2, arms=("full",))
+    assert report["seconds"] <= 120, report
+
+
+@full_set
+@pytest.mark.parametrize("route", FULL_SET_ROUTES)
+def test_full_set_small_failed_duplicate(scale_fixtures, route):
+    """Small failed/duplicate shape: invalid, duplicate and empty members."""
+    root = scale_fixtures.discover_root(
+        "full-set-small-failed", vectors.build_full_set_small_failed
+    )
+    report = _full_set_measure(
+        scale_fixtures,
+        f"full-set-small-failed-{route}",
+        root,
+        route=route,
+        members=5,
+        source="result:m00000#loss-0",
+        prepare_budget_s=120,
+        operation_deadline_s=120,
+    )
+    _record_only_full_set(report, route=route, members=5, arms=("full",))
+    assert report["seconds"] <= 120, report
+
+
+@full_set
+@pytest.mark.parametrize(
+    "name,builder,route,members,refused",
+    [
+        ("one-member", vectors.build_full_set_one_member, "validate", 1, False),
+        ("empty-members", vectors.build_full_set_empty_members, "validate", 0, True),
+        ("zero-byte", vectors.build_full_set_zero_byte, "validate", 0, True),
+    ],
+    ids=["one-member", "empty-members", "zero-byte"],
+)
+def test_full_set_controls(scale_fixtures, name, builder, route, members, refused):
+    """One-member and both empty-document controls are absolute sanity checks."""
+    root = scale_fixtures.discover_root(f"full-set-{name}", builder)
+    report = _full_set_measure(
+        scale_fixtures,
+        f"full-set-{name}",
+        root,
+        route=route,
+        members=members,
+        prepare_budget_s=120,
+        operation_deadline_s=120,
+    )
+    _record_only_full_set(
+        report, route=route, members=members, arms=("full",), refused=refused
+    )
+    assert report["seconds"] <= 120, report
+
+
+@full_set
+@pytest.mark.parametrize(
+    "variant",
+    ["identical", "changed", "re-keyed", "re-pathed", "baseline-missing"],
+)
+def test_full_set_baseline_rows(scale_fixtures, variant):
+    """Five report --baseline rows on the delivered residual path."""
+    root = scale_fixtures.discover_root(
+        f"full-set-baseline-{variant}",
+        lambda path: vectors.build_full_set_baseline(path, variant),
+    )
+    report = _full_set_measure(
+        scale_fixtures,
+        f"full-set-baseline-{variant}",
+        root,
+        route="report-baseline",
+        members=5,
+        baseline="baseline",
+        prepare_budget_s=120,
+        operation_deadline_s=120,
+    )
+    _record_only_full_set(report, route="report-baseline", members=5, arms=("full",))
     assert report["seconds"] <= 120, report
 
 

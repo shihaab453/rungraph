@@ -438,13 +438,18 @@ def _resolve_members(root: Path, document: Workspace) -> dict[str, LoadedMember]
     return loaded
 
 
+def _read_document(path: Path) -> bytes:
+    """The one document-read seam: a bare read, raising nothing of its own."""
+    return path.read_bytes()
+
+
 def _load_workspace_core(
     target: Path,
 ) -> tuple[Path, Path, Workspace, dict[str, LoadedMember]]:
     root = target if target.is_dir() else target.parent
     path = root / WORKSPACE_FILENAME if target.is_dir() else target
     try:
-        data = path.read_bytes()
+        data = _read_document(path)
     except OSError as exc:
         raise WorkspaceError(f"cannot read {path}: {exc.strerror or exc}") from None
     if len(data) > MAX_WORKSPACE_BYTES:
@@ -473,6 +478,18 @@ def load_workspace(target: Path) -> LoadedWorkspace:
         except (ManifestLoadError, OSError, ValueError) as exc:
             item.error = str(exc)
     return LoadedWorkspace(root=root, path=path, document=document, members=loaded)
+
+
+def _indexed_loaded(target: Path) -> tuple[LoadedWorkspace, dict]:
+    """The core four-tuple, one streamed index pass, and the resolved map."""
+    from ._workspace_index import _index_members
+
+    root, path, document, members = _load_workspace_core(target)
+    indexes = _index_members(root, members)
+    return (
+        LoadedWorkspace(root=root, path=path, document=document, members=members),
+        indexes,
+    )
 
 
 @dataclass
@@ -1416,14 +1433,12 @@ def _manifest_index(manifest: Manifest) -> tuple[set[str], set[str]]:
     return ids, duplicates
 
 
-def _validate_refs(loaded_members: dict[str, LoadedMember], document: Workspace) -> None:
+def _validate_refs(
+    indexes: dict[str, set[str]],
+    duplicates: dict[str, set[str]],
+    document: Workspace,
+) -> None:
     claim_ids = {claim.id for claim in document.claims}
-    indexes = {}
-    duplicates: dict[str, set[str]] = {}
-    for member_id, item in loaded_members.items():
-        if item.manifest is None:
-            raise _patch_error(f"member {member_id!r} has no readable manifest")
-        indexes[member_id], duplicates[member_id] = _manifest_index(item.manifest)
     for claim in document.claims:
         for ref in claim.supports + claim.contradicts:
             if ref.claim is not None:
@@ -1468,7 +1483,7 @@ def apply_patch(
     operations = patch.get("operations")
     if not isinstance(operations, list) or not operations:
         raise _patch_error("patch needs a non-empty operations list")
-    current = loaded.path.read_bytes()
+    current = _read_document(loaded.path)
     expected = expected_sha256 or patch.get("expected_sha256")
     if expected is None:
         raise _patch_error("expected_sha256 is required when the workspace document exists")
@@ -1493,16 +1508,20 @@ def apply_patch(
     members = _resolve_members(loaded.root, document)
     from .manifest import parse_manifest_source
 
+    indexes: dict[str, set[str]] = {}
+    duplicates: dict[str, set[str]] = {}
     for member_id, item in members.items():
         try:
-            source, _ = read_member_manifest(loaded.root, item)
-            item.manifest = parse_manifest_source(item.manifest_path, source).manifest
+            source, _digest = read_member_manifest(loaded.root, item)
+            manifest = parse_manifest_source(item.manifest_path, source).manifest
         except (ManifestLoadError, OSError, ValueError) as exc:
             raise _patch_error(f"member {member_id!r}: {exc}") from None
-    _validate_refs(members, document)
+        indexes[member_id], duplicates[member_id] = _manifest_index(manifest)
+        del manifest, source, _digest
+    _validate_refs(indexes, duplicates, document)
     if not dry_run:
         with workspace_lock(loaded.root):
-            if loaded.path.read_bytes() != current:
+            if _read_document(loaded.path) != current:
                 raise _patch_error("stale workspace document; retry")
             save_workspace(document, loaded.path, current)
     return document

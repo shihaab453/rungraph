@@ -20,6 +20,7 @@ from .workspace import (
     LoadedWorkspace,
     Workspace,
     WorkspaceError,
+    _indexed_loaded,
     _load_workspace_core,
     apply_patch,
     discover,
@@ -31,6 +32,7 @@ from .workspace_consumers import (
     _compare_streamed,
     _leaderboard_streamed,
     _matrix_streamed,
+    _report_data_core,
     _runs_streamed,
     _stats_streamed,
     compare_data,
@@ -57,7 +59,14 @@ from .db_import import (
     DocumentComparisonError,
     InvalidDestinationError,
 )
-from .workspace_graph import build_graph, claim_states, run_member_checks
+from .workspace_graph import (
+    _build_graph_core,
+    _claim_states_core,
+    _run_member_checks_core,
+    build_graph,
+    claim_states,
+    run_member_checks,
+)
 
 EXIT_OK = 0
 EXIT_EVIDENCE = 1
@@ -210,13 +219,44 @@ def _loaded(args: argparse.Namespace):
     return loaded, graph, checks, states
 
 
+def _index_phases(args: argparse.Namespace):
+    """Core, index, graph, checks and states over the index view."""
+    loaded, indexes = _indexed_loaded(Path(args.root))
+    graph = _build_graph_core(loaded.document, indexes)
+    checks = _run_member_checks_core(
+        loaded.root, indexes, directory_artifacts=getattr(args, "directory_artifacts", False)
+    )
+    states = _claim_states_core(
+        loaded.document, indexes, graph, checks["findings"], checks.get("failed", frozenset())
+    )
+    return loaded, indexes, graph, checks, states
+
+
+def _validate_phases(args: argparse.Namespace):
+    return _index_phases(args)
+
+
+def _report_phases(args: argparse.Namespace):
+    return _index_phases(args)
+
+
+def _impact_phases(args: argparse.Namespace):
+    return _index_phases(args)
+
+
+def _graph_phases(args: argparse.Namespace):
+    """Core, index and the graph core only: dot ignores the detail flag."""
+    loaded, indexes = _indexed_loaded(Path(args.root))
+    return loaded, _build_graph_core(loaded.document, indexes)
+
+
 def cmd_validate(args: argparse.Namespace) -> int:
     try:
-        loaded, graph, checks, states = _loaded(args)
+        loaded, indexes, graph, checks, states = _validate_phases(args)
     except WorkspaceError as exc:
         return _error("validate", "workspace", str(exc))
-    data = report_data(
-        loaded, graph, states, checks,
+    data = _report_data_core(
+        loaded.document, indexes, graph, states, checks,
         directory_artifacts=args.directory_artifacts,
     )
     data["format"] = "rungraph-validate"
@@ -239,7 +279,10 @@ def cmd_validate(args: argparse.Namespace) -> int:
 
 def cmd_graph(args: argparse.Namespace) -> int:
     try:
-        loaded, graph, checks, states = _loaded(args)
+        if args.format == "dot" or not args.detail:
+            loaded, graph = _graph_phases(args)
+        else:
+            loaded, graph, checks, states = _loaded(args)
     except WorkspaceError as exc:
         return _error("graph", "workspace", str(exc))
     if args.format == "dot":
@@ -354,14 +397,23 @@ def _markdown_report(data: dict, document) -> str:
 
 def cmd_report(args: argparse.Namespace) -> int:
     try:
-        loaded, graph, checks, states = _loaded(args)
+        if args.baseline is None:
+            loaded, indexes, graph, checks, states = _report_phases(args)
+            data = _report_data_core(
+                loaded.document, indexes, graph, states, checks,
+                directory_artifacts=args.directory_artifacts,
+            )
+        else:
+            # Pre-declared residual: the delivered model path computes the
+            # baseline projections that whole-object equality compares.
+            loaded, graph, checks, states = _loaded(args)
+            data = report_data(
+                loaded, graph, states, checks,
+                directory_artifacts=args.directory_artifacts,
+                baseline_root=args.baseline,
+            )
     except WorkspaceError as exc:
         return _error("report", "workspace", str(exc))
-    data = report_data(
-        loaded, graph, states, checks,
-        directory_artifacts=args.directory_artifacts,
-        baseline_root=args.baseline,
-    )
     if args.strict and data["exit_code"] == 0:
         warnings = sum(member["counts"]["warning"] for member in data["members"])
         if warnings:
@@ -437,7 +489,7 @@ def cmd_report(args: argparse.Namespace) -> int:
 
 def cmd_impact(args: argparse.Namespace) -> int:
     try:
-        loaded, graph, checks, states = _loaded(args)
+        loaded, indexes, graph, checks, states = _impact_phases(args)
     except WorkspaceError as exc:
         return _error("impact", "workspace", str(exc))
     data = impact_data(loaded, graph, states, args.source)
@@ -693,7 +745,8 @@ def cmd_leaderboard(args: argparse.Namespace) -> int:
 
 def _author(args: argparse.Namespace, operations: list[dict], command: str) -> int:
     try:
-        loaded = load_workspace(Path(args.root))
+        root, path, document, members = _load_workspace_core(Path(args.root))
+        loaded = LoadedWorkspace(root=root, path=path, document=document, members=members)
         document = apply_patch(
             loaded,
             {

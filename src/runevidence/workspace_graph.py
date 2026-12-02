@@ -7,11 +7,12 @@ from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 from typing import Any, Iterable, Optional
 
+from ._workspace_index import _MemberView, _model_views
 from .checks import run_checks
 from .checks.graph import ALLOWED_ENDPOINTS
 from .findings import Code, Finding, Severity
-from .models import Manifest, RelationshipType as T
-from .workspace import LoadedMember, LoadedWorkspace, Ref, WorkspaceError, read_member_manifest
+from .models import RelationshipType as T
+from .workspace import LoadedWorkspace, Ref, WorkspaceError, read_member_manifest
 
 OBJECT_KINDS = ("project", "run", "artifact", "result", "evidence")
 NODE_KINDS = ("member", "project", "run", "artifact", "result", "evidence", "claim")
@@ -63,25 +64,9 @@ def node_id(kind: str, member: Optional[str], local: Optional[str] = None) -> st
     return f"{kind}:{member}#{local}"
 
 
-def _index(manifest: Manifest) -> tuple[dict[str, tuple[str, Any]], set[str]]:
-    found: dict[str, tuple[str, Any]] = {}
-    duplicates: set[str] = set()
-    entries = [("project", manifest.project)]
-    entries += [("run", item) for item in manifest.runs]
-    entries += [("artifact", item) for item in manifest.artifacts]
-    entries += [("result", item) for item in manifest.results]
-    entries += [("evidence", item) for item in manifest.evidence]
-    for kind, obj in entries:
-        if obj.id in found:
-            duplicates.add(obj.id)
-        else:
-            found[obj.id] = (kind, obj)
-    return found, duplicates
-
-
-def _resolve_local(graph: Graph, member: str, local: str, index: dict[str, tuple[str, Any]]) -> str:
-    if local in index:
-        kind = index[local][0]
+def _resolve_local(graph: Graph, member: str, local: str, kinds: dict[str, str]) -> str:
+    if local in kinds:
+        kind = kinds[local]
         return node_id(kind, member, local)
     unresolved = f"unresolved:{member}#{local}"
     graph.nodes.setdefault(unresolved, Node(unresolved, "unresolved", member, local, "unresolved"))
@@ -114,96 +99,114 @@ def _add_edge(graph: Graph, source: str, target: str, relation: T, origin: str) 
     graph.edges.append(Edge(source, target, relation.value, origin))
 
 
-def build_graph(loaded: LoadedWorkspace) -> Graph:
+def _local_labels(view: _MemberView) -> dict[tuple[str, str], str]:
+    """The per-kind label tuples, keyed by the first occurrence of each id."""
+    labels: dict[tuple[str, str], str] = {}
+    if view.project is not None:
+        labels[("project", view.project[0])] = view.project[1]
+    for identifier, label in view.runs:
+        labels.setdefault(("run", identifier), label)
+    for identifier, _run_id, label in view.artifacts:
+        labels.setdefault(("artifact", identifier), label)
+    for identifier, _run_id, _artifact_id, label in view.results:
+        labels.setdefault(("result", identifier), label)
+    for identifier, _claim, _supports, _contradicts in view.evidence:
+        labels.setdefault(("evidence", identifier), identifier)
+    return labels
+
+
+def _build_graph_core(document, views: dict[str, _MemberView]) -> Graph:
     graph = Graph()
-    indexes: dict[str, dict[str, tuple[str, Any]]] = {}
-    for member_id, item in loaded.members.items():
+    for member_id, view in views.items():
         graph.nodes[node_id("member", member_id)] = Node(
             node_id("member", member_id), "member", member_id, None, label=member_id
         )
-        if item.manifest is None:
+        if view.readable is None:
             continue
-        index, duplicates = _index(item.manifest)
-        indexes[member_id] = index
-        if duplicates:
+        if view.duplicates:
             graph.ambiguous_members.add(member_id)
             continue
-        manifest = item.manifest
-        for kind, obj in (
-            [("project", manifest.project)]
-            + [("run", run) for run in manifest.runs]
-            + [("artifact", art) for art in manifest.artifacts]
-            + [("result", res) for res in manifest.results]
-            + [("evidence", ev) for ev in manifest.evidence]
-        ):
-            graph.nodes[node_id(kind, member_id, obj.id)] = Node(
-                node_id(kind, member_id, obj.id), kind, member_id, obj.id, label=getattr(obj, "name", obj.id)
+        local_kinds = dict(view.objects)
+        labels = _local_labels(view)
+        for identifier, kind in view.objects:
+            graph.nodes[node_id(kind, member_id, identifier)] = Node(
+                node_id(kind, member_id, identifier), kind, member_id, identifier,
+                label=labels[(kind, identifier)],
             )
             graph.edges.append(
-                Edge(node_id("member", member_id), node_id(kind, member_id, obj.id), "contains", "workspace")
-            )
-        for result in manifest.results:
-            source = node_id("result", member_id, result.id)
-            _add_edge(graph, source, node_id("run", member_id, result.run_id), T.result_of, "inline")
-            if result.artifact_id is not None:
-                _add_edge(
-                    graph, source, node_id("artifact", member_id, result.artifact_id), T.reported_in, "inline"
+                Edge(
+                    node_id("member", member_id),
+                    node_id(kind, member_id, identifier),
+                    "contains",
+                    "workspace",
                 )
-        for artifact in manifest.artifacts:
-            if artifact.run_id is not None:
+            )
+        for identifier, run_id, artifact_id, _name in view.results:
+            source = node_id("result", member_id, identifier)
+            _add_edge(graph, source, node_id("run", member_id, run_id), T.result_of, "inline")
+            if artifact_id is not None:
+                _add_edge(
+                    graph, source, node_id("artifact", member_id, artifact_id), T.reported_in, "inline"
+                )
+        for identifier, run_id, _name in view.artifacts:
+            if run_id is not None:
                 _add_edge(
                     graph,
-                    node_id("artifact", member_id, artifact.id),
-                    node_id("run", member_id, artifact.run_id),
+                    node_id("artifact", member_id, identifier),
+                    node_id("run", member_id, run_id),
                     T.produced_by,
                     "inline",
                 )
-        for relationship in manifest.relationships:
+        for source, target, relation in view.relationships:
             _add_edge(
                 graph,
-                _resolve_local(graph, member_id, relationship.source, index),
-                _resolve_local(graph, member_id, relationship.target, index),
-                relationship.type,
+                _resolve_local(graph, member_id, source, local_kinds),
+                _resolve_local(graph, member_id, target, local_kinds),
+                relation,
                 "member-relationship",
             )
-        for evidence in manifest.evidence:
-            for target in list(evidence.supports) + list(evidence.contradicts):
-                relation = T.supports if target in evidence.supports else T.contradicts
+        for identifier, _claim, supports, contradicts in view.evidence:
+            for target in list(supports) + list(contradicts):
+                relation = T.supports if target in supports else T.contradicts
                 _add_edge(
                     graph,
-                    node_id("evidence", member_id, evidence.id),
-                    _resolve_local(graph, member_id, target, index),
+                    node_id("evidence", member_id, identifier),
+                    _resolve_local(graph, member_id, target, local_kinds),
                     relation,
                     "member-evidence",
                 )
-    for claim in loaded.document.claims:
-        claim_node = node_id("claim", loaded.document.id, claim.id)
-        graph.nodes[claim_node] = Node(claim_node, "claim", loaded.document.id, claim.id, label=claim.id)
-    for claim in loaded.document.claims:
-        claim_node = node_id("claim", loaded.document.id, claim.id)
+    for claim in document.claims:
+        claim_node = node_id("claim", document.id, claim.id)
+        graph.nodes[claim_node] = Node(claim_node, "claim", document.id, claim.id, label=claim.id)
+    for claim in document.claims:
+        claim_node = node_id("claim", document.id, claim.id)
         for ref in claim.supports:
-            _claim_ref(graph, loaded, claim_node, ref, T.supports, "workspace-claim")
+            _claim_ref(graph, document, views, claim_node, ref, T.supports, "workspace-claim")
         for ref in claim.contradicts:
-            _claim_ref(graph, loaded, claim_node, ref, T.contradicts, "workspace-claim")
-    for relationship in loaded.document.relationships:
-        source = _claim_ref_target(graph, loaded, relationship.source)
-        target = _claim_ref_target(graph, loaded, relationship.target)
+            _claim_ref(graph, document, views, claim_node, ref, T.contradicts, "workspace-claim")
+    for relationship in document.relationships:
+        source = _claim_ref_target(graph, document, views, relationship.source)
+        target = _claim_ref_target(graph, document, views, relationship.target)
         _add_edge(graph, source, target, relationship.type, "workspace-relationship")
     _provenance_conflicts(graph)
     graph.cycles = _cycles(graph)
     return graph
 
 
-def _claim_ref_target(graph: Graph, loaded: LoadedWorkspace, ref: Ref) -> str:
+def build_graph(loaded: LoadedWorkspace) -> Graph:
+    return _build_graph_core(loaded.document, _model_views(loaded))
+
+
+def _claim_ref_target(graph: Graph, document, views: dict[str, _MemberView], ref: Ref) -> str:
     if ref.claim is not None:
-        target = node_id("claim", loaded.document.id, ref.claim)
+        target = node_id("claim", document.id, ref.claim)
         if target not in graph.nodes:
-            graph.nodes[target] = Node(target, "claim", loaded.document.id, ref.claim, "unresolved")
+            graph.nodes[target] = Node(target, "claim", document.id, ref.claim, "unresolved")
             graph.unresolved.append(target)
         return target
     if (
-        ref.member not in loaded.members
-        or loaded.members[ref.member].manifest is None
+        ref.member not in views
+        or views[ref.member].readable is None
         or ref.member in graph.ambiguous_members
     ):
         unresolved = f"unresolved:{ref.member}#{ref.id}"
@@ -213,12 +216,19 @@ def _claim_ref_target(graph: Graph, loaded: LoadedWorkspace, ref: Ref) -> str:
         if unresolved not in graph.unresolved:
             graph.unresolved.append(unresolved)
         return unresolved
-    index = _index(loaded.members[ref.member].manifest)[0]
-    return _resolve_local(graph, ref.member, ref.id, index)
+    return _resolve_local(graph, ref.member, ref.id, dict(views[ref.member].objects))
 
 
-def _claim_ref(graph: Graph, loaded: LoadedWorkspace, source: str, ref: Ref, relation: T, origin: str) -> None:
-    target = _claim_ref_target(graph, loaded, ref)
+def _claim_ref(
+    graph: Graph,
+    document,
+    views: dict[str, _MemberView],
+    source: str,
+    ref: Ref,
+    relation: T,
+    origin: str,
+) -> None:
+    target = _claim_ref_target(graph, document, views, ref)
     node = graph.nodes.get(target)
     if node is None:
         return
@@ -402,8 +412,9 @@ def claim_support_closure(graph: Graph, start: str, relations: set[str]) -> set[
     return reached
 
 
-def claim_states(
-    loaded: LoadedWorkspace,
+def _claim_states_core(
+    document,
+    views: dict[str, _MemberView],
     graph: Graph,
     findings_by_member: dict[str, list[Finding]],
     failed_members: frozenset[str] | set[str] = frozenset(),
@@ -423,26 +434,26 @@ def claim_states(
                             break
     states: list[ClaimState] = []
     cache: dict[str, ClaimState] = {}
-    for member_id, item in loaded.members.items():
-        if item.manifest is None or member_id in graph.ambiguous_members:
+    for member_id, view in views.items():
+        if view.readable is None or member_id in graph.ambiguous_members:
             continue
-        index = _index(item.manifest)[0]
-        for evidence in item.manifest.evidence:
+        local_kinds = dict(view.objects)
+        for evidence in view.evidence:
             state = _member_state(
                 member_id,
                 evidence,
-                index,
+                local_kinds,
                 graph,
                 by_node,
                 failed=member_id in failed_members,
             )
             states.append(state)
-            cache[node_id("evidence", member_id, evidence.id)] = state
-    claims_by_id = {item.id: item for item in loaded.document.claims}
+            cache[node_id("evidence", member_id, evidence[0])] = state
+    claims_by_id = {item.id: item for item in document.claims}
     visiting: set[str] = set()
 
     def workspace_state(claim_id: str) -> ClaimState:
-        root_key = node_id("claim", loaded.document.id, claim_id)
+        root_key = node_id("claim", document.id, claim_id)
         if root_key in cache:
             return cache[root_key]
         # An explicit stack, not recursion: a valid chain of 10,000 claims is
@@ -460,7 +471,7 @@ def claim_states(
             if index < len(refs):
                 ref = refs[index]
                 frame[3] = index + 1
-                target = _claim_ref_target(graph, loaded, ref)
+                target = _claim_ref_target(graph, document, views, ref)
                 node = graph.nodes.get(target)
                 if node is None or node.status == "unresolved":
                     labels.add("unresolved")
@@ -474,7 +485,7 @@ def claim_states(
                 if node.kind == "claim":
                     dependency = node.local or ""
                     if dependency in claims_by_id:
-                        dependency_key = node_id("claim", loaded.document.id, dependency)
+                        dependency_key = node_id("claim", document.id, dependency)
                         if dependency_key in cache:
                             labels |= set(cache[dependency_key].labels)
                         elif dependency in visiting:
@@ -518,16 +529,36 @@ def claim_states(
                 stack[-1][4] |= labels
         return cache[root_key]
 
-    for claim in loaded.document.claims:
+    for claim in document.claims:
         states.append(workspace_state(claim.id))
     return states
 
 
-def _member_state(member_id, evidence, index, graph, by_node, *, failed: bool = False) -> ClaimState:
+def claim_states(
+    loaded: LoadedWorkspace,
+    graph: Graph,
+    findings_by_member: dict[str, list[Finding]],
+    failed_members: frozenset[str] | set[str] = frozenset(),
+) -> list[ClaimState]:
+    return _claim_states_core(
+        loaded.document, _model_views(loaded), graph, findings_by_member, failed_members
+    )
+
+
+def _member_state(
+    member_id,
+    evidence: tuple[str, str, tuple[str, ...], tuple[str, ...]],
+    local_kinds: dict[str, str],
+    graph,
+    by_node,
+    *,
+    failed: bool = False,
+) -> ClaimState:
+    identifier, claim, supports, contradicts = evidence
     labels: set[str] = set()
     if failed:
         labels.add("at-risk")
-    subjects = by_node.get(node_id("evidence", member_id, evidence.id), [])
+    subjects = by_node.get(node_id("evidence", member_id, identifier), [])
     for finding in subjects:
         if finding.code is Code.dangling_reference:
             labels.add("unresolved")
@@ -537,11 +568,11 @@ def _member_state(member_id, evidence, index, graph, by_node, *, failed: bool = 
             labels.add("uncited" if finding.severity == Severity.warning else "at-risk")
         if finding.code is Code.conflicting_evidence:
             labels.add("contradiction-recorded")
-    if evidence.contradicts:
+    if contradicts:
         labels.add("contradiction-recorded")
-    if any(ref not in index for ref in evidence.supports):
+    if any(ref not in local_kinds for ref in supports):
         labels.add("at-risk")
-    start = node_id("evidence", member_id, evidence.id)
+    start = node_id("evidence", member_id, identifier)
     whole = claim_support_closure(graph, start, {"supports"})
     if any(
         graph.nodes.get(node) is not None and graph.nodes[node].status == "unresolved"
@@ -551,16 +582,18 @@ def _member_state(member_id, evidence, index, graph, by_node, *, failed: bool = 
         labels.add("at-risk")
     if any(_finding_touches(by_node, item) for item in whole):
         labels.add("at-risk")
-    if not evidence.supports:
+    if not supports:
         labels.add("uncited")
     if labels & {"unresolved", "at-risk"}:
         labels.discard("supported")
     if not labels:
         labels.add("supported")
-    return ClaimState(evidence.id, member_id, evidence.claim, sorted(labels))
+    return ClaimState(identifier, member_id, claim, sorted(labels))
 
 
-def _failed_check_findings(member_id: str, item: LoadedMember, exc: Exception) -> list[Finding]:
+def _failed_check_findings(
+    member_id: str, evidence_ids: Iterable[str], exc: Exception
+) -> list[Finding]:
     """Findings for a member whose verification could not run.
 
     A member that loaded once but cannot be re-read or checked is never
@@ -582,44 +615,54 @@ def _failed_check_findings(member_id: str, item: LoadedMember, exc: Exception) -
             )
         ]
     message = f"member {member_id!r} could not be verified; its claims are not supported"
-    for evidence in (item.manifest.evidence if item.manifest is not None else []):
+    for identifier in evidence_ids:
         findings.append(
             Finding(
                 code=Code.claim_at_risk,
                 severity=Severity.error,
                 message=message,
-                subject=evidence.id,
+                subject=identifier,
             )
         )
     return findings
 
 
-def run_member_checks(loaded: LoadedWorkspace, *, directory_artifacts: bool = False) -> dict[str, Any]:
+def _run_member_checks_core(
+    root, views: dict[str, _MemberView], *, directory_artifacts: bool = False
+) -> dict[str, Any]:
     reports = {}
     findings = {}
     failed: set[str] = set()
     from .manifest import parse_manifest_source
 
-    for member_id, item in loaded.members.items():
-        if item.manifest is None:
+    for member_id, view in views.items():
+        if view.readable is None:
             # The initial load already failed; the member's load_error blocks
             # its claims, and re-reading cannot produce a checkable manifest.
             failed.add(member_id)
             continue
         try:
-            source, digest = read_member_manifest(loaded.root, item)
-            if item.manifest_digest is None or digest != item.manifest_digest:
+            source, digest = read_member_manifest(root, view)
+            if view.digest is None or digest != view.digest:
                 raise WorkspaceError(
                     f"member {member_id!r} manifest changed after the workspace loaded; re-run"
                 )
             report = run_checks(
-                parse_manifest_source(item.manifest_path, source),
+                parse_manifest_source(view.manifest_path, source),
                 enable_directory_artifacts=directory_artifacts,
             )
         except Exception as exc:
             failed.add(member_id)
-            findings[member_id] = _failed_check_findings(member_id, item, exc)
+            findings[member_id] = _failed_check_findings(
+                member_id, (entry[0] for entry in view.evidence), exc
+            )
             continue
         reports[member_id] = report
         findings[member_id] = list(report.findings)
     return {"reports": reports, "findings": findings, "failed": failed}
+
+
+def run_member_checks(loaded: LoadedWorkspace, *, directory_artifacts: bool = False) -> dict[str, Any]:
+    return _run_member_checks_core(
+        loaded.root, _model_views(loaded), directory_artifacts=directory_artifacts
+    )
