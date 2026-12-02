@@ -235,37 +235,78 @@ def _latest_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return selected
 
 
+def _manifest_rows(member_id: str, result) -> dict[str, Any]:
+    """The one six-scalar row builder shared by every value route."""
+    return {
+        "member": member_id,
+        "run": result.run_id,
+        "result": result.id,
+        "name": result.name,
+        "value": _json_value(result.value),
+        "numeric": isinstance(result.value, (int, float))
+        and not isinstance(result.value, bool)
+        and math.isfinite(result.value),
+    }
+
+
+def _finalize_rows(
+    rows: list[dict[str, Any]],
+    latest: bool,
+    metric: Optional[str] = None,
+    run: Optional[str] = None,
+) -> list[dict[str, Any]]:
+    """One row seam: latest once on the full list, then the route filters."""
+    if latest:
+        rows = _latest_rows(rows)
+    if metric is not None:
+        rows = [row for row in rows if row["name"] == metric]
+    if run is not None:
+        rows = [row for row in rows if f"{row['member']}#{row['run']}" == run]
+    return rows
+
+
+def _streamed_manifests(root, members):
+    """Yield one parsed manifest per resolved member, releasing each in turn."""
+    from .manifest import ManifestLoadError, parse_manifest_source
+    from .workspace import read_member_manifest
+
+    for item in members.values():
+        source = None
+        try:
+            source, _digest = read_member_manifest(root, item)
+            manifest = parse_manifest_source(item.manifest_path, source).manifest
+        except (ManifestLoadError, OSError, ValueError):
+            source = None
+            continue
+        yield item, manifest
+        del manifest, source, _digest
+
+
+def _stream_rows(root, members) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for item, manifest in _streamed_manifests(root, members):
+        for result in manifest.results:
+            rows.append(_manifest_rows(item.member.id, result))
+        del manifest, item
+    return rows
+
+
 def value_rows(loaded: LoadedWorkspace, *, latest: bool = False) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     for member_id, item in loaded.members.items():
         if item.manifest is None:
             continue
         for result in item.manifest.results:
-            rows.append(
-                {
-                    "member": member_id,
-                    "run": result.run_id,
-                    "result": result.id,
-                    "name": result.name,
-                    "value": _json_value(result.value),
-                    "numeric": isinstance(result.value, (int, float))
-                    and not isinstance(result.value, bool)
-                    and math.isfinite(result.value),
-                }
-            )
-    return _latest_rows(rows) if latest else rows
+            rows.append(_manifest_rows(member_id, result))
+    return _finalize_rows(rows, latest)
 
 
-def compare_data(
-    loaded: LoadedWorkspace,
+def _compare_envelope(
+    rows: list[dict[str, Any]],
+    members: dict[str, Any],
     metric: str,
-    run: Optional[str] = None,
-    *,
-    latest: bool = False,
+    latest: bool,
 ) -> dict[str, Any]:
-    rows = [row for row in value_rows(loaded, latest=latest) if row["name"] == metric]
-    if run is not None:
-        rows = [row for row in rows if f"{row['member']}#{row['run']}" == run]
     missing = 0
     nonnumeric = 0
     out = []
@@ -281,8 +322,8 @@ def compare_data(
 
         for index, left in enumerate(out):
             for right in out[index + 1 :]:
-                left_member = loaded.members.get(left["member"])
-                right_member = loaded.members.get(right["member"])
+                left_member = members.get(left["member"])
+                right_member = members.get(right["member"])
                 if left_member is None or right_member is None:
                     continue
                 try:
@@ -318,8 +359,30 @@ def compare_data(
     }
 
 
-def matrix_data(loaded: LoadedWorkspace, *, latest: bool = False) -> dict[str, Any]:
-    rows = value_rows(loaded, latest=latest)
+def compare_data(
+    loaded: LoadedWorkspace,
+    metric: str,
+    run: Optional[str] = None,
+    *,
+    latest: bool = False,
+) -> dict[str, Any]:
+    rows = _finalize_rows(value_rows(loaded), latest, metric, run)
+    return _compare_envelope(rows, loaded.members, metric, latest)
+
+
+def _compare_streamed(
+    root,
+    members,
+    metric: str,
+    run: Optional[str] = None,
+    *,
+    latest: bool = False,
+) -> dict[str, Any]:
+    rows = _finalize_rows(_stream_rows(root, members), latest, metric, run)
+    return _compare_envelope(rows, members, metric, latest)
+
+
+def _matrix_envelope(rows: list[dict[str, Any]], latest: bool) -> dict[str, Any]:
     metrics = sorted({row["name"] for row in rows})
     cells = []
     missing = 0
@@ -360,15 +423,23 @@ def matrix_data(loaded: LoadedWorkspace, *, latest: bool = False) -> dict[str, A
     }
 
 
-def leaderboard_data(
-    loaded: LoadedWorkspace,
+def matrix_data(loaded: LoadedWorkspace, *, latest: bool = False) -> dict[str, Any]:
+    rows = _finalize_rows(value_rows(loaded), latest)
+    return _matrix_envelope(rows, latest)
+
+
+def _matrix_streamed(root, members, *, latest: bool = False) -> dict[str, Any]:
+    rows = _finalize_rows(_stream_rows(root, members), latest)
+    return _matrix_envelope(rows, latest)
+
+
+def _leaderboard_envelope(
+    rows: list[dict[str, Any]],
     metric: str,
     direction: str,
-    top: int = 10,
-    *,
-    latest: bool = False,
+    top: int,
+    latest: bool,
 ) -> dict[str, Any]:
-    rows = [row for row in value_rows(loaded, latest=latest) if row["name"] == metric]
     eligible = [row for row in rows if row["numeric"]]
     eligible.sort(key=lambda row: row["value"], reverse=direction == "max")
     ranked = []
@@ -392,6 +463,31 @@ def leaderboard_data(
         "conditions": "available",
         "exit_code": 0,
     }
+
+
+def leaderboard_data(
+    loaded: LoadedWorkspace,
+    metric: str,
+    direction: str,
+    top: int = 10,
+    *,
+    latest: bool = False,
+) -> dict[str, Any]:
+    rows = _finalize_rows(value_rows(loaded), latest, metric)
+    return _leaderboard_envelope(rows, metric, direction, top, latest)
+
+
+def _leaderboard_streamed(
+    root,
+    members,
+    metric: str,
+    direction: str,
+    top: int = 10,
+    *,
+    latest: bool = False,
+) -> dict[str, Any]:
+    rows = _finalize_rows(_stream_rows(root, members), latest, metric)
+    return _leaderboard_envelope(rows, metric, direction, top, latest)
 
 
 def _projection(manifest: Manifest) -> list[dict[str, Any]]:
@@ -489,6 +585,23 @@ def baseline_diff(loaded: LoadedWorkspace, baseline_root) -> dict[str, Any]:
     }
 
 
+def _stats_envelope(
+    rows: list[dict[str, Any]],
+    metric: Optional[str],
+    latest: bool,
+) -> dict[str, Any]:
+    from .metric_stats import stats_from_rows
+
+    return {
+        "format": "rungraph-stats",
+        "version": "0.1",
+        "metric": metric,
+        "latest": latest,
+        "metrics": stats_from_rows(rows),
+        "exit_code": 0,
+    }
+
+
 def stats_data(
     loaded: LoadedWorkspace,
     metric: Optional[str] = None,
@@ -503,17 +616,34 @@ def stats_data(
     is the population standard deviation.
     """
 
-    from .metric_stats import stats_from_rows
+    rows = _finalize_rows(value_rows(loaded), latest, metric)
+    return _stats_envelope(rows, metric, latest)
 
-    rows = value_rows(loaded, latest=latest)
-    if metric is not None:
-        rows = [row for row in rows if row["name"] == metric]
+
+def _stats_streamed(
+    root,
+    members,
+    metric: Optional[str] = None,
+    *,
+    latest: bool = False,
+) -> dict[str, Any]:
+    rows = _finalize_rows(_stream_rows(root, members), latest, metric)
+    return _stats_envelope(rows, metric, latest)
+
+
+def _runs_envelope(
+    rows: list[dict[str, Any]],
+    member: Optional[str],
+    include_metadata: bool,
+    include_summaries: bool,
+) -> dict[str, Any]:
     return {
-        "format": "rungraph-stats",
+        "format": "rungraph-runs",
         "version": "0.1",
-        "metric": metric,
-        "latest": latest,
-        "metrics": stats_from_rows(rows),
+        "member": member,
+        "metadata": include_metadata,
+        "summaries": include_summaries,
+        "runs": rows,
         "exit_code": 0,
     }
 
@@ -548,12 +678,30 @@ def runs_data(
             )
         )
     rows.sort(key=lambda row: (row["member"], row["run"]))
-    return {
-        "format": "rungraph-runs",
-        "version": "0.1",
-        "member": member,
-        "metadata": include_metadata,
-        "summaries": include_summaries,
-        "runs": rows,
-        "exit_code": 0,
-    }
+    return _runs_envelope(rows, member, include_metadata, include_summaries)
+
+
+def _runs_streamed(
+    root,
+    members,
+    member: Optional[str] = None,
+    *,
+    include_metadata: bool = False,
+    include_summaries: bool = False,
+) -> dict[str, Any]:
+    from .run_inventory import inventory_rows
+
+    rows: list[dict[str, Any]] = []
+    for item, manifest in _streamed_manifests(root, members):
+        if member is None or item.member.id == member:
+            rows.extend(
+                inventory_rows(
+                    manifest,
+                    member=item.member.id,
+                    include_metadata=include_metadata,
+                    include_summaries=include_summaries,
+                )
+            )
+        del manifest, item
+    rows.sort(key=lambda row: (row["member"], row["run"]))
+    return _runs_envelope(rows, member, include_metadata, include_summaries)

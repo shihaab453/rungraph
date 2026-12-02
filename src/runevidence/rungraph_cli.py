@@ -28,6 +28,11 @@ from .workspace import (
     workspace_lock,
 )
 from .workspace_consumers import (
+    _compare_streamed,
+    _leaderboard_streamed,
+    _matrix_streamed,
+    _runs_streamed,
+    _stats_streamed,
     compare_data,
     graph_data,
     impact_data,
@@ -528,10 +533,10 @@ def _format_stats(data: dict) -> str:
 
 def cmd_compare(args: argparse.Namespace) -> int:
     try:
-        loaded = load_workspace(Path(args.root))
+        root, path, document, members = _load_workspace_core(Path(args.root))
     except WorkspaceError as exc:
         return _error("compare", "workspace", str(exc))
-    data = compare_data(loaded, args.metric, args.run, latest=args.latest)
+    data = _compare_streamed(root, members, args.metric, args.run, latest=args.latest)
     if args.text:
         print(_format_compare(data))
     else:
@@ -541,10 +546,10 @@ def cmd_compare(args: argparse.Namespace) -> int:
 
 def cmd_matrix(args: argparse.Namespace) -> int:
     try:
-        loaded = load_workspace(Path(args.root))
+        root, path, document, members = _load_workspace_core(Path(args.root))
     except WorkspaceError as exc:
         return _error("matrix", "workspace", str(exc))
-    data = matrix_data(loaded, latest=args.latest)
+    data = _matrix_streamed(root, members, latest=args.latest)
     if args.text:
         print(_format_matrix(data))
     else:
@@ -623,17 +628,18 @@ def cmd_db_import(args: argparse.Namespace) -> int:
 
 def cmd_runs(args: argparse.Namespace) -> int:
     try:
-        loaded = load_workspace(Path(args.root))
+        root, path, document, members = _load_workspace_core(Path(args.root))
     except WorkspaceError as exc:
         return _error("runs", "workspace", str(exc))
-    if args.member is not None and args.member not in loaded.members:
-        return _error("runs", "member", f"unknown member {args.member!r}")
-    data = runs_data(
-        loaded,
+    data = _runs_streamed(
+        root,
+        members,
         args.member,
         include_metadata=args.metadata,
         include_summaries=args.summaries,
     )
+    if args.member is not None and args.member not in members:
+        return _error("runs", "member", f"unknown member {args.member!r}")
     if args.json:
         _print_json(data)
         return EXIT_OK
@@ -659,10 +665,10 @@ def cmd_runs(args: argparse.Namespace) -> int:
 
 def cmd_stats(args: argparse.Namespace) -> int:
     try:
-        loaded = load_workspace(Path(args.root))
+        root, path, document, members = _load_workspace_core(Path(args.root))
     except WorkspaceError as exc:
         return _error("stats", "workspace", str(exc))
-    data = stats_data(loaded, args.metric, latest=args.latest)
+    data = _stats_streamed(root, members, args.metric, latest=args.latest)
     if args.text:
         print(_format_stats(data))
     else:
@@ -672,10 +678,12 @@ def cmd_stats(args: argparse.Namespace) -> int:
 
 def cmd_leaderboard(args: argparse.Namespace) -> int:
     try:
-        loaded = load_workspace(Path(args.root))
+        root, path, document, members = _load_workspace_core(Path(args.root))
     except WorkspaceError as exc:
         return _error("leaderboard", "workspace", str(exc))
-    data = leaderboard_data(loaded, args.metric, args.direction, args.top, latest=args.latest)
+    data = _leaderboard_streamed(
+        root, members, args.metric, args.direction, args.top, latest=args.latest
+    )
     if args.text:
         print(_format_leaderboard(data))
     else:
