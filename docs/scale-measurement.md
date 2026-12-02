@@ -529,9 +529,47 @@ The residual rows and the rich-object arm were recorded rather than skipped or d
 - The rich-object arm's three `validate`, `report` and `graph` rows run in about 36 s each on this
   host, inside the 120 s operation deadline.
 
-The band series (three fresh-child runs per route per revision) and every per-route admission decision
-are running at main `22e8c40` and will be recorded separately. No number in this family extends the
-four-family 300 MiB or 2.5x claim.
+The three-run band series completed on one code tree, with three fresh-child head runs per route
+and point, not per revision. Each row is one fresh child with VmHWM reset through
+`/proc/self/clear_refs` and this exact command:
+
+```
+RUNEVIDENCE_SCALE_FULL_SET=1 RUNEVIDENCE_SCALE_REQUIRED=1 PYTHONPATH=src:packages/runevidence-tensorboard/src .venv/bin/python -m pytest -v tests/test_scale_memory.py -m scale -k full_set -s
+```
+
+The three runs recorded 48 passed, 76 deselected and exit 0 in 987.38 s, 1,053.05 s and 1,018.92 s.
+Runs 1 and 2 ran at tree `22e8c40`; run 3 ran at `ebf796e` after a docs-only merge, with identical
+`src` and `tests`. The host is Linux 6.8.0-117-generic with 4 vCPU, 8,130,932 KiB MemTotal and
+CPython 3.12.3. The three-run head medians and padded spreads are:
+
+| Route | Members | Head H (MiB) | Padded P (MiB) | P spread (MiB) | Threshold (MiB) | Within |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| `validate` | 250 | 10.977 | 6.859 | 0.015 | 14.859 | yes |
+| `validate` | 1,000 | 22.734 | 21.730 | 0.011 | 43.460 | yes |
+| `report` | 250 | 11.016 | 6.859 | 0.008 | 14.859 | yes |
+| `report` | 1,000 | 22.738 | 21.781 | 0.093 | 43.562 | yes |
+| `impact` | 250 | 11.012 | 5.035 | 0.094 | 13.035 | yes |
+| `impact` | 1,000 | 21.137 | 16.414 | 0.105 | 32.828 | yes |
+| `graph` | 250 | 9.555 | 8.555 | 0.011 | 17.110 | yes |
+| `graph` | 1,000 | 32.238 | 31.871 | 0.090 | 63.742 | yes |
+| `_author` | 250 | 10.281 | 3.184 | 0.703 | 11.184 | yes |
+| `_author` | 1,000 | 16.367 | 10.621 | 0.105 | 21.242 | yes |
+
+The head-only formula is `H <= max(P + max(P_spread, 8.0), 2.0 * P)`, with every term a delta in
+MiB. The threshold column is that maximum, so the 8 MiB floor binds at 250 members for every route
+except `graph`, and the 2.0x limb binds at 1,000 members for every route. All ten cells are within.
+
+The apparatus is head-only: `tests/test_scale_memory.py:1410-1414` records that no base child runs
+here and that the head-below-base comparison is synthetic. The base comparator is not measured, so
+no route is admitted, and the RFC's indicative base one-run figures are not a valid three-run
+comparator. Every per-route admission decision stays open. The delivered single-run rows above stay
+single-run; this table is their three-run head record only.
+
+The `impact` rows now resolve and exit 0 with 146 B; the earlier selector refused at 164 B because
+the empty-claim document is smaller. The selector fix is PR #162.
+
+These are medians and spreads on one host and shape, not bounds. No number in this family extends
+the four-family 300 MiB or 2.5x claim.
 
 ## 4. Budgets
 
