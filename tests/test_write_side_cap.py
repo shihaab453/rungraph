@@ -9,7 +9,9 @@ backup.
 
 The read-refusal snapshot in ``test_read_refusal_matches_base_8e47452`` was
 captured byte-for-byte from ``8e47452`` at the same absolute path. The error
-envelope carries no path, so the pinned bytes are path-independent.
+envelope carries no path, so the pinned bytes are path-independent. The pinned
+literal is LF text, so the comparison normalizes a child's Windows text-layer
+CRLF through ``_lf``; the subprocess exit code and stderr stay raw.
 """
 
 from __future__ import annotations
@@ -738,7 +740,38 @@ def test_real_patch_with_300_deep_metadata_exits_one(tmp_path):
     assert (root / "rungraph.json").read_bytes() == before
 
 
-# --- the read refusal stays raw byte-identical ------------------------------
+# --- the read refusal matches the pinned snapshot byte-for-byte ------------
+
+
+def _lf(data: bytes, windows: bool | None = None) -> bytes:
+    """Normalize the child's Windows text-layer CRLF for a literal byte check.
+
+    CPython's Windows ``TextIOWrapper`` translates every ``\\n`` the child
+    writes to ``\\r\\n``. Only the pinned-literal comparison normalizes;
+    any head-vs-base differential between two subprocesses stays raw. Pass
+    ``windows`` explicitly to exercise the branch off Windows.
+    """
+    if windows is None:
+        windows = os.name == "nt"
+    if windows:
+        return data.replace(b"\r\n", b"\n")
+    assert b"\r" not in data, "POSIX output must not contain CR"
+    return data
+
+
+def test_the_lf_helper_normalizes_windows_crlf_and_rejects_it_on_posix():
+    """The Windows text-layer branch runs in the default Linux suite."""
+    crlf = b'{\r\n  "format": "rungraph-error"\r\n}'
+    lf = b'{\n  "format": "rungraph-error"\n}'
+    assert _lf(crlf, windows=True) == lf
+    assert _lf(lf, windows=False) == lf
+    with pytest.raises(AssertionError, match="must not contain CR"):
+        _lf(crlf, windows=False)
+    if os.name == "nt":
+        assert _lf(crlf) == lf
+    else:
+        assert _lf(lf) == lf
+
 
 READ_REFUSAL = (
     b"{\n"
@@ -782,7 +815,7 @@ def test_read_refusal_matches_base_8e47452(over_cap_root, args, command):
     )
 
     assert result.returncode == 2
-    assert result.stdout == READ_REFUSAL % command.encode()
+    assert _lf(result.stdout) == READ_REFUSAL % command.encode()
     assert result.stderr == b""
 
 

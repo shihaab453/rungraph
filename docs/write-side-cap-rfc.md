@@ -400,8 +400,8 @@ Delivered in `feat/write-side-cap` against `38a598f` (the squash merge of PR #16
 - Feature PR: https://github.com/shihaab453/rungraph/pull/166, source and test head
   `55f6b60dc0fffc1f4d5fa8d4e79e8c04427cb7a8`. This delivery note is a docs-only follow-up
   commit on the same branch.
-- Merge commit: `<merge-commit>`, filled after review; the PR is open and unmerged at the time
-  of writing.
+- Merge: the feature merged in PR #166; the merge commit is recorded in the delivery log after
+  merge, not pinned in this note.
 - Source files: `src/runevidence/workspace.py` carries the private
   `_refuse_oversized_document` helper, the loader call in place of its inline check, the
   `save_workspace` call and the dry-run arm of `apply_patch`;
