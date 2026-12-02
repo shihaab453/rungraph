@@ -641,3 +641,15 @@ for `_author`, are the memo's indicative one-run numbers, not a 1,000-member bas
 
 The three-run band series and every per-route admission decision are post-merge work. No figure in this section
 extends the four-family 300 MiB or 2.5x claim in `docs/scale-measurement.md`.
+
+## Forward note, 2026-12-02
+
+Sections 1, 3.4, 4.2, 4.3, 5, 6, 12.2 and 12.6 describe the detail path before single-pass
+`graph --detail --format json`: the delivered `_loaded` route, two reads and two parses per
+member, the full model retained for the dump pass, and the detail residual on that path. Those
+sections are superseded for this route by
+[`docs/single-pass-detail-rfc.md`](single-pass-detail-rfc.md), which designs one protected read
+per member, the graph block and detail rows from the same parsed model, incremental emission,
+no check pass and the partial-output failure contract. The historical design above is left in
+place and is not rewritten; this note changes no statement about the indexed routes, the
+`report --baseline` residual or the budgets.

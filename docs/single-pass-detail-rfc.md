@@ -321,6 +321,18 @@ Broken pipe on heavy 100 into `head -c 4096` kills both sides by SIGPIPE, exit 1
 stderr and no error envelope. `main` keeps SIGPIPE at `SIG_DFL` and its `BrokenPipeError` handler
 (`rungraph_cli.py:1040-1049`); the emitter installs no handler and catches nothing.
 
+**Erratum, 2026-12-02.** The exit `1` above is scoped to a non-write unhandled failure after the
+first byte: for that failure, stdout keeps the partial document, stderr gets the traceback, the
+process exits `1`, and no error envelope is appended. A failed stdout is different. If a write or
+flush raises `OSError` (for example under a capped stdout), the partial prefix stays, the traceback
+is printed, the interpreter exits nonzero, and no error envelope is appended. The observed code is
+`120` on CPython 3.12, not `1`: CPython retries the failed flush during shutdown, and the
+interpreter's final exit status reflects that retry. Exit `1` is therefore not promised for a failed
+stdout, and the mid-stream rows above must not assert it for that case. A capped-stdout row pins the
+write-failure case: it caps stdout so a row write raises `OSError` and asserts the partial prefix,
+the stderr traceback, no error envelope, and the observed nonzero exit `120` rather than `1`. The
+design is unchanged; this erratum is the record.
+
 ### 4.6 The pins and documents that move
 
 The feature PR moves these, all disclosed here:
@@ -529,7 +541,10 @@ Each item needs its own design and gate; none is in this unit or may be folded i
 - The replacement first-read mutated-cell row, with the `first_digest` and parser-source sha256 fields, and the
   delivered mutated cell kept as the inert row.
 - The mid-stream contract (partial stdout, exit 1, traceback, no envelope), the `WorkspaceError` injection row proving
-  the re-raise, and the broken-pipe parity (SIGPIPE, exit 141, empty stderr).
+  the re-raise, and the broken-pipe parity (SIGPIPE, exit 141, empty stderr). Erratum, 2026-12-02: the exit `1`
+  covers a non-write unhandled failure only; the capped-stdout row caps stdout so a row write raises `OSError` and
+  asserts the partial prefix, the stderr traceback, no error envelope, and the observed nonzero exit `120` on CPython
+  3.12 (CPython retries the failed flush during shutdown), not exit `1`.
 - The five-term memory statement with the plain `VmHWM` table separated from the `tracemalloc` rows, the detail floor,
   the plain-graph reference anchor, the rich 1,000 281.6 MiB graph-bound row with its 0.4 MiB detail term, the
   co-resident 567.9 MiB near-cap difference, the declared cannot-run rich 10,000 row, the heavy 10,000 arithmetic row
