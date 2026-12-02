@@ -2173,6 +2173,7 @@ def _prepare_full_set(spec: dict[str, Any]) -> Plan:
     route = spec["route"]
     members = spec.get("members")
     arms = list(spec.get("arms") or ["full"])
+    trace = bool(spec.get("trace", True))
     counters = {
         "read_member_manifest": 0,
         "parse_manifest_source": 0,
@@ -2333,6 +2334,9 @@ def _prepare_full_set(spec: dict[str, Any]) -> Plan:
     # module's ``report_data`` adapter.
     wrap(cli_module, "_report_data_core", "projection")
     wrap(consumers_module, "_report_data_core", "projection")
+    # The streamed detail route calls the private body in the consumers module;
+    # it emits every member and claim row before it returns the graph.
+    wrap(consumers_module, "_graph_detail_body", "graph")
 
     import builtins
 
@@ -2394,9 +2398,27 @@ def _prepare_full_set(spec: dict[str, Any]) -> Plan:
 
         saved = sys.stdout
         sink = open(output_path, "w", encoding="utf-8")
-        sys.stdout = sink
-        tracemalloc.start()
-        tracing["on"] = True
+
+        class _Sink:
+            """The route's text layer; the first write is the before_emit seam."""
+
+            def __init__(self, handle) -> None:
+                self._handle = handle
+
+            def write(self, text):
+                note_emission()
+                return self._handle.write(text)
+
+            def flush(self):
+                return self._handle.flush()
+
+            def __getattr__(self, name):
+                return getattr(self._handle, name)
+
+        sys.stdout = _Sink(sink)
+        if trace:
+            tracemalloc.start()
+            tracing["on"] = True
         try:
             if arms == ["full"]:
                 code = main(arguments)
@@ -2405,7 +2427,8 @@ def _prepare_full_set(spec: dict[str, Any]) -> Plan:
                 code = arm_operation()
         finally:
             tracing["on"] = False
-            tracemalloc.stop()
+            if trace:
+                tracemalloc.stop()
             sys.stdout = saved
             sink.close()
         return code

@@ -7,10 +7,15 @@ imported:
 
 * install the one ``runevidence.workspace.read_member_manifest`` wrapper that
   records the ordered I/O trace and, on the digest-mismatch arm only, rewrites
-  one manifest before its second read;
+  one manifest before its second read; a second arm rewrites after the first
+  read returns, for the single-pass mutation row;
 * wrap the private ``_read_document`` seam so the workspace document read is in
   the trace. A pinned base that predates the seam is covered by a
   ``pathlib.Path.read_bytes`` wrapper filtered to the document path.
+
+The trace also records the first-read sha256 and protected-read digest per
+manifest and the sha256 of the bytes handed to ``parse_manifest_source``, so a
+row can prove both sides observed the same first-read snapshot.
 
 Every module that imported ``read_member_manifest`` by name is rebound to the
 wrapper, and an AST read of the source tree checks that the rebound set matches
@@ -20,6 +25,7 @@ the import sites, so a new import site fails instead of escaping the trace.
 from __future__ import annotations
 
 import ast
+import hashlib
 import json
 import os
 import pathlib
@@ -28,6 +34,7 @@ from pathlib import Path
 
 TRACE_ENV = "RUNEVIDENCE_FULL_SET_TRACE"
 MISMATCH_ENV = "RUNEVIDENCE_FULL_SET_MISMATCH"
+MUTATE_ENV = "RUNEVIDENCE_FULL_SET_MUTATE_AFTER_FIRST"
 DOCUMENT_ENV = "RUNEVIDENCE_FULL_SET_DOCUMENT"
 
 MISMATCH_BYTES = (
@@ -99,11 +106,18 @@ def install() -> dict:
         "trace": [],
         "package_file": str(Path(runevidence.__file__).resolve()),
         "mismatch_manifest": os.environ.get(MISMATCH_ENV) or "",
+        "mutate_manifest": os.environ.get(MUTATE_ENV) or "",
+        "first_read_sha256": {},
+        "first_digest": {},
+        "parser_source_sha256": {},
+        "reads_by_path": {},
     }
     document = os.environ.get(DOCUMENT_ENV) or ""
     mismatch = counts["mismatch_manifest"]
+    mutate = counts["mutate_manifest"]
     per_path: dict[str, int] = {}
     mutated = {"done": False}
+    mutated_after = {"done": False}
 
     real_read = workspace_module.read_member_manifest
     real_parse = manifest_module.parse_manifest_source
@@ -113,16 +127,30 @@ def install() -> dict:
         path = os.fspath(item.manifest_path)
         counts["read_member_manifest"] += 1
         counts["trace"].append(["read_member_manifest", path])
-        if mismatch and path == mismatch:
-            per_path[path] = per_path.get(path, 0) + 1
-            if per_path[path] == 2 and not mutated["done"]:
-                mutated["done"] = True
-                Path(path).write_bytes(MISMATCH_BYTES)
-        return real_read(root, item)
+        attempt = per_path.get(path, 0) + 1
+        if mismatch and path == mismatch and attempt == 2 and not mutated["done"]:
+            # The delivered second-read arm: the second read sees mutant bytes.
+            mutated["done"] = True
+            Path(path).write_bytes(MISMATCH_BYTES)
+        data, digest = real_read(root, item)
+        per_path[path] = attempt
+        counts["reads_by_path"][path] = attempt
+        if path not in counts["first_read_sha256"]:
+            counts["first_read_sha256"][path] = hashlib.sha256(data).hexdigest()
+            counts["first_digest"][path] = digest
+        if mutate and path == mutate and attempt == 1 and not mutated_after["done"]:
+            # The replacement arm: mutate after the first read returns.
+            mutated_after["done"] = True
+            Path(path).write_bytes(MISMATCH_BYTES)
+        return data, digest
 
     def parse_manifest_source(path, source):
         counts["parse_manifest_source"] += 1
         counts["trace"].append(["parse_manifest_source", os.fspath(path)])
+        key = os.fspath(path)
+        counts["parser_source_sha256"].setdefault(
+            key, hashlib.sha256(source).hexdigest()
+        )
         return real_parse(path, source)
 
     def load_manifest(path):
