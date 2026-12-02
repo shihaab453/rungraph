@@ -2452,6 +2452,194 @@ def _prepare_full_set(spec: dict[str, Any]) -> Plan:
     return Plan(operation, describe)
 
 
+def _prepare_full_set_base(spec: dict[str, Any]) -> Plan:
+    """One full-set base row on the delivered ``c699c12`` CLI.
+
+    The base predates ``_workspace_index``, the shared cores and the phase
+    seams, so this vector imports only ``rungraph_cli``, ``workspace`` and
+    ``manifest``. It wraps the two delivered counter points, runs exactly one
+    delivered route and records raw stdout, stderr and (for ``author``) the
+    written document so a head parity child can be compared byte for byte.
+
+    ``spec["source_root"]`` is checked against the package that actually
+    imported, in addition to the delivered ``wrong-source-root`` guard. The
+    parent asserts ``spec["expected_base_head"]`` before writing the spec.
+    """
+    import tracemalloc
+
+    from runevidence import manifest as manifest_module
+    from runevidence import rungraph_cli as cli_module
+    from runevidence import workspace as workspace_module
+
+    root = Path(spec["root"]).resolve()
+    route = spec["route"]
+    members = spec.get("members")
+    trace = bool(spec.get("trace", True))
+    declared_source = spec.get("source_root")
+    expected_base_head = spec.get("expected_base_head")
+
+    requested = Path(declared_source).resolve() if declared_source else None
+    imported = Path(imported_package_file()).resolve()
+    if requested is not None and not imported.is_relative_to(requested / "src"):
+        raise RuntimeError(
+            f"imported package {imported} is not under the declared source "
+            f"root {requested / 'src'}"
+        )
+
+    counters = {
+        "read_member_manifest": 0,
+        "parse_manifest_source": 0,
+    }
+    real_read = workspace_module.read_member_manifest
+    real_parse = manifest_module.parse_manifest_source
+
+    def read_member_manifest(*args, **kwargs):
+        counters["read_member_manifest"] += 1
+        return real_read(*args, **kwargs)
+
+    def parse_manifest_source(*args, **kwargs):
+        counters["parse_manifest_source"] += 1
+        return real_parse(*args, **kwargs)
+
+    workspace_module.read_member_manifest = read_member_manifest
+    manifest_module.parse_manifest_source = parse_manifest_source
+    # Route modules that bound either name at import time (``workspace_graph``
+    # binds ``read_member_manifest``) must see the wrapper too. This touches
+    # only already-imported modules; it never imports a head-only module.
+    for name, module in list(sys.modules.items()):
+        if not name.startswith("runevidence"):
+            continue
+        if getattr(module, "read_member_manifest", None) is real_read:
+            module.read_member_manifest = read_member_manifest
+        if getattr(module, "parse_manifest_source", None) is real_parse:
+            module.parse_manifest_source = parse_manifest_source
+
+    run_root = root
+    if route == "author":
+        # ``patch`` writes the document; measure a private copy so the shared
+        # fixture is never mutated. Base and head parity children use distinct
+        # sibling copies made from the same bytes.
+        suffix = spec.get("copy_suffix", "base")
+        run_root = root.parent / f"full-set-{suffix}-author-{root.name}"
+        if run_root.exists():
+            shutil.rmtree(run_root)
+        shutil.copytree(root, run_root)
+
+    payload_path = None
+    expected_sha = None
+    if route == "author":
+        expected_sha = hashlib.sha256(
+            (run_root / WORKSPACE_FILENAME).read_bytes()
+        ).hexdigest()
+        payload_path = run_root / "patch.json"
+        payload_path.write_text(
+            json.dumps(
+                {
+                    "format": "rungraph-patch",
+                    "version": "0.1",
+                    "expected_sha256": expected_sha,
+                    "operations": [
+                        {
+                            "op": "add-claim",
+                            "claim": {"id": "c-measured", "claim": "measured claim"},
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    if route == "validate":
+        arguments = ["validate", str(run_root), "--json"]
+    elif route == "report":
+        arguments = ["report", str(run_root), "--json"]
+    elif route == "impact":
+        arguments = [
+            "impact",
+            str(run_root),
+            "--from",
+            spec.get("source", "result:m00000#result-0"),
+        ]
+    elif route == "graph":
+        arguments = ["graph", str(run_root)]
+    elif route == "author":
+        arguments = [
+            "patch",
+            str(run_root),
+            "--file",
+            str(payload_path),
+            "--expected-sha256",
+            str(expected_sha),
+        ]
+    else:
+        raise ValueError(f"full-set base route must be known, not {route!r}")
+
+    out_fd, out_name = tempfile.mkstemp(
+        prefix=f"full-set-base-{root.name}-{route}-", suffix=".out", dir=root.parent
+    )
+    os.close(out_fd)
+    err_fd, err_name = tempfile.mkstemp(
+        prefix=f"full-set-base-{root.name}-{route}-", suffix=".err", dir=root.parent
+    )
+    os.close(err_fd)
+    stdout_path = Path(out_name)
+    stderr_path = Path(err_name)
+
+    def operation() -> int:
+        from runevidence.rungraph_cli import main
+
+        saved_out, saved_err = sys.stdout, sys.stderr
+        out_sink = open(stdout_path, "w", encoding="utf-8")
+        err_sink = open(stderr_path, "w", encoding="utf-8")
+        sys.stdout = out_sink
+        sys.stderr = err_sink
+        if trace:
+            tracemalloc.start()
+        try:
+            return main(arguments)
+        finally:
+            if trace:
+                tracemalloc.stop()
+            sys.stdout = saved_out
+            sys.stderr = saved_err
+            out_sink.close()
+            err_sink.close()
+
+    def describe(code: int) -> dict[str, Any]:
+        stdout_bytes = stdout_path.read_bytes()
+        stderr_bytes = stderr_path.read_bytes()
+        stdout_path.unlink(missing_ok=True)
+        stderr_path.unlink(missing_ok=True)
+        document_sha256 = None
+        document_bytes = None
+        if route == "author":
+            document = (run_root / WORKSPACE_FILENAME).read_bytes()
+            document_sha256 = hashlib.sha256(document).hexdigest()
+            document_bytes = len(document)
+            shutil.rmtree(run_root, ignore_errors=True)
+        return {
+            **counters,
+            "route": route,
+            "members": members,
+            "exit_code": code,
+            "output_bytes": len(stdout_bytes),
+            "stdout_bytes": len(stdout_bytes),
+            "stderr_bytes": len(stderr_bytes),
+            "stdout_sha256": hashlib.sha256(stdout_bytes).hexdigest(),
+            "stderr_sha256": hashlib.sha256(stderr_bytes).hexdigest(),
+            "document_sha256": document_sha256,
+            "document_bytes": document_bytes,
+            # ``c699c12`` reads the workspace document inline; it has no
+            # ``_read_document`` seam, so this is absent, never a fake zero.
+            "document_reads": None,
+            "source_root": str(imported),
+            "declared_source_root": str(requested) if requested else "",
+            "expected_base_head": expected_base_head,
+        }
+
+    return Plan(operation, describe)
+
+
 _PREPARE: dict[str, Callable[[dict[str, Any]], Plan]] = {
     "v1_check": _prepare_v1_check,
     "v1_adapter": _prepare_v1_adapter,
@@ -2477,6 +2665,7 @@ _PREPARE: dict[str, Callable[[dict[str, Any]], Plan]] = {
     "declared_db": _prepare_declared_db,
     "row_route": _prepare_row_route,
     "full_set": _prepare_full_set,
+    "full_set_base": _prepare_full_set_base,
 }
 
 
