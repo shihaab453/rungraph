@@ -249,6 +249,11 @@ def resolve_run_id(root: str, run_id: str) -> Path:
     if any(ch in ROOT_BREAK_CHARS for ch in root):
         sys.exit("REFUSED: root must be a single line. Nothing touched.")
     root_path = Path(root).resolve()
+    # The raw argument can be clean while the path it resolves to is not: a
+    # symlink can point at a directory whose name holds a line break. Check the
+    # resolved form too, before anything is created or removed.
+    if any(ch in ROOT_BREAK_CHARS for ch in str(root_path)):
+        sys.exit("REFUSED: root must be a single line. Nothing touched.")
     # Run files must never land in the checkout. Checked before anything is
     # created or removed, for every subcommand.
     if root_path == REPO or REPO in root_path.parents:
@@ -259,7 +264,15 @@ def resolve_run_id(root: str, run_id: str) -> Path:
     # letters, digits, dots and hyphens, and never empty, "." or "..".
     if not run_id or run_id in (".", "..") or RUN_ID_CHARS.fullmatch(run_id) is None:
         sys.exit(f"REFUSED: invalid run id {run_id!r}. Nothing touched.")
+    # A longer id used to reach the venv build and raise OSError ENAMETOOLONG.
+    if len(run_id) > 100:
+        sys.exit("REFUSED: run id is too long (max 100 characters). Nothing touched.")
     d = (root_path / run_id).resolve()
+    # A clean root and a clean id can still resolve to a directory whose name
+    # holds a line break when the run id is a symlink. Refuse that resolved path
+    # too, before the containment and symlink-name checks, with its own reason.
+    if any(ch in ROOT_BREAK_CHARS for ch in str(d)):
+        sys.exit("REFUSED: run directory must be a single line. Nothing touched.")
     # The root can be safe while the resolved run directory is not: a symlinked
     # run id, or --root <parent> --run-id <checkout basename>, can land exactly
     # on the checkout. Check containment first so that a symlinked run
@@ -450,7 +463,14 @@ def cmd_doctor(args) -> int:
             env,
         )
         loc = loc_proc.stdout.strip() if loc_proc is not None else ""
-        inside = bool(loc) and loc.startswith(str(venv.resolve()))
+        # A string prefix says a sibling such as venv-copy is "inside" venv.
+        # Compare resolved paths: equal to the venv, or strictly under it.
+        venv_path = venv.resolve()
+        try:
+            located = Path(loc).resolve() if loc else None
+        except OSError:
+            located = None
+        inside = bool(located) and (located == venv_path or venv_path in located.parents)
         checks.append((inside, f"package location: {loc} ({'inside run venv' if inside else 'NOT the run venv: editable or leaked install'})"))
     if m.get("adapters"):
         probe = _run([str(python_bin), "-c", ADAPTER_PROBE], env) if python_bin.is_file() else None
@@ -495,7 +515,12 @@ def cmd_seed(args) -> int:
     work = plain_dir(d / "work", f"REFUSED: {d / 'work'} was cleaned up or not launched. Nothing touched.")
     plain_dir(d / "evidence", f"REFUSED: {d / 'evidence'} is missing; this run was not launched or was modified. Nothing touched.")
     dest = (work / args.name).resolve()
-    if dest == work or work not in dest.parents:
+    # A name that resolves to work/ itself (`.`, `./`, `sub/..`) is not an
+    # escape, so it gets the "must name a folder" reason rather than the
+    # confusing "work is outside work" text.
+    if dest == work:
+        sys.exit(f"REFUSED: seed NAME must name a folder inside work/: {args.name}. Nothing touched.")
+    if work not in dest.parents:
         sys.exit(f"REFUSED: {dest} is outside {work}. Nothing touched.")
     src = (REPO / (args.src or f"examples/{args.name}")).resolve()
     if REPO not in src.parents or not src.is_dir():
@@ -525,6 +550,24 @@ def next_seq(evidence: Path) -> int:
         if (m := SEQ.match(p.name)) is not None and p.is_file()
     ]
     return max(nums, default=0) + 1
+
+
+def free_evidence_path(evidence: Path, label: str, suffix: str = ".txt") -> Path:
+    """First evidence path at or after next_seq() that nothing occupies.
+
+    next_seq() counts only files, so an existing directory or symlink at
+    `NNN-label.txt` used to be chosen, and the write raised IsADirectoryError
+    after the child command had already run. Skip every occupied candidate,
+    whether it is a file, a directory or a symlink, and choose a path before
+    starting a command so a collision cannot cost its effects.
+    """
+    seq = next_seq(evidence)
+    while True:
+        candidate = evidence / f"{seq:03d}-{safe_label(label)}{suffix}"
+        # lexists also sees a broken symlink, which open() would follow or fail on.
+        if not os.path.lexists(candidate):
+            return candidate
+        seq += 1
 
 
 def safe_label(label: str) -> str:
@@ -576,6 +619,10 @@ def cmd_cli(args) -> int:
     if cmd[0] in CLI_NAMES:
         # Always the binary under test, never whatever is first on the host PATH.
         cmd[0] = str(exe(venv, cmd[0]))
+    # Choose the transcript path before starting the child: a candidate that is
+    # already occupied by a file, directory or symlink is skipped, so the write
+    # can never fail after the command has run.
+    path = free_evidence_path(evidence, args.label)
     try:
         # Bytes, not text: text=True applies universal newlines and would turn
         # CRLF into LF, so the transcript would not hold the child's bytes.
@@ -591,7 +638,6 @@ def cmd_cli(args) -> int:
     verdict = ""
     if args.expect_exit is not None:
         verdict = "MET" if code == args.expect_exit else "NOT MET"
-    path = evidence / f"{next_seq(evidence):03d}-{safe_label(args.label)}.txt"
     header = [
         f"label: {args.label}",
         f"cwd: {display_value(str(work))}",
@@ -652,7 +698,7 @@ def cmd_files(args) -> int:
                 data = p.read_bytes()
                 rel = display_value(p.relative_to(work).as_posix())
                 rows.append(f"{hashlib.sha256(data).hexdigest()}  {len(data):>8}  {rel}")
-    path = evidence / f"{next_seq(evidence):03d}-{safe_label(args.label)}.files.txt"
+    path = free_evidence_path(evidence, args.label, ".files.txt")
     status = 0 if target.is_dir() else 1
     header = [
         f"label: {args.label}",
@@ -712,6 +758,33 @@ def command_sections(raw: bytes, header_end: int) -> bool:
     return end + 1 == len(tail) and tail[end:end + 1] == b"\n"
 
 
+FILES_DELIMITER = b"--- sha256  size  path ---\n"
+
+
+def files_section(raw: bytes, header_end: int, fields: dict) -> bool:
+    """Check a files transcript's delimiter, count and row lines.
+
+    A header with no delimiter, no status or no rows was accepted before, so a
+    truncated or row-stripped listing looked like a valid empty one. The bytes
+    after the header must start with the exact delimiter line, the `files:`
+    value must be a number, and the row count must equal it. The single
+    `(missing or empty)` row stands for zero files.
+    """
+    tail = raw[header_end:]
+    if not tail.startswith(FILES_DELIMITER):
+        return False
+    count_text = fields.get("files", "")
+    if not count_text.isdigit():
+        return False
+    body = tail[len(FILES_DELIMITER):]
+    if not body.endswith(b"\n"):
+        return False
+    rows = body[:-1].split(b"\n")
+    if rows == [b"(missing or empty)"]:
+        rows = []
+    return len(rows) == int(count_text)
+
+
 def cmd_summary(args) -> int:
     d = run_dir(args)
     m = load_marker(d)
@@ -755,10 +828,14 @@ def cmd_summary(args) -> int:
             if not header_lines or not header_lines[0].startswith("label: "):
                 malformed.append(p.name)
                 continue
+            # Split every header line on its first colon, not on ": ". A line
+            # such as `expected exit:` has no space after the colon; splitting
+            # on ": " would leave the whole line as a key that no check reads,
+            # so the step would silently lose its expectation.
             fields = {}
             for line in header_lines:
-                key, _, value = line.partition(": ")
-                fields[key] = value
+                key, _, value = line.partition(":")
+                fields[key.strip()] = value.strip()
             # A command transcript needs both stream sections. A transcript
             # with the sections removed is not a transcript this tool can read.
             if "command" in fields and "exit" in fields:
@@ -792,6 +869,9 @@ def cmd_summary(args) -> int:
                 # command: is display only; argv: holds the exact replay list.
                 print(f"  {p.name}: exit {exit_text or 'missing'}{verdict}  $ {fields['command']}")
             elif "files" in fields:
+                if not files_section(raw, header_end, fields):
+                    malformed.append(p.name)
+                    continue
                 print(f"  {p.name}: {fields.get('files', '?')} files listed under {fields.get('listing of', '?')}")
                 # A files transcript from an older run has no exit line; treat it as 0.
                 exit_text = fields.get("exit", "0")
