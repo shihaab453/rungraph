@@ -484,6 +484,8 @@ def cmd_cli(args) -> int:
         sys.exit("usage: rgverify.py cli --run-id ID --label LABEL [--expect-exit N] -- runevidence ...")
     if cmd[0] in CLI_NAMES and not exe(venv, cmd[0]).is_file():
         sys.exit(f"REFUSED: {exe(venv, cmd[0])} was cleaned up or not launched. Nothing touched.")
+    # The transcript records what the user typed, not the resolved venv path.
+    typed = list(cmd)
     if cmd[0] in CLI_NAMES:
         # Always the binary under test, never whatever is first on the host PATH.
         cmd[0] = str(exe(venv, cmd[0]))
@@ -493,7 +495,7 @@ def cmd_cli(args) -> int:
         code, stdout, stderr = proc.returncode, proc.stdout, proc.stderr
     except OSError as exc:
         code, stdout, stderr = None, "", f"could not start: {exc}"
-    shown = display_command(cmd)
+    shown = display_command(typed)
     verdict = ""
     if args.expect_exit is not None:
         verdict = "MET" if code == args.expect_exit else "NOT MET"
@@ -502,7 +504,7 @@ def cmd_cli(args) -> int:
         f"label: {args.label}",
         f"cwd: {work}",
         f"command: {shown}",
-        f"argv: {json.dumps(cmd, ensure_ascii=True)}",
+        f"argv: {json.dumps(typed, ensure_ascii=True)}",
         f"exit: {code if code is not None else 'did not start'}",
     ]
     if verdict:
