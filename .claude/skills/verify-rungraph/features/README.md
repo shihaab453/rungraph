@@ -23,7 +23,7 @@ This directory is the maintained source for verifying the user-facing behavior o
 
 - CLI proof is the evidence transcript: command, cwd, stdout, stderr, exit code and the expected-exit verdict.
 - Mutation proof includes a read-only second view (`validate`, `inspect` or a `files` listing) after the writing command.
-- Finish with `$RGV summary --run-id "$RUN"` and include its output; it exits 0 only with at least one checked expectation, no failed expectation, and no step without an expectation that exited nonzero or did not start.
+- Finish with `$RGV summary --run-id "$RUN"` and include its output; it exits 0 only with at least one checked expectation, no failed expectation, no failed files listing, and no step without an expectation that exited nonzero or did not start.
 - Report an unreachable path with the attempted command and the unmet precondition.
 - Do not report a skipped entry point as verified through a different path.
 - `$RGV cleanup --run-id "$RUN"` at the end; evidence stays in `$RUN_DIR/evidence/`.

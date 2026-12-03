@@ -112,9 +112,14 @@ def pyproject_version() -> str:
     return m.group(1) if m else ""
 
 
+RUN_ID_CHARS = re.compile(r"[A-Za-z0-9.-]+")
+
+
 def resolve_run_id(root: str, run_id: str) -> Path:
     root_path = Path(root).resolve()
-    if not run_id or run_id in (".", "..") or "/" in run_id or "\\" in run_id:
+    # The documented charset, checked before any path is built or created: only
+    # letters, digits, dots and hyphens, and never empty, "." or "..".
+    if not run_id or run_id in (".", "..") or RUN_ID_CHARS.fullmatch(run_id) is None:
         sys.exit(f"REFUSED: invalid run id {run_id!r}. Nothing touched.")
     d = (root_path / run_id).resolve()
     if root_path not in d.parents:
@@ -162,7 +167,9 @@ def _run(argv: list[str], env: dict) -> subprocess.CompletedProcess | None:
 
 # ---------------------------------------------------------------- launch
 def cmd_launch(args) -> int:
-    run_id = args.run_id or _dt.datetime.now().strftime("%Y%m%d-%H%M%S") + f"-{os.getpid()}"
+    run_id = args.run_id if args.run_id is not None else (
+        _dt.datetime.now().strftime("%Y%m%d-%H%M%S") + f"-{os.getpid()}"
+    )
     d = resolve_run_id(args.root, run_id)
     if d.exists():
         sys.exit(f"REFUSED: {d} already exists. Pick another --run-id, or remove the old run directory with rm -rf {d}")
@@ -381,12 +388,19 @@ def cmd_files(args) -> int:
                 rows.append(f"{hashlib.sha256(data).hexdigest()}  {len(data):>8}  {p.relative_to(work).as_posix()}")
     evidence = d / "evidence"
     path = evidence / f"{next_seq(evidence):03d}-{safe_label(args.label)}.files.txt"
-    header = [f"label: {args.label}", f"listing of: {target}", f"files: {len(rows)}", "--- sha256  size  path ---"]
+    status = 0 if target.is_dir() else 1
+    header = [
+        f"label: {args.label}",
+        f"listing of: {target}",
+        f"files: {len(rows)}",
+        f"exit: {status}",
+        "--- sha256  size  path ---",
+    ]
     text = "\n".join(header + (rows or ["(missing or empty)"])) + "\n"
     path.write_text(text, encoding="utf-8")
     print(text, end="")
     print(f"EVIDENCE {path}")
-    return 0 if target.is_dir() else 1
+    return status
 
 
 # ---------------------------------------------------------------- summary
@@ -397,6 +411,7 @@ def cmd_summary(args) -> int:
     tree = "dirty" if m.get("dirty") else "clean"
     print(f"run {m.get('run_id', d.name)}  checkout {(m.get('head') or '')[:12]} ({m.get('branch', '')})  tree {tree}  evidence {evidence}")
     checked = failed = unasserted = unasserted_bad = 0
+    listing_failed: list[tuple[str, str]] = []
     if evidence.is_dir():
         for p in sorted(evidence.glob("[0-9][0-9][0-9]-*")):
             fields = {}
@@ -422,13 +437,22 @@ def cmd_summary(args) -> int:
                 print(f"  {p.name}: exit {exit_text or 'missing'}{verdict}  $ {fields['command']}")
             else:
                 print(f"  {p.name}: {fields.get('files', '?')} files listed under {fields.get('listing of', '?')}")
+                # A files transcript from an older run has no exit line; treat it as 0.
+                exit_text = fields.get("exit", "0")
+                if not exit_text.lstrip("-").isdigit() or int(exit_text) != 0:
+                    listing_failed.append((p.name, exit_text))
     else:
         print(f"FAIL evidence: {evidence} is missing")
     if evidence.is_dir() and checked == 0:
         print("FAIL: no expectations were checked")
+    for name, exit_text in listing_failed:
+        print(f"FAIL: files listing {name} exited {exit_text}")
+    if failed:
+        print(f"FAIL: {failed} expectation(s) failed")
     if unasserted_bad:
         print(f"FAIL: {unasserted_bad} step(s) without an expectation did not finish cleanly")
-    ok = evidence.is_dir() and checked > 0 and failed == 0 and unasserted_bad == 0
+    ok = (evidence.is_dir() and checked > 0 and failed == 0 and unasserted_bad == 0
+          and not listing_failed)
     print(f"SUMMARY: {checked} expectations checked, {failed} failed, {unasserted} without an expectation")
     return 0 if ok else 1
 

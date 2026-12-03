@@ -59,7 +59,7 @@ $RGV files --run-id "$RUN" --label after-init mine            # sha256 + size li
 
 - `cli` runs the command with `cwd=work/`, so paths are relative to `work/`. A leading `runevidence` or `rungraph` is always replaced by the binary inside the run venv, never whatever is first on your PATH. Shell features (pipes, `>`, `&&`) are not interpreted; for file edits that set up a scenario (deleting a file, changing a metric), do them with ordinary shell commands on `$RUN_DIR/work/...`, then prove the effect through `cli`.
 - `--expect-exit N` turns the step into an assertion: the helper exits 0 when the command's exit code equals N, else prints `EXPECTATION FAILED` and exits 1. Without it the helper exits with the command's own exit code.
-- `files` lists every file under a `work/` subfolder with sha256 and size. Take one before and one after a writing command to prove what was (and was not) written.
+- `files` lists every file under a `work/` subfolder with sha256 and size. Take one before and one after a writing command to prove what was (and was not) written. The transcript records `exit: 0` or `exit: 1`, and a failed listing (a missing folder or file) makes `summary` exit 1.
 - Stable handles to assert on, from real output: the summary line `OK: 0 errors, 0 warnings (exit 0)` / `FAIL: N errors, M warnings (exit 1)` / `INVALID: manifest could not be checked (exit 2)`; finding lines `ERROR <code> [<subject>]: ...` where `<code>` is a public, never-renamed finding code (README "What it checks"); with `--json`, the keys `ok`, `exit_code`, `counts`, `findings[].code`. Workspace: `OK: exit 0` / `FAIL: exit 1` and `claim <id>: supported|at-risk`.
 
 Exit-code contract (README "Exit codes"): `0` no errors, `1` evidence problems (or warnings under `--strict`), `2` could not decide (missing or invalid manifest, bad arguments, a refused write). Writing commands that exit `2` write nothing.
@@ -68,13 +68,13 @@ The feature map in [`features/README.md`](features/README.md) is the recipe book
 
 ## Evidence
 
-Every `cli` and `files` call writes one numbered file to `$RUN_DIR/evidence/` (`001-<label>.txt`, `002-<label>.files.txt`, ...). A `cli` transcript holds the label, cwd, exact command, exit code, expected exit and verdict, full stdout and full stderr. The command line is quoted so an argument with spaces stays one token and the recorded line replays. Print the index and counts with:
+Every `cli` and `files` call writes one numbered file to `$RUN_DIR/evidence/` (`001-<label>.txt`, `002-<label>.files.txt`, ...). A `cli` transcript holds the label, cwd, exact command, exit code, expected exit and verdict, full stdout and full stderr. A `files` transcript holds the label, target, file count, exit status, then the sha256 and size rows. The command line is quoted so an argument with spaces stays one token and the recorded line replays. Print the index and counts with:
 
 ```bash
-$RGV summary --run-id "$RUN"   # exit 0 only with at least one checked expectation, no failures, and clean unasserted steps
+$RGV summary --run-id "$RUN"   # exit 0 only with at least one checked expectation, no failed expectation, no failed files listing, and clean unasserted steps
 ```
 
-The summary reports how many expectations were checked, how many failed, and how many steps ran without an expectation. It exits 1 when `evidence/` is missing, when no expectation was checked, or when a step without an expectation exited nonzero or did not start.
+The summary reports how many expectations were checked, how many failed, and how many steps ran without an expectation. It exits 1 when `evidence/` is missing, when no expectation was checked, or when a step without an expectation exited nonzero or did not start. A checked expectation that is not met prints `FAIL: N expectation(s) failed`, and a failed files listing prints a `FAIL` line naming its transcript; both also exit 1.
 
 Evidence transcripts and `run.json` contain absolute local paths. Redact them before pasting evidence into a public artifact.
 
@@ -111,7 +111,7 @@ Cleanup refuses any folder without a valid `rgverify` marker, removes only `venv
 | `summary` | Index of the evidence with expectation counts | 0 all checked met and at least one checked, 1 otherwise |
 | `cleanup` | Remove venv and work, keep evidence | 0, or refuses a missing or invalid marker |
 
-A run id may contain only letters, digits, dots and hyphens, and must not be empty, `.` or `..`. Commands that need the run's files (`doctor`, `seed`, `cli`, `files`, `summary`, `cleanup`) refuse an unsafe or escaping run id, and `seed`, `cli` and `files` refuse a run whose `work/` was cleaned up instead of recreating it.
+A run id may contain only letters, digits, dots and hyphens, and must not be empty, `.` or `..`. An invalid run id is refused before anything is created. Commands that need the run's files (`doctor`, `seed`, `cli`, `files`, `summary`, `cleanup`) refuse an unsafe or escaping run id, and `seed`, `cli` and `files` refuse a run whose `work/` was cleaned up instead of recreating it.
 
 Tests are separate: the fast suite is `.venv/bin/python -m pytest -q` (scale tests are excluded by default; the three differential base arms skip unless their `RUNEVIDENCE_DIFF_BASE*` worktrees exist).
 
