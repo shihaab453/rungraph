@@ -139,6 +139,63 @@ def pyproject_version() -> str:
 
 
 RUN_ID_CHARS = re.compile(r"[A-Za-z0-9.-]+")
+# Evidence files are numbered with a growing prefix, so a run past 999 writes
+# 1000-label.txt. Both the writer and summary read the whole prefix; matching
+# only three digits would make step 1000 invisible and then overwrite it.
+SEQ = re.compile(r"^(\d+)-")
+
+# Characters that end a line for Python's str.splitlines(), escaped so the
+# one-line `command:` header can never split the transcript.
+DISPLAY_ESCAPES = str.maketrans({
+    "\r": "\\r",
+    "\n": "\\n",
+    "\v": "\\v",
+    "\f": "\\f",
+    "\x85": "\\u0085",
+    "\u2028": "\\u2028",
+    "\u2029": "\\u2029",
+})
+
+
+def safe_text(text: str) -> str:
+    """Make every byte that is not valid UTF-8 visible as a backslash escape.
+
+    Labels, arguments and file names can hold lone surrogates when the
+    filesystem handed us a non-UTF-8 byte. Encoding with backslashreplace
+    turns each into text such as \\udcff, so the transcript stays valid UTF-8
+    instead of raising UnicodeEncodeError halfway through a write and leaving
+    an empty evidence file.
+    """
+    return text.encode("utf-8", errors="backslashreplace").decode("utf-8")
+
+
+def display_command(argv: list[str]) -> str:
+    """One-line display form of argv for the command: header."""
+    return shlex.join(argv).translate(DISPLAY_ESCAPES)
+
+
+def dir_problem(path: Path) -> str | None:
+    """Return why a run subdirectory is unsafe, "missing", or None when plain."""
+    if path.is_symlink():
+        return f"{path} is not a plain directory"
+    if not path.exists():
+        return "missing"
+    if not path.is_dir():
+        return f"{path} is not a plain directory"
+    resolved = path.resolve()
+    if resolved == REPO or REPO in resolved.parents:
+        return f"{path} resolves inside the checkout"
+    return None
+
+
+def plain_dir(path: Path, missing: str) -> Path:
+    """Resolve a run subdirectory, refusing anything but a plain outside dir."""
+    problem = dir_problem(path)
+    if problem is None:
+        return path.resolve()
+    if problem == "missing":
+        sys.exit(missing)
+    sys.exit(f"REFUSED: {problem}. Nothing touched.")
 
 
 def resolve_run_id(root: str, run_id: str) -> Path:
@@ -147,6 +204,8 @@ def resolve_run_id(root: str, run_id: str) -> Path:
     # created or removed, for every subcommand.
     if root_path == REPO or REPO in root_path.parents:
         sys.exit(f"REFUSED: root {root_path} is inside the checkout {REPO}; use a directory outside it. Nothing touched.")
+    if root_path.exists() and not root_path.is_dir():
+        sys.exit(f"REFUSED: {root_path} is not a directory; use a directory outside the checkout. Nothing touched.")
     # The documented charset, checked before any path is built or created: only
     # letters, digits, dots and hyphens, and never empty, "." or "..".
     if not run_id or run_id in (".", "..") or RUN_ID_CHARS.fullmatch(run_id) is None:
@@ -154,6 +213,11 @@ def resolve_run_id(root: str, run_id: str) -> Path:
     d = (root_path / run_id).resolve()
     if root_path not in d.parents:
         sys.exit(f"REFUSED: invalid run id {run_id!r}. Nothing touched.")
+    # The root can be safe while the resolved run directory is not: a symlinked
+    # run id, or --root <parent> --run-id <checkout basename>, can land exactly
+    # on the checkout. Refuse before any marker is read, for every subcommand.
+    if d == REPO or REPO in d.parents:
+        sys.exit(f"REFUSED: run directory {d} is the checkout or inside it; use a directory outside it. Nothing touched.")
     return d
 
 
@@ -334,7 +398,10 @@ def cmd_doctor(args) -> int:
     checks.append((same_head, f"build freshness: launched at {(m.get('head') or '')[:12]}, checkout now {now['head'][:12]}"))
     clean_src = now["source_fingerprint"] == m.get("source_fingerprint")
     checks.append((clean_src, "source edits since launch: " + ("none" if clean_src else "YES, relaunch to test them")))
-    checks.append(((d / "work").is_dir() and (d / "evidence").is_dir(), f"dirs: work/ and evidence/ under {d}"))
+    for name in ("work", "evidence"):
+        problem = dir_problem(d / name)
+        detail = "is a plain directory outside the checkout" if problem is None else problem
+        checks.append((problem is None, f"dirs: {name}/ {detail}"))
     for ok, msg in checks:
         print(("PASS " if ok else "FAIL ") + msg)
     healthy = all(ok for ok, _ in checks)
@@ -348,9 +415,8 @@ def cmd_seed(args) -> int:
         sys.exit(f"REFUSED: seed NAME must be relative to work/: {args.name}. Nothing touched.")
     d = run_dir(args)
     load_marker(d)
-    work = (d / "work").resolve()
-    if not work.is_dir():
-        sys.exit(f"REFUSED: {work} was cleaned up or not launched. Nothing touched.")
+    work = plain_dir(d / "work", f"REFUSED: {d / 'work'} was cleaned up or not launched. Nothing touched.")
+    plain_dir(d / "evidence", f"REFUSED: {d / 'evidence'} is missing; this run was not launched or was modified. Nothing touched.")
     dest = (work / args.name).resolve()
     if dest == work or work not in dest.parents:
         sys.exit(f"REFUSED: {dest} is outside {work}")
@@ -376,7 +442,11 @@ def cmd_seed(args) -> int:
 
 # ---------------------------------------------------------------- cli
 def next_seq(evidence: Path) -> int:
-    nums = [int(p.name[:3]) for p in evidence.glob("[0-9][0-9][0-9]-*") if p.name[:3].isdigit()]
+    nums = [
+        int(m.group(1))
+        for p in evidence.iterdir()
+        if (m := SEQ.match(p.name)) is not None and p.is_file()
+    ]
     return max(nums, default=0) + 1
 
 
@@ -387,7 +457,12 @@ def safe_label(label: str) -> str:
 def require_single_line_label(label: str) -> None:
     # A label is written as one `label: ...` header line. A newline, U+2028 or
     # a `---` line would forge extra header lines and can make summary read the
-    # transcript as a files listing, hiding a failed command.
+    # transcript as a files listing, hiding a failed command. A label that
+    # cannot be encoded is refused too: it cannot be recorded honestly.
+    try:
+        label.encode("utf-8")
+    except UnicodeEncodeError:
+        sys.exit("REFUSED: label must be valid UTF-8. Nothing touched.")
     lines = label.splitlines()
     if len(lines) != 1 or lines[0] != label or label.startswith("---"):
         sys.exit("REFUSED: label must be a single line. Nothing touched.")
@@ -398,14 +473,15 @@ def cmd_cli(args) -> int:
     d = run_dir(args)
     load_marker(d)
     venv = d / "venv"
-    work = (d / "work").resolve()
+    # A missing or non-plain evidence/ is refused before the command runs, so a
+    # command can never do its work with nowhere to record the transcript.
+    work = plain_dir(d / "work", f"REFUSED: {d / 'work'} was cleaned up or not launched. Nothing touched.")
+    evidence = plain_dir(d / "evidence", f"REFUSED: {d / 'evidence'} is missing; this run was not launched or was modified. Nothing touched.")
     cmd = list(args.command)
     if cmd and cmd[0] == "--":
         cmd = cmd[1:]
     if not cmd:
         sys.exit("usage: rgverify.py cli --run-id ID --label LABEL [--expect-exit N] -- runevidence ...")
-    if not work.is_dir():
-        sys.exit(f"REFUSED: {work} was cleaned up or not launched. Nothing touched.")
     if cmd[0] in CLI_NAMES and not exe(venv, cmd[0]).is_file():
         sys.exit(f"REFUSED: {exe(venv, cmd[0])} was cleaned up or not launched. Nothing touched.")
     if cmd[0] in CLI_NAMES:
@@ -417,22 +493,22 @@ def cmd_cli(args) -> int:
         code, stdout, stderr = proc.returncode, proc.stdout, proc.stderr
     except OSError as exc:
         code, stdout, stderr = None, "", f"could not start: {exc}"
-    shown = shlex.join(args.command[1:] if args.command and args.command[0] == "--" else args.command)
+    shown = display_command(cmd)
     verdict = ""
     if args.expect_exit is not None:
         verdict = "MET" if code == args.expect_exit else "NOT MET"
-    evidence = d / "evidence"
     path = evidence / f"{next_seq(evidence):03d}-{safe_label(args.label)}.txt"
     lines = [
         f"label: {args.label}",
         f"cwd: {work}",
         f"command: {shown}",
+        f"argv: {json.dumps(cmd, ensure_ascii=True)}",
         f"exit: {code if code is not None else 'did not start'}",
     ]
     if verdict:
         lines.append(f"expected exit: {args.expect_exit} ({verdict})")
     lines += ["--- stdout ---", stdout.rstrip("\n"), "--- stderr ---", stderr.rstrip("\n"), ""]
-    text = "\n".join(lines)
+    text = safe_text("\n".join(lines))
     path.write_text(text, encoding="utf-8")
     print(text)
     print(f"EVIDENCE {path}")
@@ -451,9 +527,8 @@ def cmd_files(args) -> int:
     require_single_line_label(args.label)
     d = run_dir(args)
     load_marker(d)
-    work = (d / "work").resolve()
-    if not work.is_dir():
-        sys.exit(f"REFUSED: {work} was cleaned up or not launched. Nothing touched.")
+    work = plain_dir(d / "work", f"REFUSED: {d / 'work'} was cleaned up or not launched. Nothing touched.")
+    evidence = plain_dir(d / "evidence", f"REFUSED: {d / 'evidence'} is missing; this run was not launched or was modified. Nothing touched.")
     target = (work / (args.path or ".")).resolve()
     if target != work and work not in target.parents:
         sys.exit(f"REFUSED: {target} is outside {work}")
@@ -463,7 +538,6 @@ def cmd_files(args) -> int:
             if p.is_file():
                 data = p.read_bytes()
                 rows.append(f"{hashlib.sha256(data).hexdigest()}  {len(data):>8}  {p.relative_to(work).as_posix()}")
-    evidence = d / "evidence"
     path = evidence / f"{next_seq(evidence):03d}-{safe_label(args.label)}.files.txt"
     status = 0 if target.is_dir() else 1
     header = [
@@ -473,7 +547,7 @@ def cmd_files(args) -> int:
         f"exit: {status}",
         "--- sha256  size  path ---",
     ]
-    text = "\n".join(header + (rows or ["(missing or empty)"])) + "\n"
+    text = safe_text("\n".join(header + (rows or ["(missing or empty)"])) + "\n")
     path.write_text(text, encoding="utf-8")
     print(text, end="")
     print(f"EVIDENCE {path}")
@@ -481,23 +555,55 @@ def cmd_files(args) -> int:
 
 
 # ---------------------------------------------------------------- summary
+def evidence_files(evidence: Path) -> list[Path]:
+    """Numbered evidence files, ordered by the whole numeric prefix."""
+    found = []
+    for p in evidence.iterdir():
+        m = SEQ.match(p.name)
+        if m is not None and p.is_file():
+            found.append((int(m.group(1)), p.name, p))
+    found.sort(key=lambda item: (item[0], item[1]))
+    return [p for _, _, p in found]
+
+
 def cmd_summary(args) -> int:
     d = run_dir(args)
     m = load_marker(d)
+    # work/ is not read here and may be gone after cleanup, but a symlink or a
+    # file in its place is still a modified run and is refused.
+    work_problem = dir_problem(d / "work")
+    if work_problem not in (None, "missing"):
+        sys.exit(f"REFUSED: {work_problem}. Nothing touched.")
     evidence = d / "evidence"
+    evidence_problem = dir_problem(evidence)
+    if evidence_problem not in (None, "missing"):
+        sys.exit(f"REFUSED: {evidence_problem}. Nothing touched.")
     tree = "dirty" if m.get("dirty") else "clean"
     print(f"run {m.get('run_id', d.name)}  checkout {(m.get('head') or '')[:12]} ({m.get('branch', '')})  tree {tree}  evidence {evidence}")
     checked = failed = unasserted = unasserted_bad = 0
     listing_failed: list[tuple[str, str]] = []
-    if evidence.is_dir():
-        for p in sorted(evidence.glob("[0-9][0-9][0-9]-*")):
+    malformed: list[str] = []
+    if evidence_problem is None:
+        for p in evidence_files(evidence):
+            try:
+                raw = p.read_text(encoding="utf-8")
+            except (OSError, UnicodeError):
+                malformed.append(p.name)
+                continue
+            lines = raw.splitlines()
+            if not lines or not lines[0].startswith("label: "):
+                malformed.append(p.name)
+                continue
             fields = {}
-            for line in p.read_text(encoding="utf-8").splitlines():
+            for line in lines:
                 if line.startswith("---"):
                     break
                 key, _, value = line.partition(": ")
                 fields[key] = value
-            if "command" in fields:
+            # A command transcript needs both a command and an exit code; a
+            # files transcript needs its files count. Anything else, including
+            # a 0-byte file, is not a transcript this tool can read.
+            if "command" in fields and "exit" in fields:
                 exp = fields.get("expected exit", "")
                 exit_text = fields.get("exit", "")
                 started = exit_text.lstrip("-").isdigit()
@@ -511,16 +617,21 @@ def cmd_summary(args) -> int:
                     if not started or int(exit_text) != 0:
                         unasserted_bad += 1
                     verdict = "  no expectation"
+                # command: is display only; argv: holds the exact replay list.
                 print(f"  {p.name}: exit {exit_text or 'missing'}{verdict}  $ {fields['command']}")
-            else:
+            elif "files" in fields:
                 print(f"  {p.name}: {fields.get('files', '?')} files listed under {fields.get('listing of', '?')}")
                 # A files transcript from an older run has no exit line; treat it as 0.
                 exit_text = fields.get("exit", "0")
                 if not exit_text.lstrip("-").isdigit() or int(exit_text) != 0:
                     listing_failed.append((p.name, exit_text))
+            else:
+                malformed.append(p.name)
     else:
         print(f"FAIL evidence: {evidence} is missing")
-    if evidence.is_dir() and checked == 0:
+    for name in malformed:
+        print(f"FAIL: {name} is not a readable transcript")
+    if evidence_problem is None and checked == 0:
         print("FAIL: no expectations were checked")
     for name, exit_text in listing_failed:
         print(f"FAIL: files listing {name} exited {exit_text}")
@@ -528,8 +639,8 @@ def cmd_summary(args) -> int:
         print(f"FAIL: {failed} expectation(s) failed")
     if unasserted_bad:
         print(f"FAIL: {unasserted_bad} step(s) without an expectation did not finish cleanly")
-    ok = (evidence.is_dir() and checked > 0 and failed == 0 and unasserted_bad == 0
-          and not listing_failed)
+    ok = (evidence_problem is None and checked > 0 and failed == 0 and unasserted_bad == 0
+          and not listing_failed and not malformed)
     print(f"SUMMARY: {checked} expectations checked, {failed} failed, {unasserted} without an expectation")
     return 0 if ok else 1
 
@@ -544,6 +655,10 @@ def cmd_cleanup(args) -> int:
     for p in entries:
         if p.is_symlink() or (p.exists() and not p.is_dir()):
             sys.exit(f"REFUSED: {p} is not a plain directory; refusing to remove it. Nothing touched.")
+        if p.exists():
+            resolved = p.resolve()
+            if resolved == REPO or REPO in resolved.parents:
+                sys.exit(f"REFUSED: {p} resolves inside the checkout. Nothing touched.")
     for p in entries:
         if p.is_dir():
             shutil.rmtree(p)
@@ -555,6 +670,14 @@ def cmd_cleanup(args) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    # A path or argument from a non-UTF-8 filesystem can hold lone surrogates.
+    # Printing one would raise UnicodeEncodeError, so escape it instead of
+    # letting a refusal or a report crash on the terminal encoding.
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(errors="backslashreplace")
+        except (AttributeError, OSError, ValueError):
+            pass
     ap = argparse.ArgumentParser(prog="rgverify.py", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)

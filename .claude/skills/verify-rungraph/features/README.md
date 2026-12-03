@@ -4,16 +4,16 @@ This directory is the maintained source for verifying the user-facing behavior o
 
 ## Baseline preconditions
 
-- From the repo root: `RGV=.claude/skills/verify-rungraph/scripts/rgverify.py`, `export RGVERIFY_ROOT=/tmp/rungraph-verify`, `RUN=verify-<unique suffix>`, `RUN_DIR=$RGVERIFY_ROOT/$RUN`. The run root must be outside the checkout; every command refuses a root that is the checkout or inside it.
+- From the repo root: `RGV=.claude/skills/verify-rungraph/scripts/rgverify.py`, `export RGVERIFY_ROOT=/tmp/rungraph-verify`, `RUN=verify-<unique suffix>`, `RUN_DIR=$RGVERIFY_ROOT/$RUN`. The run root and the run directory it resolves to must be outside the checkout, and the root must be a directory; every command refuses one that is the checkout or inside it.
 - `$RGV launch --run-id "$RUN"` ended with a `READY:` line. Use `--adapters` only for adapter features.
-- `$RGV doctor --run-id "$RUN"` ends with `DOCTOR: healthy`.
+- `$RGV doctor --run-id "$RUN"` ends with `DOCTOR: healthy`; `work/` and `evidence/` are plain directories outside the checkout and `evidence/` exists.
 - Each feature seeds its own scratch folders under `$RUN_DIR/work/` with `$RGV seed`. Never point a command at `examples/` in the checkout.
 - Never drive a run directory that this verification did not launch.
 
 ## Driving conventions
 
 - Run one feature per run id. The order below is a reading order, not a script for a single run: several features reuse `generic-experiment` and `ws`, a second seed of the same name refuses, and a fixture mutated by one feature breaks a later feature. Launch a fresh run for each feature.
-- Every command runs through `$RGV cli --run-id "$RUN" --label <feature-id>-<step> --expect-exit <N> -- <command>`. Paths in `<command>` are relative to `$RUN_DIR/work/`. A label is one line.
+- Every command runs through `$RGV cli --run-id "$RUN" --label <feature-id>-<step> --expect-exit <N> -- <command>`. Paths in `<command>` are relative to `$RUN_DIR/work/`. A label is one line and valid UTF-8.
 - `seed NAME` takes a path relative to `work/`; an absolute name is refused, and a nested relative name like `nw/a` is fine.
 - Scenario setup that a user would do by hand (delete a file, edit a metric, write a new file) uses plain shell commands on `$RUN_DIR/work/...`. Setup is not proof; the following `cli` step is.
 - Treat every command as literal. Keep quoted names, IDs and flags unchanged.
@@ -22,9 +22,9 @@ This directory is the maintained source for verifying the user-facing behavior o
 
 ## Proof and skip reporting
 
-- CLI proof is the evidence transcript: command, cwd, stdout, stderr, exit code and the expected-exit verdict.
+- CLI proof is the evidence transcript: `command:` (display), `argv:` (the exact replayable list), cwd, stdout, stderr, exit code and the expected-exit verdict. Replay from `argv:` when a command line needs an exact re-run.
 - Mutation proof includes a read-only second view (`validate`, `inspect` or a `files` listing) after the writing command.
-- Finish with `$RGV summary --run-id "$RUN"` and include its output; it exits 0 only with at least one checked expectation, no failed expectation, no failed files listing, and no step without an expectation that exited nonzero or did not start.
+- Finish with `$RGV summary --run-id "$RUN"` and include its output; it exits 0 only with at least one checked expectation, no failed expectation, no failed files listing, no unreadable transcript, and no step without an expectation that exited nonzero or did not start.
 - Report an unreachable path with the attempted command and the unmet precondition.
 - Do not report a skipped entry point as verified through a different path.
 - `$RGV cleanup --run-id "$RUN"` at the end; evidence stays in `$RUN_DIR/evidence/`.
