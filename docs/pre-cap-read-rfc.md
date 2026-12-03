@@ -551,6 +551,7 @@ order, memory table, order note and residual, and the db-check and row-route res
 
 The docs-first PR also runs the fixed stale-wording grep over `docs/` and `README.md`. Every hit
 outside the fifteen anchors is either a different read, a true description of an excluded reader,
+an in-scope document-read statement that is kept, such as `docs/db-check-export-load-rfc.md:159`,
 or this RFC's own description of the defect and the fixed texts, and each is listed with its
 reason in the PR body. The anchor set above is complete.
 

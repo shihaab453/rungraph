@@ -202,6 +202,9 @@ are size-first, and the in-cap stale compare is unchanged. The exact rule:
 > when the patch would shrink the result below the cap. The dry-run size arm stays after
 > `_validate_refs`.
 
+The two authoring rows below name the bounded read specified by `docs/pre-cap-read-rfc.md`, and its
+implementation lands in the pre-cap read feature; the delivered read is unchanged until then.
+
 | Route | First check | Result when both stale and over-cap |
 | --- | --- | --- |
 | `init` new path | Size, before the lock | Size refusal |
