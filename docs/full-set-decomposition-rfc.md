@@ -204,11 +204,12 @@ map with retained models. Its checks, order and texts are unchanged: unknown cla
 unresolved id, for claims first and relationships second, in document order. The patch id sets are the only
 member-derived state that survives the loop.
 
-The I/O order changes. Today the first set reads every member, then `apply_patch` reads the document at `:1491`, checks
+The I/O order changes. Today the first set reads every member, then `apply_patch` reads the document at `:1471`, checks
 the digest at `:1477`, validates and resolves, then reads every member again. After the change `apply_patch` reads the
 document and checks the digest before the single member loop, so the stale-document refusal moves ahead of every
-member read; stdout, stderr and exit do not change, and the in-cap stale check under the lock at `:1529` stays. The
-early refusals therefore drop the first-set reads:
+member read; stdout, stderr and exit do not change, and the in-cap stale check under the lock at `:1505` stays. The
+current code line numbers have moved since this RFC's declared `c699c12` base, and
+`docs/pre-cap-read-rfc.md` carries the current anchors. The early refusals therefore drop the first-set reads:
 
 | Path | Today | After |
 | --- | --- | --- |
@@ -223,7 +224,7 @@ The document read is not in the delivered trace, which wraps `read_member_manife
 `load_manifest` only. Add one private module-level seam, `_read_document(path)`, which is a bounded read that refuses
 an oversize document with the delivered `WorkspaceError`. `_load_workspace_core` calls it inside the existing `try` at
 `workspace.py:446-449`, so the `cannot read <path>` text and its `OSError` handling are unchanged, and `apply_patch`
-calls it at `:1491` and `:1529` in place of its delivered document read, so `OSError` propagation and the in-cap stale
+calls it at `:1471` and `:1505` in place of its delivered document read, so `OSError` propagation and the in-cap stale
 check under the lock are unchanged. The seam is private, returns bytes and raises only the delivered size error. The
 test bootstrap wraps it in both trees and records the document read, so the stale row asserts the order: head is
 document, document, refusal, with zero `read_member_manifest`; base is document, N member reads, document, refusal.

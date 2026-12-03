@@ -203,7 +203,7 @@ cap + 1 refuses with the exact text. A stale hint only sizes a request: a file t
 | `_load_workspace_core:452` | reads all, then `:455` refuses | refuses at the read, same text |
 | `discover:1191` | appended to `errors`, exit 2 | identical row, text, exit 2 |
 | `apply_patch:1491` | reads all, then the SHA check | refuses before `expected_sha256` and the SHA |
-| `apply_patch:1529` | reads all, then `!= current` | refuses under the lock before the compare |
+| `apply_patch:1529` (non-dry) | reads all, then `!= current` | refuses under the lock before the compare |
 | `save_workspace:1332` | canonical cap, unchanged | unchanged |
 | `save_workspace:1335` | bare expected read, now folded | reads `len(expected_bytes) + 1` |
 | dry-run arm `:1538` | unchanged | unchanged, inherits the `:1491` refusal |
@@ -216,28 +216,36 @@ The patch order is the pin:
 2. non-empty operations (`:1489-1490`);
 3. bounded initial read and size refusal;
 4. `expected_sha256` presence and SHA compare (`:1493-1498`);
-5. operations, model and reference validation (`:1499-1527`);
-6. lock (`:1528`);
-7. bounded under-lock read and size refusal;
-8. stale compare (`:1529-1530`), then the `save_workspace` call at `:1531`.
+5. operations, model and reference validation (`:1499-1526`);
+6. lock (`:1528`), only when not a dry run;
+7. bounded under-lock read and size refusal, only when not a dry run;
+8. stale compare (`:1529-1530`), then the `save_workspace` call at `:1531`, only when not a dry
+   run.
+
+Steps 6 to 8 are inside the `if not dry_run` branch, so a dry run keeps step 4 as its only SHA
+check and then runs the dry-run size arm after step 5.
 
 A malformed patch keeps `patch must be a rungraph-patch 0.1 document` or `patch needs a non-empty
 operations list`, because those checks run first. The initial over-cap read can refuse before the
 `expected_sha256` check, so a direct caller with no SHA and an over-cap document gets the size
-text, not `expected_sha256 is required when the workspace document exists`. A within-cap stale
-document still wins over an oversized proposed result: the compare at `:1529-1530` runs before the
-`save_workspace` call at `:1531`, whose canonical check is `:1332`, and before the dry-run size
-arm. Every refusal keeps `refused` or `command`, the exact text, exit `2`, the document intact,
-the lock released, and no staging or write. A `--dry-run` inherits `:1491` with the same text and
-exit and prints no plan.
+text, not `expected_sha256 is required when the workspace document exists`. On the non-dry path,
+a within-cap stale document still wins over an oversized proposed result: the compare at
+`:1529-1530` runs before the `save_workspace` call at `:1531`, whose canonical check is `:1332`,
+and before the dry-run size arm. A direct `apply_patch` caller receives the `WorkspaceError` that
+carries the exact text, with the document intact and no staging or write. On the CLI, `_author`
+catches that exception and returns the authoring envelope with `error.code: "refused"`, the
+command name in the envelope `command` field, and exit `2`; the `command` field is an envelope
+field, not a refusal code. A `--dry-run` inherits the `:1491` size refusal with the same text and
+exit and prints no plan, because its only SHA check is the initial one at step 4.
 
 The shrink case is recorded in section 6. A direct `apply_patch` caller whose current document is
 over the cap and whose patch would shrink the result below the cap succeeds today, because the
 full document is loaded, the SHA matches, the operations shrink the loaded model, and
 `save_workspace` sees a canonical result built from that model under the cap. After the bounded
-read the same call refuses at `:1491` with the delivered size text, `refused`, exit `2`, before any
-operation runs or any result size is computed. The read is size-first at that read even for a
-shrinking patch.
+read the same call raises `WorkspaceError` at `:1491` with the delivered size text before any
+operation runs or any result size is computed, and the CLI `_author` handler maps it to the
+authoring envelope with `error.code: "refused"` and exit `2`. The read is size-first at that read
+even for a shrinking patch.
 
 The `save_workspace:1335` residual is folded as its own bounded read:
 
@@ -271,14 +279,15 @@ if expected_bytes is not None:
   bound for it.
 
 The `apply_patch` peak is not one buffer. Before the lock, `current` (the returned document, up to
-16 MiB) is held; the non-dry path then builds `canonical_document(document)` (up to 16 MiB) and
-`save_workspace` re-reads `len(expected_bytes) + 1` (up to 16 MiB + 1), so the pre-lock current,
-the canonical data and the re-read can be co-resident: at least three bounded buffers, up to about
+16 MiB) is held. The non-dry path then takes the under-lock read; inside that second read the
+peak is the first `current`, the second accumulator, the second returned bytes and the final
+chunk, about two caps plus one chunk above the counted `current`. That read is compared and
+released before the save. `save_workspace` then builds `canonical_document(document)` (up to
+16 MiB) and re-reads `len(expected_bytes) + 1` (up to 16 MiB + 1), so the pre-lock current, the
+canonical data and the re-read can be co-resident: at least three bounded buffers, up to about
 48 MiB, plus the model and manifests. The seam's own transient at the cap is the accumulator plus
-the returned bytes, about 2 x cap, and the returned bytes are the `current` already counted, so
-the seam adds about one cap above the counted `current`. The under-lock read is transient,
-compared and released before the save, and adds at most one bounded buffer while it lives. This is
-indicative, not a bound.
+the returned bytes, about 2 x cap, and the returned bytes are the `current` already counted. This
+is indicative, not a bound.
 
 ## 6. Public behavior and fixed texts
 
@@ -298,7 +307,8 @@ Five outcomes change and are recorded:
 2. The former `MemoryError`, traceback and exit `1` under memory pressure, which becomes the
    delivered refusal with the size text and exit `2`.
 3. The shrink case: a direct patch caller with an over-cap current document and a would-shrink
-   patch goes from success to the size refusal, described below.
+   patch goes from success to a `WorkspaceError` with the size text; the CLI maps that exception
+   to the refused envelope and exit `2`, described below.
 4. The FIFO writer error: a writer can now receive `EPIPE` or `SIGPIPE` where the delivered read
    drained the pipe, described below.
 5. The save fold's direct-caller outcomes: a silent save becomes a stale refusal, and a crash on
@@ -311,9 +321,10 @@ places, not left standing beside a qualifier.
 
 Shrink-patch behavior. A direct `apply_patch` caller whose current document is over the cap and
 whose patch would shrink the result below the cap succeeds today. After the bounded read the same
-call refuses at `:1491` with the delivered size text, `refused`, exit `2`, before any operation
-runs or any result size is computed. The read is size-first at that read even for a shrinking
-patch. The public note and a test row state this success-to-refusal change.
+call raises `WorkspaceError` at `:1491` with the delivered size text before any operation runs or
+any result size is computed; the CLI `_author` handler maps that exception to the authoring
+envelope with `error.code: "refused"` and exit `2`. The read is size-first at that read even for a
+shrinking patch. The public note and a test row state this success-to-refusal change.
 
 FIFO writer behavior. A writer that streams an over-cap FIFO well past cap + 1 can now get
 `EPIPE` (or `SIGPIPE` on a writer that leaves the default disposition) once the seam refuses and
@@ -349,7 +360,7 @@ of scope and named:
 - `init --force` (`rungraph_cli.py:200-201`), `shutil.copy2` plus `expected = path.read_bytes()`.
 - The SQLite digest reads (`workspace_db.py:130`, `:202`).
 - The SQLite document read `workspace_db.py:274` and `db_import.py:233`
-  `_read_document(connection)`.
+  `_read_document(connection: sqlite3.Connection, schema_version: str)`.
 - `_strict_document`, the directory readers and the manifest readers.
 
 Two residuals are named and not asserted as bounded:
@@ -388,11 +399,12 @@ The feature PR adds default-suite rows and names the opt-in rows:
    `error.code: "workspace"`. CLI `discover` prints `rungraph-discover` with
    `errors: ["workspace document is larger than 16777216 bytes"]` and exit `2`.
 6. Loader defensive `:455`: a seam monkeypatched to return `MAX + 1` still raises the text.
-7. Patch pre-lock: an over-cap read at `:1491` refuses, exit `2`, with no staging, write or member
-   read and the document intact. A missing SHA gets the size text before the SHA requirement; a
-   dry run gets the size text, no plan, exit `2`. The shrink row: a direct caller with an over-cap
-   current document and a would-shrink patch gets the size text at the read, exit `2`, no
-   operations, document intact; an in-cap stale document keeps the stale text.
+7. Patch pre-lock: an over-cap read at `:1491` refuses with the size text, no staging, write or
+   member read, and the document intact; on the CLI it exits `2`. A missing SHA gets the size text
+   before the SHA requirement; a dry run gets the size text, no plan, exit `2`. The shrink row: a
+   direct caller with an over-cap current document and a would-shrink patch gets `WorkspaceError`
+   with the size text at the read, no operations, document intact, and the CLI maps it to the
+   refused envelope and exit `2`; an in-cap stale document keeps the stale text.
 8. Growth injection points, all through `apply_patch`: growth after the loader returns and before
    `apply_patch` starts refuses at the initial patch read; growth after that read and before the
    lock refuses at the under-lock read; growth under the lock also refuses there. Each refusal
@@ -404,7 +416,9 @@ The feature PR adds default-suite rows and names the opt-in rows:
     `tell()` are pinned. Growth before EOF is the same loop.
 11. FIFO pair: at cap succeeds when the writer closes; cap + 1 refuses with the writer open. The
     `EPIPE` row and the one-byte-writer row record the possible, not guaranteed, writer error.
-    Open errors keep the three delivered texts, and a loader directory row stays.
+    Open errors keep the three delivered texts, and a loader directory row stays. The FIFO rows
+    call `_read_document` directly, or go through `apply_patch`, not the loader, so the loader
+    `:455` check cannot mask the read regression.
 12. Injected mid-read errors: before the limit keeps `cannot read`; beyond the limit is never
     reached and the size refusal wins.
 13. `save_workspace`: equal, shorter, longer, the `OSError` swallow, and a 1 GiB on-disk file
@@ -446,7 +460,7 @@ Mutation probes, eleven pairings, each numbered and each with a row that must fa
 | 2 | Allocate `read(MAX + 1)` unconditionally | small-document `tracemalloc`; both named bands |
 | 3 | Read `MAX + 2`, or decide at `MAX + 1` | read-count spy exact count; cap + 1; a source longer than cap + 1 |
 | 4 | Delete the seam's `_refuse_oversized_document(data)` call, or move the refusal to the caller | a direct `_read_document` assertion that cap + 1 raises `WorkspaceError` with the exact text; patch pre-lock over-cap row (the loader `:455` check masks it, so no loader row can) |
-| 5 | Decide on the `fstat` hint | FIFO pair; growth after a stale hint |
+| 5 | Decide on the `fstat` hint | FIFO pair called through `_read_document` or `apply_patch`, not the loader, so the loader `:455` check cannot mask it; growth after a stale hint |
 | 6 | Drop the short-read loop | short then more; growth before EOF; sustained one-byte rows |
 | 7 | Restore the expected read in the save fold | save-site read-count row |
 | 8 | Drop the bounded under-lock read | under-lock growth row only, not the pre-lock growth row |
@@ -502,9 +516,10 @@ order, memory table, order note and residual, and the db-check and row-route res
    rule: in-cap stale keeps stale, an over-cap document at either read is size-first at that read,
    including a shrink patch.
 5. `docs/full-set-decomposition-rfc.md:223-228`: replace the bare-read description and the direct
-   document-read reference with the bounded seam and the delivered `WorkspaceError`. Update the
-   `apply_patch` references from `:1471` and `:1505` to `:1491` and `:1529`, including the same
-   pair at `:207` and `:210`.
+   document-read reference with the bounded seam and the delivered `WorkspaceError`. Keep the
+   `apply_patch` references at `:1471` and `:1505`, the RFC's declared `c699c12` base, including
+   the same pair at `:207` and `:210`, and note that the current code line numbers have moved and
+   this RFC carries the current anchors.
 6. `docs/full-set-decomposition-rfc.md:493`: change the residual label from a pre-cap document
    parse to a pre-cap document read. Mark that read delivered by this successor RFC, keep the
    per-manifest byte cap or refusal before parse as the residual, and keep its "new public
@@ -535,7 +550,7 @@ outside the fifteen anchors is either a different read, a true description of an
 or this RFC's own description of the defect and the fixed texts, and each is listed with its
 reason in the PR body. The anchor set above is complete.
 
-## 11. Verification and gates
+## 11. Verification and delivery order
 
 The order is fixed:
 
@@ -543,9 +558,11 @@ The order is fixed:
    cache, export, flag, writer, release or authority.
 2. The docs PR must be green on the six required CI jobs: Ubuntu and Windows on Python 3.10 and
    3.14 with the newest dependencies, plus Ubuntu and Windows on Python 3.10 with the minimum
-   pinned dependencies. It also runs `tests/test_docs_contract.py` and the seven-phrase grep.
-   The repository has no separate link checker; every relative link in the amended pages resolves,
-   and the docs contract suite is the automated check.
+   pinned dependencies. The workflow also runs a macOS Python 3.12 job in the same pytest matrix;
+   the six jobs above are the required jobs `CONTRIBUTING.md` names. The docs PR also runs
+   `tests/test_docs_contract.py` and the seven-phrase grep. The repository has no separate link
+   checker; every relative link in the amended pages resolves, and the docs contract suite is the
+   automated check.
 3. The docs PR merges, then the feature PR starts from the merged docs commit. No code lands
    before the docs PR merges.
 4. The feature PR carries the seam, the save fold, the default and opt-in rows, the read-count
@@ -557,9 +574,10 @@ The order is fixed:
    this seam, with the db-check harness edit and a clean HOME, recorded 7,616 passed, 336 skipped,
    223 deselected and 7 subtests in 255.60 s. The feature records its own fresh run; the prototype
    figure is one run and not a bound.
-6. The code gate closes on the final head and records the conditions in its own record. Only after
-   merge is the pre-cap document read marked delivered in `docs/full-set-decomposition-rfc.md` and
-   the per-manifest cap residual confirmed.
+6. The docs-first PR precedes the feature PR, and the feature PR must be green on the same six
+   required checks before merge. The delivery marker is added in this docs PR at the full-set,
+   single-pass, db-check and row-route anchors; after the feature merges, those lines are confirmed
+   to mark the read delivered and the per-manifest residual to remain.
 
 ## 12. Decisions requested
 

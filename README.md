@@ -427,6 +427,10 @@ folders. The workspace layer is version 0.1 and part of the alpha surface; the
 [workspace guide](https://github.com/shihaab453/rungraph/blob/main/docs/rungraph-workspace.md)
 documents the document format, claim states and exit codes.
 
+The bounded document read described in this section is the design in
+[docs/pre-cap-read-rfc.md](https://github.com/shihaab453/rungraph/blob/main/docs/pre-cap-read-rfc.md);
+the current code still loads the entire document until that feature merges.
+
 | Command | What it does |
 | --- | --- |
 | `rungraph discover ROOT` | List every manifest under a root with stable or provisional member IDs (`--check`, `--directory-artifacts`, `--json`). Exit `2` on empty discovery, duplicates, nested members, unreadable manifests or limits. |

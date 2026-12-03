@@ -261,6 +261,10 @@ traceback and no envelope.
 
 ## Authoring
 
+The stale precedence in this section describes the design in
+[`docs/pre-cap-read-rfc.md`](pre-cap-read-rfc.md); the current code still loads the entire
+document until that feature merges.
+
 ```bash
 rungraph member add path/to/project --id exp-c --path experiments/c \
   [--manifest name.json] [--role ROLE] \
@@ -306,6 +310,10 @@ directory-check policy and the baseline diff; `--json` carries the same data in
 `check_policy` and `baseline`.
 
 ## Limits and non-goals
+
+The bounded load read in this section describes the design in
+[`docs/pre-cap-read-rfc.md`](pre-cap-read-rfc.md); the current code still loads the entire
+document until that feature merges.
 
 No manifest schema, locator or reader change; no network, server, database or GUI; no
 manifest rewrite. The workspace document is limited to 16 MiB, 16,777,216 bytes, inclusive, so
