@@ -113,7 +113,12 @@ def _untracked_source_digest() -> str:
 
 
 def checkout_state() -> dict:
-    status = git("status", "--porcelain", "--untracked-files=all", "--", *SOURCE_PATHS)
+    # Bytes, not text: a tracked source file can hold non-UTF-8 bytes, and
+    # decoding the diff or status with the host encoding would crash doctor.
+    # The fingerprint hashes the raw bytes git emitted, so the bytes on disk
+    # decide staleness whether or not they are valid UTF-8.
+    status = git_bytes("status", "--porcelain", "--untracked-files=all", "--", *SOURCE_PATHS)
+    diff = git_bytes("diff", "HEAD", "--", *SOURCE_PATHS)
     return {
         "repo": str(REPO),
         "head": git("rev-parse", "HEAD"),
@@ -126,8 +131,7 @@ def checkout_state() -> dict:
         # of every untracked file, so editing an untracked source file also
         # makes the install stale.
         "source_fingerprint": hashlib.sha256(
-            (git("diff", "HEAD", "--", *SOURCE_PATHS) + "\0"
-             + status + "\0" + _untracked_source_digest()).encode("utf-8")
+            diff + b"\0" + status + b"\0" + _untracked_source_digest().encode("ascii")
         ).hexdigest(),
     }
 
@@ -225,13 +229,15 @@ def resolve_run_id(root: str, run_id: str) -> Path:
     if not run_id or run_id in (".", "..") or RUN_ID_CHARS.fullmatch(run_id) is None:
         sys.exit(f"REFUSED: invalid run id {run_id!r}. Nothing touched.")
     d = (root_path / run_id).resolve()
-    if root_path not in d.parents:
-        sys.exit(f"REFUSED: invalid run id {run_id!r}. Nothing touched.")
     # The root can be safe while the resolved run directory is not: a symlinked
     # run id, or --root <parent> --run-id <checkout basename>, can land exactly
-    # on the checkout. Refuse before any marker is read, for every subcommand.
+    # on the checkout. Check containment first so that a symlinked run
+    # directory inside the checkout gets the containment reason, not the
+    # vaguer invalid-id reason below. Refused before any marker is read.
     if d == REPO or REPO in d.parents:
         sys.exit(f"REFUSED: run directory {d} is the checkout or inside it; use a directory outside it. Nothing touched.")
+    if root_path not in d.parents:
+        sys.exit(f"REFUSED: invalid run id {run_id!r}. Nothing touched.")
     return d
 
 
@@ -269,6 +275,11 @@ def load_marker(d: Path) -> dict:
     problem = marker_problem(data)
     if problem is not None:
         sys.exit(f"REFUSED: {marker} {problem}. Nothing touched.")
+    # A marker copied in from another run still has the right shape, so bind it
+    # to its directory: otherwise cleanup could remove this run's venv/ and
+    # work/ on the strength of a marker that describes a different run.
+    if data["run_id"] != d.name:
+        sys.exit(f"REFUSED: {marker} belongs to run {data['run_id']!r}, not {d.name!r}. Nothing touched.")
     return data
 
 
@@ -337,8 +348,8 @@ def cmd_launch(args) -> int:
         print(out.stdout + out.stderr)
         sys.exit("NOT READY: runevidence --version failed after install")
     print(f"RUN_ID={run_id}")
-    print(f"RUN_DIR={d}")
-    print(f"EVIDENCE_DIR={evidence}")
+    print(f"RUN_DIR={display_value(str(d))}")
+    print(f"EVIDENCE_DIR={display_value(str(evidence))}")
     tree = " (dirty tree)" if marker["dirty"] else ""
     print(f"READY: {out.stdout.strip()} installed from {marker['head'][:12]} ({marker['branch']}){tree}")
     return 0
@@ -362,6 +373,10 @@ def cmd_doctor(args) -> int:
     problem = marker_problem(m)
     if problem is not None:
         print(f"FAIL marker: {marker_path} {problem}")
+        print("DOCTOR: NOT healthy, do not drive this run")
+        return 1
+    if m["run_id"] != d.name:
+        print(f"FAIL marker: {marker_path} belongs to run {m['run_id']!r}, not {d.name!r}")
         print("DOCTOR: NOT healthy, do not drive this run")
         return 1
     checks.append((True, f"marker: {marker_path} kind={m['kind']}"))
@@ -516,10 +531,12 @@ def cmd_cli(args) -> int:
         # CRLF into LF, so the transcript would not hold the child's bytes.
         proc = subprocess.run(cmd, cwd=work, capture_output=True, env=child_env(venv))
         code = proc.returncode
-        stdout = proc.stdout.decode("utf-8", errors="replace")
-        stderr = proc.stderr.decode("utf-8", errors="replace")
+        stdout = proc.stdout
+        stderr = proc.stderr
     except OSError as exc:
-        code, stdout, stderr = None, "", f"could not start: {exc}"
+        code = None
+        stdout = b""
+        stderr = f"could not start: {exc}".encode("utf-8")
     shown = display_command(typed)
     verdict = ""
     if args.expect_exit is not None:
@@ -534,19 +551,30 @@ def cmd_cli(args) -> int:
     ]
     if verdict:
         header.append(f"expected exit: {args.expect_exit} ({verdict})")
-    # The captured streams go in unchanged. A separator newline is added before
-    # the next marker only when the stream does not already end with one.
-    text = "\n".join(header) + "\n"
+    # The header is UTF-8 text, one line per field. Each captured stream then
+    # follows its own length-prefixed marker as the exact bytes the child
+    # wrote, closed by one delimiter newline that is not part of the stream.
+    # The declared lengths are authoritative, so a reader takes exactly N and
+    # M bytes and never has to look for a newline inside the stream. Invalid
+    # UTF-8 and a missing final newline survive unchanged; write_bytes writes
+    # those bytes as-is with no newline translation.
+    header_text = safe_text("\n".join(header) + "\n")
+    parts = [header_text.encode("utf-8")]
     for name, body in (("stdout", stdout), ("stderr", stderr)):
-        text += f"--- {name} ---\n" + body
-        if body and not body.endswith("\n"):
-            text += "\n"
-    text = safe_text(text)
-    # newline="" keeps CRLF (and lone CR) exactly as captured on every platform;
-    # the default would translate every LF to os.linesep on Windows.
-    path.write_text(text, encoding="utf-8", newline="")
-    print(text)
-    print(f"EVIDENCE {path}")
+        parts.append(f"--- {name} ({len(body)} bytes) ---\n".encode("utf-8"))
+        parts.append(body)
+        parts.append(b"\n")
+    path.write_bytes(b"".join(parts))
+    # The operator console may show U+FFFD in place of invalid bytes; only the
+    # evidence file is exact. The section labels are repeated so the console
+    # stays readable without the file's raw framing.
+    print(header_text, end="")
+    for name, body in (("stdout", stdout), ("stderr", stderr)):
+        print(f"--- {name} ({len(body)} bytes) ---")
+        print(body.decode("utf-8", errors="replace"), end="")
+        if body and not body.endswith(b"\n"):
+            print()
+    print(f"EVIDENCE {display_value(str(path))}")
     if code is None:
         return 1
     if args.expect_exit is not None:
@@ -586,7 +614,7 @@ def cmd_files(args) -> int:
     text = safe_text("\n".join(header + (rows or ["(missing or empty)"])) + "\n")
     path.write_text(text, encoding="utf-8", newline="")
     print(text, end="")
-    print(f"EVIDENCE {path}")
+    print(f"EVIDENCE {display_value(str(path))}")
     return status
 
 
@@ -602,6 +630,35 @@ def evidence_files(evidence: Path) -> list[Path]:
     return [p for _, _, p in found]
 
 
+STDOUT_MARKER = re.compile(rb"--- stdout \((\d+) bytes\) ---\n")
+STDERR_MARKER = re.compile(rb"--- stderr \((\d+) bytes\) ---\n")
+
+
+def command_sections(raw: bytes, header_end: int) -> bool:
+    """Check a command transcript's stream framing against its declared lengths.
+
+    The writer puts a stdout marker line, exactly N stdout bytes, one
+    delimiter newline, a stderr marker line, exactly M stderr bytes and one
+    final newline. The declared lengths are authoritative, so the check walks
+    the bytes instead of searching for marker text that a stream could contain
+    itself. A transcript with either section removed, or with a length that
+    does not match its delimiter, is malformed.
+    """
+    tail = raw[header_end:]
+    out = STDOUT_MARKER.match(tail)
+    if out is None:
+        return False
+    size = int(out.group(1))
+    err_at = out.end() + size
+    if tail[err_at:err_at + 1] != b"\n":
+        return False
+    err = STDERR_MARKER.match(tail, err_at + 1)
+    if err is None:
+        return False
+    end = err.end() + int(err.group(1))
+    return tail[end:end + 1] == b"\n"
+
+
 def cmd_summary(args) -> int:
     d = run_dir(args)
     m = load_marker(d)
@@ -615,39 +672,62 @@ def cmd_summary(args) -> int:
     if evidence_problem not in (None, "missing"):
         sys.exit(f"REFUSED: {evidence_problem}. Nothing touched.")
     tree = "dirty" if m.get("dirty") else "clean"
-    print(f"run {m.get('run_id', d.name)}  checkout {(m.get('head') or '')[:12]} ({m.get('branch', '')})  tree {tree}  evidence {evidence}")
+    print(display_value(
+        f"run {m.get('run_id', d.name)}  checkout {(m.get('head') or '')[:12]}"
+        f" ({m.get('branch', '')})  tree {tree}  evidence {evidence}"
+    ))
     checked = failed = unasserted = unasserted_bad = 0
     listing_failed: list[tuple[str, str]] = []
     malformed: list[str] = []
     if evidence_problem is None:
         for p in evidence_files(evidence):
             try:
-                raw = p.read_text(encoding="utf-8")
-            except (OSError, UnicodeError):
+                raw = p.read_bytes()
+            except OSError:
                 malformed.append(p.name)
                 continue
-            lines = raw.splitlines()
-            if not lines or not lines[0].startswith("label: "):
+            # Only the header is UTF-8 text. The streams after the first
+            # "--- " line can hold any byte, so decode just the prefix and
+            # never the whole file.
+            lines = raw.split(b"\n")
+            cut = next((i for i, line in enumerate(lines) if line.startswith(b"--- ")), len(lines))
+            header = b"\n".join(lines[:cut])
+            try:
+                header_text = header.decode("utf-8")
+            except UnicodeError:
+                malformed.append(p.name)
+                continue
+            header_end = len(header) + (1 if cut < len(lines) else 0)
+            header_lines = header_text.splitlines()
+            if not header_lines or not header_lines[0].startswith("label: "):
                 malformed.append(p.name)
                 continue
             fields = {}
-            for line in lines:
-                if line.startswith("---"):
-                    break
+            for line in header_lines:
                 key, _, value = line.partition(": ")
                 fields[key] = value
-            # A command transcript needs both a command and an exit code; a
-            # files transcript needs its files count. Anything else, including
-            # a 0-byte file, is not a transcript this tool can read.
+            # A command transcript needs both stream sections. A transcript
+            # with the sections removed is not a transcript this tool can read.
             if "command" in fields and "exit" in fields:
+                if not command_sections(raw, header_end):
+                    malformed.append(p.name)
+                    continue
                 exp = fields.get("expected exit", "")
                 exit_text = fields.get("exit", "")
                 started = exit_text.lstrip("-").isdigit()
                 if exp:
+                    # The verdict word is display only. Recompute it from the
+                    # recorded exit and the expected number, so a transcript
+                    # that says MET over a mismatched exit still fails.
+                    want = re.match(r"^(-?\d+)(?:\s|$)", exp.strip())
+                    if want is None:
+                        malformed.append(p.name)
+                        continue
                     checked += 1
-                    if "NOT MET" in exp or not started:
+                    met = started and int(exit_text) == int(want.group(1))
+                    if not met:
                         failed += 1
-                    verdict = "  expected " + exp
+                    verdict = f"  expected {want.group(1)} ({'MET' if met else 'NOT MET'})"
                 else:
                     unasserted += 1
                     if not started or int(exit_text) != 0:
