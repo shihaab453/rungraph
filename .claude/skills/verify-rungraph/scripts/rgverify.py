@@ -759,6 +759,11 @@ def command_sections(raw: bytes, header_end: int) -> bool:
 
 
 FILES_DELIMITER = b"--- sha256  size  path ---\n"
+# The one row shape cmd_files writes: a lowercase sha256, whitespace, a decimal
+# size and a non-empty escaped path. Checking the bytes of every row matters
+# because a count alone accepts a blank row in place of a real one.
+FILES_ROW = re.compile(rb"^[0-9a-f]{64}\s+[0-9]+\s+.+$")
+FILES_MISSING_ROW = b"(missing or empty)"
 
 
 def files_section(raw: bytes, header_end: int, fields: dict) -> bool:
@@ -767,8 +772,10 @@ def files_section(raw: bytes, header_end: int, fields: dict) -> bool:
     A header with no delimiter, no status or no rows was accepted before, so a
     truncated or row-stripped listing looked like a valid empty one. The bytes
     after the header must start with the exact delimiter line, the `files:`
-    value must be a number, and the row count must equal it. The single
-    `(missing or empty)` row stands for zero files.
+    value must be a number, and the row count must equal it. Every row must
+    also match the shape cmd_files writes, so a blank or malformed row is
+    malformed even when the count agrees. The single `(missing or empty)` row
+    stands for zero files.
     """
     tail = raw[header_end:]
     if not tail.startswith(FILES_DELIMITER):
@@ -780,8 +787,10 @@ def files_section(raw: bytes, header_end: int, fields: dict) -> bool:
     if not body.endswith(b"\n"):
         return False
     rows = body[:-1].split(b"\n")
-    if rows == [b"(missing or empty)"]:
+    if rows == [FILES_MISSING_ROW]:
         rows = []
+    elif not all(FILES_ROW.match(row) for row in rows):
+        return False
     return len(rows) == int(count_text)
 
 
