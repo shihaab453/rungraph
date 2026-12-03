@@ -204,10 +204,10 @@ map with retained models. Its checks, order and texts are unchanged: unknown cla
 unresolved id, for claims first and relationships second, in document order. The patch id sets are the only
 member-derived state that survives the loop.
 
-The I/O order changes. Today the first set reads every member, then `apply_patch` reads the document at `:1471`, checks
+The I/O order changes. Today the first set reads every member, then `apply_patch` reads the document at `:1491`, checks
 the digest at `:1477`, validates and resolves, then reads every member again. After the change `apply_patch` reads the
 document and checks the digest before the single member loop, so the stale-document refusal moves ahead of every
-member read; stdout, stderr and exit do not change, and the second stale check under the lock at `:1505` stays. The
+member read; stdout, stderr and exit do not change, and the in-cap stale check under the lock at `:1529` stays. The
 early refusals therefore drop the first-set reads:
 
 | Path | Today | After |
@@ -220,13 +220,13 @@ The `apply_patch` bad-format check (`:1466-1467`) is not reachable from `_author
 itself, so the observable refusal is the `cmd_patch` one on both sides: a control, not a head-only reduction.
 
 The document read is not in the delivered trace, which wraps `read_member_manifest`, `parse_manifest_source` and
-`load_manifest` only. Add one private module-level seam, `_read_document(path)`, which is `path.read_bytes()` and
-nothing else. `_load_workspace_core` calls it inside the existing `try` at `workspace.py:446-449`, so the `cannot
-read <path>` text and its `OSError` handling are unchanged, and `apply_patch` calls it at `:1471` and `:1505` in place
-of `loaded.path.read_bytes()`, so `OSError` propagation and the second stale check under the lock are unchanged. The
-seam is private, returns bytes and raises nothing of its own. The test bootstrap wraps it in both trees and records
-the document read, so the stale row asserts the order: head is document, document, refusal, with zero
-`read_member_manifest`; base is document, N member reads, document, refusal.
+`load_manifest` only. Add one private module-level seam, `_read_document(path)`, which is a bounded read that refuses
+an oversize document with the delivered `WorkspaceError`. `_load_workspace_core` calls it inside the existing `try` at
+`workspace.py:446-449`, so the `cannot read <path>` text and its `OSError` handling are unchanged, and `apply_patch`
+calls it at `:1491` and `:1529` in place of its delivered document read, so `OSError` propagation and the in-cap stale
+check under the lock are unchanged. The seam is private, returns bytes and raises only the delivered size error. The
+test bootstrap wraps it in both trees and records the document read, so the stale row asserts the order: head is
+document, document, refusal, with zero `read_member_manifest`; base is document, N member reads, document, refusal.
 
 ### 3.6 The `report --baseline` residual
 
@@ -490,8 +490,8 @@ Each item needs its own design and gate; none is in this unit or may be folded i
   JSON-emission and detail-dump output-bound terms.
 - The object-dense regime, where the index is O(objects) and the metadata saving is small.
 - Rows B to E from the earlier residual set, with their provenance still unresolved.
-- The pre-cap document parse and any per-manifest byte cap or refusal before parse, the second of which is new public
-  behavior.
+- The pre-cap document read, delivered by this successor RFC, and any per-manifest byte cap or
+  refusal before parse, the second of which is new public behavior.
 - The write-side asymmetry at `save_workspace`, `canonical_document` and `apply_patch`, where a writer can produce a
   document the loader later refuses.
 - The discover coverage gaps recorded in the delivered discover work.
@@ -506,7 +506,7 @@ Each item needs its own design and gate; none is in this unit or may be folded i
 | The readable flag is read by truthiness | The only unreadable test is `readable is None`; the claims-rich row pins an unreadable member against a readable member with empty tuples, and pins its `project is None` value |
 | The non-detail graph skip hides a state write | The in-process pin compares `graph_data` after the graph alone with `graph_data` after checks plus states on unresolved, unknown-member, unknown-claim, duplicate, failed and cycle references |
 | The baseline route silently becomes an index route | It is a pre-declared residual on the delivered `_loaded` and `report_data(..., baseline_root=)` path; the core takes a computed value and no indexed route passes a baseline root |
-| The document-read seam changes an error | It is a bare `read_bytes`; the existing `try` and the second stale check under the lock are unchanged, and the row asserts the delivered texts |
+| The document-read seam changes an error | It is a bounded read that raises the delivered size error; the existing `try` and the under-lock compare for an in-cap document are unchanged, and the row asserts the delivered texts |
 | The phase split or the rich-object arm is read as an admission | The split is record-only, the band is the only admission test, and rich-object has one explicit withdrawal rule |
 | A base child is out of memory | The row fails and is recorded with exit, signal and fixture; it never skips |
 | Claim overreach | Admission is per route and measured, the residuals are named, every figure is labelled, and no sentence extends the 300 MiB or 2.5x claim |

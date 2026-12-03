@@ -215,7 +215,7 @@ Each item below needs its own design and its own gate. None is part of this unit
 - The `runs --metadata` output and emitter unit: both emitters, the alias term and the measured multiplier.
 - The full-set decomposition for `validate`, `graph`, `report`, `report --baseline`, `impact` and `_author`.
 - Rows B to E from the earlier residual set, with their provenance still unresolved.
-- The pre-cap document parse, which reads and decodes the whole document before the 16 MiB check.
+- The pre-cap document read, delivered by the bounded seam: the document is read through the bounded seam before the 16 MiB check.
 - Any per-manifest byte cap or refusal before parse.
 - The write-side asymmetry at `save_workspace`, where a writer can produce a document the loader later refuses.
 - The discover coverage gaps recorded in the delivered discover work.

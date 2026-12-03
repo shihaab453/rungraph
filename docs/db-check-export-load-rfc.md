@@ -254,7 +254,7 @@ Each of these needs its own design and its own gate. None is part of this unit a
 - The full-set routes: `validate`, `graph`, `report`, `report --baseline`, `impact` and `_author`, including the second workspace, the second member set and the retained-row term.
 - Rows B, C, D and E from the earlier residual set, with their unverified provenance, and the padded and retained-error shapes.
 - Any per-manifest byte cap or refusal before parse. It is new public behavior and must agree on text between `read_member_manifest` and `load_manifest`.
-- The pre-cap document parse: the whole document is read before the 16 MiB check, and decode, parse and validation run before `_resolve_members`.
+- The pre-cap document read, delivered by the bounded seam: the document is read through the bounded seam before the 16 MiB check, and decode, parse and validation run before `_resolve_members`.
 - The write-side asymmetry: `save_workspace` (`workspace.py:1302`), `canonical_document` and `apply_patch` can write a document that the loader later refuses, and none has a byte or component gate.
 - The `docs/qualification.md` count refresh for this unit, as a separate docs PR after the implementation merges, as the R unit did.
 - The ReFS style infrastructure items (filesystem feature interaction, clone and sparse behavior), if a future measurement needs them. They are not touched here.

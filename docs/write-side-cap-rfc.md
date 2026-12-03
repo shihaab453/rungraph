@@ -193,25 +193,33 @@ unhandled-exception path, not serialization or encoding alone: the authoring com
 
 ## 6. Stale precedence
 
-The rule differs by route because the call site differs. A document that is both stale and
-over-cap is refused by whichever check runs first:
+The rule differs by route because the call site differs. For the authoring routes the patch reads
+are size-first, and the in-cap stale compare is unchanged. The exact rule:
+
+> An in-cap stale document keeps `stale workspace document; retry`. A document over the cap at
+> either patch read (the initial read or the under-lock read) is refused with `workspace document
+> is larger than 16777216 bytes`, refused, exit 2, at that read and before the stale check, even
+> when the patch would shrink the result below the cap. The dry-run size arm stays after
+> `_validate_refs`.
 
 | Route | First check | Result when both stale and over-cap |
 | --- | --- | --- |
 | `init` new path | Size, before the lock | Size refusal |
 | `init --force` existing | Size, before the backup, only when discovery returns members | Size refusal; an over-cap existing document fails earlier in discovery (without `--force`: `init`/`discovery` with the loader text, exit `2`; with `--force`: `init`/`discovery`, `no manifests found`, exit `2`) |
-| Authoring non-dry | Initial `expected_sha256`, then the under-lock compare, then size inside `save_workspace` | `stale workspace document; retry` |
-| Authoring dry-run | Initial `expected_sha256`, then validation, then size in the dry-run arm | `stale workspace document; retry` on the SHA; size after a current SHA |
+| Authoring non-dry | Bounded initial read and size refusal, then initial `expected_sha256`, then the bounded under-lock read and size refusal, then the in-cap under-lock compare, then size inside `save_workspace` | Size refusal at that read, even for a shrinking patch; an in-cap stale document keeps `stale workspace document; retry` |
+| Authoring dry-run | Bounded initial read and size refusal, then initial `expected_sha256`, then validation, then size in the dry-run arm after `_validate_refs` | Size refusal at the read; an in-cap document keeps `stale workspace document; retry` on the SHA; size after a current SHA |
 | Direct `save_workspace` caller | Size, before `expected_bytes` | Size refusal |
 
-Authoring is stale-first because both the initial SHA check at `workspace.py:1487-1493` and the
-under-lock compare at `:1524-1525` run before `save_workspace`. `init --force` and a new `init`
-path are size-first when discovery returns members, because `cmd_init` itself does not load the
-existing document. `discover` does: it loads the existing workspace document to read the declared
-members, so an over-cap existing document fails in discovery before the size check and neither a
-plain `init` `exists` row nor an `init --force` size-first row applies. A direct `save_workspace`
-caller is size-first because the helper precedes the `expected_bytes` comparison. The stale text
-and its exit are unchanged.
+For an in-cap document the authoring routes remain stale-first because both the initial SHA check
+at `workspace.py:1487-1493` and the under-lock compare at `:1524-1525` run before `save_workspace`.
+The document read is size-first at either patch read, so an over-cap document refuses with the size
+text before the SHA comparison and before the under-lock stale compare. `init --force` and a new
+`init` path are size-first when discovery returns members, because `cmd_init` itself does not load
+the existing document. `discover` does: it loads the existing workspace document to read the
+declared members, so an over-cap existing document fails in discovery before the size check and
+neither a plain `init` `exists` row nor an `init --force` size-first row applies. A direct
+`save_workspace` caller is size-first because the helper precedes the `expected_bytes` comparison.
+The stale text and its exit are unchanged for an in-cap document.
 
 ## 7. Backup guarantee
 
@@ -369,8 +377,9 @@ figure is a bound and no row extends the 300 MiB or 2.5x claim.
   existing over-cap document fails earlier in discovery: with `--force` it exits `2` with
   `discovery: no manifests found`, and without `--force` it exits `2` with `init`/`discovery` and
   the loader text, keeping the document intact and creating no backup.
-- Authoring non-dry stays stale-first, `init` is size-first, and a direct `save_workspace` caller
-  is size-first, per the matrix.
+- Authoring non-dry keeps the in-cap under-lock stale compare, while an over-cap document at
+  either patch read is refused with the size text at that read, even for a shrinking patch;
+  `init` is size-first, and a direct `save_workspace` caller is size-first, per the matrix.
 - The read refusal on `validate`, `graph` and `report` stays raw byte-identical with exit `2`;
   `db-import` is named as the exception and no universal no-writer guarantee is claimed.
 - The dry-run size check catches the canonical failure around the encode, both the
