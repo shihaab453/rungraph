@@ -12,6 +12,7 @@ This directory is the maintained source for verifying the user-facing behavior o
 
 ## Driving conventions
 
+- Run one feature per run id. The order below is a reading order, not a script for a single run: several features reuse `generic-experiment` and `ws`, a second seed of the same name refuses, and a fixture mutated by one feature breaks a later feature. Launch a fresh run for each feature.
 - Every command runs through `$RGV cli --run-id "$RUN" --label <feature-id>-<step> --expect-exit <N> -- <command>`. Paths in `<command>` are relative to `$RUN_DIR/work/`.
 - Scenario setup that a user would do by hand (delete a file, edit a metric, write a new file) uses plain shell commands on `$RUN_DIR/work/...`. Setup is not proof; the following `cli` step is.
 - Treat every command as literal. Keep quoted names, IDs and flags unchanged.
@@ -22,7 +23,7 @@ This directory is the maintained source for verifying the user-facing behavior o
 
 - CLI proof is the evidence transcript: command, cwd, stdout, stderr, exit code and the expected-exit verdict.
 - Mutation proof includes a read-only second view (`validate`, `inspect` or a `files` listing) after the writing command.
-- Finish with `$RGV summary --run-id "$RUN"` and include its output; it exits 0 only if every expectation was met.
+- Finish with `$RGV summary --run-id "$RUN"` and include its output; it exits 0 only with at least one checked expectation, no failed expectation, and no step without an expectation that exited nonzero or did not start.
 - Report an unreachable path with the attempted command and the unmet precondition.
 - Do not report a skipped entry point as verified through a different path.
 - `$RGV cleanup --run-id "$RUN"` at the end; evidence stays in `$RUN_DIR/evidence/`.
@@ -46,4 +47,4 @@ Keep implementation details out of the map. Name only user paths, stable handles
 - [Build and check a workspace](./workspace.md) covers `rungraph discover`, `init`, `validate` and `report`, including a broken member.
 - [Query recorded results](./query-results.md) covers `rungraph impact` and `compare`, and `runevidence compare`, `leaderboard` and `runs`.
 
-Not yet mapped (add a file when you verify one): adapters (`runevidence init --adapter <name>`, `adapters`, `adapter-tags`, `rescan`), schema migration (`migrate`, `conditions`, `capture`), result/evidence/relationship authoring, the SQLite cache (`db-export`, `db-check`, `db-query`, `db-import`), review gates (`fingerprint`, `coverage-gate`, `review-gate`, `*-diff`), comparability (`comparability`, `assess`), workspace authoring (`patch`, `member`, `claim`, `relationship`) and `graph`.
+Not yet mapped (add a file when you verify one): the warning-only `--strict` case (a folder whose only findings are warnings, where `validate` exits 0 without `--strict` and 1 with it), adapters (`runevidence init --adapter <name>`, `adapters`, `adapter-tags`, `rescan`), schema migration (`migrate`, `conditions`, `capture`), result/evidence/relationship authoring, the SQLite cache (`db-export`, `db-check`, `db-query`, `db-import`), review gates (`fingerprint`, `coverage-gate`, `review-gate`, `*-diff`), comparability (`comparability`, `assess`), workspace authoring (`patch`, `member`, `claim`, `relationship`) and `graph`.

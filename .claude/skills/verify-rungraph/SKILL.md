@@ -28,13 +28,13 @@ $RGV launch --run-id "$RUN"              # core only
 $RGV launch --run-id "$RUN" --adapters   # core plus the seven adapter packages
 ```
 
-What it does: creates `$RUN_DIR` (the parent comes from `--root DIR`, else `RGVERIFY_ROOT`, else the system temp dir plus `/rungraph-verify`), builds a fresh venv there, and does a regular (not editable) `pip install` of this checkout, the same kind of install CI and users get. It writes a `run.json` marker recording the checkout path, git HEAD, branch, expected version and a fingerprint of uncommitted source edits.
+What it does: creates `$RUN_DIR` (the parent comes from `--root DIR`, else `RGVERIFY_ROOT`, else the system temp dir plus `/rungraph-verify`), builds a fresh venv there, and does a regular (not editable) `pip install` of this checkout, the same kind of install a user gets. It writes a `run.json` marker recording the checkout path, git HEAD, branch, expected version, whether the tree was already dirty, and a fingerprint of uncommitted source edits plus the contents of untracked source files.
 
-Ready means the last line is `READY: runevidence <version> installed from <sha> (<branch>)`, preceded by `RUN_ID=`, `RUN_DIR=` and `EVIDENCE_DIR=` lines. Any other ending is a failed launch: run cleanup for that run id, fix, relaunch. A launch takes roughly 20 to 60 seconds (pydantic download is cached by pip after the first time).
+Ready means the last line is `READY: runevidence <version> installed from <sha> (<branch>)`, with ` (dirty tree)` appended when the checkout had uncommitted or untracked source changes at launch, preceded by `RUN_ID=`, `RUN_DIR=` and `EVIDENCE_DIR=` lines. Any other ending is a failed launch: run cleanup for that run id, fix, and relaunch with a new run id. A launch takes roughly 20 to 60 seconds (pydantic download is cached by pip after the first time).
 
-Isolation: every run has its own venv, scratch `work/` folder and `evidence/` folder, so two agents can verify side by side with different run ids. Nothing is installed into the repo `.venv` or the system Python, and the CLIs never touch the network. `launch` refuses an existing run id.
+Isolation: every run has its own venv, scratch `work/` folder and `evidence/` folder, so two concurrent runs can work side by side with different run ids. Nothing is installed into the repo `.venv` or the system Python, and the CLIs never touch the network. The venv build, the install and every run command drop `PYTHONPATH`, `PYTHONHOME`, `VIRTUAL_ENV` and `PYTHONSTARTUP`, so a host environment pointing at this checkout cannot leak into the run. `launch` refuses an existing run id with `Pick another --run-id, or remove the old run directory with rm -rf <dir>`. Cleanup keeps `evidence/` and `run.json`, so the old run id stays refused after cleanup: relaunch with a new run id, or remove the old run directory with `rm -rf`.
 
-Teardown is the Cleanup section. There is no process to stop: each `cli` call starts and finishes its own process.
+Teardown is the Cleanup section. There is nothing left running to stop: each `cli` call starts and finishes its own command.
 
 ## Doctor
 
@@ -42,7 +42,7 @@ Teardown is the Cleanup section. There is no process to stop: each `cli` call st
 $RGV doctor --run-id "$RUN"
 ```
 
-Read-only. Prints one `PASS`/`FAIL` line per check and ends with `DOCTOR: healthy` (exit 0) or `DOCTOR: NOT healthy, do not drive this run` (exit 1). It checks: the marker belongs to `rgverify`; the run was built from this checkout; both binaries exist; `runevidence --version` equals the version in `pyproject.toml`; `rungraph --help` exits 0; the imported package lives inside the run venv (not an editable or leaked install); git HEAD has not moved since launch; no source edits under `src/`, `packages/` or `pyproject.toml` since launch. A `FAIL` on the last two means the install is stale: launch a new run to test the current code.
+Read-only. Prints one `PASS`/`FAIL` line per check and ends with `DOCTOR: healthy` (exit 0) or `DOCTOR: NOT healthy, do not drive this run` (exit 1). It checks: the marker belongs to `rgverify` and is valid JSON; the run was built from this checkout; both binaries exist; the launch tree was clean or dirty; `runevidence --version` equals the version in `pyproject.toml`; `rungraph --help` exits 0; the imported package lives inside the run venv (not an editable or leaked install); git HEAD has not moved since launch; no source edits under `src/`, `packages/` or `pyproject.toml` since launch, including the contents of untracked source files; `work/` and `evidence/` still exist. On a run launched with `--adapters`, it also checks that all seven adapter packages are installed and registered in the run venv. A missing binary gives a `FAIL` binary line and `NOT healthy`; the checks that need it are skipped rather than crashing. A `FAIL` on freshness or source edits means the install is stale: launch a new run to test the current code.
 
 Run doctor first, and again whenever an output looks impossible.
 
@@ -64,15 +64,19 @@ $RGV files --run-id "$RUN" --label after-init mine            # sha256 + size li
 
 Exit-code contract (README "Exit codes"): `0` no errors, `1` evidence problems (or warnings under `--strict`), `2` could not decide (missing or invalid manifest, bad arguments, a refused write). Writing commands that exit `2` write nothing.
 
-The feature map in [`features/README.md`](features/README.md) is the recipe book: pick the feature, follow its steps literally.
+The feature map in [`features/README.md`](features/README.md) is the recipe book: pick the feature, follow its steps literally. Run one feature per run id.
 
 ## Evidence
 
-Every `cli` and `files` call writes one numbered file to `$RUN_DIR/evidence/` (`001-<label>.txt`, `002-<label>.files.txt`, ...). A `cli` transcript holds the label, cwd, exact command, exit code, expected exit and verdict, full stdout and full stderr. Print the index with:
+Every `cli` and `files` call writes one numbered file to `$RUN_DIR/evidence/` (`001-<label>.txt`, `002-<label>.files.txt`, ...). A `cli` transcript holds the label, cwd, exact command, exit code, expected exit and verdict, full stdout and full stderr. The command line is quoted so an argument with spaces stays one token and the recorded line replays. Print the index and counts with:
 
 ```bash
-$RGV summary --run-id "$RUN"   # exit 0 only if every --expect-exit was met
+$RGV summary --run-id "$RUN"   # exit 0 only with at least one checked expectation, no failures, and clean unasserted steps
 ```
+
+The summary reports how many expectations were checked, how many failed, and how many steps ran without an expectation. It exits 1 when `evidence/` is missing, when no expectation was checked, or when a step without an expectation exited nonzero or did not start.
+
+Evidence transcripts and `run.json` contain absolute local paths. Redact them before pasting evidence into a public artifact.
 
 Proof standards:
 
@@ -91,7 +95,7 @@ $RGV cleanup --run-id "$RUN"
 ls "$RUN_DIR/evidence"   # proof survives: transcripts are still here
 ```
 
-Cleanup refuses any folder without an `rgverify` marker, removes only `venv/` and `work/` of that one run, and keeps `evidence/` and `run.json`. It never kills processes by name (there are none to kill). Run it after every failed iteration too. Delete an old run's evidence yourself with `rm -rf <root>/<run-id>` once it is no longer needed.
+Cleanup refuses any folder without a valid `rgverify` marker, removes only `venv/` and `work/` of that one run, and keeps `evidence/` and `run.json`. It never kills anything by name (nothing is left running). Run it after every failed iteration too. Cleanup does not clear the existing-run refusal: the marker stays, so after cleanup relaunch with a new run id. Delete an old run's evidence yourself with `rm -rf <root>/<run-id>` once it is no longer needed.
 
 ## Helpers
 
@@ -99,16 +103,18 @@ Cleanup refuses any folder without an `rgverify` marker, removes only `venv/` an
 
 | Subcommand | Purpose | Exit |
 | --- | --- | --- |
-| `launch [--adapters]` | Fresh venv + regular install of this checkout | 0 ready, non-zero on failure |
-| `doctor` | Read-only health and staleness check | 0 healthy, 1 not |
-| `seed NAME [--from DIR]` | Copy a repo folder (default `examples/NAME`) into `work/NAME` | 0, or refuses outside repo / existing |
+| `launch [--adapters]` | Fresh venv + regular install of this checkout; records a clean or dirty tree | 0 ready, non-zero on failure |
+| `doctor` | Read-only health, adapters and staleness check | 0 healthy, 1 not |
+| `seed NAME [--from DIR]` | Copy a repo folder (default `examples/NAME`) into `work/NAME` | 0, or refuses outside the repo or `work/`, a missing `work/`, an unsafe NAME or an existing target |
 | `cli --label L [--expect-exit N] -- CMD...` | Run one command in `work/`, record transcript | see Drive |
 | `files --label L [DIR]` | sha256 listing of `work/DIR` | 0, 1 if missing |
-| `summary` | Index of the evidence with verdicts | 0 all met, 1 otherwise |
-| `cleanup` | Remove venv and work, keep evidence | 0 |
+| `summary` | Index of the evidence with expectation counts | 0 all checked met and at least one checked, 1 otherwise |
+| `cleanup` | Remove venv and work, keep evidence | 0, or refuses a missing or invalid marker |
 
-Tests are separate: the fast suite is `.venv/bin/python -m pytest -q` (scale tests are excluded by default; the three differential base arms skip unless their `RUNEVIDENCE_DIFF_BASE*` worktrees exist, see `.github/workflows/ci.yml`).
+A run id may contain only letters, digits, dots and hyphens, and must not be empty, `.` or `..`. Commands that need the run's files (`doctor`, `seed`, `cli`, `files`, `summary`, `cleanup`) refuse an unsafe or escaping run id, and `seed`, `cli` and `files` refuse a run whose `work/` was cleaned up instead of recreating it.
+
+Tests are separate: the fast suite is `.venv/bin/python -m pytest -q` (scale tests are excluded by default; the three differential base arms skip unless their `RUNEVIDENCE_DIFF_BASE*` worktrees exist).
 
 ## Keeping this skill honest
 
-This skill lives in `.claude/skills/verify-rungraph/`, which both Claude Code and OpenCode discover as a project skill, so there is one copy. When a CLI command, message, exit code or example changes, update the matching file in `features/` in the same pull request and re-run that feature. `/maintain-verification-skill` (pstack) walks that loop.
+This skill lives in the project skill directory, `.claude/skills/verify-rungraph/`, and there is one copy. When a CLI command, message, exit code or example changes, update the matching file in `features/` in the same change and re-run that feature. A periodic maintenance pass walks that update loop.

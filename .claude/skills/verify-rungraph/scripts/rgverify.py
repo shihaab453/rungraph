@@ -34,6 +34,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -46,6 +47,13 @@ REPO = Path(__file__).resolve().parents[4]
 ADAPTERS = ["hydra", "mlflow", "tensorboard", "sacred", "keras", "lightning", "wandb"]
 CLI_NAMES = {"runevidence", "rungraph"}
 SOURCE_PATHS = ("src", "packages", "pyproject.toml")
+ENV_DROP = ("PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV", "PYTHONSTARTUP")
+ADAPTER_PROBE = (
+    "import importlib.metadata as m, json; "
+    "dist = [(d.metadata['Name'] or '') for d in m.distributions()]; "
+    "eps = [ep.name for ep in m.entry_points(group='runevidence.adapters')]; "
+    "print(json.dumps({'dist': dist, 'eps': eps}))"
+)
 
 
 def default_root() -> Path:
@@ -65,18 +73,35 @@ def git(*args: str) -> str:
     return out.stdout.strip() if out.returncode == 0 else ""
 
 
+def _untracked_source_digest() -> str:
+    digest = hashlib.sha256()
+    listing = git("ls-files", "--others", "--exclude-standard", "--", *SOURCE_PATHS)
+    for rel in listing.splitlines():
+        digest.update(rel.encode("utf-8") + b"\0")
+        try:
+            digest.update((REPO / rel).read_bytes())
+        except OSError:
+            digest.update(b"<unreadable>")
+        digest.update(b"\0")
+    return digest.hexdigest()
+
+
 def checkout_state() -> dict:
+    status = git("status", "--porcelain", "--untracked-files=all", "--", *SOURCE_PATHS)
     return {
         "repo": str(REPO),
         "head": git("rev-parse", "HEAD"),
         "branch": git("rev-parse", "--abbrev-ref", "HEAD"),
+        "dirty": bool(status),
         # Source edits after launch make the install stale. Files outside the
         # package sources (.claude/, docs/, .venv/) do not change what is
         # installed, so only src/, packages/ and pyproject.toml are
-        # fingerprinted: the uncommitted diff plus the untracked-file list.
+        # fingerprinted: the uncommitted diff, the status list and the bytes
+        # of every untracked file, so editing an untracked source file also
+        # makes the install stale.
         "source_fingerprint": hashlib.sha256(
             (git("diff", "HEAD", "--", *SOURCE_PATHS) + "\0"
-             + git("status", "--porcelain", "--untracked-files=all", "--", *SOURCE_PATHS)).encode("utf-8")
+             + status + "\0" + _untracked_source_digest()).encode("utf-8")
         ).hexdigest(),
     }
 
@@ -87,38 +112,64 @@ def pyproject_version() -> str:
     return m.group(1) if m else ""
 
 
+def resolve_run_id(root: str, run_id: str) -> Path:
+    root_path = Path(root).resolve()
+    if not run_id or run_id in (".", "..") or "/" in run_id or "\\" in run_id:
+        sys.exit(f"REFUSED: invalid run id {run_id!r}. Nothing touched.")
+    d = (root_path / run_id).resolve()
+    if root_path not in d.parents:
+        sys.exit(f"REFUSED: invalid run id {run_id!r}. Nothing touched.")
+    return d
+
+
 def run_dir(args) -> Path:
-    return Path(args.root).resolve() / args.run_id
+    return resolve_run_id(args.root, args.run_id)
 
 
 def load_marker(d: Path) -> dict:
     marker = d / MARKER
     if not marker.is_file():
         sys.exit(f"REFUSED: {d} has no {MARKER}; it was not created by rgverify launch. Nothing touched.")
-    data = json.loads(marker.read_text(encoding="utf-8"))
-    if data.get("kind") != MARKER_KIND:
+    try:
+        data = json.loads(marker.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        sys.exit(f"REFUSED: {marker} is unreadable or not JSON ({exc}). Nothing touched.")
+    if not isinstance(data, dict) or data.get("kind") != MARKER_KIND:
         sys.exit(f"REFUSED: {marker} is not a rungraph-verify marker. Nothing touched.")
     return data
 
 
-def child_env(venv: Path) -> dict:
+def base_env() -> dict:
     env = dict(os.environ)
-    for var in ("PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV", "PYTHONSTARTUP"):
+    for var in ENV_DROP:
         env.pop(var, None)
+    return env
+
+
+def child_env(venv: Path) -> dict:
+    env = base_env()
     env["PATH"] = str(venv_bin(venv)) + os.pathsep + env.get("PATH", "")
     env["PYTHONIOENCODING"] = "utf-8"
     return env
 
 
+def _run(argv: list[str], env: dict) -> subprocess.CompletedProcess | None:
+    try:
+        return subprocess.run(argv, capture_output=True, text=True, env=env)
+    except OSError:
+        return None
+
+
 # ---------------------------------------------------------------- launch
 def cmd_launch(args) -> int:
     run_id = args.run_id or _dt.datetime.now().strftime("%Y%m%d-%H%M%S") + f"-{os.getpid()}"
-    d = Path(args.root).resolve() / run_id
+    d = resolve_run_id(args.root, run_id)
     if d.exists():
-        sys.exit(f"REFUSED: {d} already exists. Pick another --run-id or clean that run up first.")
+        sys.exit(f"REFUSED: {d} already exists. Pick another --run-id, or remove the old run directory with rm -rf {d}")
     venv, work, evidence = d / "venv", d / "work", d / "evidence"
     for p in (work, evidence):
         p.mkdir(parents=True)
+    state = checkout_state()
     marker = {
         "kind": MARKER_KIND,
         "run_id": run_id,
@@ -126,29 +177,32 @@ def cmd_launch(args) -> int:
         "launcher_pid": os.getpid(),
         "adapters": bool(args.adapters),
         "expected_version": pyproject_version(),
-        **checkout_state(),
+        **state,
     }
     (d / MARKER).write_text(json.dumps(marker, indent=2) + "\n", encoding="utf-8")
     print(f"Creating venv in {venv}", flush=True)
-    subprocess.run([sys.executable, "-m", "venv", str(venv)], check=True)
+    subprocess.run([sys.executable, "-m", "venv", str(venv)], check=True, env=base_env())
     py = exe(venv, "python")
     pip = [str(py), "-m", "pip", "install", "--quiet", "--disable-pip-version-check"]
-    # A regular (not editable) install, like CI: the venv runs a copy of the
-    # package, so later edits in the checkout do not leak into this run.
+    # A regular (not editable) install, the same kind a user gets: the venv
+    # runs a copy of the package, so later edits in the checkout do not leak
+    # into this run.
     print(f"Installing {REPO} (regular install)", flush=True)
-    subprocess.run([*pip, str(REPO)], check=True)
+    subprocess.run([*pip, str(REPO)], check=True, env=base_env())
     if args.adapters:
         pkgs = [str(REPO / "packages" / f"runevidence-{a}") for a in ADAPTERS]
         print("Installing adapter packages", flush=True)
-        subprocess.run([*pip, *pkgs], check=True)
-    out = subprocess.run([str(exe(venv, "runevidence")), "--version"], capture_output=True, text=True)
+        subprocess.run([*pip, *pkgs], check=True, env=base_env())
+    out = subprocess.run([str(exe(venv, "runevidence")), "--version"], capture_output=True, text=True,
+                         env=child_env(venv))
     if out.returncode != 0:
         print(out.stdout + out.stderr)
         sys.exit("NOT READY: runevidence --version failed after install")
     print(f"RUN_ID={run_id}")
     print(f"RUN_DIR={d}")
     print(f"EVIDENCE_DIR={evidence}")
-    print(f"READY: {out.stdout.strip()} installed from {marker['head'][:12]} ({marker['branch']})")
+    tree = " (dirty tree)" if marker["dirty"] else ""
+    print(f"READY: {out.stdout.strip()} installed from {marker['head'][:12]} ({marker['branch']}){tree}")
     return 0
 
 
@@ -159,30 +213,64 @@ def cmd_doctor(args) -> int:
     marker_path = d / MARKER
     if not marker_path.is_file():
         print(f"FAIL marker: {marker_path} missing (not a run made by rgverify launch)")
+        print("DOCTOR: NOT healthy, do not drive this run")
         return 1
-    m = json.loads(marker_path.read_text(encoding="utf-8"))
+    try:
+        m = json.loads(marker_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        print(f"FAIL marker: {marker_path} unreadable or not JSON ({exc})")
+        print("DOCTOR: NOT healthy, do not drive this run")
+        return 1
+    if not isinstance(m, dict):
+        print(f"FAIL marker: {marker_path} is not a JSON object")
+        print("DOCTOR: NOT healthy, do not drive this run")
+        return 1
     checks.append((m.get("kind") == MARKER_KIND, f"marker: {marker_path} kind={m.get('kind')}"))
     checks.append((Path(m.get("repo", "")) == REPO, f"checkout: run built from {m.get('repo')}, this checkout is {REPO}"))
+    checks.append((True, "launch tree: " + ("dirty" if m.get("dirty") else "clean")))
     venv = d / "venv"
-    for name in ("runevidence", "rungraph"):
-        checks.append((exe(venv, name).is_file(), f"binary: {exe(venv, name)}"))
+    runevidence_bin, rungraph_bin, python_bin = (
+        exe(venv, "runevidence"), exe(venv, "rungraph"), exe(venv, "python"),
+    )
+    for name, path in (("runevidence", runevidence_bin), ("rungraph", rungraph_bin)):
+        checks.append((path.is_file(), f"binary: {path}"))
     env = child_env(venv)
-    if exe(venv, "runevidence").is_file():
-        v = subprocess.run([str(exe(venv, "runevidence")), "--version"], capture_output=True, text=True, env=env)
-        got = v.stdout.strip()
+    if runevidence_bin.is_file():
+        v = _run([str(runevidence_bin), "--version"], env)
+        got = v.stdout.strip() if v is not None else ""
         want = f"runevidence {m.get('expected_version')}"
-        checks.append((v.returncode == 0 and got == want, f"version: got '{got}', want '{want}'"))
-        h = subprocess.run([str(exe(venv, "rungraph")), "--help"], capture_output=True, text=True, env=env)
-        checks.append((h.returncode == 0, f"rungraph --help exit {h.returncode}"))
-        loc = subprocess.run(
-            [str(exe(venv, "python")), "-c", "import runevidence, pathlib; print(pathlib.Path(runevidence.__file__).resolve())"],
-            capture_output=True, text=True, env=env,
-        ).stdout.strip()
-        inside = loc.startswith(str(venv.resolve()))
+        checks.append((v is not None and v.returncode == 0 and got == want, f"version: got '{got}', want '{want}'"))
+    if rungraph_bin.is_file():
+        h = _run([str(rungraph_bin), "--help"], env)
+        checks.append((h is not None and h.returncode == 0,
+                       "rungraph --help exit " + (str(h.returncode) if h is not None else "did not start")))
+    if python_bin.is_file():
+        loc_proc = _run(
+            [str(python_bin), "-c", "import runevidence, pathlib; print(pathlib.Path(runevidence.__file__).resolve())"],
+            env,
+        )
+        loc = loc_proc.stdout.strip() if loc_proc is not None else ""
+        inside = bool(loc) and loc.startswith(str(venv.resolve()))
         checks.append((inside, f"package location: {loc} ({'inside run venv' if inside else 'NOT the run venv: editable or leaked install'})"))
+    if m.get("adapters"):
+        probe = _run([str(python_bin), "-c", ADAPTER_PROBE], env) if python_bin.is_file() else None
+        info = {"dist": [], "eps": []}
+        if probe is not None and probe.returncode == 0:
+            try:
+                parsed = json.loads(probe.stdout)
+                if isinstance(parsed, dict):
+                    info = parsed
+            except (TypeError, UnicodeError, json.JSONDecodeError):
+                pass
+        dists = {name.lower().replace("_", "-") for name in info.get("dist", []) if isinstance(name, str)}
+        eps = {name for name in info.get("eps", []) if isinstance(name, str)}
+        missing = [name for name in ADAPTERS if f"runevidence-{name}" not in dists or name not in eps]
+        checks.append((not missing, "adapters: " + (
+            "all 7 installed and registered" if not missing else "missing " + ", ".join(missing)
+        )))
     now = checkout_state()
     same_head = now["head"] == m.get("head")
-    checks.append((same_head, f"build freshness: launched at {m.get('head', '')[:12]}, checkout now {now['head'][:12]}"))
+    checks.append((same_head, f"build freshness: launched at {(m.get('head') or '')[:12]}, checkout now {now['head'][:12]}"))
     clean_src = now["source_fingerprint"] == m.get("source_fingerprint")
     checks.append((clean_src, "source edits since launch: " + ("none" if clean_src else "YES, relaunch to test them")))
     checks.append(((d / "work").is_dir() and (d / "evidence").is_dir(), f"dirs: work/ and evidence/ under {d}"))
@@ -197,10 +285,15 @@ def cmd_doctor(args) -> int:
 def cmd_seed(args) -> int:
     d = run_dir(args)
     load_marker(d)
+    work = (d / "work").resolve()
+    if not work.is_dir():
+        sys.exit(f"REFUSED: {work} was cleaned up or not launched. Nothing touched.")
+    dest = (work / args.name).resolve()
+    if dest == work or work not in dest.parents:
+        sys.exit(f"REFUSED: {dest} is outside {work}")
     src = (REPO / (args.src or f"examples/{args.name}")).resolve()
     if REPO not in src.parents or not src.is_dir():
         sys.exit(f"REFUSED: {src} is not a folder inside {REPO}")
-    dest = d / "work" / args.name
     if dest.exists():
         sys.exit(f"REFUSED: {dest} already exists")
     shutil.copytree(src, dest)
@@ -222,42 +315,52 @@ def cmd_cli(args) -> int:
     d = run_dir(args)
     load_marker(d)
     venv = d / "venv"
+    work = (d / "work").resolve()
     cmd = list(args.command)
     if cmd and cmd[0] == "--":
         cmd = cmd[1:]
     if not cmd:
         sys.exit("usage: rgverify.py cli --run-id ID --label LABEL [--expect-exit N] -- runevidence ...")
+    if not work.is_dir():
+        sys.exit(f"REFUSED: {work} was cleaned up or not launched. Nothing touched.")
+    if cmd[0] in CLI_NAMES and not exe(venv, cmd[0]).is_file():
+        sys.exit(f"REFUSED: {exe(venv, cmd[0])} was cleaned up or not launched. Nothing touched.")
     if cmd[0] in CLI_NAMES:
         # Always the binary under test, never whatever is first on the host PATH.
         cmd[0] = str(exe(venv, cmd[0]))
-    work = d / "work"
-    proc = subprocess.run(cmd, cwd=work, capture_output=True, text=True, encoding="utf-8",
-                          errors="replace", env=child_env(venv))
-    shown = " ".join(args.command[1:] if args.command and args.command[0] == "--" else args.command)
+    try:
+        proc = subprocess.run(cmd, cwd=work, capture_output=True, text=True, encoding="utf-8",
+                              errors="replace", env=child_env(venv))
+        code, stdout, stderr = proc.returncode, proc.stdout, proc.stderr
+    except OSError as exc:
+        code, stdout, stderr = None, "", f"could not start: {exc}"
+    shown = shlex.join(args.command[1:] if args.command and args.command[0] == "--" else args.command)
     verdict = ""
     if args.expect_exit is not None:
-        verdict = "MET" if proc.returncode == args.expect_exit else "NOT MET"
+        verdict = "MET" if code == args.expect_exit else "NOT MET"
     evidence = d / "evidence"
     path = evidence / f"{next_seq(evidence):03d}-{safe_label(args.label)}.txt"
     lines = [
         f"label: {args.label}",
         f"cwd: {work}",
         f"command: {shown}",
-        f"exit: {proc.returncode}",
+        f"exit: {code if code is not None else 'did not start'}",
     ]
     if verdict:
         lines.append(f"expected exit: {args.expect_exit} ({verdict})")
-    lines += ["--- stdout ---", proc.stdout.rstrip("\n"), "--- stderr ---", proc.stderr.rstrip("\n"), ""]
+    lines += ["--- stdout ---", stdout.rstrip("\n"), "--- stderr ---", stderr.rstrip("\n"), ""]
     text = "\n".join(lines)
     path.write_text(text, encoding="utf-8")
     print(text)
     print(f"EVIDENCE {path}")
+    if code is None:
+        return 1
     if args.expect_exit is not None:
         if verdict != "MET":
-            print(f"EXPECTATION FAILED: wanted exit {args.expect_exit}, got {proc.returncode}")
+            print(f"EXPECTATION FAILED: wanted exit {args.expect_exit}, got {code}")
             return 1
         return 0
-    return proc.returncode
+    return code
 
 
 # ---------------------------------------------------------------- files
@@ -265,6 +368,8 @@ def cmd_files(args) -> int:
     d = run_dir(args)
     load_marker(d)
     work = (d / "work").resolve()
+    if not work.is_dir():
+        sys.exit(f"REFUSED: {work} was cleaned up or not launched. Nothing touched.")
     target = (work / (args.path or ".")).resolve()
     if target != work and work not in target.parents:
         sys.exit(f"REFUSED: {target} is outside {work}")
@@ -289,23 +394,43 @@ def cmd_summary(args) -> int:
     d = run_dir(args)
     m = load_marker(d)
     evidence = d / "evidence"
-    print(f"run {m['run_id']}  checkout {m['head'][:12]} ({m['branch']})  evidence {evidence}")
-    failed = 0
-    for p in sorted(evidence.glob("[0-9][0-9][0-9]-*")):
-        fields = {}
-        for line in p.read_text(encoding="utf-8").splitlines():
-            if line.startswith("---"):
-                break
-            key, _, value = line.partition(": ")
-            fields[key] = value
-        if "command" in fields:
-            exp = fields.get("expected exit", "")
-            failed += "NOT MET" in exp
-            print(f"  {p.name}: exit {fields['exit']}{'  expected ' + exp if exp else ''}  $ {fields['command']}")
-        else:
-            print(f"  {p.name}: {fields.get('files', '?')} files listed under {fields.get('listing of', '?')}")
-    print("SUMMARY: all expectations met" if not failed else f"SUMMARY: {failed} expectation(s) NOT met")
-    return 1 if failed else 0
+    tree = "dirty" if m.get("dirty") else "clean"
+    print(f"run {m.get('run_id', d.name)}  checkout {(m.get('head') or '')[:12]} ({m.get('branch', '')})  tree {tree}  evidence {evidence}")
+    checked = failed = unasserted = unasserted_bad = 0
+    if evidence.is_dir():
+        for p in sorted(evidence.glob("[0-9][0-9][0-9]-*")):
+            fields = {}
+            for line in p.read_text(encoding="utf-8").splitlines():
+                if line.startswith("---"):
+                    break
+                key, _, value = line.partition(": ")
+                fields[key] = value
+            if "command" in fields:
+                exp = fields.get("expected exit", "")
+                exit_text = fields.get("exit", "")
+                started = exit_text.lstrip("-").isdigit()
+                if exp:
+                    checked += 1
+                    if "NOT MET" in exp or not started:
+                        failed += 1
+                    verdict = "  expected " + exp
+                else:
+                    unasserted += 1
+                    if not started or int(exit_text) != 0:
+                        unasserted_bad += 1
+                    verdict = "  no expectation"
+                print(f"  {p.name}: exit {exit_text or 'missing'}{verdict}  $ {fields['command']}")
+            else:
+                print(f"  {p.name}: {fields.get('files', '?')} files listed under {fields.get('listing of', '?')}")
+    else:
+        print(f"FAIL evidence: {evidence} is missing")
+    if evidence.is_dir() and checked == 0:
+        print("FAIL: no expectations were checked")
+    if unasserted_bad:
+        print(f"FAIL: {unasserted_bad} step(s) without an expectation did not finish cleanly")
+    ok = evidence.is_dir() and checked > 0 and failed == 0 and unasserted_bad == 0
+    print(f"SUMMARY: {checked} expectations checked, {failed} failed, {unasserted} without an expectation")
+    return 0 if ok else 1
 
 
 # ---------------------------------------------------------------- cleanup

@@ -1,6 +1,6 @@
 # Validate an experiment
 
-Validate lets a user check one experiment folder against its `runevidence.json` and learn, offline and without writing anything, which recorded files are missing or changed, which recorded values no longer match their source file, and which claims are now at risk. The exit code tells scripts and CI the outcome.
+Validate lets a user check one experiment folder against its `runevidence.json` and learn, offline and without writing anything, which recorded files are missing or changed, which recorded values no longer match their source file, and which claims are now at risk. The exit code tells scripts the outcome.
 
 ## Sub-features
 
@@ -8,7 +8,7 @@ Validate lets a user check one experiment folder against its `runevidence.json` 
 - `validate-broken` reports root causes and at-risk claims with exit 1 after files are deleted or edited.
 - `validate-json` reports the same findings as machine-readable JSON.
 - `validate-missing` reports a folder without a manifest with exit 2.
-- `validate-strict` makes warnings fail.
+- `validate-strict` passes a folder with no warnings under `--strict`.
 - `validate-readonly` writes nothing to the experiment folder.
 - `inspect` summarizes runs, artifacts, results and claims, then runs the same checks.
 
@@ -33,7 +33,7 @@ Preconditions:
 - **JSON report.** Run `$RGV cli --run-id "$RUN" --label validate-json --expect-exit 1 -- runevidence validate generic-experiment --json`. Stdout is one JSON object with `"ok": false`, `"exit_code": 1`, `"counts": {"error": 5, ...}` and the same five `findings[].code` values.
 - **Read-only proof, after.** Run `$RGV files --run-id "$RUN" --label validate-readonly-after generic-experiment`. Nine files; every sha256 except `runs/tuned/metrics.json` matches the before listing, and `runevidence.json` is byte-identical.
 - **Missing manifest.** Run `$RGV cli --run-id "$RUN" --label validate-missing --expect-exit 2 -- runevidence validate no-such-folder`. Stdout has `ERROR manifest-not-found` and ends with `INVALID: manifest could not be checked (exit 2)`.
-- **Strict.** Run `$RGV cli --run-id "$RUN" --label validate-strict --expect-exit 0 -- runevidence validate generic-experiment-clean --strict` after `$RGV seed --run-id "$RUN" generic-experiment-clean --from examples/generic-experiment`. Exit 0 because the example has no warnings; a warning-only folder would exit 1 here and 0 without `--strict`.
+- **Strict.** Run `$RGV cli --run-id "$RUN" --label validate-strict --expect-exit 0 -- runevidence validate generic-experiment-clean --strict` after `$RGV seed --run-id "$RUN" generic-experiment-clean --from examples/generic-experiment`. Exit 0 because the example has no warnings. `--strict` turns a warning into exit 1; the warning-only case is listed under Not yet mapped in [README](./README.md).
 
 ## Gotchas
 
