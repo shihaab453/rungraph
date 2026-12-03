@@ -4,7 +4,7 @@ This directory is the maintained source for verifying the user-facing behavior o
 
 ## Baseline preconditions
 
-- From the repo root: `RGV=.claude/skills/verify-rungraph/scripts/rgverify.py`, `export RGVERIFY_ROOT=/tmp/rungraph-verify`, `RUN=verify-<unique suffix>`, `RUN_DIR=$RGVERIFY_ROOT/$RUN`.
+- From the repo root: `RGV=.claude/skills/verify-rungraph/scripts/rgverify.py`, `export RGVERIFY_ROOT=/tmp/rungraph-verify`, `RUN=verify-<unique suffix>`, `RUN_DIR=$RGVERIFY_ROOT/$RUN`. The run root must be outside the checkout; every command refuses a root that is the checkout or inside it.
 - `$RGV launch --run-id "$RUN"` ended with a `READY:` line. Use `--adapters` only for adapter features.
 - `$RGV doctor --run-id "$RUN"` ends with `DOCTOR: healthy`.
 - Each feature seeds its own scratch folders under `$RUN_DIR/work/` with `$RGV seed`. Never point a command at `examples/` in the checkout.
@@ -13,7 +13,8 @@ This directory is the maintained source for verifying the user-facing behavior o
 ## Driving conventions
 
 - Run one feature per run id. The order below is a reading order, not a script for a single run: several features reuse `generic-experiment` and `ws`, a second seed of the same name refuses, and a fixture mutated by one feature breaks a later feature. Launch a fresh run for each feature.
-- Every command runs through `$RGV cli --run-id "$RUN" --label <feature-id>-<step> --expect-exit <N> -- <command>`. Paths in `<command>` are relative to `$RUN_DIR/work/`.
+- Every command runs through `$RGV cli --run-id "$RUN" --label <feature-id>-<step> --expect-exit <N> -- <command>`. Paths in `<command>` are relative to `$RUN_DIR/work/`. A label is one line.
+- `seed NAME` takes a path relative to `work/`; an absolute name is refused, and a nested relative name like `nw/a` is fine.
 - Scenario setup that a user would do by hand (delete a file, edit a metric, write a new file) uses plain shell commands on `$RUN_DIR/work/...`. Setup is not proof; the following `cli` step is.
 - Treat every command as literal. Keep quoted names, IDs and flags unchanged.
 - Assert on the stable handles: exit code, the final summary line, `ERROR <code> [<subject>]` finding lines, `--json` keys (`ok`, `exit_code`, `findings[].code`).

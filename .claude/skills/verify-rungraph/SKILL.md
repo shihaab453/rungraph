@@ -28,7 +28,7 @@ $RGV launch --run-id "$RUN"              # core only
 $RGV launch --run-id "$RUN" --adapters   # core plus the seven adapter packages
 ```
 
-What it does: creates `$RUN_DIR` (the parent comes from `--root DIR`, else `RGVERIFY_ROOT`, else the system temp dir plus `/rungraph-verify`), builds a fresh venv there, and does a regular (not editable) `pip install` of this checkout, the same kind of install a user gets. It writes a `run.json` marker recording the checkout path, git HEAD, branch, expected version, whether the tree was already dirty, and a fingerprint of uncommitted source edits plus the contents of untracked source files.
+What it does: creates `$RUN_DIR` (the parent comes from `--root DIR`, else `RGVERIFY_ROOT`, else the system temp dir plus `/rungraph-verify`), builds a fresh venv there, and does a regular (not editable) `pip install` of this checkout, the same kind of install a user gets. The run root must be outside this checkout: every subcommand refuses a root that is the checkout or inside it, before creating or deleting anything. It writes a `run.json` marker recording the checkout path, git HEAD, branch, expected version, whether the tree was already dirty, and a fingerprint of uncommitted source edits plus the contents of untracked source files.
 
 Ready means the last line is `READY: runevidence <version> installed from <sha> (<branch>)`, with ` (dirty tree)` appended when the checkout had uncommitted or untracked source changes at launch, preceded by `RUN_ID=`, `RUN_DIR=` and `EVIDENCE_DIR=` lines. Any other ending is a failed launch: run cleanup for that run id, fix, and relaunch with a new run id. A launch takes roughly 20 to 60 seconds (pydantic download is cached by pip after the first time).
 
@@ -42,7 +42,7 @@ Teardown is the Cleanup section. There is nothing left running to stop: each `cl
 $RGV doctor --run-id "$RUN"
 ```
 
-Read-only. Prints one `PASS`/`FAIL` line per check and ends with `DOCTOR: healthy` (exit 0) or `DOCTOR: NOT healthy, do not drive this run` (exit 1). It checks: the marker belongs to `rgverify` and is valid JSON; the run was built from this checkout; both binaries exist; the launch tree was clean or dirty; `runevidence --version` equals the version in `pyproject.toml`; `rungraph --help` exits 0; the imported package lives inside the run venv (not an editable or leaked install); git HEAD has not moved since launch; no source edits under `src/`, `packages/` or `pyproject.toml` since launch, including the contents of untracked source files; `work/` and `evidence/` still exist. On a run launched with `--adapters`, it also checks that all seven adapter packages are installed and registered in the run venv. A missing binary gives a `FAIL` binary line and `NOT healthy`; the checks that need it are skipped rather than crashing. A `FAIL` on freshness or source edits means the install is stale: launch a new run to test the current code.
+Read-only. Prints one `PASS`/`FAIL` line per check and ends with `DOCTOR: healthy` (exit 0) or `DOCTOR: NOT healthy, do not drive this run` (exit 1). It checks: the marker belongs to `rgverify`, is valid JSON and has the complete shape launch writes with the right field types (a missing field or a wrong-typed one prints `FAIL marker: <path> <problem>` and exits 1); the run was built from this checkout; both binaries exist; the launch tree was clean or dirty; `runevidence --version` equals the version in `pyproject.toml`; `rungraph --help` exits 0; the imported package lives inside the run venv (not an editable or leaked install); git HEAD has not moved since launch; no source edits under `src/`, `packages/` or `pyproject.toml` since launch, including the contents of untracked source files; `work/` and `evidence/` still exist. On a run launched with `--adapters`, it also checks that all seven adapter packages are installed and registered in the run venv. A missing binary gives a `FAIL` binary line and `NOT healthy`; the checks that need it are skipped rather than crashing. A `FAIL` on freshness or source edits means the install is stale: launch a new run to test the current code.
 
 Run doctor first, and again whenever an output looks impossible.
 
@@ -58,6 +58,7 @@ $RGV files --run-id "$RUN" --label after-init mine            # sha256 + size li
 ```
 
 - `cli` runs the command with `cwd=work/`, so paths are relative to `work/`. A leading `runevidence` or `rungraph` is always replaced by the binary inside the run venv, never whatever is first on your PATH. Shell features (pipes, `>`, `&&`) are not interpreted; for file edits that set up a scenario (deleting a file, changing a metric), do them with ordinary shell commands on `$RUN_DIR/work/...`, then prove the effect through `cli`.
+- `cli` is not a sandbox. It runs the command you give it with `cwd=work/`, so a relative path stays inside the run, but an absolute path in that command can write elsewhere on the machine. Only run commands you mean to run; the helper does not confine them.
 - `--expect-exit N` turns the step into an assertion: the helper exits 0 when the command's exit code equals N, else prints `EXPECTATION FAILED` and exits 1. Without it the helper exits with the command's own exit code.
 - `files` lists every file under a `work/` subfolder with sha256 and size. Take one before and one after a writing command to prove what was (and was not) written. The transcript records `exit: 0` or `exit: 1`, and a failed listing (a missing folder or file) makes `summary` exit 1.
 - Stable handles to assert on, from real output: the summary line `OK: 0 errors, 0 warnings (exit 0)` / `FAIL: N errors, M warnings (exit 1)` / `INVALID: manifest could not be checked (exit 2)`; finding lines `ERROR <code> [<subject>]: ...` where `<code>` is a public, never-renamed finding code (README "What it checks"); with `--json`, the keys `ok`, `exit_code`, `counts`, `findings[].code`. Workspace: `OK: exit 0` / `FAIL: exit 1` and `claim <id>: supported|at-risk`.
@@ -68,7 +69,7 @@ The feature map in [`features/README.md`](features/README.md) is the recipe book
 
 ## Evidence
 
-Every `cli` and `files` call writes one numbered file to `$RUN_DIR/evidence/` (`001-<label>.txt`, `002-<label>.files.txt`, ...). A `cli` transcript holds the label, cwd, exact command, exit code, expected exit and verdict, full stdout and full stderr. A `files` transcript holds the label, target, file count, exit status, then the sha256 and size rows. The command line is quoted so an argument with spaces stays one token and the recorded line replays. Print the index and counts with:
+Every `cli` and `files` call writes one numbered file to `$RUN_DIR/evidence/` (`001-<label>.txt`, `002-<label>.files.txt`, ...). A label must be one line: a label with a line break, U+2028 or a `---` line is refused with `REFUSED: label must be a single line. Nothing touched.` A `cli` transcript holds the label, cwd, exact command, exit code, expected exit and verdict, full stdout and full stderr. A `files` transcript holds the label, target, file count, exit status, then the sha256 and size rows. The command line is quoted so an argument with spaces stays one token and the recorded line replays. Print the index and counts with:
 
 ```bash
 $RGV summary --run-id "$RUN"   # exit 0 only with at least one checked expectation, no failed expectation, no failed files listing, and clean unasserted steps
@@ -95,7 +96,7 @@ $RGV cleanup --run-id "$RUN"
 ls "$RUN_DIR/evidence"   # proof survives: transcripts are still here
 ```
 
-Cleanup refuses any folder without a valid `rgverify` marker, removes only `venv/` and `work/` of that one run, and keeps `evidence/` and `run.json`. It never kills anything by name (nothing is left running). Run it after every failed iteration too. Cleanup does not clear the existing-run refusal: the marker stays, so after cleanup relaunch with a new run id. Delete an old run's evidence yourself with `rm -rf <root>/<run-id>` once it is no longer needed.
+Cleanup refuses any folder without a valid, complete, correctly typed `rgverify` marker. Before removing either entry it checks both: if `venv/` or `work/` is a symlink or not a plain directory, it prints `REFUSED: <path> is not a plain directory; refusing to remove it. Nothing touched.` and leaves both in place. It removes only `venv/` and `work/` of that one run, and keeps `evidence/` and `run.json`. It never kills anything by name (nothing is left running). Run it after every failed iteration too. Cleanup does not clear the existing-run refusal: the marker stays, so after cleanup relaunch with a new run id. Delete an old run's evidence yourself with `rm -rf <root>/<run-id>` once it is no longer needed.
 
 ## Helpers
 
@@ -105,9 +106,9 @@ Cleanup refuses any folder without a valid `rgverify` marker, removes only `venv
 | --- | --- | --- |
 | `launch [--adapters]` | Fresh venv + regular install of this checkout; records a clean or dirty tree | 0 ready, non-zero on failure |
 | `doctor` | Read-only health, adapters and staleness check | 0 healthy, 1 not |
-| `seed NAME [--from DIR]` | Copy a repo folder (default `examples/NAME`) into `work/NAME` | 0, or refuses outside the repo or `work/`, a missing `work/`, an unsafe NAME or an existing target |
-| `cli --label L [--expect-exit N] -- CMD...` | Run one command in `work/`, record transcript | see Drive |
-| `files --label L [DIR]` | sha256 listing of `work/DIR` | 0, 1 if missing |
+| `seed NAME [--from DIR]` | Copy a repo folder (default `examples/NAME`) into `work/NAME`; NAME is relative to `work/` (nested `nw/a` is fine) | 0, or refuses an absolute NAME, outside the repo or `work/`, a missing `work/`, an unsafe NAME, an existing target or a file on the parent chain |
+| `cli --label L [--expect-exit N] -- CMD...` | Run one command in `work/`, record transcript; L is one line | see Drive |
+| `files --label L [DIR]` | sha256 listing of `work/DIR`; L is one line | 0, 1 if missing |
 | `summary` | Index of the evidence with expectation counts | 0 all checked met and at least one checked, 1 otherwise |
 | `cleanup` | Remove venv and work, keep evidence | 0, or refuses a missing or invalid marker |
 

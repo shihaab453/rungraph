@@ -43,6 +43,21 @@ from pathlib import Path
 
 MARKER = "run.json"
 MARKER_KIND = "rungraph-verify-run"
+# The complete marker shape written by launch. A marker missing any of these
+# fields, or holding a value of the wrong type, is refused by every subcommand
+# that reads it instead of raising a TypeError later.
+MARKER_FIELDS = (
+    ("kind", str),
+    ("run_id", str),
+    ("created", str),
+    ("repo", str),
+    ("head", str),
+    ("branch", str),
+    ("expected_version", str),
+    ("dirty", bool),
+    ("adapters", bool),
+    ("source_fingerprint", str),
+)
 REPO = Path(__file__).resolve().parents[4]
 ADAPTERS = ["hydra", "mlflow", "tensorboard", "sacred", "keras", "lightning", "wandb"]
 CLI_NAMES = {"runevidence", "rungraph"}
@@ -73,11 +88,22 @@ def git(*args: str) -> str:
     return out.stdout.strip() if out.returncode == 0 else ""
 
 
+def git_bytes(*args: str) -> bytes:
+    out = subprocess.run(["git", "-C", str(REPO), *args], capture_output=True)
+    return out.stdout if out.returncode == 0 else b""
+
+
 def _untracked_source_digest() -> str:
     digest = hashlib.sha256()
-    listing = git("ls-files", "--others", "--exclude-standard", "--", *SOURCE_PATHS)
-    for rel in listing.splitlines():
-        digest.update(rel.encode("utf-8") + b"\0")
+    # -z turns off core.quotePath, so a non-ASCII path arrives as raw bytes
+    # instead of a quoted, unopenable "caf\303\251.py" string. os.fsdecode turns
+    # those bytes back into the on-disk name.
+    listing = git_bytes("ls-files", "-z", "--others", "--exclude-standard", "--", *SOURCE_PATHS)
+    for raw in listing.split(b"\0"):
+        if not raw:
+            continue
+        rel = os.fsdecode(raw)
+        digest.update(raw + b"\0")
         try:
             digest.update((REPO / rel).read_bytes())
         except OSError:
@@ -117,6 +143,10 @@ RUN_ID_CHARS = re.compile(r"[A-Za-z0-9.-]+")
 
 def resolve_run_id(root: str, run_id: str) -> Path:
     root_path = Path(root).resolve()
+    # Run files must never land in the checkout. Checked before anything is
+    # created or removed, for every subcommand.
+    if root_path == REPO or REPO in root_path.parents:
+        sys.exit(f"REFUSED: root {root_path} is inside the checkout {REPO}; use a directory outside it. Nothing touched.")
     # The documented charset, checked before any path is built or created: only
     # letters, digits, dots and hyphens, and never empty, "." or "..".
     if not run_id or run_id in (".", "..") or RUN_ID_CHARS.fullmatch(run_id) is None:
@@ -131,6 +161,25 @@ def run_dir(args) -> Path:
     return resolve_run_id(args.root, args.run_id)
 
 
+def marker_problem(data: object) -> str | None:
+    """Return what is wrong with a marker, or None when the shape is valid."""
+    if not isinstance(data, dict):
+        return "is not a JSON object"
+    if "kind" not in data:
+        return "is missing kind"
+    if data["kind"] != MARKER_KIND:
+        return f"has kind {data['kind']!r}, want {MARKER_KIND!r}"
+    missing = [name for name, _ in MARKER_FIELDS if name not in data]
+    if missing:
+        return "is missing " + ", ".join(missing)
+    for name, typ in MARKER_FIELDS:
+        value = data[name]
+        ok = type(value) is bool if typ is bool else isinstance(value, typ)
+        if not ok:
+            return f"has {name} of type {type(value).__name__}, want {typ.__name__}"
+    return None
+
+
 def load_marker(d: Path) -> dict:
     marker = d / MARKER
     if not marker.is_file():
@@ -139,8 +188,9 @@ def load_marker(d: Path) -> dict:
         data = json.loads(marker.read_text(encoding="utf-8"))
     except (OSError, UnicodeError, json.JSONDecodeError) as exc:
         sys.exit(f"REFUSED: {marker} is unreadable or not JSON ({exc}). Nothing touched.")
-    if not isinstance(data, dict) or data.get("kind") != MARKER_KIND:
-        sys.exit(f"REFUSED: {marker} is not a rungraph-verify marker. Nothing touched.")
+    problem = marker_problem(data)
+    if problem is not None:
+        sys.exit(f"REFUSED: {marker} {problem}. Nothing touched.")
     return data
 
 
@@ -181,10 +231,13 @@ def cmd_launch(args) -> int:
         "kind": MARKER_KIND,
         "run_id": run_id,
         "created": _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds"),
-        "launcher_pid": os.getpid(),
-        "adapters": bool(args.adapters),
+        "repo": state["repo"],
+        "head": state["head"],
+        "branch": state["branch"],
         "expected_version": pyproject_version(),
-        **state,
+        "dirty": state["dirty"],
+        "adapters": bool(args.adapters),
+        "source_fingerprint": state["source_fingerprint"],
     }
     (d / MARKER).write_text(json.dumps(marker, indent=2) + "\n", encoding="utf-8")
     print(f"Creating venv in {venv}", flush=True)
@@ -228,13 +281,14 @@ def cmd_doctor(args) -> int:
         print(f"FAIL marker: {marker_path} unreadable or not JSON ({exc})")
         print("DOCTOR: NOT healthy, do not drive this run")
         return 1
-    if not isinstance(m, dict):
-        print(f"FAIL marker: {marker_path} is not a JSON object")
+    problem = marker_problem(m)
+    if problem is not None:
+        print(f"FAIL marker: {marker_path} {problem}")
         print("DOCTOR: NOT healthy, do not drive this run")
         return 1
-    checks.append((m.get("kind") == MARKER_KIND, f"marker: {marker_path} kind={m.get('kind')}"))
-    checks.append((Path(m.get("repo", "")) == REPO, f"checkout: run built from {m.get('repo')}, this checkout is {REPO}"))
-    checks.append((True, "launch tree: " + ("dirty" if m.get("dirty") else "clean")))
+    checks.append((True, f"marker: {marker_path} kind={m['kind']}"))
+    checks.append((Path(m["repo"]) == REPO, f"checkout: run built from {m['repo']}, this checkout is {REPO}"))
+    checks.append((True, "launch tree: " + ("dirty" if m["dirty"] else "clean")))
     venv = d / "venv"
     runevidence_bin, rungraph_bin, python_bin = (
         exe(venv, "runevidence"), exe(venv, "rungraph"), exe(venv, "python"),
@@ -290,6 +344,8 @@ def cmd_doctor(args) -> int:
 
 # ---------------------------------------------------------------- seed
 def cmd_seed(args) -> int:
+    if os.path.isabs(args.name):
+        sys.exit(f"REFUSED: seed NAME must be relative to work/: {args.name}. Nothing touched.")
     d = run_dir(args)
     load_marker(d)
     work = (d / "work").resolve()
@@ -303,7 +359,17 @@ def cmd_seed(args) -> int:
         sys.exit(f"REFUSED: {src} is not a folder inside {REPO}")
     if dest.exists():
         sys.exit(f"REFUSED: {dest} already exists")
-    shutil.copytree(src, dest)
+    # An ancestor of the destination can be a file, which makes copytree raise
+    # NotADirectoryError. Check the chain first so the refusal is clean.
+    parent = work
+    for part in dest.relative_to(work).parts[:-1]:
+        parent = parent / part
+        if parent.exists() and not parent.is_dir():
+            sys.exit(f"REFUSED: {parent} is a file, not a directory; cannot seed {dest}. Nothing touched.")
+    try:
+        shutil.copytree(src, dest)
+    except OSError as exc:
+        sys.exit(f"REFUSED: could not seed {dest} ({exc}). Nothing touched.")
     print(f"SEEDED {dest} from {src.relative_to(REPO)}")
     return 0
 
@@ -318,7 +384,17 @@ def safe_label(label: str) -> str:
     return re.sub(r"[^A-Za-z0-9_.-]+", "-", label).strip("-") or "step"
 
 
+def require_single_line_label(label: str) -> None:
+    # A label is written as one `label: ...` header line. A newline, U+2028 or
+    # a `---` line would forge extra header lines and can make summary read the
+    # transcript as a files listing, hiding a failed command.
+    lines = label.splitlines()
+    if len(lines) != 1 or lines[0] != label or label.startswith("---"):
+        sys.exit("REFUSED: label must be a single line. Nothing touched.")
+
+
 def cmd_cli(args) -> int:
+    require_single_line_label(args.label)
     d = run_dir(args)
     load_marker(d)
     venv = d / "venv"
@@ -372,6 +448,7 @@ def cmd_cli(args) -> int:
 
 # ---------------------------------------------------------------- files
 def cmd_files(args) -> int:
+    require_single_line_label(args.label)
     d = run_dir(args)
     load_marker(d)
     work = (d / "work").resolve()
@@ -461,9 +538,14 @@ def cmd_summary(args) -> int:
 def cmd_cleanup(args) -> int:
     d = run_dir(args)
     load_marker(d)
-    for sub in ("venv", "work"):
-        p = d / sub
-        if p.exists():
+    entries = [d / "venv", d / "work"]
+    # Preflight both entries before removing either, so a symlink or a plain
+    # file is refused with no partial teardown.
+    for p in entries:
+        if p.is_symlink() or (p.exists() and not p.is_dir()):
+            sys.exit(f"REFUSED: {p} is not a plain directory; refusing to remove it. Nothing touched.")
+    for p in entries:
+        if p.is_dir():
             shutil.rmtree(p)
             print(f"REMOVED {p}")
     evidence = d / "evidence"
