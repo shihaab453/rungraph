@@ -230,13 +230,15 @@ operations list`, because those checks run first. The initial over-cap read can 
 `expected_sha256` check, so a direct caller with no SHA and an over-cap document gets the size
 text, not `expected_sha256 is required when the workspace document exists`. On the non-dry path,
 a within-cap stale document still wins over an oversized proposed result: the compare at
-`:1529-1530` runs before the `save_workspace` call at `:1531`, whose canonical check is `:1332`,
-and before the dry-run size arm. A direct `apply_patch` caller receives the `WorkspaceError` that
-carries the exact text, with the document intact and no staging or write. On the CLI, `_author`
-catches that exception and returns the authoring envelope with `error.code: "refused"`, the
-command name in the envelope `command` field, and exit `2`; the `command` field is an envelope
-field, not a refusal code. A `--dry-run` inherits the `:1491` size refusal with the same text and
-exit and prints no plan, because its only SHA check is the initial one at step 4.
+`:1529-1530` runs before the `save_workspace` call at `:1531`, whose canonical check is `:1332`.
+That compare runs only inside `if not dry_run`, and the dry-run size arm is the `else` branch at
+`:1532-1538`, so the two are mutually exclusive and never run in sequence. A direct `apply_patch`
+caller receives the `WorkspaceError` that carries the exact text, with the document intact and no
+staging or write. On the CLI, `_author` catches that exception and returns the authoring envelope
+with `error.code: "refused"`, the command name in the envelope `command` field, and exit `2`; the
+`command` field is an envelope field, not a refusal code. A `--dry-run` inherits the `:1491` size
+refusal with the same text and exit and prints no plan, because its only SHA check is the initial
+one at step 4.
 
 The shrink case is recorded in section 6. A direct `apply_patch` caller whose current document is
 over the cap and whose patch would shrink the result below the cap succeeds today, because the
@@ -279,15 +281,16 @@ if expected_bytes is not None:
   bound for it.
 
 The `apply_patch` peak is not one buffer. Before the lock, `current` (the returned document, up to
-16 MiB) is held. The non-dry path then takes the under-lock read; inside that second read the
-peak is the first `current`, the second accumulator, the second returned bytes and the final
-chunk, about two caps plus one chunk above the counted `current`. That read is compared and
-released before the save. `save_workspace` then builds `canonical_document(document)` (up to
-16 MiB) and re-reads `len(expected_bytes) + 1` (up to 16 MiB + 1), so the pre-lock current, the
-canonical data and the re-read can be co-resident: at least three bounded buffers, up to about
-48 MiB, plus the model and manifests. The seam's own transient at the cap is the accumulator plus
-the returned bytes, about 2 x cap, and the returned bytes are the `current` already counted. This
-is indicative, not a bound.
+16 MiB) is held. The non-dry path then takes the under-lock read. During accumulation the live set
+is the first `current`, the second accumulator and the final nonempty chunk. On success the empty
+chunk ends the loop and the returned bytes are allocated after it, so the second read's peak is
+its accumulator plus the returned bytes, with no final chunk resident, about two caps above the
+first `current`. That read is compared and released before the save. `save_workspace` then builds
+`canonical_document(document)` (up to 16 MiB) and re-reads `len(expected_bytes) + 1` (up to
+16 MiB + 1), so the pre-lock current, the canonical data and the re-read can be co-resident: at
+least three bounded buffers, up to about 48 MiB, plus the model and manifests. The seam's own
+transient at the cap is the accumulator plus the returned bytes, about 2 x cap, and the returned
+bytes are the `current` already counted. This is indicative, not a bound.
 
 ## 6. Public behavior and fixed texts
 
@@ -359,7 +362,8 @@ of scope and named:
 
 - `init --force` (`rungraph_cli.py:200-201`), `shutil.copy2` plus `expected = path.read_bytes()`.
 - The SQLite digest reads (`workspace_db.py:130`, `:202`).
-- The SQLite document read `workspace_db.py:274` and `db_import.py:233`
+- The SQLite document read `workspace_db.py:274`
+  `_read_document(connection: sqlite3.Connection)` and `db_import.py:233`
   `_read_document(connection: sqlite3.Connection, schema_version: str)`.
 - `_strict_document`, the directory readers and the manifest readers.
 
@@ -521,9 +525,9 @@ order, memory table, order note and residual, and the db-check and row-route res
    the same pair at `:207` and `:210`, and note that the current code line numbers have moved and
    this RFC carries the current anchors.
 6. `docs/full-set-decomposition-rfc.md:493`: change the residual label from a pre-cap document
-   parse to a pre-cap document read. Mark that read delivered by this successor RFC, keep the
-   per-manifest byte cap or refusal before parse as the residual, and keep its "new public
-   behavior" sentence.
+   parse to a pre-cap document read. Mark that read as specified by this RFC with the implementation
+   landing in the pre-cap read feature, keep the per-manifest byte cap or refusal before parse as the
+   residual, and keep its "new public behavior" sentence.
 7. `docs/full-set-decomposition-rfc.md:509`: replace the bare-read description with a bounded read
    that raises the delivered size error. Keep the existing `try` and under-lock compare sentences.
 8. `docs/discover-declared-load-rfc.md:154-158`: replace the sentence that puts the cap check after
@@ -537,13 +541,13 @@ order, memory table, order note and residual, and the db-check and row-route res
     of that read, then decode". Delete both clauses that describe a full read before the cap.
 12. `docs/discover-declared-load-rfc.md:520`: the residual bullet says the cap bounds the read, not
     the bytes after it.
-13. `docs/db-check-export-load-rfc.md:257`: the residual says the document is read through the
-    bounded seam before the byte-cap check.
-14. `docs/row-route-streamed-load-rfc.md:218`: the residual says the document is read through the
-    bounded seam before the byte-cap check.
+13. `docs/db-check-export-load-rfc.md:257`: the residual says the document read is bounded at the
+    seam before the byte-cap check.
+14. `docs/row-route-streamed-load-rfc.md:218`: the residual says the document read is bounded at the
+    seam before the byte-cap check.
 15. `docs/single-pass-detail-rfc.md:506`: change the residual's pre-cap parse label to a read. Mark
-    the document read delivered by this successor RFC and keep the per-manifest byte cap and
-    refusal as the residual.
+    the document read as specified by this RFC with the implementation landing in the pre-cap read
+    feature and keep the per-manifest byte cap and refusal as the residual.
 
 The docs-first PR also runs the fixed stale-wording grep over `docs/` and `README.md`. Every hit
 outside the fifteen anchors is either a different read, a true description of an excluded reader,
@@ -575,9 +579,9 @@ The order is fixed:
    223 deselected and 7 subtests in 255.60 s. The feature records its own fresh run; the prototype
    figure is one run and not a bound.
 6. The docs-first PR precedes the feature PR, and the feature PR must be green on the same six
-   required checks before merge. The delivery marker is added in this docs PR at the full-set,
-   single-pass, db-check and row-route anchors; after the feature merges, those lines are confirmed
-   to mark the read delivered and the per-manifest residual to remain.
+   required checks before merge. The design marker is added in this docs PR at the full-set,
+   single-pass, db-check and row-route anchors; after the feature merges, those lines are updated
+   to mark the read delivered and to keep the per-manifest residual.
 
 ## 12. Decisions requested
 

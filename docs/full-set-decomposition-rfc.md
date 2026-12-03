@@ -224,10 +224,11 @@ The document read is not in the delivered trace, which wraps `read_member_manife
 `load_manifest` only. Add one private module-level seam, `_read_document(path)`, which is a bounded read that refuses
 an oversize document with the delivered `WorkspaceError`. `_load_workspace_core` calls it inside the existing `try` at
 `workspace.py:446-449`, so the `cannot read <path>` text and its `OSError` handling are unchanged, and `apply_patch`
-calls it at `:1471` and `:1505` in place of its delivered document read, so `OSError` propagation and the in-cap stale
-check under the lock are unchanged. The seam is private, returns bytes and raises only the delivered size error. The
-test bootstrap wraps it in both trees and records the document read, so the stale row asserts the order: head is
-document, document, refusal, with zero `read_member_manifest`; base is document, N member reads, document, refusal.
+calls it at `:1471` and `:1505` in place of its delivered document read, so the in-cap stale check under the lock is
+unchanged. The seam is private and returns bytes: it propagates `OSError` from open and read unchanged, and raises the
+delivered size error only when the bytes exceed the cap, so a missing path still raises `FileNotFoundError`. The test
+bootstrap wraps it in both trees and records the document read, so the stale row asserts the order: head is document,
+document, refusal, with zero `read_member_manifest`; base is document, N member reads, document, refusal.
 
 ### 3.6 The `report --baseline` residual
 
@@ -491,8 +492,8 @@ Each item needs its own design and gate; none is in this unit or may be folded i
   JSON-emission and detail-dump output-bound terms.
 - The object-dense regime, where the index is O(objects) and the metadata saving is small.
 - Rows B to E from the earlier residual set, with their provenance still unresolved.
-- The pre-cap document read, delivered by this successor RFC, and any per-manifest byte cap or
-  refusal before parse, the second of which is new public behavior.
+- The pre-cap document read, specified by `docs/pre-cap-read-rfc.md` with the implementation landing in the pre-cap
+  read feature, and any per-manifest byte cap or refusal before parse, the second of which is new public behavior.
 - The write-side asymmetry at `save_workspace`, `canonical_document` and `apply_patch`, where a writer can produce a
   document the loader later refuses.
 - The discover coverage gaps recorded in the delivered discover work.
