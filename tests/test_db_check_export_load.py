@@ -599,6 +599,7 @@ SCENARIOS = (
 
 _CHILD = r"""
 import json
+import inspect
 import os
 import pathlib
 import sys
@@ -639,18 +640,40 @@ _document = os.environ.get("RUNEVIDENCE_DB_DOCUMENT")
 _real_read_bytes = pathlib.Path.read_bytes
 
 
+def _same_document(path):
+    if _document is None:
+        return False
+    try:
+        return os.path.abspath(os.fspath(path)) == _document
+    except TypeError:
+        return False
+
+
 def _counted_read_bytes(self, *args, **kwargs):
-    if _document is not None:
-        try:
-            same = os.path.abspath(os.fspath(self)) == _document
-        except TypeError:
-            same = False
-        if same:
-            counts["document_reads"] += 1
+    if _same_document(self):
+        counts["document_reads"] += 1
     return _real_read_bytes(self, *args, **kwargs)
 
 
 pathlib.Path.read_bytes = _counted_read_bytes
+
+# The head reads the document through the bounded seam, so count that call and
+# keep the read_bytes counter for the SQLite digest read. The base arm has no
+# seam and keeps the old read_bytes fallback.
+_real_seam = getattr(workspace_module, "_read_document", None)
+if _real_seam is not None:
+    try:
+        _seam_source = inspect.getsource(_real_seam)
+    except (OSError, TypeError):
+        _seam_source = ""
+    if "read_bytes" not in _seam_source:
+
+        def _counted_seam(path, *args, **kwargs):
+            if _same_document(path):
+                counts["document_reads"] += 1
+            return _real_seam(path, *args, **kwargs)
+
+        workspace_module._read_document = _counted_seam
 
 if os.environ.get("RUNEVIDENCE_DB_FORBID_LOAD") == "1":
 

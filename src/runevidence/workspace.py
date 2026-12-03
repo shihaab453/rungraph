@@ -438,9 +438,22 @@ def _resolve_members(root: Path, document: Workspace) -> dict[str, LoadedMember]
     return loaded
 
 
+_READ_CHUNK_BYTES = 64 * 1024
+
+
 def _read_document(path: Path) -> bytes:
-    """The one document-read seam: a bare read, raising nothing of its own."""
-    return path.read_bytes()
+    """The one document-read seam: bounded, refusing oversize at the read."""
+    budget = MAX_WORKSPACE_BYTES + 1
+    with path.open("rb", buffering=0) as handle:
+        hint = max(0, os.fstat(handle.fileno()).st_size)
+        data = bytearray(handle.read(min(hint + 1, budget)))
+        while len(data) <= MAX_WORKSPACE_BYTES:
+            chunk = handle.read(min(_READ_CHUNK_BYTES, budget - len(data)))
+            if not chunk:
+                break
+            data += chunk
+    _refuse_oversized_document(data)
+    return bytes(data)
 
 
 def _load_workspace_core(
@@ -1332,7 +1345,8 @@ def save_workspace(document: Workspace, path: Path, expected_bytes: Optional[byt
     _refuse_oversized_document(data)
     if expected_bytes is not None:
         try:
-            current = path.read_bytes()
+            with path.open("rb") as handle:
+                current = handle.read(len(expected_bytes) + 1)
         except OSError:
             current = b""
         if current != expected_bytes:
