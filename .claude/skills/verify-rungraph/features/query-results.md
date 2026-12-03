@@ -27,7 +27,7 @@ Preconditions:
 - `$RGV seed --run-id "$RUN" ws --from examples/workspace-study` and `$RGV seed --run-id "$RUN" generic-experiment` are present and untouched.
 
 - **Impact.** Run `$RGV cli --run-id "$RUN" --label impact-known --expect-exit 0 -- rungraph impact ws --from "result:tuned#tuned-accuracy"`. Stdout is `rungraph-impact` JSON whose `claims` are `claim-tuned` (member `tuned`) and `tuned-higher` (member `null`), with `"unresolved": []`.
-- **Unknown node.** Run `$RGV cli --run-id "$RUN" --label impact-unknown --expect-exit 2 -- rungraph impact ws --from "result:tuned#nope"`. JSON has `"unresolved": ["result:tuned#nope"]` and `"exit_code": 2`.
+- **Unknown node.** Run `$RGV cli --run-id "$RUN" --label impact-unknown --expect-exit 2 -- rungraph impact ws --from "result:tuned#nope"`. JSON has `"unresolved": [` listing `"result:tuned#nope"`, and `"exit_code": 2`.
 - **Workspace compare.** Run `$RGV cli --run-id "$RUN" --label ws-compare --expect-exit 0 -- rungraph compare ws --metric test_accuracy --text`. Stdout has `Rows (2):`, `baseline/run-baseline/baseline-accuracy: 0.5`, `tuned/run-tuned/tuned-accuracy: 0.9`.
 - **Run compare.** Run `$RGV cli --run-id "$RUN" --label run-compare --expect-exit 0 -- runevidence compare generic-experiment --base run-baseline --target run-tuned`. Stdout has `"learning_rate": 0.1 -> 0.03 [changed]`, `"test_accuracy": 0.5 -> 1.0 [changed] (target minus baseline: +0.5)` and `No artifact files were opened or checked.`
 - **Leaderboard.** Run `$RGV cli --run-id "$RUN" --label leaderboard --expect-exit 0 -- runevidence leaderboard generic-experiment --metric test_accuracy --direction max`. Stdout ranks `1. run-tuned ("tuned"): 1.0` above `2. run-baseline ("baseline"): 0.5`.
