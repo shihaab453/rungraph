@@ -144,13 +144,17 @@ RUN_ID_CHARS = re.compile(r"[A-Za-z0-9.-]+")
 # only three digits would make step 1000 invisible and then overwrite it.
 SEQ = re.compile(r"^(\d+)-")
 
-# Characters that end a line for Python's str.splitlines(), escaped so the
-# one-line `command:` header can never split the transcript.
+# Characters that end a line for Python's str.splitlines(), escaped so a
+# user value can never split a header line. U+001C to U+001E are file, group
+# and record separators: splitlines() treats them as line breaks too.
 DISPLAY_ESCAPES = str.maketrans({
     "\r": "\\r",
     "\n": "\\n",
     "\v": "\\v",
     "\f": "\\f",
+    "\x1c": "\\u001c",
+    "\x1d": "\\u001d",
+    "\x1e": "\\u001e",
     "\x85": "\\u0085",
     "\u2028": "\\u2028",
     "\u2029": "\\u2029",
@@ -167,6 +171,16 @@ def safe_text(text: str) -> str:
     an empty evidence file.
     """
     return text.encode("utf-8", errors="backslashreplace").decode("utf-8")
+
+
+def display_value(text: str) -> str:
+    """One-line display form of a user-derived header value.
+
+    cwd, listing targets and listing row paths come from the filesystem or the
+    command line. A line break in one of them would add a forged header line
+    (for example `expected exit: 0 (MET)`), so every line break is escaped.
+    """
+    return text.translate(DISPLAY_ESCAPES)
 
 
 def display_command(argv: list[str]) -> str:
@@ -451,7 +465,15 @@ def next_seq(evidence: Path) -> int:
 
 
 def safe_label(label: str) -> str:
-    return re.sub(r"[^A-Za-z0-9_.-]+", "-", label).strip("-") or "step"
+    """Filename-safe form of the label.
+
+    Most filesystems cap one name at 255 bytes. A 252-character label passes
+    the single-line check but the `NNN-<label>.txt` name would exceed the cap,
+    so the command would run and no transcript would be written. The prefix
+    already keeps names unique, so the sanitized stem is cut to 120 characters.
+    """
+    stem = re.sub(r"[^A-Za-z0-9_.-]+", "-", label).strip("-") or "step"
+    return stem[:120]
 
 
 def require_single_line_label(label: str) -> None:
@@ -490,9 +512,12 @@ def cmd_cli(args) -> int:
         # Always the binary under test, never whatever is first on the host PATH.
         cmd[0] = str(exe(venv, cmd[0]))
     try:
-        proc = subprocess.run(cmd, cwd=work, capture_output=True, text=True, encoding="utf-8",
-                              errors="replace", env=child_env(venv))
-        code, stdout, stderr = proc.returncode, proc.stdout, proc.stderr
+        # Bytes, not text: text=True applies universal newlines and would turn
+        # CRLF into LF, so the transcript would not hold the child's bytes.
+        proc = subprocess.run(cmd, cwd=work, capture_output=True, env=child_env(venv))
+        code = proc.returncode
+        stdout = proc.stdout.decode("utf-8", errors="replace")
+        stderr = proc.stderr.decode("utf-8", errors="replace")
     except OSError as exc:
         code, stdout, stderr = None, "", f"could not start: {exc}"
     shown = display_command(typed)
@@ -500,18 +525,26 @@ def cmd_cli(args) -> int:
     if args.expect_exit is not None:
         verdict = "MET" if code == args.expect_exit else "NOT MET"
     path = evidence / f"{next_seq(evidence):03d}-{safe_label(args.label)}.txt"
-    lines = [
+    header = [
         f"label: {args.label}",
-        f"cwd: {work}",
+        f"cwd: {display_value(str(work))}",
         f"command: {shown}",
         f"argv: {json.dumps(typed, ensure_ascii=True)}",
         f"exit: {code if code is not None else 'did not start'}",
     ]
     if verdict:
-        lines.append(f"expected exit: {args.expect_exit} ({verdict})")
-    lines += ["--- stdout ---", stdout.rstrip("\n"), "--- stderr ---", stderr.rstrip("\n"), ""]
-    text = safe_text("\n".join(lines))
-    path.write_text(text, encoding="utf-8")
+        header.append(f"expected exit: {args.expect_exit} ({verdict})")
+    # The captured streams go in unchanged. A separator newline is added before
+    # the next marker only when the stream does not already end with one.
+    text = "\n".join(header) + "\n"
+    for name, body in (("stdout", stdout), ("stderr", stderr)):
+        text += f"--- {name} ---\n" + body
+        if body and not body.endswith("\n"):
+            text += "\n"
+    text = safe_text(text)
+    # newline="" keeps CRLF (and lone CR) exactly as captured on every platform;
+    # the default would translate every LF to os.linesep on Windows.
+    path.write_text(text, encoding="utf-8", newline="")
     print(text)
     print(f"EVIDENCE {path}")
     if code is None:
@@ -539,18 +572,19 @@ def cmd_files(args) -> int:
         for p in sorted(target.rglob("*")):
             if p.is_file():
                 data = p.read_bytes()
-                rows.append(f"{hashlib.sha256(data).hexdigest()}  {len(data):>8}  {p.relative_to(work).as_posix()}")
+                rel = display_value(p.relative_to(work).as_posix())
+                rows.append(f"{hashlib.sha256(data).hexdigest()}  {len(data):>8}  {rel}")
     path = evidence / f"{next_seq(evidence):03d}-{safe_label(args.label)}.files.txt"
     status = 0 if target.is_dir() else 1
     header = [
         f"label: {args.label}",
-        f"listing of: {target}",
+        f"listing of: {display_value(str(target))}",
         f"files: {len(rows)}",
         f"exit: {status}",
         "--- sha256  size  path ---",
     ]
     text = safe_text("\n".join(header + (rows or ["(missing or empty)"])) + "\n")
-    path.write_text(text, encoding="utf-8")
+    path.write_text(text, encoding="utf-8", newline="")
     print(text, end="")
     print(f"EVIDENCE {path}")
     return status
@@ -652,6 +686,16 @@ def cmd_cleanup(args) -> int:
     d = run_dir(args)
     load_marker(d)
     entries = [d / "venv", d / "work"]
+    # Cleanup keeps evidence/ as the surviving proof, so it must be a real
+    # directory of this run before anything is removed. A symlink, a broken
+    # symlink, a plain file or one resolving into the checkout is refused, and
+    # a missing evidence/ means this run was already modified.
+    evidence = d / "evidence"
+    evidence_problem = dir_problem(evidence)
+    if evidence_problem == "missing":
+        sys.exit(f"REFUSED: {evidence} is missing; this run was not launched or was modified. Nothing touched.")
+    if evidence_problem is not None:
+        sys.exit(f"REFUSED: {evidence_problem}. Nothing touched.")
     # Preflight both entries before removing either, so a symlink or a plain
     # file is refused with no partial teardown.
     for p in entries:
@@ -665,8 +709,7 @@ def cmd_cleanup(args) -> int:
         if p.is_dir():
             shutil.rmtree(p)
             print(f"REMOVED {p}")
-    evidence = d / "evidence"
-    kept = sorted(x.name for x in evidence.iterdir()) if evidence.is_dir() else []
+    kept = sorted(x.name for x in evidence.iterdir())
     print(f"KEPT {evidence} ({len(kept)} files) and {d / MARKER}")
     return 0
 

@@ -22,7 +22,7 @@ This directory is the maintained source for verifying the user-facing behavior o
 
 ## Proof and skip reporting
 
-- CLI proof is the evidence transcript: `command:` (display), `argv:` (the exact replayable list), cwd, stdout, stderr, exit code and the expected-exit verdict. Replay from `argv:` when a command line needs an exact re-run.
+- CLI proof is the evidence transcript: `command:` (display), `argv:` (the typed argument list, the exact replayable form; `runevidence` and `rungraph` resolve from the run venv when that venv is on `PATH`), cwd, stdout, stderr, exit code and the expected-exit verdict. Replay from `argv:` when a command line needs an exact re-run.
 - Mutation proof includes a read-only second view (`validate`, `inspect` or a `files` listing) after the writing command.
 - Finish with `$RGV summary --run-id "$RUN"` and include its output; it exits 0 only with at least one checked expectation, no failed expectation, no failed files listing, no unreadable transcript, and no step without an expectation that exited nonzero or did not start.
 - Report an unreachable path with the attempted command and the unmet precondition.
