@@ -261,6 +261,10 @@ traceback and no envelope.
 
 ## Authoring
 
+The stale precedence in this section describes the design in
+[`docs/pre-cap-read-rfc.md`](pre-cap-read-rfc.md); the current code still loads the entire
+document until that feature merges.
+
 ```bash
 rungraph member add path/to/project --id exp-c --path experiments/c \
   [--manifest name.json] [--role ROLE] \
@@ -283,9 +287,16 @@ nested 300 arrays deep makes `model_dump(mode="json")` raise `ValueError: Maximu
 depth exceeded`. The delivered `--dry-run` exits `0` with its success plan for that value, and the
 check catches the serialization failure and keeps that delivered plan and exit. The real
 write raises the error as a traceback with no envelope and exit `1`, a separate residual outside
-the size cap. The non-dry path keeps the under-lock stale check ahead of the save, so a stale
-caller still gets `stale workspace document; retry`; a document that is both stale and over-cap is
-stale. `member rename` updates every qualified reference in the same transaction;
+the size cap. The non-dry path keeps the under-lock stale check ahead of the save for an in-cap
+document, so a stale caller still gets `stale workspace document; retry`.
+
+> An in-cap stale document keeps `stale workspace document; retry`. A document over the cap at
+> either patch read (the initial read or the under-lock read) is refused with `workspace document
+> is larger than 16777216 bytes`, refused, exit 2, at that read and before the stale check, even
+> when the patch would shrink the result below the cap. The dry-run size arm stays after
+> `_validate_refs`.
+
+`member rename` updates every qualified reference in the same transaction;
 `set-workspace` is available only through `patch`.
 
 ## Baseline
@@ -300,11 +311,17 @@ directory-check policy and the baseline diff; `--json` carries the same data in
 
 ## Limits and non-goals
 
+The bounded load read in this section describes the design in
+[`docs/pre-cap-read-rfc.md`](pre-cap-read-rfc.md); the current code still loads the entire
+document until that feature merges.
+
 No manifest schema, locator or reader change; no network, server, database or GUI; no
 manifest rewrite. The workspace document is limited to 16 MiB, 16,777,216 bytes, inclusive, so
 the cap exactly passes. It is a byte length, not the in-memory model, and a model-valid document
-can exceed it. On load the cap is the raw `rungraph.json` file byte length, checked before the
-document is decoded, so any file over the cap is refused whatever its JSON form. On write the cap
+can exceed it. On load the cap is the raw `rungraph.json` file byte length. The loader reads at
+most 16,777,217 bytes through one bounded read, and the cap check runs at the end of that read,
+before the document is decoded, so any file over the cap is refused whatever its JSON form (design:
+[`docs/pre-cap-read-rfc.md`](pre-cap-read-rfc.md)). On write the cap
 is the canonical UTF-8 encoding byte length, which is the bytes the atomic replace would publish.
 There is no silent trim, truncation or member drop. The write-side cap adds a write
 refusal before any staging file, replacement or backup, with the loader

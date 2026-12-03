@@ -427,6 +427,10 @@ folders. The workspace layer is version 0.1 and part of the alpha surface; the
 [workspace guide](https://github.com/shihaab453/rungraph/blob/main/docs/rungraph-workspace.md)
 documents the document format, claim states and exit codes.
 
+The bounded document read described in this section is the design in
+[docs/pre-cap-read-rfc.md](https://github.com/shihaab453/rungraph/blob/main/docs/pre-cap-read-rfc.md);
+the current code still loads the entire document until that feature merges.
+
 | Command | What it does |
 | --- | --- |
 | `rungraph discover ROOT` | List every manifest under a root with stable or provisional member IDs (`--check`, `--directory-artifacts`, `--json`). Exit `2` on empty discovery, duplicates, nested members, unreadable manifests or limits. |
@@ -443,7 +447,7 @@ documents the document format, claim states and exit codes.
 | `rungraph matrix ROOT` | Member-by-metric matrix of recorded values (`--latest`, `--text`, `--json`). |
 | `rungraph leaderboard ROOT --metric NAME --direction max\|min` | Rank finite numeric values with ties sharing a rank (`--top`, `--latest`, `--text`, `--json`). |
 | `rungraph stats ROOT` | Per-metric counts and distribution statistics: rows, numeric, missing, non-numeric, ambiguous, min, max, mean, median and population standard deviation (`--metric`, `--latest`, `--text`, `--json`). |
-| `rungraph patch ROOT --file PATCH` | Apply an all-or-nothing `rungraph-patch` 0.1 document (`--expected-sha256`, `--dry-run`, `--json`). The write-side cap, designed in [docs/write-side-cap-rfc.md](https://github.com/shihaab453/rungraph/blob/main/docs/write-side-cap-rfc.md), refuses a result over the 16 MiB write cap (canonical UTF-8 bytes) with the loader's message and exit `2`; the non-dry path keeps the stale check first, and `--dry-run` refuses an over-cap result instead of printing a plan. |
+| `rungraph patch ROOT --file PATCH` | Apply an all-or-nothing `rungraph-patch` 0.1 document (`--expected-sha256`, `--dry-run`, `--json`). The write-side cap, designed in [docs/write-side-cap-rfc.md](https://github.com/shihaab453/rungraph/blob/main/docs/write-side-cap-rfc.md), refuses a result over the 16 MiB write cap (canonical UTF-8 bytes) with the loader's message and exit `2`; the non-dry path keeps the in-cap stale check first, while a document over the cap at either patch read (the initial read or the under-lock read) is refused with the size text at that read, even when the patch would shrink the result below the cap, and `--dry-run` refuses an over-cap result instead of printing a plan. |
 | `rungraph member add\|remove\|move\|rename ROOT ...` | Edit membership without regenerating the document (`--id`, `--path`, `--expected-sha256`, `--dry-run`, `--json`). |
 | `rungraph claim add\|edit\|remove ROOT ...` | Edit workspace claims (`--file`, `--id`, `--expected-sha256`, `--dry-run`, `--json`). |
 | `rungraph relationship add\|remove ROOT ...` | Edit workspace relationships (`--file`, `--id`, `--expected-sha256`, `--dry-run`, `--json`). |

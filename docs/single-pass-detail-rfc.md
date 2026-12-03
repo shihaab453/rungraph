@@ -503,7 +503,7 @@ Each item needs its own design and gate; none is in this unit or may be folded i
 - The near-cap shape with the delivered `_node_detail` scan, if the lookup is not adopted; the scan alone is about
   92.8 min per side at 800,000 results (arithmetic).
 - The matrix cell term and the `runs --metadata` alias-plus-emitter term.
-- The pre-cap document parse and the per-manifest byte cap or refusal before parse, which would be new public behavior.
+- The pre-cap document read, specified by `docs/pre-cap-read-rfc.md` with the implementation landing in the pre-cap read feature, and the per-manifest byte cap or refusal before parse, which would be new public behavior.
 - The write-side asymmetry at `save_workspace`, `canonical_document` and `apply_patch`, and rows B to E.
 - The discover coverage gaps recorded in the delivered discover work.
 
