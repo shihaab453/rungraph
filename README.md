@@ -427,9 +427,10 @@ folders. The workspace layer is version 0.1 and part of the alpha surface; the
 [workspace guide](https://github.com/shihaab453/rungraph/blob/main/docs/rungraph-workspace.md)
 documents the document format, claim states and exit codes.
 
-The bounded document read described in this section is the design in
-[docs/pre-cap-read-rfc.md](https://github.com/shihaab453/rungraph/blob/main/docs/pre-cap-read-rfc.md);
-the current code still loads the entire document until that feature merges.
+The bounded document read described in this section is delivered by
+[docs/pre-cap-read-rfc.md](https://github.com/shihaab453/rungraph/blob/main/docs/pre-cap-read-rfc.md):
+the loader reads at most 16,777,217 bytes through the one seam and refuses an over-cap document at
+that read.
 
 | Command | What it does |
 | --- | --- |

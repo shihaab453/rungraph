@@ -261,9 +261,9 @@ traceback and no envelope.
 
 ## Authoring
 
-The stale precedence in this section describes the design in
-[`docs/pre-cap-read-rfc.md`](pre-cap-read-rfc.md); the current code still loads the entire
-document until that feature merges.
+The stale precedence in this section is delivered by
+[`docs/pre-cap-read-rfc.md`](pre-cap-read-rfc.md): an in-cap stale document keeps the stale text,
+and a document over the cap at either patch read is refused with the size text at that read.
 
 ```bash
 rungraph member add path/to/project --id exp-c --path experiments/c \
@@ -311,17 +311,17 @@ directory-check policy and the baseline diff; `--json` carries the same data in
 
 ## Limits and non-goals
 
-The bounded load read in this section describes the design in
-[`docs/pre-cap-read-rfc.md`](pre-cap-read-rfc.md); the current code still loads the entire
-document until that feature merges.
+The bounded load read in this section is delivered by
+[`docs/pre-cap-read-rfc.md`](pre-cap-read-rfc.md): the loader reads at most 16,777,217 bytes
+through the one seam and refuses an over-cap document at that read.
 
 No manifest schema, locator or reader change; no network, server, database or GUI; no
 manifest rewrite. The workspace document is limited to 16 MiB, 16,777,216 bytes, inclusive, so
 the cap exactly passes. It is a byte length, not the in-memory model, and a model-valid document
 can exceed it. On load the cap is the raw `rungraph.json` file byte length. The loader reads at
 most 16,777,217 bytes through one bounded read, and the cap check runs at the end of that read,
-before the document is decoded, so any file over the cap is refused whatever its JSON form (design:
-[`docs/pre-cap-read-rfc.md`](pre-cap-read-rfc.md)). On write the cap
+before the document is decoded, so any file over the cap is refused whatever its JSON form
+(delivered by: [`docs/pre-cap-read-rfc.md`](pre-cap-read-rfc.md)). On write the cap
 is the canonical UTF-8 encoding byte length, which is the bytes the atomic replace would publish.
 There is no silent trim, truncation or member drop. The write-side cap adds a write
 refusal before any staging file, replacement or backup, with the loader

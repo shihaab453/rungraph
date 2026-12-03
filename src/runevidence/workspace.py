@@ -446,7 +446,10 @@ def _read_document(path: Path) -> bytes:
     budget = MAX_WORKSPACE_BYTES + 1
     with path.open("rb", buffering=0) as handle:
         hint = max(0, os.fstat(handle.fileno()).st_size)
-        data = bytearray(handle.read(min(hint + 1, budget)))
+        first = min(hint + 1, budget)
+        data = bytearray(first)
+        count = handle.readinto(data)
+        del data[count:]
         while len(data) <= MAX_WORKSPACE_BYTES:
             chunk = handle.read(min(_READ_CHUNK_BYTES, budget - len(data)))
             if not chunk:
@@ -1346,7 +1349,17 @@ def save_workspace(document: Workspace, path: Path, expected_bytes: Optional[byt
     if expected_bytes is not None:
         try:
             with path.open("rb") as handle:
-                current = handle.read(len(expected_bytes) + 1)
+                limit = len(expected_bytes) + 1
+                size = max(0, os.fstat(handle.fileno()).st_size)
+                first = min(limit, size + 1)
+                current = bytearray(first)
+                count = handle.readinto(current)
+                del current[count:]
+                while len(current) < limit:
+                    chunk = handle.read(min(_READ_CHUNK_BYTES, limit - len(current)))
+                    if not chunk:
+                        break
+                    current += chunk
         except OSError:
             current = b""
         if current != expected_bytes:
