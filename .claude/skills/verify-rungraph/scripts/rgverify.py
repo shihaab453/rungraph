@@ -49,6 +49,10 @@ MARKER_KIND = "rungraph-verify-run"
 MARKER_FIELDS = (
     ("kind", str),
     ("run_id", str),
+    # The absolute run directory this marker was written for. The run id alone
+    # is not enough: two roots can both hold a run named "proof", so a marker
+    # copied between them would otherwise authorize cleanup of the wrong tree.
+    ("run_dir", str),
     ("created", str),
     ("repo", str),
     ("head", str),
@@ -216,7 +220,34 @@ def plain_dir(path: Path, missing: str) -> Path:
     sys.exit(f"REFUSED: {problem}. Nothing touched.")
 
 
+def writable_dir(path: Path, missing: str) -> Path:
+    """Resolve a directory that must accept a new file, refusing a read-only one.
+
+    The mode check catches a 0555 directory even when the process is privileged
+    enough for os.access to say yes, and os.access catches the effective
+    permission case, so a transcript can never be lost after the command ran.
+    """
+    resolved = plain_dir(path, missing)
+    try:
+        mode = resolved.stat().st_mode
+    except OSError:
+        mode = 0
+    if mode & 0o222 == 0 or not os.access(resolved, os.W_OK | os.X_OK):
+        sys.exit(f"REFUSED: {resolved} is not writable. Nothing touched.")
+    return resolved
+
+
+# Characters that make a root value span more than one line. A root is a
+# directory name, so any of these is refused outright: the venv's generated
+# console scripts are line based, and a path holding one cannot be built.
+ROOT_BREAK_CHARS = frozenset("\r\n\v\f\x1c\x1d\x1e\x85\u2028\u2029")
+
+
 def resolve_run_id(root: str, run_id: str) -> Path:
+    # Refuse a multi-line root before Path() or any file operation, so the
+    # refusal is clean instead of a traceback from the venv builder.
+    if any(ch in ROOT_BREAK_CHARS for ch in root):
+        sys.exit("REFUSED: root must be a single line. Nothing touched.")
     root_path = Path(root).resolve()
     # Run files must never land in the checkout. Checked before anything is
     # created or removed, for every subcommand.
@@ -236,6 +267,11 @@ def resolve_run_id(root: str, run_id: str) -> Path:
     # vaguer invalid-id reason below. Refused before any marker is read.
     if d == REPO or REPO in d.parents:
         sys.exit(f"REFUSED: run directory {d} is the checkout or inside it; use a directory outside it. Nothing touched.")
+    # A symlinked run id would make every later command write into a directory
+    # whose real name is not the id the operator typed, so the marker and the
+    # evidence folder would describe a run that does not exist under that name.
+    if (root_path / run_id).is_symlink() or d.name != run_id:
+        sys.exit(f"REFUSED: run id {run_id} resolves to a different directory; use a real directory name. Nothing touched.")
     if root_path not in d.parents:
         sys.exit(f"REFUSED: invalid run id {run_id!r}. Nothing touched.")
     return d
@@ -277,9 +313,14 @@ def load_marker(d: Path) -> dict:
         sys.exit(f"REFUSED: {marker} {problem}. Nothing touched.")
     # A marker copied in from another run still has the right shape, so bind it
     # to its directory: otherwise cleanup could remove this run's venv/ and
-    # work/ on the strength of a marker that describes a different run.
+    # work/ on the strength of a marker that describes a different run. The run
+    # id check catches a different id; the run_dir check catches the same id
+    # under a second root, where the directory name alone cannot tell them
+    # apart.
     if data["run_id"] != d.name:
         sys.exit(f"REFUSED: {marker} belongs to run {data['run_id']!r}, not {d.name!r}. Nothing touched.")
+    if data["run_dir"] != str(d):
+        sys.exit(f"REFUSED: {marker} belongs to run directory {data['run_dir']}, not {d}. Nothing touched.")
     return data
 
 
@@ -319,6 +360,7 @@ def cmd_launch(args) -> int:
     marker = {
         "kind": MARKER_KIND,
         "run_id": run_id,
+        "run_dir": str(d),
         "created": _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds"),
         "repo": state["repo"],
         "head": state["head"],
@@ -377,6 +419,10 @@ def cmd_doctor(args) -> int:
         return 1
     if m["run_id"] != d.name:
         print(f"FAIL marker: {marker_path} belongs to run {m['run_id']!r}, not {d.name!r}")
+        print("DOCTOR: NOT healthy, do not drive this run")
+        return 1
+    if m["run_dir"] != str(d):
+        print(f"FAIL marker: {marker_path} belongs to run directory {m['run_dir']}, not {d}")
         print("DOCTOR: NOT healthy, do not drive this run")
         return 1
     checks.append((True, f"marker: {marker_path} kind={m['kind']}"))
@@ -442,18 +488,20 @@ def cmd_doctor(args) -> int:
 def cmd_seed(args) -> int:
     if os.path.isabs(args.name):
         sys.exit(f"REFUSED: seed NAME must be relative to work/: {args.name}. Nothing touched.")
+    if args.name == ".":
+        sys.exit("REFUSED: seed NAME must name a folder inside work/: . Nothing touched.")
     d = run_dir(args)
     load_marker(d)
     work = plain_dir(d / "work", f"REFUSED: {d / 'work'} was cleaned up or not launched. Nothing touched.")
     plain_dir(d / "evidence", f"REFUSED: {d / 'evidence'} is missing; this run was not launched or was modified. Nothing touched.")
     dest = (work / args.name).resolve()
     if dest == work or work not in dest.parents:
-        sys.exit(f"REFUSED: {dest} is outside {work}")
+        sys.exit(f"REFUSED: {dest} is outside {work}. Nothing touched.")
     src = (REPO / (args.src or f"examples/{args.name}")).resolve()
     if REPO not in src.parents or not src.is_dir():
-        sys.exit(f"REFUSED: {src} is not a folder inside {REPO}")
+        sys.exit(f"REFUSED: {src} is not a folder inside {REPO}. Nothing touched.")
     if dest.exists():
-        sys.exit(f"REFUSED: {dest} already exists")
+        sys.exit(f"REFUSED: {dest} already exists. Nothing touched.")
     # An ancestor of the destination can be a file, which makes copytree raise
     # NotADirectoryError. Check the chain first so the refusal is clean.
     parent = work
@@ -511,9 +559,11 @@ def cmd_cli(args) -> int:
     load_marker(d)
     venv = d / "venv"
     # A missing or non-plain evidence/ is refused before the command runs, so a
-    # command can never do its work with nowhere to record the transcript.
+    # command can never do its work with nowhere to record the transcript. A
+    # read-only evidence/ is refused for the same reason: the command would run
+    # and then the transcript write would fail after its effects already exist.
     work = plain_dir(d / "work", f"REFUSED: {d / 'work'} was cleaned up or not launched. Nothing touched.")
-    evidence = plain_dir(d / "evidence", f"REFUSED: {d / 'evidence'} is missing; this run was not launched or was modified. Nothing touched.")
+    evidence = writable_dir(d / "evidence", f"REFUSED: {d / 'evidence'} is missing; this run was not launched or was modified. Nothing touched.")
     cmd = list(args.command)
     if cmd and cmd[0] == "--":
         cmd = cmd[1:]
@@ -591,7 +641,7 @@ def cmd_files(args) -> int:
     d = run_dir(args)
     load_marker(d)
     work = plain_dir(d / "work", f"REFUSED: {d / 'work'} was cleaned up or not launched. Nothing touched.")
-    evidence = plain_dir(d / "evidence", f"REFUSED: {d / 'evidence'} is missing; this run was not launched or was modified. Nothing touched.")
+    evidence = writable_dir(d / "evidence", f"REFUSED: {d / 'evidence'} is missing; this run was not launched or was modified. Nothing touched.")
     target = (work / (args.path or ".")).resolve()
     if target != work and work not in target.parents:
         sys.exit(f"REFUSED: {target} is outside {work}")
@@ -639,10 +689,11 @@ def command_sections(raw: bytes, header_end: int) -> bool:
 
     The writer puts a stdout marker line, exactly N stdout bytes, one
     delimiter newline, a stderr marker line, exactly M stderr bytes and one
-    final newline. The declared lengths are authoritative, so the check walks
-    the bytes instead of searching for marker text that a stream could contain
-    itself. A transcript with either section removed, or with a length that
-    does not match its delimiter, is malformed.
+    final newline, and nothing else. The declared lengths are authoritative,
+    so the check walks the bytes instead of searching for marker text that a
+    stream could contain itself. A transcript with either section removed, a
+    length that does not match its delimiter, or any byte after the final
+    newline is malformed.
     """
     tail = raw[header_end:]
     out = STDOUT_MARKER.match(tail)
@@ -656,7 +707,9 @@ def command_sections(raw: bytes, header_end: int) -> bool:
     if err is None:
         return False
     end = err.end() + int(err.group(1))
-    return tail[end:end + 1] == b"\n"
+    # The final newline is the last byte of the file. Bytes appended after it
+    # would otherwise be accepted, so the section must end exactly there.
+    return end + 1 == len(tail) and tail[end:end + 1] == b"\n"
 
 
 def cmd_summary(args) -> int:
@@ -715,10 +768,13 @@ def cmd_summary(args) -> int:
                 exp = fields.get("expected exit", "")
                 exit_text = fields.get("exit", "")
                 started = exit_text.lstrip("-").isdigit()
-                if exp:
+                if "expected exit" in fields:
                     # The verdict word is display only. Recompute it from the
                     # recorded exit and the expected number, so a transcript
-                    # that says MET over a mismatched exit still fails.
+                    # that says MET over a mismatched exit still fails. A
+                    # present but empty or non-numeric expectation is
+                    # malformed: it cannot be checked, so it must not pass as
+                    # an unasserted step.
                     want = re.match(r"^(-?\d+)(?:\s|$)", exp.strip())
                     if want is None:
                         malformed.append(p.name)
