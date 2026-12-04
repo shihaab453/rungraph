@@ -61,12 +61,12 @@ platform bounds, F3 and B6, listed under Limitations.
   heavy and tiny fixtures, are opt-in and record-only under `RUNEVIDENCE_SCALE_ROW_ROUTE=1`.
   The `stats`, `leaderboard` and `compare` rows carry three-run median reductions, each inside
   the 8 MiB control band, and no row asserts or claims a bound.
-  The 48 full-set nodes, `validate`, `report` without `--baseline`, `impact`, non-detail
-  `graph`, the `_author` patch, the two residuals and the heavy, padded, rich-object, near-cap
-  and small failed/duplicate fixtures, are scale-marked. The 47 rows behind the guard are
-  opt-in under `RUNEVIDENCE_SCALE_FULL_SET=1`, the measurement rows among them are
-  record-only, and the remaining node checks the band formula only. No full-set row asserts a
-  peak or ratio bound.
+  The 54 full-set nodes, `validate`, `report` without `--baseline`, `impact`, non-detail
+  `graph`, the `_author` patch, the two residuals and the heavy, padded, rich-object, near-cap,
+  small failed/duplicate and streamed baseline fixtures, are scale-marked. The 53 rows behind
+  the guard are opt-in under `RUNEVIDENCE_SCALE_FULL_SET=1`, the measurement rows among them
+  are record-only, and the remaining node checks the band formula only. No full-set row
+  asserts a peak or ratio bound.
   `docs/scale-measurement.md` records the method,
   its Linux-only limit and the budgets (F4 acceptance: `docs/product-completion.md:129`). The
   vectors run in the separate advisory `scale memory` job, not in the default suite.
