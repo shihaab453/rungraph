@@ -398,11 +398,11 @@ a 700,000 KiB address-space limit, a 1 GiB on-disk document with a small expecte
 fold because the fold reads only `min(len(expected_bytes) + 1, st_size + 1)` bytes. Third, under a
 24 MiB headroom, a 290-byte on-disk file against a 67 MiB expected refuses stale under the new
 `fstat`-hinted fold, which reads `min(limit, st_size + 1)` = 291 bytes. The `MemoryError` belongs
-to the pre-fix `8f99b7e` fold's first allocation, which reserved `len(expected_bytes) + 1` = 67 MiB
-+ 1; the delivered base also refuses stale on this file, because `path.read_bytes()` reads the 290
-bytes and the equality check fails. The row is a regression guard for the `fstat` hint, not a
-base-to-head change. All three are recorded here and pinned by rows. The open-error swallow and
-the stale text are unchanged.
+to the pre-fix `8f99b7e` fold's first allocation, which reserved `len(expected_bytes) + 1`, or
+67 MiB + 1; the delivered base also refuses stale on this file, because `path.read_bytes()` reads
+the 290 bytes and the equality check fails. The row is a regression guard for the `fstat` hint,
+not a base-to-head change. All three are recorded here and pinned by rows. The open-error swallow
+and the stale text are unchanged.
 
 Text, `error.code`, exit `2`, envelope and the 16 MiB cap are unchanged. No new text, error code,
 exit, envelope or cap is introduced. The broader claim that there is no public behavior change is
