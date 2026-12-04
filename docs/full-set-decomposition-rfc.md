@@ -234,12 +234,11 @@ document, refusal, with zero `read_member_manifest`; base is document, N member 
 
 ### 3.6 The `report --baseline` residual
 
-`report --baseline` remains a residual. `docs/report-baseline-rfc.md` specifies streaming the baseline side, with the
-implementation landing in that RFC's feature PR; until that PR merges, the delivered route still calls
-`load_workspace`. As specified, `cmd_report` keeps the delivered `_loaded` call plus
+`report --baseline` streams its baseline side as specified by `docs/report-baseline-rfc.md`, and remains a
+residual because the target set stays live. `cmd_report` keeps the delivered `_loaded` call plus
 `report_data(loaded, ..., baseline_root=)`, not the index. `baseline_diff` loads the baseline document through
 `_load_workspace_core` under the delivered existence guard and `WorkspaceError` swallow, then reads and parses one
-baseline member at a time through `_streamed_manifests`, and projects and compares it in `baseline_diff`, so the second
+baseline member at a time through `_streamed_manifests`, and projects and compares it as it arrives, so the second
 model set is never live. The target set stays live because whole-object equality reads `item.manifest` from it. No
 indexed baseline-diff variant and no second baseline-diff body are added.
 
@@ -254,8 +253,8 @@ The shared core interface keeps the key order without a post-hoc assignment. `_r
 keyword value and places it inline in the envelope literal at the delivered position, between `check_policy` and
 `members`; the value is computed before the core is called. `report_data` keeps its public signature and computes
 `baseline_diff(loaded, baseline_root)` above the call, so the envelope and key order are the delivered ones. The core
-never sees a baseline root, so an index view cannot reach it silently. Section 6 will pin five baseline fixtures on
-this streamed route once the feature lands.
+never sees a baseline root, so an index view cannot reach it silently. Section 6 pins five baseline fixtures on
+this streamed route.
 
 ### 3.7 Forbidden shapes
 
@@ -405,7 +404,7 @@ opt-in scale module carries the near-cap and 1,000-member arms. No delivered ass
   `members: []` case reaches `Workspace._counts` (`workspace.py:246-265`) and refuses with the delivered `invalid
   workspace document: ... a workspace needs at least one member` text and exit 2; the zero-byte file fails earlier,
   at the JSON read, with `workspace document is not valid JSON` and exit 2. Both compare bytes with the base.
-- Five `report --baseline` rows on the delivered residual path: an identical baseline (all `unchanged`, empty lists),
+- Five `report --baseline` rows on the streamed baseline path: an identical baseline (all `unchanged`, empty lists),
   one changed member, a re-keyed baseline (same path, different id), a re-pathed baseline (same id, different path) and
   a baseline-missing member (the baseline member exists but its manifest did not load). Each row compares bytes with
   the base, asserts the status word and asserts `removed_members`.
@@ -592,10 +591,10 @@ codes are unchanged, and the second stale check under the lock stays.
 
 ### 12.4 Residuals
 
-`docs/report-baseline-rfc.md` specifies that `report --baseline` streams its baseline side while the target stays on
-the delivered `_loaded` path, so it keeps its whole-object projection equality and its 2N + N_b read count. The
-feature PR implements that design; until it merges, the delivered route still calls `load_workspace`. The target set
-stays live, so the route remains a residual. `graph --detail --format json` remains on the delivered `_loaded` path
+`report --baseline` streams its baseline side as specified by `docs/report-baseline-rfc.md`, and the target stays
+on the delivered `_loaded` path, so the route keeps its whole-object projection equality and its 2N + N_b read count.
+The target set stays live, so the route remains a residual.
+`graph --detail --format json` remains on the delivered `_loaded` path
 because it dumps every field of every object. The object-dense regime remains a residual shape. No indexed variant of
 either path was added.
 

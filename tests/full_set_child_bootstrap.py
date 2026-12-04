@@ -103,6 +103,8 @@ def install() -> dict:
         "parse_manifest_source": 0,
         "load_manifest": 0,
         "document_reads": 0,
+        "projection_calls": 0,
+        "projection_rows": 0,
         "trace": [],
         "package_file": str(Path(runevidence.__file__).resolve()),
         "mismatch_manifest": os.environ.get(MISMATCH_ENV) or "",
@@ -210,6 +212,24 @@ def install() -> dict:
     )
     _assert_rebound(rebound, Path(runevidence.__file__).resolve().parent)
     counts["rebound"] = sorted(set(rebound))
+
+    # Count the baseline projections without adding an event to the exact
+    # trace. The route resolves the name at call time, so the module
+    # attribute is the only binding that matters.
+    try:
+        import runevidence.workspace_consumers as consumers_module
+    except ImportError:
+        consumers_module = None
+    if consumers_module is not None and hasattr(consumers_module, "_projection"):
+        real_projection = consumers_module._projection
+
+        def projection(manifest):
+            counts["projection_calls"] += 1
+            rows = real_projection(manifest)
+            counts["projection_rows"] += len(rows)
+            return rows
+
+        consumers_module._projection = projection
     return counts
 
 

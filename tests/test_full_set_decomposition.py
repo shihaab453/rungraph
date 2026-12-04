@@ -328,9 +328,8 @@ def _missing_manifest(root: Path) -> None:
     (root / "member-00003" / "runevidence.json").unlink()
 
 
-def _baseline_variant(root: Path, base: Path, variant: str) -> None:
+def _baseline_variant(root: Path, base: Path, variant: str, count: int = 4) -> None:
     """Copy the basic target into ``base`` and apply one baseline variant."""
-    count = 4
     entries = _linear_entries(count)
     documents = [_manifest_document(index) for index in range(count)]
     if variant == "identical":
@@ -363,6 +362,127 @@ def _baseline_fixture(variant: str) -> Callable[[Path], None]:
     def build(root: Path) -> None:
         _basic(root, 4)
         _baseline_variant(root, root / "baseline", variant)
+
+    return build
+
+
+def _baseline_deep_metadata(depth: int = 300) -> dict:
+    nested: dict = {"x": 1}
+    for _ in range(depth):
+        nested = {"n": nested}
+    return nested
+
+
+def _baseline_edge(root: Path, variant: str) -> None:
+    """One small edge shape for the streamed baseline rows."""
+
+    def manifest(index: int, *, value: float = 1.0, metadata: dict | None = None) -> dict:
+        document = _manifest_document(index)
+        document["results"][0]["value"] = value
+        if metadata is not None:
+            document["project"]["metadata"] = metadata
+        return document
+
+    base = root / "baseline"
+    if variant == "added":
+        _write_workspace(root, [{"id": "m0", "path": "a"}], [manifest(0)])
+        _write_workspace(base, [], [])
+    elif variant == "removed":
+        _write_workspace(root, [{"id": "m0", "path": "a"}], [manifest(0)])
+        _write_workspace(
+            base,
+            [{"id": f"b{index}", "path": f"b{index}"} for index in range(4)],
+            [manifest(index) for index in range(4)],
+        )
+    elif variant == "target-invalid":
+        _write_workspace(root, [{"id": "m0", "path": "a"}], ["{not json"])
+        _write_workspace(base, [{"id": "m0", "path": "a"}], [manifest(2)])
+    elif variant == "two-to-one":
+        _write_workspace(
+            root,
+            [{"id": "m0", "path": "a"}, {"id": "x0", "path": "b"}],
+            [manifest(0), manifest(1)],
+        )
+        _write_workspace(base, [{"id": "m0", "path": "b"}], [manifest(0)])
+    elif variant == "reordered":
+        _write_workspace(
+            root,
+            [{"id": "m0", "path": "a"}, {"id": "m1", "path": "b"}],
+            [manifest(0), manifest(1)],
+        )
+        _write_workspace(
+            base,
+            [{"id": "m1", "path": "b"}, {"id": "m0", "path": "a"}],
+            [manifest(1), manifest(0)],
+        )
+    elif variant == "format-only":
+        _write_workspace(
+            root,
+            [{"id": "m0", "path": "a"}],
+            [manifest(0, metadata={"b": 1, "a": True})],
+        )
+        _write_workspace(
+            base,
+            [{"id": "m0", "path": "a"}],
+            [manifest(0, metadata={"a": 1, "b": 1.0})],
+        )
+    elif variant == "metadata-change":
+        _write_workspace(
+            root, [{"id": "m0", "path": "a"}], [manifest(0, metadata={"a": 1})]
+        )
+        _write_workspace(
+            base, [{"id": "m0", "path": "a"}], [manifest(0, metadata={"a": 2})]
+        )
+    elif variant == "document-error":
+        _write_workspace(root, [{"id": "m0", "path": "a"}], [manifest(0)])
+        base.mkdir()
+        (base / WORKSPACE_FILENAME).write_bytes(b"{not json")
+    elif variant == "absent":
+        _write_workspace(root, [{"id": "m0", "path": "a"}], [manifest(0)])
+    elif variant == "baseline-missing":
+        _write_workspace(root, [{"id": "m0", "path": "a"}], [manifest(0)])
+        _write_workspace(base, [{"id": "m0", "path": "a"}], ["{not json"])
+    elif variant == "four-object":
+        document = manifest(0)
+        document["evidence"] = [
+            {"id": "e0", "claim": "loss is low", "supports": ["loss-0", "r0"]}
+        ]
+        _write_workspace(root, [{"id": "m0", "path": "a"}], [document])
+        _write_workspace(base, [{"id": "m0", "path": "a"}], [document])
+    else:  # pragma: no cover - parametrization is closed
+        raise AssertionError(variant)
+
+
+def _baseline_edge_fixture(variant: str) -> Callable[[Path], None]:
+    def build(root: Path) -> None:
+        _baseline_edge(root, variant)
+
+    return build
+
+
+def _baseline_deep_fixture(reversed_order: bool) -> Callable[[Path], None]:
+    """Two members, one with deep metadata on the project object."""
+
+    def build(root: Path) -> None:
+        deep = _manifest_document(0)
+        deep["project"]["metadata"] = _baseline_deep_metadata()
+        good = _manifest_document(1)
+        if reversed_order:
+            target = [("m0", "a", deep), ("m1", "b", good)]
+            base = [("m1", "b", good), ("m0", "a", deep)]
+        else:
+            target = [("m0", "a", deep), ("m1", "b", good)]
+            base = [("m0", "a", deep), ("m1", "b", good)]
+        _write_workspace(
+            root,
+            [{"id": member_id, "path": path} for member_id, path, _ in target],
+            [document for _, _, document in target],
+        )
+        _write_workspace(
+            root / "baseline",
+            [{"id": member_id, "path": path} for member_id, path, _ in base],
+            [document for _, _, document in base],
+        )
 
     return build
 
@@ -646,6 +766,15 @@ class Scenario:
     head_reads: int | None = None
     head_parses: int | None = None
     head_documents: int | None = None
+    head_projections: int | None = None
+    head_projection_rows: int | None = None
+    target_reads: int | None = None
+    target_parses: int | None = None
+    baseline_reads: int | None = None
+    baseline_parses: int | None = None
+    # sha256 of stdout with the per-run fixture baseline path normalised;
+    # see _stdout_sha256 below.
+    stdout_sha256: str | None = None
     base_reads: int | None = None
     check_reads: int | None = None
     trace: str = "exact"
@@ -839,13 +968,16 @@ def _scenarios() -> list[Scenario]:
                 trace="prefix",
             )
         )
-    # five baseline fixtures on the delivered residual path
-    for variant in (
-        "identical",
-        "changed",
-        "re-keyed",
-        "re-pathed",
-        "baseline-missing",
+    # five baseline fixtures on the streamed baseline path
+    baseline_stdout_sha256 = {
+        "identical": "7efbfe2dce5c3143b916a5dab3550aa7298c52c4e42b52e0ee06adcdf0e3a1c8",
+    }
+    for variant, projections in (
+        ("identical", 8),
+        ("changed", 8),
+        ("re-keyed", 8),
+        ("re-pathed", 8),
+        ("baseline-missing", 7),
     ):
         rows.append(
             Scenario(
@@ -860,8 +992,90 @@ def _scenarios() -> list[Scenario]:
                 head_reads=12,
                 head_parses=12,
                 head_documents=2,
+                head_projections=projections,
+                target_reads=8,
+                target_parses=8,
+                baseline_reads=4,
+                baseline_parses=4,
+                stdout_sha256=baseline_stdout_sha256.get(variant),
             )
         )
+    # the four output formats on the identical pair
+    format_stdout_sha256 = {
+        "text": "41cd11fde781e1e98cd03c1b49224b1ea1783c30af2c9eda8c450c23bad50657",
+        "markdown": "0fed224ca163ab88a67cb056e27250fd7ee9790bd36b716213f0d69211abfff1",
+        "strict": "7efbfe2dce5c3143b916a5dab3550aa7298c52c4e42b52e0ee06adcdf0e3a1c8",
+    }
+    for name, flags in (
+        ("text", []),
+        ("markdown", ["--markdown"]),
+        ("strict", ["--json", "--strict"]),
+    ):
+        rows.append(
+            Scenario(
+                f"report-baseline-identical-{name}",
+                _baseline_fixture("identical"),
+                lambda root, flags=flags: [
+                    "report", str(root), *flags, "--baseline",
+                    str(root / "baseline"),
+                ],
+                4,
+                "report-baseline",
+                head_reads=12,
+                head_parses=12,
+                head_documents=2,
+                head_projections=8,
+                stdout_sha256=format_stdout_sha256[name],
+            )
+        )
+    # the streamed baseline edge shapes
+    for variant, reads, parses, documents, projections in (
+        ("added", 2, 2, 2, 0),
+        ("removed", 6, 6, 2, 0),
+        ("target-invalid", 2, 2, 2, 1),
+        ("two-to-one", 5, 5, 2, 4),
+        ("reordered", 6, 6, 2, 4),
+        ("format-only", 3, 3, 2, 2),
+        ("metadata-change", 3, 3, 2, 2),
+        ("document-error", 2, 2, 2, 0),
+        ("absent", 2, 2, 1, 0),
+        ("baseline-missing", 3, 3, 2, 1),
+    ):
+        rows.append(
+            Scenario(
+                f"report-baseline-edge-{variant}",
+                _baseline_edge_fixture(variant),
+                lambda root: [
+                    "report", str(root), "--json", "--baseline",
+                    str(root / "baseline"),
+                ],
+                1,
+                "report-baseline",
+                head_reads=reads,
+                head_parses=parses,
+                head_documents=documents,
+                head_projections=projections,
+            )
+        )
+    # the four-object projection control: one target and one identical baseline
+    # member with project, run, result and evidence, eight rows in total
+    rows.append(
+        Scenario(
+            "report-baseline-edge-four-object",
+            _baseline_edge_fixture("four-object"),
+            lambda root: [
+                "report", str(root), "--json", "--baseline",
+                str(root / "baseline"),
+            ],
+            1,
+            "report-baseline",
+            head_reads=3,
+            head_parses=3,
+            head_documents=2,
+            head_projections=2,
+            head_projection_rows=8,
+        )
+    )
     # claims-rich and failed/duplicate shapes
     rows.extend(
         [
@@ -1039,6 +1253,53 @@ def base_for(head_for, base_root):
     return run
 
 
+def _side_counts(result: Result, directory: Path) -> tuple[int, int, int, int]:
+    """Target and baseline read/parse counts from the ordered trace.
+
+    The fixture root is ``directory / "fixture"`` and the baseline document
+    lives at ``<fixture>/baseline``. A trace path under the baseline root is a
+    baseline event; every other path is a target event.
+    """
+    baseline_root = (directory / "fixture" / "baseline").resolve()
+    target_reads = target_parses = baseline_reads = baseline_parses = 0
+    for kind, path in result.counts.get("trace", []):
+        if kind not in ("read_member_manifest", "parse_manifest_source"):
+            continue
+        try:
+            resolved = Path(path).resolve()
+        except (TypeError, OSError, ValueError):
+            continue
+        side = resolved == baseline_root or resolved.is_relative_to(baseline_root)
+        if kind == "read_member_manifest":
+            if side:
+                baseline_reads += 1
+            else:
+                target_reads += 1
+        elif side:
+            baseline_parses += 1
+        else:
+            target_parses += 1
+    return target_reads, target_parses, baseline_reads, baseline_parses
+
+
+def _stdout_sha256(result: Result, directory: Path) -> str:
+    """The stdout digest with the per-run fixture path and line endings normalised.
+
+    The text report prints the absolute baseline path, which changes with the
+    pytest temporary directory, so that path is replaced by a stable token
+    before hashing. CPython's Windows text layer also rewrites every ``\\n`` to
+    ``\\r\\n``, so the digest normalises CRLF on Windows, as the single-pass
+    rows do. The JSON and markdown cells carry no baseline path.
+    """
+    payload = result.stdout
+    if os.name == "nt":
+        payload = payload.replace(b"\r\n", b"\n")
+    baseline_root = directory / "fixture" / "baseline"
+    for candidate in {os.fspath(baseline_root), os.fspath(baseline_root.resolve())}:
+        payload = payload.replace(candidate.encode(), b"<baseline>")
+    return hashlib.sha256(payload).hexdigest()
+
+
 def _assert_tree(result: Result, scenario: Scenario) -> None:
     """The fixture tree is unchanged, or changes in ``rungraph.json`` only."""
     if scenario.tree == "document":
@@ -1080,6 +1341,23 @@ def test_head_rows_match_the_pinned_base(
         assert head.counts["parse_manifest_source"] == scenario.head_parses, scenario.name
     if scenario.head_documents is not None:
         assert head.counts["document_reads"] == scenario.head_documents, scenario.name
+    if scenario.head_projections is not None:
+        assert head.counts["projection_calls"] == scenario.head_projections, scenario.name
+        assert base.counts["projection_calls"] == scenario.head_projections, scenario.name
+    if scenario.head_projection_rows is not None:
+        assert head.counts["projection_rows"] == scenario.head_projection_rows, scenario.name
+        assert base.counts["projection_rows"] == scenario.head_projection_rows, scenario.name
+    if scenario.target_reads is not None:
+        expected_side = (
+            scenario.target_reads,
+            scenario.target_parses,
+            scenario.baseline_reads,
+            scenario.baseline_parses,
+        )
+        assert _side_counts(head, _head_dir) == expected_side, scenario.name
+        assert _side_counts(base, _base_dir) == expected_side, scenario.name
+    if scenario.stdout_sha256 is not None:
+        assert _stdout_sha256(head, _head_dir) == scenario.stdout_sha256, scenario.name
 
     if scenario.trace == "exact":
         assert head.counts["trace"] == base.counts["trace"], scenario.name
@@ -1115,6 +1393,158 @@ def test_head_rows_match_the_pinned_base(
         assert head.document == base.document, scenario.name
     else:
         assert head.tree == base.tree, scenario.name
+
+
+BASELINE_EDGE_ROWS = (
+    ("added", [{"id": "m0", "status": "added"}], [], 0),
+    ("removed", [{"id": "m0", "status": "added"}], ["b0", "b1", "b2", "b3"], 0),
+    (
+        "target-invalid",
+        [
+            {
+                "id": "m0",
+                "status": "unchanged",
+                "schema_changed": True,
+                "added": [],
+                "removed": [
+                    ["project", "p"],
+                    ["result", "loss-2"],
+                    ["run", "r0"],
+                ],
+                "changed": [],
+            }
+        ],
+        [],
+        1,
+    ),
+    (
+        "two-to-one",
+        [
+            {
+                "id": "m0",
+                "status": "re-pathed",
+                "schema_changed": False,
+                "added": [],
+                "removed": [],
+                "changed": [],
+            },
+            {
+                "id": "x0",
+                "status": "re-keyed",
+                "schema_changed": False,
+                "added": [["result", "loss-1"]],
+                "removed": [["result", "loss-0"]],
+                "changed": [],
+            },
+        ],
+        [],
+        0,
+    ),
+    (
+        "reordered",
+        [
+            {
+                "id": "m0",
+                "status": "unchanged",
+                "schema_changed": False,
+                "added": [],
+                "removed": [],
+                "changed": [],
+            },
+            {
+                "id": "m1",
+                "status": "unchanged",
+                "schema_changed": False,
+                "added": [],
+                "removed": [],
+                "changed": [],
+            },
+        ],
+        [],
+        0,
+    ),
+    (
+        "format-only",
+        [
+            {
+                "id": "m0",
+                "status": "unchanged",
+                "schema_changed": False,
+                "added": [],
+                "removed": [],
+                "changed": [],
+            }
+        ],
+        [],
+        0,
+    ),
+    (
+        "metadata-change",
+        [
+            {
+                "id": "m0",
+                "status": "unchanged",
+                "schema_changed": False,
+                "added": [],
+                "removed": [],
+                "changed": [["project", "p"]],
+            }
+        ],
+        [],
+        0,
+    ),
+    ("document-error", [{"id": "m0", "status": "added"}], [], 0),
+    ("absent", [{"id": "m0", "status": "added"}], [], 0),
+    (
+        "baseline-missing",
+        [{"id": "m0", "status": "baseline-missing"}],
+        [],
+        0,
+    ),
+    (
+        "four-object",
+        [
+            {
+                "id": "m0",
+                "status": "unchanged",
+                "schema_changed": False,
+                "added": [],
+                "removed": [],
+                "changed": [],
+            }
+        ],
+        [],
+        0,
+    ),
+)
+
+
+@pytest.mark.parametrize(
+    "variant,members,removed_members,exit_code",
+    BASELINE_EDGE_ROWS,
+    ids=[row[0] for row in BASELINE_EDGE_ROWS],
+)
+def test_report_baseline_edge_rows(
+    variant: str,
+    members: list[dict],
+    removed_members: list[str],
+    exit_code: int,
+    tmp_path: Path,
+):
+    """The buffered rows carry the delivered status, keys and exit."""
+    root = tmp_path / "fixture"
+    _reset(root)
+    _baseline_edge(root, variant)
+    result = _invoke(
+        REPO,
+        ["report", str(root), "--json", "--baseline", str(root / "baseline")],
+        root=root,
+        trace_path=tmp_path / f"trace-{variant}.json",
+    )
+    assert result.returncode == exit_code
+    baseline = json.loads(result.stdout)["baseline"]
+    assert baseline["members"] == members
+    assert baseline["removed_members"] == removed_members
 
 
 # --- digest mismatch between the index and the check pass ------------------
@@ -1471,6 +1901,7 @@ state = {
     "entry_live": [],
     "index_alive": [],
     "baseline_alive": [],
+    "baseline_after": [],
     "refs": [],
     "index_refs": [],
     "trac_parse_peak": None,
@@ -1499,6 +1930,9 @@ def parse(path, source):
     if len(state["refs"]) < index_parses:
         state["index_refs"].append(weakref.ref(loaded.manifest))
     state["refs"].append(weakref.ref(loaded.manifest))
+    state["baseline_after"].append(
+        sum(1 for ref in state["refs"][baseline_start:] if ref() is not None)
+    )
     return loaded
 
 
@@ -1641,8 +2075,8 @@ def test_the_retention_pin_can_fail(tmp_path: Path):
     assert counts["refs_alive_after"] >= 1
 
 
-def test_report_baseline_keeps_its_models(tmp_path: Path):
-    """The residual baseline path retains a live baseline referent."""
+def test_report_baseline_releases_each_baseline_manifest(tmp_path: Path):
+    """No baseline model is live at a parse entry, at most one after a parse."""
     root = tmp_path / "fixture"
     _reset(root)
     _basic(root, 4)
@@ -1657,8 +2091,92 @@ def test_report_baseline_keeps_its_models(tmp_path: Path):
         baseline_start=8,
         name="baseline",
     )
-    assert counts["baseline_alive"][8] == 0, counts["baseline_alive"]
-    assert counts["baseline_alive"][9] == 1, counts["baseline_alive"]
+    entries = counts["baseline_alive"][8:]
+    after = counts["baseline_after"][8:]
+    assert entries == [0, 0, 0, 0], counts["baseline_alive"]
+    assert after == [1, 1, 1, 1], counts["baseline_after"]
+    assert max(after) <= 1, counts["baseline_after"]
+    assert counts["refs_alive_after"] == 0, counts
+
+
+@pytest.mark.parametrize(
+    "variant,projections",
+    [("identical", 500), ("baseline-missing", 499)],
+    ids=["identical", "baseline-missing"],
+)
+def test_report_baseline_pins_the_250_counters(
+    variant: str, projections: int, tmp_path: Path
+):
+    """2 documents, 2N target and N_b baseline reads, projections by match."""
+    root = tmp_path / "fixture"
+    _reset(root)
+    _basic(root, 250)
+    _baseline_variant(root, root / "baseline", variant, count=250)
+    result = _invoke(
+        REPO,
+        ["report", str(root), "--json", "--baseline", str(root / "baseline")],
+        root=root,
+        trace_path=tmp_path / f"trace-{variant}.json",
+    )
+    assert result.returncode == 0
+    assert result.counts["read_member_manifest"] == 750
+    assert result.counts["parse_manifest_source"] == 750
+    assert result.counts["document_reads"] == 2
+    assert result.counts["projection_calls"] == projections
+
+
+def _baseline_failure_run(
+    fixture: Callable[[Path], None], tmp_path: Path, name: str, source_root: Path
+):
+    root = tmp_path / name / "fixture"
+    _reset(root)
+    fixture(root)
+    trace = tmp_path / name / f"trace-{name}.json"
+    trace.parent.mkdir(parents=True, exist_ok=True)
+    return _invoke(
+        source_root,
+        ["report", str(root), "--json", "--baseline", str(root / "baseline")],
+        root=root,
+        trace_path=trace,
+    )
+
+
+@pytest.mark.parametrize(
+    "reversed_order,head_projections,base_projections",
+    [(False, 1, 1), (True, 3, 1)],
+    ids=["aligned", "reversed"],
+)
+def test_report_baseline_projection_failure_order(
+    reversed_order: bool,
+    head_projections: int,
+    base_projections: int,
+    base_root: Path,
+    tmp_path: Path,
+):
+    """Serialization ValueError parity on the aligned pair.
+
+    The aligned fixture keeps 1-versus-1 projection attempts. The reversed
+    fixture records a projection-attempt-order limitation, not an output
+    change: the streamed route attempts three projections because baseline
+    declaration order reaches the good pair first, while the delivered route
+    attempts one before the deep target raises. Both fail before the first
+    output byte, with the same exception and no envelope.
+    """
+    fixture = _baseline_deep_fixture(reversed_order)
+    head = _baseline_failure_run(fixture, tmp_path, "head", REPO)
+    base = _baseline_failure_run(fixture, tmp_path, "base", base_root)
+
+    head_error = head.stderr.decode().splitlines()[-1]
+    base_error = base.stderr.decode().splitlines()[-1]
+    assert head.returncode == 1
+    assert base.returncode == 1
+    assert head.stdout == b""
+    assert base.stdout == b""
+    assert head_error == base_error
+    assert head_error.startswith("ValueError:")
+    assert "depth exceeded" in head_error
+    assert head.counts["projection_calls"] == head_projections
+    assert base.counts["projection_calls"] == base_projections
 
 
 def test_fixed_n_peak_is_the_single_manifest_transient(tmp_path: Path):
