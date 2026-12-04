@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -215,8 +216,14 @@ def test_qualification_and_completion_documents_stay_distinct():
 
 
 def _git(*args: str) -> subprocess.CompletedProcess[str]:
+    # GIT_NO_LAZY_FETCH keeps a partial clone from fetching a missing blob.
     return subprocess.run(
-        ("git", *args), cwd=REPO, capture_output=True, text=True, check=False
+        ("git", *args),
+        cwd=REPO,
+        capture_output=True,
+        text=True,
+        check=False,
+        env={**os.environ, "GIT_NO_LAZY_FETCH": "1"},
     )
 
 
@@ -263,7 +270,9 @@ def test_doc_citations_resolve_at_declared_base():
     A token that exists on another line of the base is a stale citation: the
     prose was written against a different revision. Accepted exceptions live in
     tests/data/doc-citation-baseline.json; each added entry needs a reason and a
-    recorded panel approval.
+    recorded panel approval. The test prints how many citations it compared and
+    skips when the covered documents contain none, so a resolved document with
+    no `path:line` citation cannot look like a pass.
     """
     baseline: set[str] = set()
     if DOC_CITATION_BASELINE.exists():
@@ -271,6 +280,7 @@ def test_doc_citations_resolve_at_declared_base():
             baseline.add(entry if isinstance(entry, str) else entry["key"])
 
     resolved = 0
+    checked = 0
     skipped: list[str] = []
     stale: list[str] = []
     for doc in sorted((REPO / "docs").glob("*.md")):
@@ -294,10 +304,12 @@ def test_doc_citations_resolve_at_declared_base():
             if source is None or lineno > len(source):
                 continue
             if token in source[lineno - 1]:
+                checked += 1
                 continue
             located = [number + 1 for number, line in enumerate(source) if token in line]
             if not located:
                 continue
+            checked += 1
             docline = text[: match.start()].count("\n") + 1
             key = f"{doc.relative_to(REPO)}|{real}|{token}|{lineno}"
             if key in baseline:
@@ -308,8 +320,8 @@ def test_doc_citations_resolve_at_declared_base():
             )
 
     print(
-        f"doc citations: {resolved} document(s) resolved at a declared base, "
-        f"{len(skipped)} skipped because the base commit is not in this checkout"
+        f"doc citations: {checked} compared, {resolved} document(s) resolved, "
+        f"{len(skipped)} skipped (base absent)"
     )
     for name in skipped:
         print(f"  skipped: {name}")
@@ -317,6 +329,11 @@ def test_doc_citations_resolve_at_declared_base():
         pytest.skip(
             "no declared base commit in docs/*.md is present in this checkout; "
             "fetch a base or run in a full clone"
+        )
+    if not checked:
+        pytest.skip(
+            "no token at path:line citation in the covered documents; "
+            "this check only guards new ones"
         )
     assert not stale, (
         "stale citations against a declared base; cite the line in the declared "
