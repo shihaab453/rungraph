@@ -87,9 +87,9 @@ does. Under a 24 MiB address-space headroom, the cap + 1 document refuses with t
 text and exit 2. That row is a regression guard against an at-cap copy in the seam: a second
 cap-sized buffer would exhaust the headroom. It is not a base-to-head difference, because the
 delivered `41671ca` path also refuses the cap + 1 regular file with the size text and exit 2. The
-`MemoryError` at `:443` belongs to the pre-fix `8f99b7e` seam's `bytearray` copy, not the
-delivered base. The real delivered-base `MemoryError` evidence is the 1 GiB row under the
-700,000 KiB limit in section 1 above.
+`MemoryError` in that row belongs to the `90d7fea` seam's `bytearray(handle.read(...))` copy at
+`:449`, not the delivered base. The real delivered-base `MemoryError` evidence is the 1 GiB row
+under the 700,000 KiB limit in section 1 above.
 
 A sustained one-byte short read is the adversarial shape. A fake file object returns one fresh
 byte per `read` call to cap + 1:
@@ -326,8 +326,8 @@ The `apply_patch` peak is not one buffer. Before the lock, `current` (the return
 is the first `current`, the second accumulator and the final nonempty chunk. On success the empty
 chunk ends the loop and the returned bytes are allocated after it, so the accumulation path's
 peak is its accumulator plus the returned bytes, with no final chunk resident, about two caps
-above the first `current`; the delivered at-cap direct-return read is about 1 x cap. That read is
-compared and released before the save. `save_workspace` then builds
+above the first `current`; the at-cap direct-return read is about 1 x cap. That read is compared
+and released before the save. `save_workspace` then builds
 `canonical_document(document)` (up to 16 MiB) and re-reads `min(len(expected_bytes) + 1,
 st_size + 1)` (up to 16 MiB + 1 for an equal on-disk file), so the pre-lock current, the canonical
 data and the re-read can be co-resident: at least three bounded buffers, up to about 48 MiB, plus
@@ -398,9 +398,9 @@ a 700,000 KiB address-space limit, a 1 GiB on-disk document with a small expecte
 fold because the fold reads only `min(len(expected_bytes) + 1, st_size + 1)` bytes. Third, under a
 24 MiB headroom, a 290-byte on-disk file against a 67 MiB expected refuses stale under the new
 `fstat`-hinted fold, which reads `min(limit, st_size + 1)` = 291 bytes. The `MemoryError` belongs
-to the pre-fix `8f99b7e` fold's first allocation, which reserved `len(expected_bytes) + 1`, or
-67 MiB + 1; the delivered base also refuses stale on this file, because `path.read_bytes()` reads
-the 290 bytes and the equality check fails. The row is a regression guard for the `fstat` hint,
+to the `90d7fea` fold's first allocation, which reserved `len(expected_bytes) + 1`, or 67 MiB + 1;
+the delivered base also refuses stale on this file, because `path.read_bytes()` reads the 290
+bytes and the equality check fails. The row is a regression guard for the `fstat` hint,
 not a base-to-head change. All three are recorded here and pinned by rows. The open-error swallow
 and the stale text are unchanged.
 
