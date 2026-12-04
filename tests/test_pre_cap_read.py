@@ -1278,7 +1278,7 @@ from runevidence import workspace
 
 root = Path(sys.argv[1])
 path = root / "short.json"
-path.write_bytes(b"x" * 290)
+assert path.stat().st_size == 290
 model = workspace.Workspace.model_validate({
     "format": "rungraph-workspace", "version": "0.1", "id": "w", "name": "w",
     "members": [{"id": "a", "path": "a"}],
@@ -1313,6 +1313,9 @@ print(json.dumps({"outcome": outcome, "headroom_kib": 24 * 1024}))
 @pytest.mark.scale
 @scale_only
 def test_a_short_file_against_a_large_expected_refuses_stale_under_headroom(tmp_path):
+    # Pre-create the fixture before the constrained child starts, matching the
+    # 16 MiB headroom fixtures; the child must not write after the limit is set.
+    (tmp_path / "short.json").write_bytes(b"x" * 290)
     result = subprocess.run(
         [sys.executable, "-c", CHILD_SAVE_SHORT_FILE, str(tmp_path)],
         capture_output=True,

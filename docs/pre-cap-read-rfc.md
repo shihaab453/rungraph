@@ -84,8 +84,12 @@ about 0.99 x cap (16,228 / 16,384 = 0.991, 16,336 / 16,384 = 0.997). The valid a
 object, calls the decision on it, and returns that same object at EOF, so no second cap-sized
 buffer is made on either path. The growth path may copy, in the same way the one-byte stream
 does. Under a 24 MiB address-space headroom, the cap + 1 document refuses with the delivered
-text and no `MemoryError`, where the delivered path raises `MemoryError` at `:443`, prints the
-traceback and exits `1`.
+text and exit 2. That row is a regression guard against an at-cap copy in the seam: a second
+cap-sized buffer would exhaust the headroom. It is not a base-to-head difference, because the
+delivered `41671ca` path also refuses the cap + 1 regular file with the size text and exit 2. The
+`MemoryError` at `:443` belongs to the pre-fix `8f99b7e` seam's `bytearray` copy, not the
+delivered base. The real delivered-base `MemoryError` evidence is the 1 GiB row under the
+700,000 KiB limit in section 1 above.
 
 A sustained one-byte short read is the adversarial shape. A fake file object returns one fresh
 byte per `read` call to cap + 1:
@@ -320,15 +324,16 @@ if expected_bytes is not None:
 The `apply_patch` peak is not one buffer. Before the lock, `current` (the returned document, up to
 16 MiB) is held. The non-dry path then takes the under-lock read. During accumulation the live set
 is the first `current`, the second accumulator and the final nonempty chunk. On success the empty
-chunk ends the loop and the returned bytes are allocated after it, so the second read's peak is
-its accumulator plus the returned bytes, with no final chunk resident, about two caps above the
-first `current`. That read is compared and released before the save. `save_workspace` then builds
+chunk ends the loop and the returned bytes are allocated after it, so the accumulation path's
+peak is its accumulator plus the returned bytes, with no final chunk resident, about two caps
+above the first `current`; the delivered at-cap direct-return read is about 1 x cap. That read is
+compared and released before the save. `save_workspace` then builds
 `canonical_document(document)` (up to 16 MiB) and re-reads `min(len(expected_bytes) + 1,
 st_size + 1)` (up to 16 MiB + 1 for an equal on-disk file), so the pre-lock current, the canonical
 data and the re-read can be co-resident: at least three bounded buffers, up to about 48 MiB, plus
-the model and manifests. The seam's own transient at the cap is the first read's head, about
-1 x cap, returned directly; the growth path may add an accumulator copy. The returned bytes are
-the `current` already counted. This is indicative, not a bound.
+the model and manifests. The seam's own transient at the cap is the first read's head, returned
+directly; the growth path may add an accumulator copy. The returned bytes are the `current`
+already counted. This is indicative, not a bound.
 
 ## 6. Public behavior and fixed texts
 
@@ -391,9 +396,13 @@ swallow sets `current = b""`, and the call raises `stale workspace document; ret
 a 700,000 KiB address-space limit, a 1 GiB on-disk document with a small expected raises
 `MemoryError` today because the delivered read reads the whole file, and refuses stale under the
 fold because the fold reads only `min(len(expected_bytes) + 1, st_size + 1)` bytes. Third, under a
-24 MiB headroom, a 290-byte on-disk file against a 67 MiB expected refuses stale instead of
-raising `MemoryError`, because the first request is `min(67 MiB + 1, 291)` = 291 bytes. All three
-are recorded here and pinned by rows. The open-error swallow and the stale text are unchanged.
+24 MiB headroom, a 290-byte on-disk file against a 67 MiB expected refuses stale under the new
+`fstat`-hinted fold, which reads `min(limit, st_size + 1)` = 291 bytes. The `MemoryError` belongs
+to the pre-fix `8f99b7e` fold's first allocation, which reserved `len(expected_bytes) + 1` = 67 MiB
++ 1; the delivered base also refuses stale on this file, because `path.read_bytes()` reads the 290
+bytes and the equality check fails. The row is a regression guard for the `fstat` hint, not a
+base-to-head change. All three are recorded here and pinned by rows. The open-error swallow and
+the stale text are unchanged.
 
 Text, `error.code`, exit `2`, envelope and the 16 MiB cap are unchanged. No new text, error code,
 exit, envelope or cap is introduced. The broader claim that there is no public behavior change is
