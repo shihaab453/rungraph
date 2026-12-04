@@ -696,8 +696,9 @@ the default selection and the 80-minute advisory job are unchanged.
 The 54 full-set nodes of V8 are a fourth opt-in set: 53 rows behind the
 `RUNEVIDENCE_SCALE_FULL_SET=1` guard and one band-formula node that measures nothing. The
 1,000-member rows use a 900 s preparation budget and a 300 s operation deadline, and the
-smaller arms use a 120 s operation deadline, so they are also outside the 3,770 s default
-allocation. The default selection and the 80-minute advisory job are unchanged.
+smaller arms use a 120 s operation deadline, except the five report --baseline 250-member rows,
+which use a 300 s preparation budget and a 300 s operation deadline, so they are also outside
+the 3,770 s default allocation. The default selection and the 80-minute advisory job are unchanged.
 
 Session fixtures are paid once for the whole session against one cumulative
 300 s allowance, not once per vector: the 128 MiB event file, its +1 copy, the

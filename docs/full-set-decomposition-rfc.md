@@ -601,8 +601,8 @@ either path was added.
 ### 12.5 Counts and the phase split
 
 The full suite on Python 3.12 with all three differential bases active recorded 7,730 passed, 167 skipped, 124
-deselected and 7 subtests. The Python 3.10 run recorded in this section with pydantic 2.6.4
-recorded 7,727 passed, 170 skipped and 124 deselected. The 124 scale nodes are 23 earlier scale, 10
+deselected and 7 subtests. The Python 3.10 run in this section, with pydantic 2.6.4, recorded
+7,727 passed, 170 skipped and 124 deselected. The 124 scale nodes are 23 earlier scale, 10
 discover preflight, 18 declared-load, 6 declared-db, 19 row-route and 48 full-set.
 
 The 54 full-set nodes are scale-marked. Six of them are the streamed report --baseline rows added
