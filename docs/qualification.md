@@ -46,7 +46,7 @@ platform bounds, F3 and B6, listed under Limitations.
   nodes, 54 full-set nodes, 7 single-pass nodes, 2 write-side cap nodes, 90 full-set base arm
   nodes and 7 pre-cap read nodes, 236 in total.
   The last Python 3.10 minimum-deps run with pydantic 2.6.4 recorded 7,844 passed, 170 skipped,
-  236 deselected and 7 subtests; the CI ubuntu 3.14 latest run also recorded 7,815 / 170 / 230.
+  236 deselected and 7 subtests; the CI ubuntu 3.14 latest run also recorded 7,844 / 170 / 236.
 - **Scale and memory (advisory)**: `tests/test_scale_memory.py` measures peak additional resident
   memory and wall time for an exact 128 MiB TensorBoard snapshot, its 128 MiB + 1 refusal, an exact
   50 MiB CSV snapshot and its +1 refusal, 10,000 TensorBoard results, a 16 MiB workspace document
