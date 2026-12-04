@@ -457,13 +457,13 @@ routes rest on the three-run medians above; no route is admitted on the earlier 
 
 These 54 nodes are the full-set decomposition family: the 48 added with the decomposition
 ([`docs/full-set-decomposition-rfc.md`](full-set-decomposition-rfc.md) sections 6 and 7) plus the
-five 250-member rows and the 1,000-member completion added by the streamed report --baseline
-feature. Every row is scale-marked. The 53 rows behind the guard are skipped unless
-`RUNEVIDENCE_SCALE_FULL_SET=1` is set;
-every measurement row among them is record-only except the five admitted 250-member cells below, and
-the remaining node asserts the RFC 7.2 band formula and measures nothing. A measurement row never
-calls `_assert_report` and never reads `PEAK_BUDGET_MB` or `RATIO_BUDGET`, so no full-set row asserts
-a peak or ratio bound.
+five report --baseline 250-member rows and the 1,000-member completion added by the streamed
+report --baseline feature. Every row is scale-marked. The 53 rows behind the guard are skipped
+unless `RUNEVIDENCE_SCALE_FULL_SET=1` is set;
+every measurement row among them is record-only for memory except the five admitted 250-member route
+cells below, and the remaining node asserts the RFC 7.2 band formula and measures nothing. A
+measurement row never calls `_assert_report` and never reads `PEAK_BUDGET_MB` or `RATIO_BUDGET`, so
+no full-set row asserts a peak or ratio bound.
 
 The admitted scope is `validate`, `report` without `--baseline`, `impact` and `graph` except
 `--detail --format json`, including dot with or without `--detail`. Those routes run one streamed
@@ -496,10 +496,12 @@ The fixtures are:
 The 1,000-member route rows and the seven marginal phase arms use a 900 s preparation budget and a
 300 s operation deadline; the 100-member detail control keeps the 900 s preparation budget with a
 120 s operation deadline, and the 250-member, small failed/duplicate, rich-object, near-cap and
-control rows use a 120 s operation deadline. A child that hits its deadline fails the row, never
-skips. The head rows in the band series are head-only; the base comparator is a separate opt-in arm
-(`RUNEVIDENCE_SCALE_FULL_SET_BASE=1`) that ran at `c699c12` through the `21c4688` harness. The RFC
-section 2 figures remain indicative one-run numbers, not a 1,000-member base differential.
+control rows use a 120 s operation deadline, except the five `report --baseline` 250-member rows,
+which use a 300 s preparation budget and a 300 s operation deadline. A child that hits its deadline
+fails the row, never skips. The head rows in the band series are head-only; the base comparator is
+a separate opt-in arm (`RUNEVIDENCE_SCALE_FULL_SET_BASE=1`) that ran at `c699c12` through the
+`21c4688` harness. The RFC section 2 figures remain indicative one-run numbers, not a 1,000-member
+base differential.
 
 The single-run `validate` split at 1,000 heavy members recorded 6.67 MiB for the core-only arm, 13.98
 MiB with the stream, 13.88 MiB with the graph, 20.08 MiB with the check, 19.82 MiB with the state,
@@ -691,11 +693,12 @@ The 19 row-route rows of V7 are a third opt-in set under `RUNEVIDENCE_SCALE_ROW_
 Each has a 220 s or 280 s child allowance and is outside the 3,770 s default allocation, so
 the default selection and the 80-minute advisory job are unchanged.
 
-The 54 full-set nodes are a fourth opt-in set: 53 rows behind the
+The 54 full-set nodes of V8 are a fourth opt-in set: 53 rows behind the
 `RUNEVIDENCE_SCALE_FULL_SET=1` guard and one band-formula node that measures nothing. The
 1,000-member rows use a 900 s preparation budget and a 300 s operation deadline, and the
-smaller arms use a 120 s operation deadline, so they are also outside the 3,770 s default
-allocation. The default selection and the 80-minute advisory job are unchanged.
+smaller arms use a 120 s operation deadline, except the five report --baseline 250-member rows,
+which use a 300 s preparation budget and a 300 s operation deadline, so they are also outside
+the 3,770 s default allocation. The default selection and the 80-minute advisory job are unchanged.
 
 Session fixtures are paid once for the whole session against one cumulative
 300 s allowance, not once per vector: the 128 MiB event file, its +1 copy, the
