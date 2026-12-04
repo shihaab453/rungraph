@@ -66,25 +66,26 @@ succeeds and then `json.loads` decodes the sparse NUL bytes and refuses with `no
 while the bounded row below is a seam-only read control with no decode. The two at-cap figures are
 not compared.
 
-The bounded seam, with the bytearray accumulator and `Path.open("rb", buffering=0)`, on the same
+The bounded seam, with the first-read head and the `bytearray` growth accumulator, on the same
 harness and a fresh child per size:
 
 | File bytes | Delta KiB | Delta MiB | Outcome |
 | ---: | ---: | ---: | --- |
-| 16,777,216 | 32,604 | 31.84 | at cap, `len = 16,777,216` |
-| 16,777,217 | 16,272 | 15.89 | the 16 MiB refusal |
-| 67,108,864 | 16,256 | 15.88 | the 16 MiB refusal |
-| 268,435,456 | 16,324 | 15.94 | the 16 MiB refusal |
-| 1,073,741,824 | 16,288 | 15.91 | the 16 MiB refusal |
+| 16,777,216 | 16,388 | 16.00 | at cap, `len = 16,777,216` |
+| 16,777,217 | 16,228 | 15.85 | the 16 MiB refusal |
+| 67,108,864 | 16,336 | 15.95 | the 16 MiB refusal |
+| 268,435,456 | 16,228 | 15.85 | the 16 MiB refusal |
+| 1,073,741,824 | 16,248 | 15.87 | the 16 MiB refusal |
 
-The refusal rows are flat from 15.88 to 15.94 MiB across the four over-cap sizes, a plateau of
-about 0.99 x cap (16,272 / 16,384 = 0.993, 16,256 / 16,384 = 0.992). The refusal path is about
-1 x cap because `readinto` fills the hint-sized `bytearray` in place and calls the decision on it,
-so no second cap-sized buffer is made. The at-cap row is 31.84 MiB, about 1.99 x cap
-(32,604 / 16,384 = 1.990), because a valid at-cap read returns `bytes(data)` and that copy is
-co-resident with the accumulator. Under a 24 MiB address-space headroom, the cap + 1 document
-refuses with the delivered text and no `MemoryError`, where the delivered path raises
-`MemoryError` at `:443`, prints the traceback and exits `1`.
+The refusal rows are flat from 15.85 to 15.95 MiB across the four over-cap sizes, a plateau of
+about 0.99 x cap (16,228 / 16,384 = 0.991, 16,336 / 16,384 = 0.997). The valid at-cap row is
+16.00 MiB, 16,388 / 16,384 = 1.0002 x cap. The refusal and the valid at-cap path are about
+1 x cap because the seam reads the first `min(hint + 1, cap + 1)` bytes into one `bytes`
+object, calls the decision on it, and returns that same object at EOF, so no second cap-sized
+buffer is made on either path. The growth path may copy, in the same way the one-byte stream
+does. Under a 24 MiB address-space headroom, the cap + 1 document refuses with the delivered
+text and no `MemoryError`, where the delivered path raises `MemoryError` at `:443`, prints the
+traceback and exits `1`.
 
 A sustained one-byte short read is the adversarial shape. A fake file object returns one fresh
 byte per `read` call to cap + 1:
@@ -92,16 +93,15 @@ byte per `read` call to cap + 1:
 | Seam | Mode | Delta KiB | Delta MiB | Outcome |
 | --- | --- | ---: | ---: | --- |
 | bytearray | `tracemalloc`, no limit, about 35 s | 16,527 | 16.14 | the 16 MiB refusal |
-| bytearray | `VmHWM`, 700,000 KiB address-space limit, 3 s | 16,432 | 16.05 | the 16 MiB refusal |
+| bytearray | `VmHWM`, 700,000 KiB address-space limit, 3 s | 16,452 | 16.07 | the 16 MiB refusal |
 | list and join | `VmHWM`, no limit | 1,458,196 | 1,424.02 | the 16 MiB refusal |
 | list and join | 700,000 KiB address-space limit | 131,128 | 128.05 | `MemoryError` |
 
 The two bytearray rows are different modes and different costs, and neither is a bound. The
 `tracemalloc` row is 16,923,483 bytes, about 1.009 x cap. The `VmHWM` row is the 3 s row. The
 under-2 x cap bound in section 8 applies only to the one-byte stream. A regular-file at-cap read
-peaks about 33,554,900 bytes under `tracemalloc`, above 2 x cap (33,554,432) by a thin margin and
-not a strict row assertion, because the accumulator and the returned `bytes(data)` copy are
-co-resident.
+peaks about 16,777,860 bytes under `tracemalloc`, about 1.0002 x cap, because the seam returns
+the first read's bytes directly and makes no second cap-sized buffer.
 
 The list-and-join form is rejected and is the tenth mutation pairing. Its 1,458,196 KiB `VmHWM`
 row is about 89 x the 16 MiB + 1 payload (1,458,196 / 16,384 = 89.0). Most of that cost is
@@ -144,10 +144,20 @@ def _read_document(path: Path) -> bytes:
     budget = MAX_WORKSPACE_BYTES + 1
     with path.open("rb", buffering=0) as handle:
         hint = max(0, os.fstat(handle.fileno()).st_size)
-        first = min(hint + 1, budget)
-        data = bytearray(first)
-        count = handle.readinto(data)
-        del data[count:]
+        head = handle.read(min(hint + 1, budget))
+        if len(head) > MAX_WORKSPACE_BYTES:
+            _refuse_oversized_document(head)
+        if len(head) < budget:
+            chunk = handle.read(min(_READ_CHUNK_BYTES, budget - len(head)))
+            if not chunk:
+                _refuse_oversized_document(head)
+                return head
+            if len(chunk) > MAX_WORKSPACE_BYTES - len(head):
+                raise WorkspaceError(
+                    f"workspace document is larger than {MAX_WORKSPACE_BYTES} bytes"
+                )
+            data = bytearray(head)
+            data += chunk
         while len(data) <= MAX_WORKSPACE_BYTES:
             chunk = handle.read(min(_READ_CHUNK_BYTES, budget - len(data)))
             if not chunk:
@@ -159,27 +169,32 @@ def _read_document(path: Path) -> bytes:
 
 - `hint` is `max(0, st_size)`, never a refusal. FIFOs, sockets and procfs report 0, so the first
   request is 1 byte and the loop does the work. A 1 GiB regular file asks for `MAX + 1`, so the
-  first read is capped at 16,777,217 bytes. Nothing is preallocated at MAX size:
-  `bytearray(first)` allocates the hint-sized buffer and `readinto` fills it in place, so a 1 KiB
-  document allocates about 1 KiB plus the 64 KiB EOF read. `del data[count:]` trims a short first
-  read, so the accumulator holds only the bytes returned.
+  first read is capped at 16,777,217 bytes. Nothing is preallocated at MAX size: the first read
+  asks for `min(hint + 1, cap + 1)`, so a 1 KiB document allocates about 1 KiB plus the 64 KiB
+  EOF read.
 - `buffering=0` makes each `read` one raw read, so a short return is real and the loop is
   exercised, not hidden by a buffered reader that fills to the requested count. The loop stops at
   EOF and requests at most `MAX + 1 - len(data)`, so the buffer never exceeds `MAX + 1`.
+- The first read is the head. If it is over the cap, the decision refuses on the head before any
+  copy. If it is under the cap and the next small chunk is empty, the file is at cap or short and
+  the seam returns the head directly, with no second cap-sized object. If that chunk would push
+  the total over the cap, the seam raises the delivered text on the head alone, again with no
+  cap-sized copy. Only a genuine growth stream builds the `bytearray` accumulator.
 - The accumulator is one `bytearray` extended in place. `data += chunk` grows it amortized
   O(bytes), so the bookkeeping is O(1) in the number of fragments, not O(fragments). There is no
   list and no join.
-- The refusal path is the accumulator alone, about 1 x cap: `readinto` writes into the
-  hint-sized buffer and the one decision calls `len` on it, so an over-cap read makes no second
-  full copy. The valid at-cap return is about 2 x cap, because `bytes(data)` is co-resident with
-  the accumulator. The live set from cap to 1 GiB is the accumulator plus the chunk just read.
+- The refusal path and the valid at-cap regular path are about 1 x cap: the first read's `bytes`
+  object is the one decision's input and the returned object, and neither path allocates a
+  second cap-sized buffer. The growth path may copy when it builds the accumulator.
 - The one decision stays `len(data) > MAX_WORKSPACE_BYTES` in `_refuse_oversized_document`
-  (`:1298-1300`). An over-cap read calls the helper on the accumulator, and the helper only calls
-  `len`, so the refusal path makes no full copy. The hint, the requested size and the file
-  position never refuse.
+  (`:1298-1300`). An over-cap read calls the helper on the head, a short or at-cap read calls it
+  on the head before returning, and the growth path calls it on the accumulator after the loop.
+  The helper only calls `len`, so no call makes a full copy. The hint, the requested size and the
+  file position never refuse.
 - `_refuse_oversized_document(data: bytes)` keeps its `bytes` annotation for the delivered
-  callers and is called with a `bytearray` from the seam. Only `len` is used, so the two call
-  shapes are interchangeable.
+  callers and is called with a `bytearray` from the growth path. Only `len` is used, so the two
+  call shapes are interchangeable. The growth crossing raises the exact delivered text directly
+  because the head alone is within the cap and the helper cannot refuse on it.
 - The caller gets exactly the bytes consumed. Rows pin `len(data)` and `tell()` or the returned
   object length, not the arguments of a mocked `read`, except for the read-count spy, which pins
   the requested count.
@@ -311,9 +326,9 @@ first `current`. That read is compared and released before the save. `save_works
 `canonical_document(document)` (up to 16 MiB) and re-reads `min(len(expected_bytes) + 1,
 st_size + 1)` (up to 16 MiB + 1 for an equal on-disk file), so the pre-lock current, the canonical
 data and the re-read can be co-resident: at least three bounded buffers, up to about 48 MiB, plus
-the model and manifests. The seam's own transient at the cap is the accumulator plus the returned
-bytes, about 2 x cap, and the returned bytes are the `current` already counted. This is
-indicative, not a bound.
+the model and manifests. The seam's own transient at the cap is the first read's head, about
+1 x cap, returned directly; the growth path may add an accumulator copy. The returned bytes are
+the `current` already counted. This is indicative, not a bound.
 
 ## 6. Public behavior and fixed texts
 
@@ -366,18 +381,19 @@ A writer that writes one byte per `write` reaches the same `EPIPE` outcome once 
 and closes. The reader refusal is unchanged and the writer-side error is possible, not guaranteed.
 This is a public behavior note, pinned by POSIX rows that use a long stream and a one-byte writer.
 
-Save-fold direct-caller behavior. First, a reader that returns one byte and then raises `OSError`
-with `expected_bytes = b"y"` saves today: the delivered read asks for
-`len(expected_bytes) + 1` = 2 bytes, receives the one byte, never reaches the later error, and the
-byte equals the expected, so the save proceeds. Under the bounded fold the loop continues to the
-second byte, reaches the `OSError`, the swallow sets `current = b""`, and the call raises
-`stale workspace document; retry`. Second, under a 700,000 KiB address-space limit, a 1 GiB
-on-disk document with a small expected raises `MemoryError` today because the delivered read
-reads the whole file, and refuses stale under the fold because the fold reads only
-`min(len(expected_bytes) + 1, st_size + 1)` bytes. Third, under a 24 MiB headroom, a 290-byte
-on-disk file against a 67 MiB expected refuses stale instead of raising `MemoryError`, because
-the first request is `min(67 MiB + 1, 291)` = 291 bytes. All three are recorded here and pinned
-by rows. The open-error swallow and the stale text are unchanged.
+Save-fold direct-caller behavior. First, a fair one-byte reader returns one byte for the first
+read and raises `OSError` on the next. With `expected_bytes = b"y"` the delivered read is
+`path.read_bytes()`, which reads all bytes in one call, receives the one byte and never reaches
+the later error, so the byte equals the expected and the save proceeds. It does not ask for
+`len(expected_bytes) + 1`. Under the bounded fold the first request is
+`min(len(expected_bytes) + 1, st_size + 1)`, then the loop asks again, reaches the `OSError`, the
+swallow sets `current = b""`, and the call raises `stale workspace document; retry`. Second, under
+a 700,000 KiB address-space limit, a 1 GiB on-disk document with a small expected raises
+`MemoryError` today because the delivered read reads the whole file, and refuses stale under the
+fold because the fold reads only `min(len(expected_bytes) + 1, st_size + 1)` bytes. Third, under a
+24 MiB headroom, a 290-byte on-disk file against a 67 MiB expected refuses stale instead of
+raising `MemoryError`, because the first request is `min(67 MiB + 1, 291)` = 291 bytes. All three
+are recorded here and pinned by rows. The open-error swallow and the stale text are unchanged.
 
 Text, `error.code`, exit `2`, envelope and the 16 MiB cap are unchanged. No new text, error code,
 exit, envelope or cap is introduced. The broader claim that there is no public behavior change is
@@ -420,16 +436,16 @@ The feature PR adds default-suite rows and names the opt-in rows:
 2. Named bands: `tests/test_full_set_decomposition.py:1693` and
    `tests/test_row_route_streamed_load.py:934` stay green. An unconditional `MAX + 1` allocation
    probe fails both and row 1.
-3. Read-count spy: a `Path.open` proxy whose `read(n)` and `readinto(buffer)` record every
-   requested count and delegate. Load an over-cap document (cap + 1 bytes is enough) and assert
-   the first request is exactly `MAX_WORKSPACE_BYTES + 1`, every request is at most `MAX + 1`,
-   and the total returned bytes are at most `MAX + 1`. The first request is the `readinto`
-   capacity. The assertion compares the whole recorded request list, not just the first count,
-   with the message "the exact request list does not match". Restoring the delivered bare read
-   records no request and fails; `read(MAX + 2)` or a `readinto` buffer of `MAX + 2` fails the
-   exact count.
-   This row runs on every platform, with no `/proc` and no address-space limit. The same direct
-   call asserts `WorkspaceError` with the exact size text at cap + 1.
+3. Read-count spy: a `Path.open` proxy whose `read(n)` (and `readinto(buffer)` for the save
+   fold) records every requested count and delegates. Load an over-cap document (cap + 1 bytes is
+   enough) and assert the exact request list is `[MAX_WORKSPACE_BYTES + 1]`, every request is at
+   most `MAX + 1`, and the total returned bytes are at most `MAX + 1`. The at-cap row asserts
+   `[CAP + 1, 1]`, the head read plus the one-byte EOF probe, and the 969-byte row asserts
+   `[970, 64 KiB]`. The assertion compares the whole recorded request list, not just the first
+   count, with the message "the exact request list does not match". Restoring the delivered bare
+   read records no request and fails; `read(MAX + 2)` fails the exact count. This row runs on
+   every platform, with no `/proc` and no address-space limit. The same direct call asserts
+   `WorkspaceError` with the exact size text at cap + 1.
 4. Boundary at a monkeypatched small cap: cap - 1 and cap parse, cap + 1 refuses with the exact
    text, for the loader and the initial patch read; at-cap bytes are identical to the base.
 5. Routes: `validate`, `graph` and `report` keep the pinned envelope, text, exit `2` and
@@ -466,13 +482,14 @@ The feature PR adds default-suite rows and names the opt-in rows:
     with a small expected that reads small and refuses stale. The save-site read-count spy pins
     the first request as `min(len(expected_bytes) + 1, st_size + 1)` and no `read(-1)`; the
     1 GiB row carries the same spy, and a short-file cell pins an 11-byte first request against
-    a 401-byte limit. Fifth-outcome rows: a reader that returns one byte and then raises
-    `OSError` with a one-byte expected saves under the delivered read and refuses stale under the
-    fold, and the delivered side runs the delivered save fold and stages the file, not only the
-    fake's `read`; under the 700,000 KiB limit, a 1 GiB on-disk document with a small expected
-    raises stale under the fold where the delivered path raises `MemoryError`; and under a 24 MiB
-    headroom, a 290-byte file against a 67 MiB expected refuses stale with no `MemoryError`. The
-    last two rows are Linux only.
+    a 401-byte limit. Fifth-outcome rows: a fair one-byte reader returns one byte for the first
+    request, whatever its size, then raises `OSError` on the next; with a one-byte expected the
+    true base `path.read_bytes()` fold receives the byte in its one unsized read, never reaches
+    the error, and stages the saved file, while the bounded fold asks again by the on-disk hint,
+    reaches the error, swallows it and refuses stale. Under the 700,000 KiB limit, a 1 GiB
+    on-disk document with a small expected raises stale under the fold where the delivered path
+    raises `MemoryError`; and under a 24 MiB headroom, a 290-byte file against a 67 MiB expected
+    refuses stale with no `MemoryError`. The last two rows are Linux only.
 14. Sustained short-read killing row, `tracemalloc`, opt-in. A one-byte-per-call fake at the
     real cap runs the CLI `validate`: the seam refuses at cap + 1 with the exact size text,
     exit `2`, no traceback or `MemoryError`, and a seam peak under 2 x cap, measured 16,527 KiB
@@ -494,11 +511,16 @@ The feature PR adds default-suite rows and names the opt-in rows:
     and runs `validate` on the 1 GiB sparse document; it asserts the exact envelope, size text,
     exit `2` and no traceback or `MemoryError`. Windows skips because the limit does not exist
     there.
-17b. Opt-in Linux row, 24 MiB headroom: a fresh child sets `RLIMIT_AS` to its current `VmSize`
-    plus 24 MiB. A cap + 1 document refuses with the size text and exit `2`, and an at-cap
-    direct `apply_patch` reaches the `expected_sha256 is required when the workspace document
-    exists` check instead of raising `MemoryError`. The refusal path fits because it is about
-    1 x cap; the at-cap read fits within the 24 MiB headroom in the recorded run.
+17b. Opt-in Linux row, 24 MiB headroom: the parent pre-creates the 16 MiB file, then a fresh
+    child sets `RLIMIT_AS` to its current `VmSize` plus 24 MiB and reads the existing file. A
+    cap + 1 document refuses with the size text and exit `2`, and an at-cap direct `apply_patch`
+    reaches the `expected_sha256 is required when the workspace document exists` check instead
+    of raising `MemoryError`. The refusal path and the valid at-cap path fit because each is
+    about 1 x cap. No child serializes the fixture after the limit is set.
+17c. Opt-in Linux row, 24 MiB headroom, growth: the parent pre-creates the at-cap file, and the
+    child's reader grows it to cap + 1 after the seam's first read returns. The seam must refuse
+    with the exact size text, not `MemoryError`, because it raises on the head plus chunk
+    crossing before any cap-sized copy.
 18. Determinism: every fixture is fixed, the sparse NUL sizes and the 969-byte document, and no
     row uses an RNG. The one-byte fake is deterministic by construction.
 
@@ -512,7 +534,7 @@ Mutation probes, eleven pairings, each numbered and each with a row that must fa
 | 4 | Delete the seam's `_refuse_oversized_document(data)` call, or move the refusal to the caller | a direct `_read_document` assertion that cap + 1 raises `WorkspaceError` with the exact text; patch pre-lock over-cap row (the loader `:455` check masks it, so no loader row can) |
 | 5 | Decide on the `fstat` hint | FIFO pair called through `_read_document` or `apply_patch`, not the loader, so the loader `:455` check cannot mask it; growth after a stale hint |
 | 6 | Drop the short-read loop | short then more; growth before EOF; sustained one-byte rows |
-| 7 | Restore the expected read in the save fold, or allocate `len(expected) + 1` for the first request | save-site read-count row (the first request is `min(len(expected) + 1, st_size + 1)`) and the 290-byte short-file row |
+| 7 | Restore the expected read in the save fold, or allocate `len(expected) + 1` for the first request | save-site read-count row for both; the 290-byte short-file row for the allocate variant, while the `read_bytes()` variant still refuses stale on the short file |
 | 8 | Drop the bounded under-lock read | under-lock growth row only, not the pre-lock growth row |
 | 9 | Change `>` to `>=` | at-cap byte identity |
 | 10 | Return the list of fragments and join before the refusal | the `tracemalloc` killing row and the address-space row; outcome-only rows are not enough |
@@ -531,23 +553,23 @@ figures in section 2 are the corrected ones:
   the same baseline within run noise and is named, not used as a second label. The 683.59 MiB
   `MemoryError` is separate. The slope label is `DELTA_PER_FILE_MIB = 1.0`, and under the bounded
   seam the same constant is 0.
-- The bounded refusal table is flat from 16,256 to 16,324 KiB across the four over-cap sizes,
-  about 0.99 x cap, because `readinto` fills the hint-sized buffer and no second cap-sized copy
-  is made on the refusal path. The at-cap valid read is 32,604 KiB, about 1.99 x cap, because
-  the returned `bytes(data)` copy is co-resident with the accumulator. The at-cap seam read is
-  about 33,554,900 bytes under `tracemalloc` and includes the returned `bytes(data)` copy, not a
-  parse; it reproduces as about 33,554,722 to 33,554,910 bytes, so it is not a strict row
-  assertion.
+- The bounded refusal table is flat from 16,228 to 16,336 KiB across the four over-cap sizes,
+  about 0.99 x cap, because the first read's `bytes` object is the decision's input and no second
+  cap-sized copy is made on the refusal path. The valid at-cap read is 16,388 KiB, about
+  1.0002 x cap, because the seam returns the first read's `bytes` directly. The at-cap seam read
+  is about 16,777,860 bytes under `tracemalloc`, not a parse, and is the same order as the
+  `VmHWM` row.
 - At-cap modes: the delivered at-cap row is 31.50 MiB and includes the JSON decode attempt that
-  refuses with `not valid JSON`; the bounded at-cap row is 31.84 MiB and is a read-only seam
+  refuses with `not valid JSON`; the bounded at-cap row is 16.00 MiB and is a read-only seam
   control. The two are different modes and are not compared.
 - The 24 MiB headroom rows: a cap + 1 document refuses with the size text and exit `2` at about
-  1 x cap, and an at-cap direct `apply_patch` reaches the SHA requirement instead of
-  `MemoryError`. The refusal path fits in the headroom; the at-cap cell is not asserted as a
-  memory figure.
+  1 x cap, an at-cap direct `apply_patch` reaches the SHA requirement instead of `MemoryError`,
+  and a file grown from cap to cap + 1 after the first read refuses with the size text, not
+  `MemoryError`. The refusal, at-cap and crossing paths fit in the headroom; no cell is asserted
+  as a memory figure.
 - The sustained one-byte rows: the `tracemalloc` row peaks 16,527 KiB in the fix-round run and
   costs about 35 s, so it is opt-in or kept cheap; the `VmHWM` row under the 700,000 KiB limit is
-  the 3 s row at 16,432 KiB (16.05 MiB). Both refuse. The list form is 1,458,196 KiB `VmHWM`
+  the 3 s row at 16,452 KiB (16.07 MiB). Both refuse. The list form is 1,458,196 KiB `VmHWM`
   unbounded, about 1,466,473 KiB under `tracemalloc`, and raises `MemoryError` under the limit.
   The under-2 x cap bound is for the one-byte stream only.
 
@@ -640,9 +662,10 @@ The order is fixed:
 
 ## 12. Decisions requested
 
-None. The design is fixed: the bounded `fstat`-hinted bytearray seam, the 64 KiB chunk, the one
-`len(data) > MAX` decision in `_refuse_oversized_document`, the save fold, the six recorded
-outcomes, the exclusions and the fifteen anchors. No alternative is open for selection.
+None. The design is fixed: the bounded `fstat`-hinted first-read seam, the 64 KiB growth chunk,
+the bytearray growth accumulator, the one `len(data) > MAX` decision in
+`_refuse_oversized_document`, the save fold, the six recorded outcomes, the exclusions and the
+fifteen anchors. No alternative is open for selection.
 
 ## 13. Non-goals
 

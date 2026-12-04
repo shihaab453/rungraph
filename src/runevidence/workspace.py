@@ -446,10 +446,22 @@ def _read_document(path: Path) -> bytes:
     budget = MAX_WORKSPACE_BYTES + 1
     with path.open("rb", buffering=0) as handle:
         hint = max(0, os.fstat(handle.fileno()).st_size)
-        first = min(hint + 1, budget)
-        data = bytearray(first)
-        count = handle.readinto(data)
-        del data[count:]
+        head = handle.read(min(hint + 1, budget))
+        if len(head) > MAX_WORKSPACE_BYTES:
+            _refuse_oversized_document(head)
+        if len(head) < budget:
+            chunk = handle.read(min(_READ_CHUNK_BYTES, budget - len(head)))
+            if not chunk:
+                _refuse_oversized_document(head)
+                return head
+            if len(chunk) > MAX_WORKSPACE_BYTES - len(head):
+                # Refuse on the delivered text without a cap-sized copy: the
+                # head alone is within the cap, and head plus chunk cannot be.
+                raise WorkspaceError(
+                    f"workspace document is larger than {MAX_WORKSPACE_BYTES} bytes"
+                )
+            data = bytearray(head)
+            data += chunk
         while len(data) <= MAX_WORKSPACE_BYTES:
             chunk = handle.read(min(_READ_CHUNK_BYTES, budget - len(data)))
             if not chunk:

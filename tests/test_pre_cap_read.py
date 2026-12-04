@@ -1,7 +1,7 @@
 """The pre-cap document read: one bounded seam and the folded save read.
 
 The design is ``docs/pre-cap-read-rfc.md``. This module is the default-suite
-proof of its section 8 rows: the seam's allocation hint, the 64 KiB short-read
+proof of its section 8 rows: the seam's first-read hint, the 64 KiB growth
 loop, the one ``len(data) > MAX`` decision, the save fold, the six recorded
 public outcomes and the eleven mutation pairings. The real-cap, 1 GiB and
 sustained one-byte rows are ``scale`` and opt in through
@@ -274,6 +274,45 @@ def test_read_count_spy_pins_the_exact_request_list(tmp_path, monkeypatch):
     assert requests == [CAP + 1], "the exact request list does not match"
     assert all(size <= CAP + 1 for size in requests)
     assert recorders[0].returned == CAP + 1
+
+
+def test_read_count_spy_pins_the_at_cap_and_short_request_lists(tmp_path, monkeypatch):
+    root, _, _ = _workspace_root(tmp_path)
+    path = root / "rungraph.json"
+
+    _truncate(path, CAP)
+    requests: list[int] = []
+    recorders: list[_RecordingHandle] = []
+
+    def at_cap_factory(real):
+        recorder = _RecordingHandle(real, requests)
+        recorders.append(recorder)
+        return recorder
+
+    _wrap_open(monkeypatch, path, at_cap_factory)
+    returned = _read_document(path)
+    assert len(returned) == CAP
+    # The first read asks for cap + 1 and returns the cap; the at-cap file
+    # then needs one byte to prove EOF, and the seam returns that head directly.
+    assert requests == [CAP + 1, 1]
+    assert recorders[0].returned == CAP
+
+    monkeypatch.undo()
+    _, data = _sized_document(969)
+    path.write_bytes(data)
+    requests = []
+    recorders = []
+
+    def short_factory(real):
+        recorder = _RecordingHandle(real, requests)
+        recorders.append(recorder)
+        return recorder
+
+    _wrap_open(monkeypatch, path, short_factory)
+    returned = _read_document(path)
+    assert returned == data
+    assert requests == [970, 64 * 1024]
+    assert recorders[0].returned == 969
 
 
 def test_a_source_longer_than_the_cap_is_never_read_past_the_budget(tmp_path, monkeypatch):
@@ -1067,17 +1106,17 @@ def test_save_fold_on_a_one_gib_on_disk_file_reads_small_and_refuses_stale(
 
 
 def _delivered_save_workspace(document: Workspace, path: Path, expected_bytes) -> None:
-    """The base ``41671ca`` save fold, verbatim, to contrast the two outcomes.
+    """The true base ``41671ca`` save fold, verbatim, to contrast the outcomes.
 
-    Only the fold is reproduced here. The staging and replace lines are the
-    delivered ones, so the delivered side runs a complete save and writes the
-    file instead of only exercising a fake's ``read``.
+    The base reads the whole file with ``path.read_bytes()``. Only the fold is
+    reproduced here. The staging and replace lines are the delivered ones, so
+    the delivered side runs a complete save and writes the file instead of only
+    exercising a fake's ``read``.
     """
     data = canonical_document(document)
     if expected_bytes is not None:
         try:
-            with path.open("rb") as handle:
-                current = handle.read(len(expected_bytes) + 1)
+            current = path.read_bytes()
         except OSError:
             current = b""
         if current != expected_bytes:
@@ -1097,25 +1136,31 @@ def _delivered_save_workspace(document: Workspace, path: Path, expected_bytes) -
 
 
 class _OneByteThenError:
-    """Returns one byte on the first read, then raises ``OSError``."""
+    """One byte for the first request, whatever its size, then ``OSError``.
+
+    ``read_bytes()`` asks once with no size, receives the byte and never
+    reaches the later error, so the base saves. The bounded fold asks again
+    after the first byte, reaches the error, swallows it and refuses stale.
+    """
 
     def __init__(self):
         self.calls: list[int] = []
         self.served = False
         self.fd = os.open(os.devnull, os.O_RDONLY)
 
-    def _next(self, size: int) -> bytes:
-        self.calls.append(size)
+    def _next(self) -> bytes:
         if not self.served:
             self.served = True
-            return b"y"[: max(0, min(size, 1))]
+            return b"y"
         raise OSError(5, "injected after one byte")
 
     def read(self, size=-1):
-        return self._next(size)
+        self.calls.append(-1 if size is None else size)
+        return self._next()
 
     def readinto(self, buffer):
-        chunk = self._next(len(buffer))
+        self.calls.append(len(buffer))
+        chunk = self._next()
         buffer[: len(chunk)] = chunk
         return len(chunk)
 
@@ -1143,20 +1188,24 @@ def test_save_fold_fifth_outcome_one_byte_then_oserror_with_expected_byte(
     delivered_reader = _OneByteThenError()
 
     def delivered_open(self, *args, **kwargs):
-        if Path(self) == path and args and args[0] == "rb":
+        mode = args[0] if args else kwargs.get("mode")
+        if Path(self) == path and mode == "rb":
             return delivered_reader
         return real_open(self, *args, **kwargs)
 
     monkeypatch.setattr(Path, "open", delivered_open)
     _delivered_save_workspace(model, path, expected)
-    assert path.read_bytes() == data
-    assert delivered_reader.calls == [len(expected) + 1]
+    with real_open(path, "rb") as handle:
+        assert handle.read() == data
+    # The base asks once, with no size, and never reaches the later error.
+    assert delivered_reader.calls == [-1]
 
     monkeypatch.setattr(Path, "open", real_open)
     folded_reader = _OneByteThenError()
 
     def folded_open(self, *args, **kwargs):
-        if Path(self) == path and args and args[0] == "rb":
+        mode = args[0] if args else kwargs.get("mode")
+        if Path(self) == path and mode == "rb":
             return folded_reader
         return real_open(self, *args, **kwargs)
 
@@ -1164,8 +1213,9 @@ def test_save_fold_fifth_outcome_one_byte_then_oserror_with_expected_byte(
     with pytest.raises(WorkspaceError) as stale:
         save_workspace(model, path, expected)
     assert str(stale.value) == "stale workspace document; retry"
-    # The bounded fold continues past the first byte, reaches the injected
-    # error, swallows it, and no longer matches the expected byte.
+    # The fold asks by the on-disk hint (devnull reports 0, so one byte),
+    # then asks again and reaches the injected error.
+    assert folded_reader.calls[0] == 1
     assert len(folded_reader.calls) >= 2
 
 
@@ -1586,20 +1636,12 @@ from pathlib import Path
 from runevidence import workspace
 
 root = Path(sys.argv[1])
-root.mkdir(parents=True, exist_ok=True)
 path = root / "rungraph.json"
-document = {
+assert path.stat().st_size == workspace.MAX_WORKSPACE_BYTES
+model = workspace.Workspace.model_validate({
     "format": "rungraph-workspace", "version": "0.1", "id": "w", "name": "w",
-    "members": [{"id": "a", "path": "a"}], "description": "",
-}
-base = len(workspace.canonical_document(
-    workspace.Workspace.model_validate(document)))
-document["description"] = "x" * (workspace.MAX_WORKSPACE_BYTES - base)
-model = workspace.Workspace.model_validate(document)
-data = workspace.canonical_document(model)
-assert len(data) == workspace.MAX_WORKSPACE_BYTES
-path.write_bytes(data)
-del data
+    "members": [{"id": "a", "path": "a"}],
+})
 loaded = workspace.LoadedWorkspace(root=root, path=path, document=model)
 
 
@@ -1639,8 +1681,13 @@ print(json.dumps({"outcome": outcome, "headroom_kib": 24 * 1024,
 def test_an_at_cap_direct_apply_patch_gets_the_sha_requirement_under_headroom(
     tmp_path,
 ):
+    root = tmp_path / "root"
+    root.mkdir()
+    # Pre-create the fixture before the constrained child starts; the child
+    # must not serialize a 16 MiB document after the limit is set.
+    _truncate(root / "rungraph.json", CAP)
     result = subprocess.run(
-        [sys.executable, "-c", CHILD_AT_CAP_SHA_HEADROOM, str(tmp_path)],
+        [sys.executable, "-c", CHILD_AT_CAP_SHA_HEADROOM, str(root)],
         capture_output=True,
         text=True,
         cwd=str(REPO),
@@ -1652,6 +1699,123 @@ def test_an_at_cap_direct_apply_patch_gets_the_sha_requirement_under_headroom(
         "expected_sha256 is required when the workspace document exists"
     )
     assert payload["path_bytes"] == CAP
+
+
+CHILD_GROWTH_HEADROOM = r"""
+import json
+import os
+import resource
+import sys
+from pathlib import Path
+
+from runevidence import workspace
+
+CAP = workspace.MAX_WORKSPACE_BYTES
+root = Path(sys.argv[1])
+path = root / "rungraph.json"
+assert path.stat().st_size == CAP
+model = workspace.Workspace.model_validate({
+    "format": "rungraph-workspace", "version": "0.1", "id": "w", "name": "w",
+    "members": [{"id": "a", "path": "a"}],
+})
+loaded = workspace.LoadedWorkspace(root=root, path=path, document=model)
+
+
+class GrowingReader:
+    # Grow the file to cap + 1 after the seam's first read returns.
+
+    def __init__(self, handle, target):
+        self._handle = handle
+        self._target = target
+        self._reads = 0
+
+    def read(self, size=-1):
+        chunk = self._handle.read(size)
+        self._reads += 1
+        if self._reads == 1:
+            fd = os.open(self._target, os.O_WRONLY)
+            try:
+                os.ftruncate(fd, CAP + 1)
+            finally:
+                os.close(fd)
+        return chunk
+
+    def __getattr__(self, name):
+        return getattr(self._handle, name)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self._handle.close()
+        return False
+
+
+real_open = Path.open
+
+
+def growing_open(self, *args, **kwargs):
+    handle = real_open(self, *args, **kwargs)
+    if Path(self) == path:
+        return GrowingReader(handle, path)
+    return handle
+
+
+Path.open = growing_open
+
+
+def vm_kib():
+    with open("/proc/self/status", encoding="ascii") as handle:
+        for line in handle:
+            if line.startswith("VmSize:"):
+                return int(line.split()[1])
+    raise RuntimeError("VmSize missing")
+
+
+current = vm_kib()
+limit = (current + 24 * 1024) * 1024
+resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+try:
+    workspace.apply_patch(
+        loaded,
+        {
+            "format": "rungraph-patch", "version": "0.1",
+            "expected_sha256": "0" * 64,
+            "operations": [{"op": "set-workspace", "description": "w"}],
+        },
+    )
+except MemoryError:
+    outcome = "MemoryError"
+except workspace.WorkspaceError as exc:
+    outcome = str(exc)
+else:
+    outcome = "applied"
+print(json.dumps({"outcome": outcome, "headroom_kib": 24 * 1024,
+                  "file_bytes": path.stat().st_size}))
+"""
+
+
+@linux_only
+@pytest.mark.scale
+@scale_only
+def test_a_document_that_grows_from_cap_to_cap_plus_one_refuses_under_headroom(
+    tmp_path,
+):
+    root = tmp_path / "root"
+    root.mkdir()
+    _truncate(root / "rungraph.json", CAP)
+    result = subprocess.run(
+        [sys.executable, "-c", CHILD_GROWTH_HEADROOM, str(root)],
+        capture_output=True,
+        text=True,
+        cwd=str(REPO),
+        timeout=300,
+    )
+    assert result.returncode == 0, result.stderr
+    payload = json.loads(result.stdout.strip().splitlines()[-1])
+    assert payload["outcome"] == REFUSAL
+    assert "MemoryError" not in payload["outcome"]
+    assert payload["file_bytes"] == CAP + 1
 
 
 # --- row 16: the pins -----------------------------------------------------
