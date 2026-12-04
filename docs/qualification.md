@@ -179,8 +179,8 @@ The probe found and fixed these defects, each with a regression test:
   loaded once but could not be re-read or checked was skipped, so `validate` exited `0` and
   the member claim stayed `supported`. A manifest replaced with a different valid document
   passed the same way. A check failure or a snapshot-digest change is now an error, and every
-  dependent claim — the member's evidence and workspace claims citing its results, artifacts
-  or runs — is `at-risk`; `report`/`validate` exit `1` (`tests/test_workspace_graph.py`).
+  dependent claim (the member's evidence and workspace claims citing its results, artifacts or
+  runs) is `at-risk`; `report`/`validate` exit `1` (`tests/test_workspace_graph.py`).
 - Workspace creation renamed the previous document before an unlocked, non-atomic write, and
   accepted IDs the reader rejects. `init` now validates first, holds the workspace lock,
   replaces atomically and keeps a backup copy, so a failed `--force` leaves the document

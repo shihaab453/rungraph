@@ -601,15 +601,15 @@ either path was added.
 ### 12.5 Counts and the phase split
 
 The full suite on Python 3.12 with all three differential bases active recorded 7,730 passed, 167 skipped, 124
-deselected and 7 subtests. The last Python 3.10 run with pydantic 2.6.4 recorded 7,727 passed, 170 skipped and 124
-deselected. The 124 scale nodes are 23 earlier scale, 10 discover preflight, 18 declared-load, 6 declared-db, 19
-row-route and 48 full-set.
+deselected and 7 subtests. The Python 3.10 run recorded in this section with pydantic 2.6.4
+recorded 7,727 passed, 170 skipped and 124 deselected. The 124 scale nodes are 23 earlier scale, 10
+discover preflight, 18 declared-load, 6 declared-db, 19 row-route and 48 full-set.
 
 The 54 full-set nodes are scale-marked. Six of them are the streamed report --baseline rows added
 after this section's measurement. The 53 rows behind the guard are opt-in under
-`RUNEVIDENCE_SCALE_FULL_SET=1`; the measurement rows among them are record-only, and the remaining
-node asserts the section 7.2 band formula and measures nothing. No full-set row asserts a peak or
-ratio bound.
+`RUNEVIDENCE_SCALE_FULL_SET=1`; the measurement rows among them are record-only for memory, and the
+remaining node asserts the section 7.2 band formula and measures nothing. No full-set row asserts a
+peak or ratio bound.
 
 The single-run `validate` phase split at 1,000 heavy members recorded 6.67 MiB for the core-only arm, 13.98 MiB with
 the stream, 13.88 MiB with the graph, 20.08 MiB with the check, 19.82 MiB with the state, 19.90 MiB with the
