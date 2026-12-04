@@ -234,12 +234,14 @@ document, refusal, with zero `read_member_manifest`; base is document, N member 
 
 ### 3.6 The `report --baseline` residual
 
-`report --baseline` remains a residual, and its baseline side is streamed. When `--baseline` is set, `cmd_report`
-keeps the delivered `_loaded` call plus `report_data(loaded, ..., baseline_root=)`, not the index. `baseline_diff`
-(`workspace_consumers.py:701-778`) now loads the baseline document through `_load_workspace_core` under the delivered
-existence guard and `WorkspaceError` swallow, then reads, parses, projects and compares one baseline member at a time
-through `_streamed_manifests`, so the second model set is never live. The target set stays live because whole-object
-equality reads `item.manifest` from it. No indexed baseline-diff variant and no second baseline-diff body are added.
+`report --baseline` remains a residual. `docs/report-baseline-rfc.md` specifies streaming the baseline side, with the
+implementation landing in that RFC's feature PR; until that PR merges, the delivered route still calls
+`load_workspace`. As specified, `cmd_report` keeps the delivered `_loaded` call plus
+`report_data(loaded, ..., baseline_root=)`, not the index. `baseline_diff` loads the baseline document through
+`_load_workspace_core` under the delivered existence guard and `WorkspaceError` swallow, then reads and parses one
+baseline member at a time through `_streamed_manifests`, and projects and compares it in `baseline_diff`, so the second
+model set is never live. The target set stays live because whole-object equality reads `item.manifest` from it. No
+indexed baseline-diff variant and no second baseline-diff body are added.
 
 Three reasons make it a residual. First, whole-object equality compares `_projection` dumps on both sides, so sharing
 the index parse would retain one full projection per member, 1.321 MiB each, about 1.29 GiB at 1,000 members
@@ -590,10 +592,12 @@ codes are unchanged, and the second stale check under the lock stays.
 
 ### 12.4 Residuals
 
-`report --baseline` streams its baseline side while the target stays on the delivered `_loaded` path, so it keeps its
-whole-object projection equality and its 2N + N_b read count. The target set stays live, so the route remains a
-residual. `graph --detail --format json` remains on the delivered `_loaded` path because it dumps every field of every
-object. The object-dense regime remains a residual shape. No indexed variant of either path was added.
+`docs/report-baseline-rfc.md` specifies that `report --baseline` streams its baseline side while the target stays on
+the delivered `_loaded` path, so it keeps its whole-object projection equality and its 2N + N_b read count. The
+feature PR implements that design; until it merges, the delivered route still calls `load_workspace`. The target set
+stays live, so the route remains a residual. `graph --detail --format json` remains on the delivered `_loaded` path
+because it dumps every field of every object. The object-dense regime remains a residual shape. No indexed variant of
+either path was added.
 
 ### 12.5 Counts and the phase split
 

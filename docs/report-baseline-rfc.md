@@ -4,8 +4,9 @@ Status: design proposal, documentation only. Nothing in `src` or `tests` is impl
 document. It is written against `main` at `d87e06262356f262a8ddc514796110decbfcd144`
 (`d87e062`), and it changes no source, test, schema, cache, export, flag, writer, release or
 authority. The public anchors in section 9 are amended by the same docs-first PR; the feature PR
-follows from the merged docs commit. The design is fixed and no decision is open. No number below
-is a bound, and no figure extends the 300 MiB or 2.5x claim in `docs/scale-measurement.md`.
+follows from the merged docs commit. This RFC specifies the design and the feature PR implements
+it. The design is fixed and no decision is open. No number below is a bound, and no figure extends
+the 300 MiB or 2.5x claim in `docs/scale-measurement.md`.
 
 ## 0. Changes in this version
 
@@ -28,11 +29,15 @@ together at the peak, so the route costs about two model sets.
 | --- | ---: | ---: |
 | Delivered `report --baseline` delta | 702.92 MiB | cannot complete |
 | Delivered absolute peak | 738.82 MiB | 2,430.33 MiB at the `MemoryError` |
-| One-set indexed `report` delta | 4.72 MiB | not measured |
-| One-set indexed `report` absolute | 40.66 MiB | not measured |
+| One-set indexed `report` delta | 4.72 MiB | 10.73 MiB |
+| One-set indexed `report` absolute | 40.66 MiB | 46.76 MiB |
 | Target set, full-model load probe | 349.20 MiB | 1,391.80 MiB |
 | Baseline phase | 250 reads and parses | median 720 reads and 719 parses |
 | Outcome | completes | `MemoryError`, measurement-wrapper exit 6, no stdout |
+
+The 1,000 one-set cells are three-run medians on two shapes: heavy is 10.73 MiB delta and
+46.76 MiB absolute, and heavy-padded is 9.59 and 45.56. The 250 heavy-padded reference is
+2.72 MiB delta and 38.76 MiB absolute.
 
 At 250 heavy members the two sets explain about 99.4 percent of the 702.92 MiB delta; graph,
 findings, states and transient projections add about 4.5 MiB at the peak. The saving is one set,
@@ -44,7 +49,7 @@ phase stops at a median 720 reads and 719 parses. The child raises `MemoryError`
 MiB delta and 2,430.33 MiB absolute, under the 2,441.4 MiB ceiling, with exit 6 and no stdout.
 The exit 6 is the measurement wrapper's recorded outcome when it catches `MemoryError`; the
 pinned CLI process exit itself is unconfirmed. The directional two-set figure is
-2 x 1,391.80 = 2,783.60 MiB, 342.19 MiB above the ceiling. It is a linear extension, not a
+2 x 1,391.80 = 2,783.60 MiB, about 342.2 MiB above the ceiling. It is a linear extension, not a
 completed delivered run.
 
 In scope is one private function. `baseline_diff` is rewritten in place so one baseline member is
@@ -89,6 +94,7 @@ is folded into this unit.
    (`workspace.py:474`) under the delivered existence guard and `WorkspaceError` swallow:
 
    ```python
+   base_doc, base_members = None, {}
    if (baseline_root / WORKSPACE_FILENAME).exists():
        try:
            base_root, _, base_doc, base_members = _load_workspace_core(baseline_root)
@@ -96,6 +102,8 @@ is folded into this unit.
            base_doc, base_members = None, {}
    ```
 
+   The initialization keeps `base_doc` and `base_members` bound when the baseline document is
+   absent, so that row reports every target as `added` instead of raising `UnboundLocalError`.
    The core reads the baseline document once and applies the cap, decode, validate and resolve,
    which is the second document read. Look up `_load_workspace_core` at call time from
    `.workspace` and do not bind it at module top. The scale harness wraps that module attribute,
@@ -106,7 +114,7 @@ is folded into this unit.
    `base_by_id.get(member_id) or base_by_path.get(item.member.path)`. Record the matched baseline
    id per target and the inverse `targets_for_base[baseline_id]` list of target ids in target
    order. An unmatched target is an `added` row and is never projected.
-4. Iterate the baseline `LoadedWorkspace.members` in declaration order through
+4. Iterate the `base_members` mapping in declaration order through
    `_streamed_manifests` (`workspace_consumers.py:460`), the delivered per-member seam. It calls
    the protected `read_member_manifest` (`workspace.py:286`) and the delivered
    `parse_manifest_source`, and catches `(ManifestLoadError, OSError, ValueError)`. Do not copy the
@@ -160,9 +168,16 @@ two-to-one row has the id-matched target as `re-pathed` and the path-matched tar
 `re-keyed`, and the baseline manifest is projected per match. The removed row has four removed
 member ids and no projection, because baseline-only members are never projected.
 
-The counter pin is exact. There are 2 document reads, 2N target reads and parses, N_b baseline
-reads and parses, 2N + N_b member reads and parses in total, and projections per the formula. N
-and N_b need not be equal.
+The counter pin is exact on the counter fixtures: identical, changed, re-keyed, re-pathed and
+baseline-missing, at a size N where both documents are present and every member is read. There
+are 2 document reads, 2N target reads and parses, N_b baseline reads and parses, 2N + N_b member
+reads and parses in total, and projections per the formula. N and N_b need not be equal. Two
+fixtures sit outside that scope. An absent baseline document takes the existence guard, so the
+route records 1 document read, 2 target reads and parses, 0 baseline reads and parses, and every
+target is `added`. A four-member fixture with one invalid target exits 1 with 7 target reads and
+parses against the 8 that 2N implies, and 4 baseline reads and parses. Reads and parse attempts
+diverge only when a parse raises before it completes: the 1,000 baseline cells record a median 720
+baseline reads and 719 completed parses, and the 720th attempt is the one that raises `MemoryError`.
 
 | Counter | Formula | 250 | 1,000 |
 | --- | ---: | ---: | ---: |
@@ -173,11 +188,14 @@ and N_b need not be equal.
 | Projections, identical cell | formula | 500 | 2,000 |
 | Projections, baseline-missing cell | formula | 499 | not run |
 
-The 3N and 4N figures are object counts, not call counts. `_projection` emits one row per object
-in `(kind, id)` order. The canonical heavy manifest has 3 objects (project, result and run), so N
-projections emit 3N rows. A fourth object, for example one `evidence` record, emits 4N rows. The
-measured control took 2 projections and 8 rows on the four-object fixture, against 6 rows on the
-three-object fixture by 3N arithmetic. Both routes must match on both fixtures.
+The 3N and 4N figures are object-row counts, not call counts. `_projection` emits one row per
+object in `(kind, id)` order. The canonical heavy manifest has 3 objects (project, run and
+result), so N projections emit 3N rows; a fourth object, for example one `evidence` record, emits
+4N rows. The measured control took 2 projections and 8 rows on the four-object fixture, against 6
+rows on the three-object fixture by 3N arithmetic. Both routes must match on both fixtures. The
+same symbols also appear as counter sums, and they are distinct: 2N + N_b is 3N only when N_b = N,
+and a 4N read counter would need the index parse plus a manifest reparse on top of the 2N load
+and check pass. This route adds neither.
 
 ## 5. Failure order and equality
 
@@ -197,11 +215,15 @@ the delivered route attempts one projection before the serialization `ValueError
 streamed route attempts three, because baseline declaration order reaches the good pair first:
 target second, baseline second, then target first raises. Both routes fail before the first output
 byte with the same exception, no envelope and the same nonzero outcome. The aligned fixture is
-the pinned 1-versus-1 parity row; the reversed fixture is recorded here and in section 7.
+the pinned 1-versus-1 parity row; the reversed fixture is recorded in this section.
 
 The read prefix differs and is recorded, not asserted. The delivered route parses every baseline
 member before the failing projection, while the streamed route stops at the failing member. The
 pinned property is the projection attempt count, which is what the failure-order rows compare.
+Universal projection-attempt parity is not required. If it were, a target projection pre-pass
+would double the target projection term to 2N and the projection total to 3N, breaking the 500
+and 499 projection pin; the stop rule of section 11 would then apply, and the route would stay a
+residual with the measured record.
 
 Equality is Python `==` over `model_dump(mode="json")` values, not manifest bytes. `_projection`
 (`workspace_consumers.py:685`) returns `{"kind", "id", "data"}` rows sorted by `(kind, id)`, and
@@ -271,12 +293,14 @@ guard.
   route.
 - The five existing `report-baseline` Scenario rows keep `trace="exact"`
   (`tests/test_full_set_decomposition.py:842-864`, asserted at `:1084`) with 12 reads, 12 parses
-  and 2 document reads against the pinned base, because rows are buffered and emitted in target
-  order. Per-kind projection-event counts apply only to the new projection checks, never to the
-  delivered trace.
+  and 2 document reads against the pinned base. The trace is the ordered document-read,
+  member-read, member-parse, load-manifest and load-document event stream, and it stays exact
+  because streaming the baseline does not change that order. Buffering preserves the output row
+  order, not the trace. Per-kind projection-event counts apply only to the new projection checks,
+  never to the delivered trace.
 - Pin the counters: 2 documents, 2N target reads and parses, N_b baseline reads and parses,
-  2N + N_b total, and projections per the formula. Pin a small N row and the 250 baseline-missing
-  row, with 500 and 499 projections.
+  2N + N_b total, and projections per the formula. Pin a small N row for those totals, the 250
+  identical cell for 500 projections and the 250 baseline-missing cell for 499 projections.
 - Add output parity rows for `--json`, text, `--markdown` and `--json --strict`, with raw byte
   equality and one sha256 per cell. The 250 cells are 161,424 bytes on identical, 161,502 on
   changed, 165,178 on re-keyed, 161,424 on re-pathed and 161,331 on baseline-missing. The 1,000
@@ -292,10 +316,10 @@ documents changes.
 
 | Document | Range | Change |
 | --- | --- | --- |
-| `docs/full-set-decomposition-rfc.md` | 3.6 at `:235-254` | Rewrite the stale sentences at `:239-240` and `:249-254`. The section now says the baseline side is streamed, `baseline_diff` loads the baseline document through `_load_workspace_core` and reads one member at a time, the target set stays live, the read count is 2N + N_b, and the shared index parse remains the residual. |
-| `docs/full-set-decomposition-rfc.md` | 12.4 at `:589-594` | Rewrite the stale sentence at `:591-592`. The record says the baseline side streams while the target stays on the delivered `_loaded` path, so the route keeps the target set and remains a residual. |
+| `docs/full-set-decomposition-rfc.md` | 3.6 at `:235-258` | Rewrite the delivered tense in the opening paragraph and the seam sentence. The section says the baseline side is specified to stream by this RFC, `baseline_diff` loads the baseline document through `_load_workspace_core`, reads and parses one member at a time and projects and compares it, the target set stays live, the read count is 2N + N_b, the delivered route still calls `load_workspace` until the feature lands, and the shared index parse remains the residual. |
+| `docs/full-set-decomposition-rfc.md` | 12.4 at `:593-600` | Rewrite the delivered tense at `:595-597`. The record says the baseline side is specified to stream while the target stays on the delivered `_loaded` path, so the route keeps the target set and remains a residual, and the delivered route still calls `load_workspace` until that feature merges. |
 | `docs/rungraph-workspace.md` | `:364-365` | Keep as written. The route still builds and retains the full target model set, so the full-model residual statement stays accurate. |
-| `docs/scale-measurement.md` | `:470` | Add the clause that the baseline side is streamed while the target stays full-model, so the route keeps the target set and remains a residual. |
+| `docs/scale-measurement.md` | `:470-473` | Add the clause that the baseline side is specified to stream while the target stays full-model, so the route keeps the target set and remains a residual, with the delivered route still calling `load_workspace` until that feature merges. |
 | `docs/report-baseline-rfc.md` | this document | Cross-reference the full-set RFC 3.6 and 12.4 and the scale page, without restating unrelated routes. |
 
 The full-suite counts in `docs/qualification.md` are refreshed after the feature PR merges,
@@ -321,16 +345,20 @@ The order is fixed.
 
 ## 11. Decisions
 
-None. The design is fixed: stream the baseline only, keep the target on `_loaded`, rewrite
-`baseline_diff` in place, preserve 2N + N_b and the match-based projection formula, keep the
-projection outside the per-member catch, compare full JSON-mode values by `(kind, id)`, and keep
-the route a measured residual. No alternative is open for selection.
+None under the stop rule. The design is fixed: stream the baseline only, keep the target on
+`_loaded`, rewrite `baseline_diff` in place, preserve 2N + N_b and the match-based projection
+formula, keep the projection outside the per-member catch, compare full JSON-mode values by
+`(kind, id)`, and keep the route a measured residual. One variant is not taken. Universal
+projection-attempt parity would need a target projection pre-pass, which doubles the target
+projection term to 2N and the projection total to 3N, breaking the 500 and 499 projection pin.
+The stop rule then applies: the route stays a residual with the measured record rather than
+forcing the pre-pass.
 
 ## 12. Non-goals
 
 - No new cap, refusal, refusal text, error code, exit, envelope, timeout or budget.
 - No shared index parse for the baseline equality, and no third target read. The shared index
-  parse stays a residual recorded in the full-set RFC 3.6 and in section 7 of this document.
+  parse stays a residual recorded in the full-set RFC 3.6 and in section 2 of this document.
 - No 300 MiB or 2.5x claim extension to this route at 250 or 1,000, and no admission.
 - No target streaming, no second public loader, no new public dataclass, enum or module export,
   and no public parameter or signature change.
