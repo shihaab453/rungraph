@@ -404,7 +404,7 @@ opt-in scale module carries the near-cap and 1,000-member arms. No delivered ass
   `members: []` case reaches `Workspace._counts` (`workspace.py:246-265`) and refuses with the delivered `invalid
   workspace document: ... a workspace needs at least one member` text and exit 2; the zero-byte file fails earlier,
   at the JSON read, with `workspace document is not valid JSON` and exit 2. Both compare bytes with the base.
-- Five `report --baseline` rows on the delivered residual path: an identical baseline (all `unchanged`, empty lists),
+- Five `report --baseline` rows on the streamed baseline path: an identical baseline (all `unchanged`, empty lists),
   one changed member, a re-keyed baseline (same path, different id), a re-pathed baseline (same id, different path) and
   a baseline-missing member (the baseline member exists but its manifest did not load). Each row compares bytes with
   the base, asserts the status word and asserts `removed_members`.

@@ -2216,23 +2216,48 @@ def _prepare_full_set(spec: dict[str, Any]) -> Plan:
     members = spec.get("members")
     arms = list(spec.get("arms") or ["full"])
     trace = bool(spec.get("trace", True))
+    baseline_root = None
+    if route == "report-baseline":
+        baseline_root = (root / spec["baseline"]).resolve()
     counters = {
         "read_member_manifest": 0,
         "parse_manifest_source": 0,
         "document_reads": 0,
         "projection_calls": 0,
+        "target_reads": 0,
+        "target_parses": 0,
+        "baseline_reads": 0,
+        "baseline_parses": 0,
     }
     real_read = workspace_module.read_member_manifest
     real_parse = manifest_module.parse_manifest_source
     real_document = getattr(workspace_module, "_read_document", None)
     real_projection = getattr(consumers_module, "_projection", None)
 
+    def on_baseline(value) -> bool:
+        """Classify a read root or manifest path against the baseline root."""
+        if baseline_root is None:
+            return False
+        try:
+            path = Path(value).resolve()
+        except (TypeError, OSError, ValueError):
+            return False
+        return path == baseline_root or path.is_relative_to(baseline_root)
+
     def read_member_manifest(*args, **kwargs):
         counters["read_member_manifest"] += 1
+        if on_baseline(args[0] if args else kwargs.get("root")):
+            counters["baseline_reads"] += 1
+        else:
+            counters["target_reads"] += 1
         return real_read(*args, **kwargs)
 
     def parse_manifest_source(*args, **kwargs):
         counters["parse_manifest_source"] += 1
+        if on_baseline(args[0] if args else kwargs.get("path")):
+            counters["baseline_parses"] += 1
+        else:
+            counters["target_parses"] += 1
         return real_parse(*args, **kwargs)
 
     def read_document(*args, **kwargs):
@@ -2488,6 +2513,7 @@ def _prepare_full_set(spec: dict[str, Any]) -> Plan:
 
     def describe(code: int) -> dict[str, Any]:
         output_bytes = output_path.stat().st_size
+        output_sha256 = hashlib.sha256(output_path.read_bytes()).hexdigest()
         output_path.unlink(missing_ok=True)
         if route == "author" and run_root != root:
             shutil.rmtree(run_root, ignore_errors=True)
@@ -2498,6 +2524,7 @@ def _prepare_full_set(spec: dict[str, Any]) -> Plan:
             "arms": arms,
             "exit_code": code,
             "output_bytes": output_bytes,
+            "output_sha256": output_sha256,
             "stages": stage_marks,
             "source_root": imported_package_file(),
         }

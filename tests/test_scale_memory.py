@@ -1598,8 +1598,11 @@ def _record_only_full_set(
         f"baseline {report['baseline_kb']} KiB, peak {report['peak_kb']} KiB, "
         f"delta {report['delta_mb']:.3f} MiB, {report['seconds']:.1f} s, "
         f"exit {facts['exit_code']}, out {facts['output_bytes']} B, "
+        f"sha256 {facts['output_sha256']}, "
         f"reads {facts['read_member_manifest']}, "
         f"parses {facts['parse_manifest_source']}, "
+        f"target {facts['target_reads']}/{facts['target_parses']} r/p, "
+        f"baseline {facts['baseline_reads']}/{facts['baseline_parses']} r/p, "
         f"docs {facts['document_reads']}, source {facts['source_root']}"
     )
     if arms == ("full",):
@@ -1895,18 +1898,24 @@ def test_full_set_baseline_rows(scale_fixtures, variant):
 
 @full_set
 @pytest.mark.parametrize(
-    "variant,output_bytes,projections",
+    "variant,output_bytes,projections,output_sha256",
     [
-        ("identical", 161_424, 500),
-        ("changed", 161_502, 500),
-        ("re-keyed", 165_178, 500),
-        ("re-pathed", 161_424, 500),
-        ("baseline-missing", 161_331, 499),
+        # One-run pins, not bounds: the exact stdout digests from one run each.
+        ("identical", 161_424, 500,
+         "3416a56dc9a7f53e44efdcf39ee163fd81d428c1c69df4ae03b7dff590960343"),
+        ("changed", 161_502, 500,
+         "cf560371a49a1d50b0239ec8f2e891e61ab54b6333ccf2a5d08b2bd39ed91a6a"),
+        ("re-keyed", 165_178, 500,
+         "958540e236bef1506563244d5fd0822752489ce8ac371264c00e5a6fa600785a"),
+        ("re-pathed", 161_424, 500,
+         "3517e677750937ec55d3ccfa6ddb8bb146ea2acd7d5d6a8f85c4f453aadb21ef"),
+        ("baseline-missing", 161_331, 499,
+         "b237368514c30455d2cae575d15d351f34e5cf6efa3fece4dfed395bcf5676d4"),
     ],
     ids=["identical", "changed", "re-keyed", "re-pathed", "baseline-missing"],
 )
 def test_full_set_baseline_250_rows(
-    scale_fixtures, variant, output_bytes, projections
+    scale_fixtures, variant, output_bytes, projections, output_sha256
 ):
     """The 250 heavy cells: 2N + N_b counters, match-counted projections, bytes."""
     root = scale_fixtures.discover_root(
@@ -1930,8 +1939,13 @@ def test_full_set_baseline_250_rows(
     )
     assert facts["exit_code"] == 0, facts
     assert facts["output_bytes"] == output_bytes, facts
+    assert facts["output_sha256"] == output_sha256, facts
     assert facts["read_member_manifest"] == 750, facts
     assert facts["parse_manifest_source"] == 750, facts
+    assert facts["target_reads"] == 500, facts
+    assert facts["target_parses"] == 500, facts
+    assert facts["baseline_reads"] == 250, facts
+    assert facts["baseline_parses"] == 250, facts
     assert facts["document_reads"] == 2, facts
     assert facts["projection_calls"] == projections, facts
     assert report["seconds"] <= 300, report
@@ -1946,7 +1960,8 @@ def test_full_set_baseline_1000_completion(scale_fixtures):
     exits 0, and the pinned CLI exit itself is unconfirmed. This row records
     one completion at 1,401.38 MiB delta and 120.3 s in the prototype, under
     the 2,441.4 MiB ceiling and the 300 s operation deadline. It fails if the
-    deadline is exceeded and it never asserts a peak budget.
+    deadline is exceeded and it asserts the 2,441.4 MiB address-space ceiling,
+    not a per-route memory budget.
     """
     root = scale_fixtures.discover_root(
         "full-set-baseline-1000-identical",
@@ -1973,8 +1988,17 @@ def test_full_set_baseline_1000_completion(scale_fixtures):
     )
     assert facts["exit_code"] == 0, facts
     assert facts["output_bytes"] == 644_424, facts
+    # One-run pin, not a bound: the exact stdout digest from one completion.
+    assert (
+        facts["output_sha256"]
+        == "dfd38722be908748f0d7b90fc48987eb9675e16e21a0aeebc40a3cab3c5fc602"
+    ), facts
     assert facts["read_member_manifest"] == 3_000, facts
     assert facts["parse_manifest_source"] == 3_000, facts
+    assert facts["target_reads"] == 2_000, facts
+    assert facts["target_parses"] == 2_000, facts
+    assert facts["baseline_reads"] == 1_000, facts
+    assert facts["baseline_parses"] == 1_000, facts
     assert facts["document_reads"] == 2, facts
     assert facts["projection_calls"] == 2_000, facts
     assert report["peak_kb"] / 1024 <= 2_441.4, report

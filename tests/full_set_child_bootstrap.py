@@ -104,6 +104,7 @@ def install() -> dict:
         "load_manifest": 0,
         "document_reads": 0,
         "projection_calls": 0,
+        "projection_rows": 0,
         "trace": [],
         "package_file": str(Path(runevidence.__file__).resolve()),
         "mismatch_manifest": os.environ.get(MISMATCH_ENV) or "",
@@ -224,7 +225,9 @@ def install() -> dict:
 
         def projection(manifest):
             counts["projection_calls"] += 1
-            return real_projection(manifest)
+            rows = real_projection(manifest)
+            counts["projection_rows"] += len(rows)
+            return rows
 
         consumers_module._projection = projection
     return counts
