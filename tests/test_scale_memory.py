@@ -1920,6 +1920,8 @@ def test_full_set_baseline_250_rows(
         route="report-baseline",
         members=250,
         baseline="baseline",
+        # tracemalloc stays off on the 250 cells: the delta is resident memory, per the memo.
+        trace=False,
         prepare_budget_s=300,
         operation_deadline_s=300,
     )

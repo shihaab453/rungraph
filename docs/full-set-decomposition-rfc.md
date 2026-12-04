@@ -234,8 +234,8 @@ document, refusal, with zero `read_member_manifest`; base is document, N member 
 
 ### 3.6 The `report --baseline` residual
 
-`report --baseline` streams its baseline side, delivered by `docs/report-baseline-rfc.md`, and remains a residual
-because the target set stays live. `cmd_report` keeps the delivered `_loaded` call plus
+`report --baseline` streams its baseline side as specified by `docs/report-baseline-rfc.md`, and remains a
+residual because the target set stays live. `cmd_report` keeps the delivered `_loaded` call plus
 `report_data(loaded, ..., baseline_root=)`, not the index. `baseline_diff` loads the baseline document through
 `_load_workspace_core` under the delivered existence guard and `WorkspaceError` swallow, then reads and parses one
 baseline member at a time through `_streamed_manifests`, and projects and compares it as it arrives, so the second
@@ -591,8 +591,8 @@ codes are unchanged, and the second stale check under the lock stays.
 
 ### 12.4 Residuals
 
-`docs/report-baseline-rfc.md` delivered the streamed baseline side of `report --baseline`, and the target stays on
-the delivered `_loaded` path, so the route keeps its whole-object projection equality and its 2N + N_b read count.
+`report --baseline` streams its baseline side as specified by `docs/report-baseline-rfc.md`, and the target stays
+on the delivered `_loaded` path, so the route keeps its whole-object projection equality and its 2N + N_b read count.
 The target set stays live, so the route remains a residual.
 `graph --detail --format json` remains on the delivered `_loaded` path
 because it dumps every field of every object. The object-dense regime remains a residual shape. No indexed variant of
