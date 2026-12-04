@@ -234,10 +234,14 @@ document, refusal, with zero `read_member_manifest`; base is document, N member 
 
 ### 3.6 The `report --baseline` residual
 
-`report --baseline` is pre-declared as a residual. When `--baseline` is set, `cmd_report` keeps the delivered
-`_loaded` call plus `report_data(loaded, ..., baseline_root=)`, not the index. `baseline_diff`
-(`workspace_consumers.py:509-585`) is unchanged, including the `WorkspaceError` swallow at `:521-523` and the
-existence guard at `:518`, and no indexed baseline-diff variant is added.
+`report --baseline` remains a residual. `docs/report-baseline-rfc.md` specifies streaming the baseline side, with the
+implementation landing in that RFC's feature PR; until that PR merges, the delivered route still calls
+`load_workspace`. As specified, `cmd_report` keeps the delivered `_loaded` call plus
+`report_data(loaded, ..., baseline_root=)`, not the index. `baseline_diff` loads the baseline document through
+`_load_workspace_core` under the delivered existence guard and `WorkspaceError` swallow, then reads and parses one
+baseline member at a time through `_streamed_manifests`, and projects and compares it in `baseline_diff`, so the second
+model set is never live. The target set stays live because whole-object equality reads `item.manifest` from it. No
+indexed baseline-diff variant and no second baseline-diff body are added.
 
 Three reasons make it a residual. First, whole-object equality compares `_projection` dumps on both sides, so sharing
 the index parse would retain one full projection per member, 1.321 MiB each, about 1.29 GiB at 1,000 members
@@ -249,9 +253,9 @@ plus the baseline load, not 3N, because the baseline count need not equal the ta
 The shared core interface keeps the key order without a post-hoc assignment. `_report_data_core` takes a `baseline`
 keyword value and places it inline in the envelope literal at the delivered position, between `check_policy` and
 `members`; the value is computed before the core is called. `report_data` keeps its public signature and computes
-`baseline_diff(loaded, baseline_root)` above the call, so the delivered path is unchanged and the key order is the
-delivered one. The core never sees a baseline root, so an index view cannot reach it silently. Section 6 pins five
-baseline fixtures on this residual path.
+`baseline_diff(loaded, baseline_root)` above the call, so the envelope and key order are the delivered ones. The core
+never sees a baseline root, so an index view cannot reach it silently. Section 6 will pin five baseline fixtures on
+this streamed route once the feature lands.
 
 ### 3.7 Forbidden shapes
 
@@ -588,8 +592,10 @@ codes are unchanged, and the second stale check under the lock stays.
 
 ### 12.4 Residuals
 
-`report --baseline` remains on the delivered `_loaded` plus `report_data(..., baseline_root=)` path, with its whole-object
-projection equality and its 2N + N_b read count. `graph --detail --format json` remains on the delivered `_loaded` path
+`docs/report-baseline-rfc.md` specifies that `report --baseline` streams its baseline side while the target stays on
+the delivered `_loaded` path, so it keeps its whole-object projection equality and its 2N + N_b read count. The
+feature PR implements that design; until it merges, the delivered route still calls `load_workspace`. The target set
+stays live, so the route remains a residual. `graph --detail --format json` remains on the delivered `_loaded` path
 because it dumps every field of every object. The object-dense regime remains a residual shape. No indexed variant of
 either path was added.
 
