@@ -455,9 +455,11 @@ routes rest on the three-run medians above; no route is admitted on the earlier 
 
 ### V8: full-set decomposition (opt-in)
 
-These 48 nodes were added with the full-set decomposition
-([`docs/full-set-decomposition-rfc.md`](full-set-decomposition-rfc.md) sections 6 and 7). Every row is
-scale-marked. The 47 rows behind the guard are skipped unless `RUNEVIDENCE_SCALE_FULL_SET=1` is set;
+These 54 nodes are the full-set decomposition family: the 48 added with the decomposition
+([`docs/full-set-decomposition-rfc.md`](full-set-decomposition-rfc.md) sections 6 and 7) plus the
+five 250-member rows and the 1,000-member completion added by the streamed report --baseline
+feature. Every row is scale-marked. The 53 rows behind the guard are skipped unless
+`RUNEVIDENCE_SCALE_FULL_SET=1` is set;
 every measurement row among them is record-only except the five admitted 250-member cells below, and
 the remaining node asserts the RFC 7.2 band formula and measures nothing. A measurement row never
 calls `_assert_report` and never reads `PEAK_BUDGET_MB` or `RATIO_BUDGET`, so no full-set row asserts
@@ -689,7 +691,7 @@ The 19 row-route rows of V7 are a third opt-in set under `RUNEVIDENCE_SCALE_ROW_
 Each has a 220 s or 280 s child allowance and is outside the 3,770 s default allocation, so
 the default selection and the 80-minute advisory job are unchanged.
 
-The 48 full-set nodes of V8 are a fourth opt-in set: 47 rows behind the
+The 54 full-set nodes are a fourth opt-in set: 53 rows behind the
 `RUNEVIDENCE_SCALE_FULL_SET=1` guard and one band-formula node that measures nothing. The
 1,000-member rows use a 900 s preparation budget and a 300 s operation deadline, and the
 smaller arms use a 120 s operation deadline, so they are also outside the 3,770 s default

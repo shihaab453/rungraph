@@ -39,14 +39,14 @@ platform bounds, F3 and B6, listed under Limitations.
 
 ## Verification evidence
 
-- **Full suite**: 7,818 passed, 167 skipped, 230 deselected and 7 subtests on Python 3.12 with
+- **Full suite**: 7,847 passed, 167 skipped, 236 deselected and 7 subtests on Python 3.12 with
   all three differential bases active; the local run at the final head also matches the CI
-  ubuntu 3.10 latest count. The default suite deselects the 230 `scale` nodes: 23 earlier scale
+  ubuntu 3.10 latest count. The default suite deselects the 236 `scale` nodes: 23 earlier scale
   nodes, 10 discover preflight nodes, 18 declared-load nodes, 6 declared-db nodes, 19 row-route
-  nodes, 48 full-set nodes, 7 single-pass nodes, 2 write-side cap nodes, 90 full-set base arm
-  nodes and 7 pre-cap read nodes, 230 in total.
-  The last Python 3.10 minimum-deps run with pydantic 2.6.4 recorded 7,815 passed, 170 skipped,
-  230 deselected and 7 subtests; the CI ubuntu 3.14 latest run also recorded 7,815 / 170 / 230.
+  nodes, 54 full-set nodes, 7 single-pass nodes, 2 write-side cap nodes, 90 full-set base arm
+  nodes and 7 pre-cap read nodes, 236 in total.
+  The last Python 3.10 minimum-deps run with pydantic 2.6.4 recorded 7,844 passed, 170 skipped,
+  236 deselected and 7 subtests; the CI ubuntu 3.14 latest run also recorded 7,844 / 170 / 236.
 - **Scale and memory (advisory)**: `tests/test_scale_memory.py` measures peak additional resident
   memory and wall time for an exact 128 MiB TensorBoard snapshot, its 128 MiB + 1 refusal, an exact
   50 MiB CSV snapshot and its +1 refusal, 10,000 TensorBoard results, a 16 MiB workspace document
@@ -61,12 +61,12 @@ platform bounds, F3 and B6, listed under Limitations.
   heavy and tiny fixtures, are opt-in and record-only under `RUNEVIDENCE_SCALE_ROW_ROUTE=1`.
   The `stats`, `leaderboard` and `compare` rows carry three-run median reductions, each inside
   the 8 MiB control band, and no row asserts or claims a bound.
-  The 48 full-set nodes, `validate`, `report` without `--baseline`, `impact`, non-detail
-  `graph`, the `_author` patch, the two residuals and the heavy, padded, rich-object, near-cap
-  and small failed/duplicate fixtures, are scale-marked. The 47 rows behind the guard are
-  opt-in under `RUNEVIDENCE_SCALE_FULL_SET=1`, the measurement rows among them are
-  record-only, and the remaining node checks the band formula only. No full-set row asserts a
-  peak or ratio bound.
+  The 54 full-set nodes, `validate`, `report` without `--baseline`, `impact`, non-detail
+  `graph`, the `_author` patch, the two residuals and the heavy, padded, rich-object, near-cap,
+  small failed/duplicate and streamed baseline fixtures, are scale-marked. The 53 rows behind
+  the guard are opt-in under `RUNEVIDENCE_SCALE_FULL_SET=1`, the measurement rows among them
+  are record-only, and the remaining node checks the band formula only. No full-set row
+  asserts a peak or ratio bound.
   `docs/scale-measurement.md` records the method,
   its Linux-only limit and the budgets (F4 acceptance: `docs/product-completion.md:129`). The
   vectors run in the separate advisory `scale memory` job, not in the default suite.

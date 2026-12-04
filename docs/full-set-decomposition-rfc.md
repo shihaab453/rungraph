@@ -605,7 +605,8 @@ deselected and 7 subtests. The last Python 3.10 run with pydantic 2.6.4 recorded
 deselected. The 124 scale nodes are 23 earlier scale, 10 discover preflight, 18 declared-load, 6 declared-db, 19
 row-route and 48 full-set.
 
-The 48 full-set nodes are scale-marked. The 47 rows behind the guard are opt-in under
+The 54 full-set nodes are scale-marked. Six of them are the streamed report --baseline rows added
+after this section's measurement. The 53 rows behind the guard are opt-in under
 `RUNEVIDENCE_SCALE_FULL_SET=1`; the measurement rows among them are record-only, and the remaining
 node asserts the section 7.2 band formula and measures nothing. No full-set row asserts a peak or
 ratio bound.
