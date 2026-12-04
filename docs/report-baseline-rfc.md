@@ -178,10 +178,12 @@ fixtures sit outside that scope. An absent baseline document takes the existence
 route records 1 document read, 2 target reads and parses, 0 baseline reads and parses, and every
 target is `added`. A four-member fixture with one invalid target exits 1 with 7 target reads and
 parses against the 8 that 2N implies, and 4 baseline reads and parses. The counters are attempts,
-not completions: each increments at entry, before the read or parse runs, so a parse that raises
-still counts. Reads and parse attempts therefore diverge only when a read fails before its parse
-counter is incremented. The 1,000 baseline cells record a median 720 baseline read attempts and
-719 baseline parse attempts, and the 720th read failed before its parse counter was incremented.
+not completions: each increments before the corresponding operation, so an operation that raises
+still counts. The parse wrapper resolves and classifies the path before its counter increments, so
+a classification `MemoryError` can produce a gap as well as a read that fails first. The 1,000
+baseline cells record a median 720 baseline read attempts and 719 baseline parse attempts; the
+720th read had no corresponding parse increment, and the recorded runs do not establish whether
+the read or the classification failed.
 
 | Counter | Formula | 250 | 1,000 |
 | --- | ---: | ---: | ---: |
@@ -198,10 +200,11 @@ result), so N projections emit 3N rows; a fourth object, for example one `eviden
 4N rows. The measured control took 2 projections and 8 rows on the four-object fixture, against 6
 rows on the three-object fixture by 3N arithmetic. Both routes must match on both fixtures. The
 same symbols also appear as counter sums, and they are distinct. At equal size, with N_b = N,
-2N + N_b is 3N, and the 4N read shorthand adds the index parse plus a manifest reparse on top.
-The shorthand is not a general route formula: with one target and two baseline members the
-delivered route records four reads under 2N + N_b. This route adds neither the index parse nor
-the reparse.
+2N + N_b is 3N. The 4N read shorthand is the index parse plus a manifest reparse on top of the
+2N target load and check pass, so 2N + N + N = 4N at equal size. This route adds neither the
+index parse nor the reparse, so its member reads are 2N + N_b, which is 3N only when N_b = N.
+The shorthand is not a general route formula: with one target and three baseline members the
+delivered route records five reads under 2N + N_b, not the 4 that 4N = 4 would give.
 
 ## 5. Failure order and equality
 
@@ -312,8 +315,9 @@ guard.
 - Add output parity rows for `--json`, text, `--markdown` and `--json --strict`, with raw byte
   equality and one sha256 per cell. The 250 cells are 161,424 bytes on identical, 161,502 on
   changed, 165,178 on re-keyed, 161,424 on re-pathed and 161,331 on baseline-missing. The 1,000
-  cell is the new completion row at 644,424 bytes, because the delivered route exits 6 there and
-  has no delivered parity row.
+  cell is the new completion row at 644,424 bytes, because the delivered route records the
+  measurement wrapper's exit 6 there when it catches `MemoryError`, with the pinned CLI process
+  exit unconfirmed, and has no delivered parity row.
 - The 1,000 completion row records 3,000 reads and parses, 2 document reads, 2,000 projections,
   644,424 bytes, exit 0, peak and seconds, and fails if the 300 s deadline is exceeded.
 
