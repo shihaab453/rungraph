@@ -239,6 +239,25 @@ def _base_is_present(base: str) -> bool:
     return _git("cat-file", "-e", f"{base}^{{commit}}").returncode == 0
 
 
+def _citation_lines(
+    source: list[str], token: str, lineno: int
+) -> tuple[bool, list[int], bool]:
+    """Compare one `token` at `path:line` citation against the base blob.
+
+    Returns `(compared, located, out_of_range)`. `compared` is False only when the
+    base does not contain the token anywhere, so there is nothing to judge. A line
+    outside the base file is not a pass: a line past the end usually came from a
+    newer, longer revision, and line 0 would otherwise read the last line. When
+    the token is present elsewhere the citation is reported as stale.
+    """
+    if 1 <= lineno <= len(source) and token in source[lineno - 1]:
+        return True, [], False
+    located = [number + 1 for number, line in enumerate(source) if token in line]
+    if not located:
+        return False, [], False
+    return True, located, not 1 <= lineno <= len(source)
+
+
 class _BaseTree:
     """Read blobs from one declared base commit, resolving bare file names."""
 
@@ -268,7 +287,9 @@ def test_doc_citations_resolve_at_declared_base():
     """A `token` at `path:line` must name a token on that line of the declared base.
 
     A token that exists on another line of the base is a stale citation: the
-    prose was written against a different revision. Accepted exceptions live in
+    prose was written against a different revision. A cited line outside the base
+    file, including line 0, is stale for the same reason and is never a pass.
+    Accepted exceptions live in
     tests/data/doc-citation-baseline.json; each added entry needs a reason and a
     recorded panel approval. The test prints how many citations it compared and
     skips when the covered documents contain none, so a resolved document with
@@ -301,18 +322,24 @@ def test_doc_citations_resolve_at_declared_base():
             if real is None:
                 continue
             source = tree.blob(real)
-            if source is None or lineno > len(source):
+            if source is None:
                 continue
-            if token in source[lineno - 1]:
-                checked += 1
-                continue
-            located = [number + 1 for number, line in enumerate(source) if token in line]
-            if not located:
+            compared, located, out_of_range = _citation_lines(source, token, lineno)
+            if not compared:
                 continue
             checked += 1
+            if not located:
+                continue
             docline = text[: match.start()].count("\n") + 1
             key = f"{doc.relative_to(REPO)}|{real}|{token}|{lineno}"
             if key in baseline:
+                continue
+            if out_of_range:
+                stale.append(
+                    f"{doc.relative_to(REPO)}:{docline}: {token!r} cited at "
+                    f"{real}:{lineno}, but base {base[:7]} has {len(source)} lines "
+                    f"and the token at {located[:3]}"
+                )
                 continue
             stale.append(
                 f"{doc.relative_to(REPO)}:{docline}: {token!r} cited at {real}:{lineno}, "
@@ -339,3 +366,33 @@ def test_doc_citations_resolve_at_declared_base():
         "stale citations against a declared base; cite the line in the declared "
         "base, or the symbol name:\n" + "\n".join(stale)
     )
+
+
+@pytest.mark.parametrize(
+    ("token", "lineno", "compared", "out_of_range"),
+    [
+        ("target()", 2, True, False),
+        ("target()", 1, True, False),
+        ("target()", 0, True, True),
+        ("target()", -1, True, True),
+        ("target()", 4, True, True),
+        ("target()", 99_999, True, True),
+        ("absent()", 2, False, False),
+        ("absent()", 0, False, False),
+    ],
+)
+def test_citation_line_must_be_inside_the_base(
+    token: str, lineno: int, compared: bool, out_of_range: bool
+) -> None:
+    """A line outside the base file is stale, not a silent pass.
+
+    A line past the end is what a citation copied from a newer, longer revision
+    looks like against an older base; line 0 would otherwise index the last line
+    of the file through Python's negative indexing.
+    """
+    source = ["alpha", "target()", "gamma"]
+    got_compared, located, got_out_of_range = _citation_lines(source, token, lineno)
+    assert got_compared is compared
+    assert got_out_of_range is out_of_range
+    if compared:
+        assert located == ([] if lineno == 2 else [2])
