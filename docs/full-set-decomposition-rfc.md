@@ -254,8 +254,8 @@ The shared core interface keeps the key order without a post-hoc assignment. `_r
 keyword value and places it inline in the envelope literal at the delivered position, between `check_policy` and
 `members`; the value is computed before the core is called. `report_data` keeps its public signature and computes
 `baseline_diff(loaded, baseline_root)` above the call, so the envelope and key order are the delivered ones. The core
-never sees a baseline root, so an index view cannot reach it silently. Section 6 pins five baseline fixtures on this
-streamed route.
+never sees a baseline root, so an index view cannot reach it silently. Section 6 will pin five baseline fixtures on
+this streamed route once the feature lands.
 
 ### 3.7 Forbidden shapes
 

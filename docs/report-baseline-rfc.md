@@ -32,7 +32,7 @@ together at the peak, so the route costs about two model sets.
 | One-set indexed `report` delta | 4.72 MiB | 10.73 MiB |
 | One-set indexed `report` absolute | 40.66 MiB | 46.76 MiB |
 | Target set, full-model load probe | 349.20 MiB | 1,391.80 MiB |
-| Baseline phase | 250 reads and parses | median 720 reads and 719 parses |
+| Baseline phase | 250 reads and parses | median 720 read attempts and 719 parse attempts |
 | Outcome | completes | `MemoryError`, measurement-wrapper exit 6, no stdout |
 
 The 1,000 one-set cells are three-run medians on two shapes: heavy is 10.73 MiB delta and
@@ -45,7 +45,7 @@ not two: removing the baseline set leaves about 353.72 MiB at 250, not the 4.72 
 one-set indexed route.
 
 At 1,000 heavy members the target phase finishes 2,000 reads and 2,000 parses, and the baseline
-phase stops at a median 720 reads and 719 parses. The child raises `MemoryError` at a 2,394.38
+phase stops at a median 720 read attempts and 719 parse attempts. The child raises `MemoryError` at a 2,394.38
 MiB delta and 2,430.33 MiB absolute, under the 2,441.4 MiB ceiling, with exit 6 and no stdout.
 The exit 6 is the measurement wrapper's recorded outcome when it catches `MemoryError`; the
 pinned CLI process exit itself is unconfirmed. The directional two-set figure is
@@ -94,6 +94,7 @@ is folded into this unit.
    (`workspace.py:474`) under the delivered existence guard and `WorkspaceError` swallow:
 
    ```python
+   base_root = baseline_root
    base_doc, base_members = None, {}
    if (baseline_root / WORKSPACE_FILENAME).exists():
        try:
@@ -102,8 +103,9 @@ is folded into this unit.
            base_doc, base_members = None, {}
    ```
 
-   The initialization keeps `base_doc` and `base_members` bound when the baseline document is
-   absent, so that row reports every target as `added` instead of raising `UnboundLocalError`.
+   The initialization keeps `base_root`, `base_doc` and `base_members` bound when the baseline
+   document is absent or the core raises `WorkspaceError`, so that row reports every target as
+   `added` instead of raising `UnboundLocalError`.
    The core reads the baseline document once and applies the cap, decode, validate and resolve,
    which is the second document read. Look up `_load_workspace_core` at call time from
    `.workspace` and do not bind it at module top. The scale harness wraps that module attribute,
@@ -175,9 +177,11 @@ reads and parses in total, and projections per the formula. N and N_b need not b
 fixtures sit outside that scope. An absent baseline document takes the existence guard, so the
 route records 1 document read, 2 target reads and parses, 0 baseline reads and parses, and every
 target is `added`. A four-member fixture with one invalid target exits 1 with 7 target reads and
-parses against the 8 that 2N implies, and 4 baseline reads and parses. Reads and parse attempts
-diverge only when a parse raises before it completes: the 1,000 baseline cells record a median 720
-baseline reads and 719 completed parses, and the 720th attempt is the one that raises `MemoryError`.
+parses against the 8 that 2N implies, and 4 baseline reads and parses. The counters are attempts,
+not completions: each increments at entry, before the read or parse runs, so a parse that raises
+still counts. Reads and parse attempts therefore diverge only when a read fails before its parse
+counter is incremented. The 1,000 baseline cells record a median 720 baseline read attempts and
+719 baseline parse attempts, and the 720th read failed before its parse counter was incremented.
 
 | Counter | Formula | 250 | 1,000 |
 | --- | ---: | ---: | ---: |
@@ -193,9 +197,11 @@ object in `(kind, id)` order. The canonical heavy manifest has 3 objects (projec
 result), so N projections emit 3N rows; a fourth object, for example one `evidence` record, emits
 4N rows. The measured control took 2 projections and 8 rows on the four-object fixture, against 6
 rows on the three-object fixture by 3N arithmetic. Both routes must match on both fixtures. The
-same symbols also appear as counter sums, and they are distinct: 2N + N_b is 3N only when N_b = N,
-and a 4N read counter would need the index parse plus a manifest reparse on top of the 2N load
-and check pass. This route adds neither.
+same symbols also appear as counter sums, and they are distinct. At equal size, with N_b = N,
+2N + N_b is 3N, and the 4N read shorthand adds the index parse plus a manifest reparse on top.
+The shorthand is not a general route formula: with one target and two baseline members the
+delivered route records four reads under 2N + N_b. This route adds neither the index parse nor
+the reparse.
 
 ## 5. Failure order and equality
 
@@ -221,9 +227,10 @@ The read prefix differs and is recorded, not asserted. The delivered route parse
 member before the failing projection, while the streamed route stops at the failing member. The
 pinned property is the projection attempt count, which is what the failure-order rows compare.
 Universal projection-attempt parity is not required. If it were, a target projection pre-pass
-would double the target projection term to 2N and the projection total to 3N, breaking the 500
-and 499 projection pin; the stop rule of section 11 would then apply, and the route would stay a
-residual with the measured record.
+would double the target projection term to 2N and break both pinned totals. The identical cell
+would rise from 500 to 3N, 750 at 250 members. The baseline-missing cell would rise from 499 to
+3N - 1, 749 at 250 members. The stop rule of section 11 would then apply, and the route would stay
+a residual with the measured record.
 
 Equality is Python `==` over `model_dump(mode="json")` values, not manifest bytes. `_projection`
 (`workspace_consumers.py:685`) returns `{"kind", "id", "data"}` rows sorted by `(kind, id)`, and
@@ -293,11 +300,12 @@ guard.
   route.
 - The five existing `report-baseline` Scenario rows keep `trace="exact"`
   (`tests/test_full_set_decomposition.py:842-864`, asserted at `:1084`) with 12 reads, 12 parses
-  and 2 document reads against the pinned base. The trace is the ordered document-read,
-  member-read, member-parse, load-manifest and load-document event stream, and it stays exact
-  because streaming the baseline does not change that order. Buffering preserves the output row
-  order, not the trace. Per-kind projection-event counts apply only to the new projection checks,
-  never to the delivered trace.
+  and 2 document reads against the pinned base. The trace is the ordered event stream over four
+  harness kinds: `_read_document` for the document read, `read_member_manifest` for the member
+  read, `parse_manifest_source` for the member parse, and `load_manifest`. `_read_document` is the
+  sole document event. The trace stays exact because streaming the baseline does not change that
+  order. Buffering preserves the output row order, not the trace. Per-kind projection-event counts
+  apply only to the new projection checks, never to the delivered trace.
 - Pin the counters: 2 documents, 2N target reads and parses, N_b baseline reads and parses,
   2N + N_b total, and projections per the formula. Pin a small N row for those totals, the 250
   identical cell for 500 projections and the 250 baseline-missing cell for 499 projections.
@@ -317,7 +325,7 @@ documents changes.
 | Document | Range | Change |
 | --- | --- | --- |
 | `docs/full-set-decomposition-rfc.md` | 3.6 at `:235-258` | Rewrite the delivered tense in the opening paragraph and the seam sentence. The section says the baseline side is specified to stream by this RFC, `baseline_diff` loads the baseline document through `_load_workspace_core`, reads and parses one member at a time and projects and compares it, the target set stays live, the read count is 2N + N_b, the delivered route still calls `load_workspace` until the feature lands, and the shared index parse remains the residual. |
-| `docs/full-set-decomposition-rfc.md` | 12.4 at `:593-600` | Rewrite the delivered tense at `:595-597`. The record says the baseline side is specified to stream while the target stays on the delivered `_loaded` path, so the route keeps the target set and remains a residual, and the delivered route still calls `load_workspace` until that feature merges. |
+| `docs/full-set-decomposition-rfc.md` | 12.4 at `:593-600` | Rewrite the delivered tense at `:595-598`. The record says the baseline side is specified to stream while the target stays on the delivered `_loaded` path, so the route keeps the target set and remains a residual, and the delivered route still calls `load_workspace` until that feature merges. |
 | `docs/rungraph-workspace.md` | `:364-365` | Keep as written. The route still builds and retains the full target model set, so the full-model residual statement stays accurate. |
 | `docs/scale-measurement.md` | `:470-473` | Add the clause that the baseline side is specified to stream while the target stays full-model, so the route keeps the target set and remains a residual, with the delivered route still calling `load_workspace` until that feature merges. |
 | `docs/report-baseline-rfc.md` | this document | Cross-reference the full-set RFC 3.6 and 12.4 and the scale page, without restating unrelated routes. |
@@ -350,9 +358,10 @@ None under the stop rule. The design is fixed: stream the baseline only, keep th
 formula, keep the projection outside the per-member catch, compare full JSON-mode values by
 `(kind, id)`, and keep the route a measured residual. One variant is not taken. Universal
 projection-attempt parity would need a target projection pre-pass, which doubles the target
-projection term to 2N and the projection total to 3N, breaking the 500 and 499 projection pin.
-The stop rule then applies: the route stays a residual with the measured record rather than
-forcing the pre-pass.
+projection term to 2N and breaks both pinned totals: the identical cell rises from 500 to 3N, 750
+at 250 members, and the baseline-missing cell rises from 499 to 3N - 1, 749 at 250 members. The
+stop rule then applies: the route stays a residual with the measured record rather than forcing
+the pre-pass.
 
 ## 12. Non-goals
 
