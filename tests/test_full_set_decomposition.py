@@ -1283,17 +1283,20 @@ def _side_counts(result: Result, directory: Path) -> tuple[int, int, int, int]:
 
 
 def _stdout_sha256(result: Result, directory: Path) -> str:
-    """The stdout digest with the per-run fixture path normalised.
+    """The stdout digest with the per-run fixture path and line endings normalised.
 
     The text report prints the absolute baseline path, which changes with the
-    pytest temporary directory, so the baseline root is replaced by a stable
-    token before hashing. The JSON and markdown cells carry no such path, so
-    their bytes hash unchanged.
+    pytest temporary directory, so that path is replaced by a stable token
+    before hashing. CPython's Windows text layer also rewrites every ``\\n`` to
+    ``\\r\\n``, so the digest normalises CRLF on Windows, as the single-pass
+    rows do. The JSON and markdown cells carry no baseline path.
     """
-    baseline_root = (directory / "fixture" / "baseline").resolve()
-    payload = result.stdout.replace(
-        os.fspath(baseline_root).encode(), b"<baseline>"
-    )
+    payload = result.stdout
+    if os.name == "nt":
+        payload = payload.replace(b"\r\n", b"\n")
+    baseline_root = directory / "fixture" / "baseline"
+    for candidate in {os.fspath(baseline_root), os.fspath(baseline_root.resolve())}:
+        payload = payload.replace(candidate.encode(), b"<baseline>")
     return hashlib.sha256(payload).hexdigest()
 
 
