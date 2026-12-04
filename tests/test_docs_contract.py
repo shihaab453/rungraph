@@ -2,14 +2,37 @@
 
 from __future__ import annotations
 
+import json
 import re
+import subprocess
 from pathlib import Path
+
+import pytest
 
 from runevidence.migrate import TARGET_VERSIONS
 
 REPO = Path(__file__).resolve().parents[1]
 README = (REPO / "README.md").read_text(encoding="utf-8")
 GUIDE = (REPO / "docs" / "tensorboard-guide.md").read_text(encoding="utf-8")
+
+# Accepted stale citations, as `doc|path|token|line` keys. An entry is an
+# exception, not a fix: adding one needs a reason and a recorded panel approval.
+DOC_CITATION_BASELINE = REPO / "tests" / "data" / "doc-citation-baseline.json"
+
+# How a design page names the commit its `path:line` claims are true in.
+DOC_BASE_PATTERNS = (
+    r"written against `main` at\s+`([0-9a-f]{7,40})`",
+    r"based on (?:the )?source(?: review)? of `main` at\s+`([0-9a-f]{7,40})`",
+    r"(?i)base `main` at\s+`([0-9a-f]{7,40})`",
+    r"(?i)base `main` `([0-9a-f]{7,40})`",
+    r"declared `([0-9a-f]{7,40})` base",
+    r"`main` at\s+`([0-9a-f]{7,40})`",
+)
+
+# `token` at `path:line`: the token is expected on that line of the base blob.
+DOC_CITATION = re.compile(
+    r"`([^`]+)`\s+at\s+`([\w./-]+\.(?:py|yml|yaml|json|md)):(\d+)`"
+)
 
 PAGES = {
     "0.5": "schema-0.5-tensorboard.md",
@@ -189,3 +212,113 @@ def test_qualification_and_completion_documents_stay_distinct():
     assert "## Capability status" in qualification
     assert "## 2. Capability matrix" in completion
     assert qualification != completion
+
+
+def _git(*args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ("git", *args), cwd=REPO, capture_output=True, text=True, check=False
+    )
+
+
+def _declared_base(text: str) -> str | None:
+    for pattern in DOC_BASE_PATTERNS:
+        match = re.search(pattern, text)
+        if match:
+            return match.group(1)
+    return None
+
+
+def _base_is_present(base: str) -> bool:
+    return _git("cat-file", "-e", f"{base}^{{commit}}").returncode == 0
+
+
+class _BaseTree:
+    """Read blobs from one declared base commit, resolving bare file names."""
+
+    def __init__(self, base: str) -> None:
+        self.base = base
+        self._listing: list[str] | None = None
+        self._blobs: dict[str, list[str] | None] = {}
+
+    def blob(self, path: str) -> list[str] | None:
+        if path not in self._blobs:
+            shown = _git("show", f"{self.base}:{path}")
+            self._blobs[path] = shown.stdout.splitlines() if shown.returncode == 0 else None
+        return self._blobs[path]
+
+    def resolve(self, path: str) -> str | None:
+        if self.blob(path) is not None:
+            return path
+        if self.blob(f"src/runevidence/{path}") is not None:
+            return f"src/runevidence/{path}"
+        if self._listing is None:
+            self._listing = _git("ls-tree", "-r", "--name-only", self.base).stdout.splitlines()
+        matches = [entry for entry in self._listing if entry.endswith("/" + path)]
+        return matches[0] if len(matches) == 1 else None
+
+
+def test_doc_citations_resolve_at_declared_base():
+    """A `token` at `path:line` must name a token on that line of the declared base.
+
+    A token that exists on another line of the base is a stale citation: the
+    prose was written against a different revision. Accepted exceptions live in
+    tests/data/doc-citation-baseline.json; each added entry needs a reason and a
+    recorded panel approval.
+    """
+    baseline: set[str] = set()
+    if DOC_CITATION_BASELINE.exists():
+        for entry in json.loads(DOC_CITATION_BASELINE.read_text(encoding="utf-8")):
+            baseline.add(entry if isinstance(entry, str) else entry["key"])
+
+    resolved = 0
+    skipped: list[str] = []
+    stale: list[str] = []
+    for doc in sorted((REPO / "docs").glob("*.md")):
+        text = doc.read_text(encoding="utf-8")
+        base = _declared_base(text)
+        if base is None:
+            continue
+        if not _base_is_present(base):
+            skipped.append(f"{doc.name} (base {base[:7]})")
+            continue
+        resolved += 1
+        tree = _BaseTree(base)
+        for match in DOC_CITATION.finditer(text):
+            token, path, lineno = match.group(1), match.group(2), int(match.group(3))
+            if " " in token or not any(char in token for char in "(_."):
+                continue
+            real = tree.resolve(path)
+            if real is None:
+                continue
+            source = tree.blob(real)
+            if source is None or lineno > len(source):
+                continue
+            if token in source[lineno - 1]:
+                continue
+            located = [number + 1 for number, line in enumerate(source) if token in line]
+            if not located:
+                continue
+            docline = text[: match.start()].count("\n") + 1
+            key = f"{doc.relative_to(REPO)}|{real}|{token}|{lineno}"
+            if key in baseline:
+                continue
+            stale.append(
+                f"{doc.relative_to(REPO)}:{docline}: {token!r} cited at {real}:{lineno}, "
+                f"but base {base[:7]} has it at {located[:3]}"
+            )
+
+    print(
+        f"doc citations: {resolved} document(s) resolved at a declared base, "
+        f"{len(skipped)} skipped because the base commit is not in this checkout"
+    )
+    for name in skipped:
+        print(f"  skipped: {name}")
+    if not resolved:
+        pytest.skip(
+            "no declared base commit in docs/*.md is present in this checkout; "
+            "fetch a base or run in a full clone"
+        )
+    assert not stale, (
+        "stale citations against a declared base; cite the line in the declared "
+        "base, or the symbol name:\n" + "\n".join(stale)
+    )
