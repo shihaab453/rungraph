@@ -467,11 +467,10 @@ The admitted scope is `validate`, `report` without `--baseline`, `impact` and `g
 `--detail --format json`, including dot with or without `--detail`. Those routes run one streamed
 compact per-member index pass and the shared graph, check, state and report cores. `_author` drops
 its first parsed-model set and keeps id and duplicate sets, with its document and digest checks ahead
-of the single member pass. `docs/report-baseline-rfc.md` specifies that `report --baseline` streams
-the baseline side while the target stays full-model, so the route keeps the target set and remains on
-the delivered full-model path as a residual; until that feature merges, the delivered route still
-calls `load_workspace`. `graph --detail --format json` stays outside this indexed set; the
-single-pass path below replaces it when that feature lands.
+of the single member pass. `docs/report-baseline-rfc.md` delivered the streamed baseline side of
+`report --baseline` while the target stays full-model, so the route keeps the target set and remains
+on the full-model path as a residual. `graph --detail --format json` stays outside this indexed set;
+the single-pass path below replaces it when that feature lands.
 
 The fixtures are:
 

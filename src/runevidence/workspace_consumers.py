@@ -701,47 +701,56 @@ def _by_key(items: list[dict[str, Any]]) -> dict[tuple[str, str], dict[str, Any]
 def baseline_diff(loaded: LoadedWorkspace, baseline_root) -> dict[str, Any]:
     from pathlib import Path
 
-    from .workspace import WORKSPACE_FILENAME, WorkspaceError, load_workspace
+    from . import workspace as _workspace_module
+    from .workspace import WORKSPACE_FILENAME, WorkspaceError
 
     baseline_root = Path(baseline_root)
-    base_loaded = None
-    base_doc = None
-    try:
-        if (baseline_root / WORKSPACE_FILENAME).exists():
-            base_loaded = load_workspace(baseline_root)
-            base_doc = base_loaded.document
-    except WorkspaceError:
-        base_loaded = None
-        base_doc = None
+    # The baseline document is the second read; the core applies the cap,
+    # decode, validate and resolve, and the lookup is at call time so the
+    # measurement seam can wrap the module attribute.
+    base_root = baseline_root
+    base_doc, base_members = None, {}
+    if (baseline_root / WORKSPACE_FILENAME).exists():
+        try:
+            base_root, _path, base_doc, base_members = (
+                _workspace_module._load_workspace_core(baseline_root)
+            )
+        except WorkspaceError:
+            base_doc, base_members = None, {}
     base_by_id = {member.id: member for member in (base_doc.members if base_doc else [])}
     base_by_path = {member.path: member for member in (base_doc.members if base_doc else [])}
-    members = []
+    # The match plan is built in target order before any baseline member read.
+    targets_for_base: dict[str, list[str]] = {}
+    rows: dict[str, dict[str, Any]] = {}
     for member_id, item in loaded.members.items():
         baseline_member = base_by_id.get(member_id) or base_by_path.get(item.member.path)
         if baseline_member is None:
-            members.append({"id": member_id, "status": "added"})
+            rows[member_id] = {"id": member_id, "status": "added"}
             continue
-        status = "unchanged"
-        if baseline_member.id != member_id:
-            status = "re-keyed"
-        elif baseline_member.path != item.member.path:
-            status = "re-pathed"
-        current = _projection(item.manifest) if item.manifest else []
-        previous_member = (
-            base_loaded.members.get(baseline_member.id) if base_loaded is not None else None
-        )
-        if previous_member is None or previous_member.manifest is None:
-            members.append({"id": member_id, "status": "baseline-missing"})
-            continue
-        previous_manifest = previous_member
-        previous = _projection(previous_manifest.manifest)
-        before = _by_key(previous)
-        after = _by_key(current)
-        members.append(
-            {
+        targets_for_base.setdefault(baseline_member.id, []).append(member_id)
+    # One baseline member is read, parsed, projected and compared at a time,
+    # in baseline declaration order. The target projection comes from the
+    # target set that stays live on ``loaded``.
+    parsed: set[str] = set()
+    for base_item, base_manifest in _streamed_manifests(base_root, base_members):
+        base_id = base_item.member.id
+        parsed.add(base_id)
+        for member_id in targets_for_base.get(base_id, ()):
+            item = loaded.members[member_id]
+            baseline_member = base_by_id[base_id]
+            status = "unchanged"
+            if baseline_member.id != member_id:
+                status = "re-keyed"
+            elif baseline_member.path != item.member.path:
+                status = "re-pathed"
+            current = _projection(item.manifest) if item.manifest else []
+            previous = _projection(base_manifest)
+            before = _by_key(previous)
+            after = _by_key(current)
+            rows[member_id] = {
                 "id": member_id,
                 "status": status,
-                "schema_changed": previous_manifest.manifest.schema_version
+                "schema_changed": base_manifest.schema_version
                 != (item.manifest.schema_version if item.manifest else None),
                 "added": [key for key in after if key not in before],
                 "removed": [key for key in before if key not in after],
@@ -749,7 +758,23 @@ def baseline_diff(loaded: LoadedWorkspace, baseline_root) -> dict[str, Any]:
                     key for key in after if key in before and before[key] != after[key]
                 ],
             }
-        )
+            del current, previous, before, after
+        # The generator drops its own binding on the next request; the consumer
+        # binding is dropped here so no baseline model survives the match.
+        del base_manifest, base_item
+    # A matched baseline member that never parsed is ``baseline-missing``. The
+    # delivered route projects the target before it learns the baseline failed,
+    # so keep that projection count without keeping the rows.
+    for base_id, target_ids in targets_for_base.items():
+        if base_id in parsed:
+            continue
+        for member_id in target_ids:
+            item = loaded.members[member_id]
+            if item.manifest:
+                current = _projection(item.manifest)
+                del current
+            rows[member_id] = {"id": member_id, "status": "baseline-missing"}
+    members = [rows[member_id] for member_id in loaded.members]
     removed = [
         member.id for member in (base_doc.members if base_doc else []) if member.id not in loaded.members
     ]

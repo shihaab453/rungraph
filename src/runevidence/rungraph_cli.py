@@ -427,8 +427,8 @@ def cmd_report(args: argparse.Namespace) -> int:
                 directory_artifacts=args.directory_artifacts,
             )
         else:
-            # Pre-declared residual: the delivered model path computes the
-            # baseline projections that whole-object equality compares.
+            # The target set stays live on the delivered model path; the
+            # baseline members stream one at a time inside baseline_diff.
             loaded, graph, checks, states = _loaded(args)
             data = report_data(
                 loaded, graph, states, checks,

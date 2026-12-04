@@ -1500,6 +1500,7 @@ def _full_set_measure(
     arms: tuple[str, ...] | list[str] | None = None,
     source: str | None = None,
     baseline: str | None = None,
+    trace: bool | None = None,
     prepare_budget_s: float = 900,
     operation_deadline_s: float = 300,
     allow_oom: bool = False,
@@ -1511,6 +1512,8 @@ def _full_set_measure(
         extra["source"] = source
     if baseline is not None:
         extra["baseline"] = baseline
+    if trace is not None:
+        extra["trace"] = trace
     try:
         return _measure(
             scale_fixtures,
@@ -1871,7 +1874,7 @@ def test_full_set_controls(scale_fixtures, name, builder, route, members, refuse
     ["identical", "changed", "re-keyed", "re-pathed", "baseline-missing"],
 )
 def test_full_set_baseline_rows(scale_fixtures, variant):
-    """Five report --baseline rows on the delivered residual path."""
+    """Five report --baseline rows on the streamed baseline path."""
     root = scale_fixtures.discover_root(
         f"full-set-baseline-{variant}",
         lambda path: vectors.build_full_set_baseline(path, variant),
@@ -1888,6 +1891,92 @@ def test_full_set_baseline_rows(scale_fixtures, variant):
     )
     _record_only_full_set(report, route="report-baseline", members=5, arms=("full",))
     assert report["seconds"] <= 120, report
+
+
+@full_set
+@pytest.mark.parametrize(
+    "variant,output_bytes,projections",
+    [
+        ("identical", 161_424, 500),
+        ("changed", 161_502, 500),
+        ("re-keyed", 165_178, 500),
+        ("re-pathed", 161_424, 500),
+        ("baseline-missing", 161_331, 499),
+    ],
+    ids=["identical", "changed", "re-keyed", "re-pathed", "baseline-missing"],
+)
+def test_full_set_baseline_250_rows(
+    scale_fixtures, variant, output_bytes, projections
+):
+    """The 250 heavy cells: 2N + N_b counters, match-counted projections, bytes."""
+    root = scale_fixtures.discover_root(
+        f"full-set-baseline-250-{variant}",
+        lambda path: vectors.build_full_set_baseline_heavy(path, variant, members=250),
+    )
+    report = _full_set_measure(
+        scale_fixtures,
+        f"full-set-baseline-250-{variant}",
+        root,
+        route="report-baseline",
+        members=250,
+        baseline="baseline",
+        prepare_budget_s=300,
+        operation_deadline_s=300,
+    )
+    facts = _record_only_full_set(
+        report, route="report-baseline", members=250, arms=("full",)
+    )
+    assert facts["exit_code"] == 0, facts
+    assert facts["output_bytes"] == output_bytes, facts
+    assert facts["read_member_manifest"] == 750, facts
+    assert facts["parse_manifest_source"] == 750, facts
+    assert facts["document_reads"] == 2, facts
+    assert facts["projection_calls"] == projections, facts
+    assert report["seconds"] <= 300, report
+
+
+@full_set
+def test_full_set_baseline_1000_completion(scale_fixtures):
+    """The 1,000 heavy completion. One run: not a median, not a bound.
+
+    The delivered route cannot complete this shape: the measurement wrapper
+    records ``exit_code: 6`` when it catches ``MemoryError`` and its process
+    exits 0, and the pinned CLI exit itself is unconfirmed. This row records
+    one completion at 1,401.38 MiB delta and 120.3 s in the prototype, under
+    the 2,441.4 MiB ceiling and the 300 s operation deadline. It fails if the
+    deadline is exceeded and it never asserts a peak budget.
+    """
+    root = scale_fixtures.discover_root(
+        "full-set-baseline-1000-identical",
+        lambda path: vectors.build_full_set_baseline_heavy(
+            path, "identical", members=vectors.HEAVY_MEMBERS
+        ),
+    )
+    report = _full_set_measure(
+        scale_fixtures,
+        "full-set-baseline-1000-identical",
+        root,
+        route="report-baseline",
+        members=vectors.HEAVY_MEMBERS,
+        baseline="baseline",
+        trace=False,
+        prepare_budget_s=900,
+        operation_deadline_s=300,
+    )
+    facts = _record_only_full_set(
+        report,
+        route="report-baseline",
+        members=vectors.HEAVY_MEMBERS,
+        arms=("full",),
+    )
+    assert facts["exit_code"] == 0, facts
+    assert facts["output_bytes"] == 644_424, facts
+    assert facts["read_member_manifest"] == 3_000, facts
+    assert facts["parse_manifest_source"] == 3_000, facts
+    assert facts["document_reads"] == 2, facts
+    assert facts["projection_calls"] == 2_000, facts
+    assert report["peak_kb"] / 1024 <= 2_441.4, report
+    assert report["seconds"] <= 300, report
 
 
 def test_declared_source_root_guard_rejects_a_head_fallback(

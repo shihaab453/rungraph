@@ -908,8 +908,49 @@ def _full_set_baseline(root: Path, variant: str, members: int = 5) -> None:
         raise ValueError(f"unknown baseline variant {variant!r}")
 
 
-def build_full_set_baseline(root: Path, variant: str) -> None:
-    _full_set_baseline(root, variant)
+def build_full_set_baseline(root: Path, variant: str, members: int = 5) -> None:
+    _full_set_baseline(root, variant, members=members)
+
+
+def build_full_set_baseline_heavy(
+    root: Path, variant: str = "identical", members: int = 250
+) -> None:
+    """A heavy target and a heavy baseline for the streamed baseline rows.
+
+    The manifest is the canonical 59,000-byte schema 0.3 shape with unique run
+    and result ids. The baseline declares the same ids and paths unless the
+    variant re-keys or re-paths them.
+    """
+    text = _full_set_heavy_manifest_bytes(padded=False).decode("utf-8")
+    entries = [
+        {"id": f"m{index:05d}", "path": f"member-{index:05d}"}
+        for index in range(members)
+    ]
+    documents: list[Any] = [text] * members
+    _full_set_workspace(root, entries, documents)
+    base_entries = entries
+    base_documents = documents
+    if variant == "changed":
+        changed = json.loads(text)
+        changed["results"][0]["value"] = 99.0
+        base_documents = list(documents)
+        base_documents[2] = json.dumps(changed, separators=(",", ":"))
+    elif variant == "re-keyed":
+        base_entries = [
+            {"id": f"b{index:05d}", "path": f"member-{index:05d}"}
+            for index in range(members)
+        ]
+    elif variant == "re-pathed":
+        base_entries = [
+            {"id": f"m{index:05d}", "path": f"base-{index:05d}"}
+            for index in range(members)
+        ]
+    elif variant == "baseline-missing":
+        base_documents = list(documents)
+        base_documents[2] = "{not json"
+    elif variant != "identical":  # pragma: no cover - parametrization is closed
+        raise ValueError(f"unknown baseline variant {variant!r}")
+    _full_set_workspace(root / "baseline", base_entries, base_documents)
 
 
 def build_declared_db_cache(root: Path, cache_path: Path) -> str:
@@ -2167,6 +2208,7 @@ def _prepare_full_set(spec: dict[str, Any]) -> Plan:
     from runevidence import rungraph_cli as cli_module
     from runevidence import workspace as workspace_module
     from runevidence import workspace_consumers as consumers_module
+    from runevidence import workspace_graph as graph_module
     from runevidence.workspace import LoadedWorkspace
 
     root = Path(spec["root"]).resolve()
@@ -2178,10 +2220,12 @@ def _prepare_full_set(spec: dict[str, Any]) -> Plan:
         "read_member_manifest": 0,
         "parse_manifest_source": 0,
         "document_reads": 0,
+        "projection_calls": 0,
     }
     real_read = workspace_module.read_member_manifest
     real_parse = manifest_module.parse_manifest_source
     real_document = getattr(workspace_module, "_read_document", None)
+    real_projection = getattr(consumers_module, "_projection", None)
 
     def read_member_manifest(*args, **kwargs):
         counters["read_member_manifest"] += 1
@@ -2195,10 +2239,19 @@ def _prepare_full_set(spec: dict[str, Any]) -> Plan:
         counters["document_reads"] += 1
         return real_document(*args, **kwargs)
 
+    def projection(manifest):
+        counters["projection_calls"] += 1
+        return real_projection(manifest)
+
     workspace_module.read_member_manifest = read_member_manifest
     manifest_module.parse_manifest_source = parse_manifest_source
+    # The check pass imports the read by name at module scope, so the phase
+    # counters must rebind that binding too, as the differential bootstrap does.
+    graph_module.read_member_manifest = read_member_manifest
     if real_document is not None:
         workspace_module._read_document = read_document
+    if real_projection is not None:
+        consumers_module._projection = projection
 
     run_root = root
     if route == "author":
