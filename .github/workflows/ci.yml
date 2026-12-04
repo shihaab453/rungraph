@@ -147,6 +147,10 @@ jobs:
       contents: read
     env:
       RUNEVIDENCE_SCALE_REQUIRED: "1"
+      # The pre-cap read's sustained tracemalloc and RLIMIT_AS rows are opt-in.
+      # This advisory Linux job is the one place they run, so pairing 10 has a
+      # CI killer instead of only a local opt-in run. Capacity is unchanged.
+      RUNEVIDENCE_SCALE_PRE_CAP_READ: "1"
     steps:
       - uses: actions/checkout@v7
         with:

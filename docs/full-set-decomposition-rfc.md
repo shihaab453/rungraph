@@ -222,8 +222,8 @@ itself, so the observable refusal is the `cmd_patch` one on both sides: a contro
 
 The document read is not in the delivered trace, which wraps `read_member_manifest`, `parse_manifest_source` and
 `load_manifest` only. Add one private module-level seam, `_read_document(path)`, which is a bounded read that refuses
-an oversize document with the delivered `WorkspaceError`. The bounded read is specified by
-`docs/pre-cap-read-rfc.md`, and its implementation lands in the pre-cap read feature.
+an oversize document with the delivered `WorkspaceError`. The bounded read is delivered by
+`docs/pre-cap-read-rfc.md` in the pre-cap read feature.
 `_load_workspace_core` calls it inside the existing `try` at
 `workspace.py:446-449`, so the `cannot read <path>` text and its `OSError` handling are unchanged, and `apply_patch`
 calls it at `:1471` and `:1505` in place of its delivered document read, so the in-cap stale check under the lock is
@@ -494,8 +494,9 @@ Each item needs its own design and gate; none is in this unit or may be folded i
   JSON-emission and detail-dump output-bound terms.
 - The object-dense regime, where the index is O(objects) and the metadata saving is small.
 - Rows B to E from the earlier residual set, with their provenance still unresolved.
-- The pre-cap document read, specified by `docs/pre-cap-read-rfc.md` with the implementation landing in the pre-cap
-  read feature, and any per-manifest byte cap or refusal before parse, the second of which is new public behavior.
+- The pre-cap document read is delivered by `docs/pre-cap-read-rfc.md` in the pre-cap read
+  feature. Any per-manifest byte cap or refusal before parse remains, and it is new public
+  behavior. The post-merge confirmation of this full-set residual is the remaining check.
 - The write-side asymmetry at `save_workspace`, `canonical_document` and `apply_patch`, where a writer can produce a
   document the loader later refuses.
 - The discover coverage gaps recorded in the delivered discover work.

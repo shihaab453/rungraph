@@ -438,9 +438,37 @@ def _resolve_members(root: Path, document: Workspace) -> dict[str, LoadedMember]
     return loaded
 
 
+_READ_CHUNK_BYTES = 64 * 1024
+
+
 def _read_document(path: Path) -> bytes:
-    """The one document-read seam: a bare read, raising nothing of its own."""
-    return path.read_bytes()
+    """The one document-read seam: bounded, refusing oversize at the read."""
+    budget = MAX_WORKSPACE_BYTES + 1
+    with path.open("rb", buffering=0) as handle:
+        hint = max(0, os.fstat(handle.fileno()).st_size)
+        head = handle.read(min(hint + 1, budget))
+        if len(head) > MAX_WORKSPACE_BYTES:
+            _refuse_oversized_document(head)
+        if len(head) < budget:
+            chunk = handle.read(min(_READ_CHUNK_BYTES, budget - len(head)))
+            if not chunk:
+                _refuse_oversized_document(head)
+                return head
+            if len(chunk) > MAX_WORKSPACE_BYTES - len(head):
+                # Refuse on the delivered text without a cap-sized copy: the
+                # head alone is within the cap, and head plus chunk cannot be.
+                raise WorkspaceError(
+                    f"workspace document is larger than {MAX_WORKSPACE_BYTES} bytes"
+                )
+            data = bytearray(head)
+            data += chunk
+        while len(data) <= MAX_WORKSPACE_BYTES:
+            chunk = handle.read(min(_READ_CHUNK_BYTES, budget - len(data)))
+            if not chunk:
+                break
+            data += chunk
+    _refuse_oversized_document(data)
+    return bytes(data)
 
 
 def _load_workspace_core(
@@ -1332,7 +1360,18 @@ def save_workspace(document: Workspace, path: Path, expected_bytes: Optional[byt
     _refuse_oversized_document(data)
     if expected_bytes is not None:
         try:
-            current = path.read_bytes()
+            with path.open("rb") as handle:
+                limit = len(expected_bytes) + 1
+                size = max(0, os.fstat(handle.fileno()).st_size)
+                first = min(limit, size + 1)
+                current = bytearray(first)
+                count = handle.readinto(current)
+                del current[count:]
+                while len(current) < limit:
+                    chunk = handle.read(min(_READ_CHUNK_BYTES, limit - len(current)))
+                    if not chunk:
+                        break
+                    current += chunk
         except OSError:
             current = b""
         if current != expected_bytes:

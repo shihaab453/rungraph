@@ -44,9 +44,9 @@ The component-cap alternative was withdrawn because it would refuse the delivere
 
 ### 3.1 The private core
 
-The bounded read in this sketch is the design in `docs/pre-cap-read-rfc.md`, and its implementation
-lands in the pre-cap read feature. The current code still calls `path.read_bytes()` at the seam, so
-this sketch is the target shape, not the delivered one.
+The bounded read in this sketch is delivered by `docs/pre-cap-read-rfc.md` in the pre-cap read
+feature. The seam calls `_read_document(path)` and no longer calls `path.read_bytes()`, so this
+sketch is the delivered shape.
 
 One new module-private function in `src/runevidence/workspace.py`:
 
@@ -159,7 +159,7 @@ Uncaught tracebacks are excluded from byte identity: they carry frame addresses 
 The core is the same code in the same order, so the order is:
 
 1. Document read: `cannot read {path}: ...`, `:446-447`.
-2. Document byte cap: `workspace document is larger than 16777216 bytes`, `:448-449`. The bounded read stops at cap + 1 bytes, so the cap check runs at the end of that read and precedes decode. That bounded read is the design in `docs/pre-cap-read-rfc.md` and is not yet implemented; the current code still reads the entire file at the seam.
+2. Document byte cap: `workspace document is larger than 16777216 bytes`, `:448-449`. The bounded read stops at cap + 1 bytes, so the cap check runs at the end of that read and precedes decode. That bounded read is delivered by `docs/pre-cap-read-rfc.md`; the current code no longer reads the entire file at the seam.
 3. JSON decode and parse: `workspace document is not valid JSON: ...`, `:451-453`.
 4. Two parse-hook refusals raised inside `json.loads` and not caught by that wrapper, so they are emitted without the `not valid JSON` prefix: `duplicate JSON key 'x'` from `_no_duplicate_keys` (`:65-71`) and `non-finite JSON number 'NaN' is not allowed` from `_no_constants` (`:74-75`).
 5. Validation: `invalid workspace document: ...`, `:454-457`, including the `MAX_MEMBERS` sentence from `:250-251`.
@@ -319,7 +319,7 @@ Phases in `discover`, in order, with what R does to each:
 | 13 | `--json` | the payload and its serializer copies | unchanged |
 | 14 | `init` join | the joined error text and envelope | unchanged |
 
-Design marker: phase 1's bounded read is the design in `docs/pre-cap-read-rfc.md` and is not yet implemented; the current code still reads the entire file at the seam.
+Design marker: phase 1's bounded read is delivered by `docs/pre-cap-read-rfc.md`; the seam reads at most cap + 1 bytes and the current code no longer reads the entire file.
 
 Table note: the core's four-tuple is indexed at the call site, not unpacked. `discover` binds `document` from `_load_workspace_core(root)[2]` and the tuple has no other name, so the `members` mapping and every `LoadedMember` it holds are released as soon as the call expression completes, before phase 7 begins. An unpack that binds the mapping to a name, even to `_`, would keep the whole mapping alive to the end of `discover` and defeat the removal in phase 6.
 
@@ -523,7 +523,7 @@ Each of these needs its own design. None is part of R and none may be folded int
 - Rows B, C, D and E from the earlier residual set, with their numbers and their unverified provenance. The recorded C to E figures stay queued and outside R: the padded-manifest shapes at 321.50 MiB (`discover --json`) and 321.45 MiB (`init`), the larger padded child at 354.92 MiB, and the retained-error shape at 1,424.85 MiB (`--json`) and 1,196.82 MiB (`init`). Row B's 319.81 MiB label is unresolved and must be re-measured before any use.
 - The heavy-manifest residual for the other `load_workspace` routes. `init` runs `discover`, so it gains R. `validate`, `graph`, `report`, `impact`, `compare`, `matrix`, `db-check`, `runs`, `stats`, `leaderboard` and `db-export` still call the full `load_workspace` and still retain one manifest model per member. Two specific routes belong here: `_author` at `src/runevidence/rungraph_cli.py:684`, which every patch route uses, and the baseline load at `src/runevidence/workspace_consumers.py:423`, which loads a second full workspace.
 - Row A path retention inside `_resolve_members`, and the trie direction that would bound it. The 2,000 / 4,000 / 10,000 rows keep it visible.
-- The work before any per-member check: the document read at `:445` is bounded to cap + 1 bytes and the 16 MiB check at `:448` runs at the end of that read, and decode, parse and validation at `:451-457` run before `_resolve_members` at `:458`. The byte cap bounds the read itself. That bound is the design in `docs/pre-cap-read-rfc.md` and is not yet implemented; the current code still reads the entire file at the seam.
+- The work before any per-member check: the document read at `:445` is bounded to cap + 1 bytes and the 16 MiB check at `:448` runs at the end of that read, and decode, parse and validation at `:451-457` run before `_resolve_members` at `:458`. The byte cap bounds the read itself. That bound is delivered by `docs/pre-cap-read-rfc.md`; the current code no longer reads the entire file at the seam.
 - Any per-manifest byte cap. It is new public behaviour on its own and must agree on text between `read_member_manifest` and `load_manifest`.
 - Write-side asymmetry: `save_workspace` (`:1302`) has no byte gate and no component gate, and `canonical_document` (`:1271`) checks neither, so `init` and `apply_patch` can write a document the loader later refuses at `:448`. `apply_patch` also resolves the patched document before saving (`:1486`), so an over-cap list pays a full `_resolve_members` and is written anyway.
 - The `--force` refusal text, which is untested: `init --force` after a loader refusal is inferred from `:132-135` and reports `no manifests found` only because `:1172` returns with empty members. Section 8.2 adds the comparison, but the text is still not separately pinned.
