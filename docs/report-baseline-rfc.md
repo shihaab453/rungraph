@@ -33,7 +33,7 @@ together at the peak, so the route costs about two model sets.
 | One-set indexed `report` absolute | 40.66 MiB | 46.76 MiB |
 | Target set, full-model load probe | 349.20 MiB | 1,391.80 MiB |
 | Baseline phase | 250 reads and parses | median 720 read attempts and 719 parse attempts |
-| Outcome | completes | `MemoryError`, measurement-wrapper exit 6, no stdout |
+| Outcome | completes | `MemoryError`, wrapper records `exit_code: 6` and exits 0, pinned CLI exit unconfirmed, no stdout |
 
 The 1,000 one-set cells are three-run medians on two shapes: heavy is 10.73 MiB delta and
 46.76 MiB absolute, and heavy-padded is 9.59 and 45.56. The 250 heavy-padded reference is
@@ -46,9 +46,9 @@ one-set indexed route.
 
 At 1,000 heavy members the target phase finishes 2,000 reads and 2,000 parses, and the baseline
 phase stops at a median 720 read attempts and 719 parse attempts. The child raises `MemoryError` at a 2,394.38
-MiB delta and 2,430.33 MiB absolute, under the 2,441.4 MiB ceiling, with exit 6 and no stdout.
-The exit 6 is the measurement wrapper's recorded outcome when it catches `MemoryError`; the
-pinned CLI process exit itself is unconfirmed. The directional two-set figure is
+MiB delta and 2,430.33 MiB absolute, under the 2,441.4 MiB ceiling, with no stdout. The
+measurement wrapper records `exit_code: 6` when it catches `MemoryError`, and the wrapper process
+exits 0; the pinned CLI process exit itself is unconfirmed. The directional two-set figure is
 2 x 1,391.80 = 2,783.60 MiB, about 342.2 MiB above the ceiling. It is a linear extension, not a
 completed delivered run.
 
@@ -258,10 +258,10 @@ target and 1,000 baseline), 2 document reads, 2,000 projections, 644,424 output 
 MiB delta and 120.3 s. It is under the 2,441.4 MiB ceiling and the 300 s operation deadline.
 
 Those figures are one prototype run, not a median and not a bound. A separate prototype run
-recorded 1,401.83 MiB delta. The delivered 1,000 row exits 6 as the measurement wrapper's
-recorded outcome when it catches `MemoryError`, and the pinned CLI process exit itself is
-unconfirmed. The row must record seconds, exit, peak and output bytes, and it must fail if the
-deadline is exceeded.
+recorded 1,401.83 MiB delta. On the delivered 1,000 row the measurement wrapper records
+`exit_code: 6` when it catches `MemoryError`, and the wrapper process exits 0; the pinned CLI
+process exit itself is unconfirmed. The row must record seconds, exit, peak and output bytes, and
+it must fail if the deadline is exceeded.
 
 The completion is a behavior change, not an admission. The shape that raised `MemoryError` on the
 base now returns the delivered envelope, and the route still holds the target set.
@@ -315,9 +315,9 @@ guard.
 - Add output parity rows for `--json`, text, `--markdown` and `--json --strict`, with raw byte
   equality and one sha256 per cell. The 250 cells are 161,424 bytes on identical, 161,502 on
   changed, 165,178 on re-keyed, 161,424 on re-pathed and 161,331 on baseline-missing. The 1,000
-  cell is the new completion row at 644,424 bytes, because the delivered route records the
-  measurement wrapper's exit 6 there when it catches `MemoryError`, with the pinned CLI process
-  exit unconfirmed, and has no delivered parity row.
+  cell is the new completion row at 644,424 bytes, because on the delivered route the
+  measurement wrapper records `exit_code: 6` there when it catches `MemoryError` and the wrapper
+  process exits 0, with the pinned CLI process exit unconfirmed, and has no delivered parity row.
 - The 1,000 completion row records 3,000 reads and parses, 2 document reads, 2,000 projections,
   644,424 bytes, exit 0, peak and seconds, and fails if the 300 s deadline is exceeded.
 
