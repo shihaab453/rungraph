@@ -1611,14 +1611,14 @@ use a 120 s operation deadline, except the five `report --baseline` 250-member
 rows, which use a 300 s preparation budget and a 300 s operation deadline.
 """
 
-# The 2026-12-05-5 pass still listed these two closer shapes open. A `<sup>`
-# with any attributes (quoted or bare) and a comma-separated numeric reference
-# each sit after the generic period, so the legacy pattern sees no boundary.
+# Two closer shapes the earlier set left open: a `<sup>` with any attributes
+# (quoted or bare) and a comma-separated numeric reference. Each sits after the
+# generic period, so the legacy pattern sees no boundary.
 SUP_ATTRIBUTES_FOLDED_DEADLINE_PAGE = """
-The 250-member rows use a 120 s operation deadline.<sup class="1">1</sup><sup id=ref>2</sup> The smaller
-arms use a 120 s operation deadline, except the five `report --baseline`
-250-member rows, which use a 300 s preparation budget and a 300 s operation
-deadline.
+The 250-member rows use a 120 s operation deadline.<sup class="1">1</sup><sup id=ref>2</sup>
+The smaller arms use a 120 s operation deadline, except the five
+`report --baseline` 250-member rows, which use a 300 s preparation budget and a
+300 s operation deadline.
 """
 
 NUMERIC_REFERENCE_LIST_FOLDED_DEADLINE_PAGE = """
@@ -3429,9 +3429,9 @@ def test_measurement_deadlines_quote_the_harness():
         assert "250-member rows use a 120 s operation deadline" in closed[0]
         assert "smaller arms" not in closed[0]
 
-    # The closer shapes the 2026-12-05-4 pass proved still open, plus the two
-    # the 2026-12-05-5 pass still listed. Each fixture must report exactly its
-    # own fold, and the legacy pattern must report none.
+    # The closer shapes the earlier extension left open, plus the attribute and
+    # comma-list forms. Each fixture must report exactly its own fold, and the
+    # legacy pattern must report none.
     extended_closer_pages = (
         SPACED_FOOTNOTE_FOLDED_DEADLINE_PAGE,
         SECOND_FOOTNOTE_FOLDED_DEADLINE_PAGE,
@@ -3469,6 +3469,10 @@ def test_measurement_deadlines_quote_the_harness():
     for text in (
         'The rows use a 120 s deadline.<sup class="1">1 and the text runs on',
         "The rows use a 120 s deadline.[note] and the text runs on",
+        "The rows use a 120 s deadline.<supx>1</sup> and the text runs on",
+        "The rows use a 120 s deadline.[1, 2, ] and the text runs on",
+        "The rows use a 120 s deadline.[1,2 and the text runs on",
+        "The rows use a 120 s deadline.[1.5] and the text runs on",
     ):
         assert LEGACY_SENTENCE_END.search(text) is None
         assert SENTENCE_END.search(text) is None
