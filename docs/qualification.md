@@ -64,21 +64,22 @@ platform bounds, F3 and B6, listed under Limitations.
   50 MiB CSV snapshot and its +1 refusal, 10,000 TensorBoard results, a 16 MiB workspace document
   with 10,000 claims, a 2,000-member workspace load and an opt-in 10,000-member load; every
   delivered vector asserts at most 300 MiB and, where the input dominates, 2.5 times the input.
-  The 18 declared-load nodes are opt-in and record-only: they are skipped unless
+  The declared-load nodes are opt-in and record-only: they are skipped unless
   `RUNEVIDENCE_SCALE_DECLARED_LOAD=1` and record a measured reduction, not a bound.
-  The six declared-db nodes, `db-check` and `db-export` over the heavy, heavy-padded
+  The declared-db nodes, `db-check` and `db-export` over the heavy, heavy-padded
   and small fixtures, are opt-in and record-only under the same guard: they assert no
   peak or ratio bound.
-  The 19 row-route nodes, `stats`, `leaderboard`, `compare`, `matrix` and `runs` over the
+  The row-route nodes, `stats`, `leaderboard`, `compare`, `matrix` and `runs` over the
   heavy and tiny fixtures, are opt-in and record-only under `RUNEVIDENCE_SCALE_ROW_ROUTE=1`.
   The `stats`, `leaderboard` and `compare` rows carry three-run median reductions, each inside
   the 8 MiB control band, and no row asserts or claims a bound.
-  The 54 full-set nodes, `validate`, `report` without `--baseline`, `impact`, non-detail
+  The full-set nodes, `validate`, `report` without `--baseline`, `impact`, non-detail
   `graph`, the `_author` patch, the two residuals and the heavy, padded, rich-object, near-cap,
-  small failed/duplicate and streamed baseline fixtures, are scale-marked. The 53 rows behind
+  small failed/duplicate and streamed baseline fixtures, are scale-marked. The rows behind
   the guard are opt-in under `RUNEVIDENCE_SCALE_FULL_SET=1`, the measurement rows among them
   are record-only, and the remaining node checks the band formula only. No full-set row
-  asserts a peak or ratio bound.
+  asserts a peak or ratio bound. The generated block above is the only place these family
+  counts are stated.
   `docs/scale-measurement.md` records the method,
   its Linux-only limit and the budgets (F4 acceptance: `docs/product-completion.md:129`). The
   vectors run in the separate advisory `scale memory` job, not in the default suite.
