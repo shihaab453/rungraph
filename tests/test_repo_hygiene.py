@@ -1061,6 +1061,247 @@ Scenario(
 )
 '''
 
+# A module-level `_verify(...)` is never collected as a test, so it cannot be
+# the owner even when it asserts the tie; `test_rows` pins nothing and the owner
+# list is empty.
+OWNER_MODULE_HELPER_SOURCE = '''
+def _verify(head, base, scenario):
+    assert head.counts["projection_calls"] == scenario.head_projections
+    assert head.counts["projection_rows"] == 8
+
+
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_rows(head, base, scenario):
+    _verify(head, base, scenario)
+
+
+Scenario(
+    "report-baseline-edge-four-object",
+    fixture,
+    command,
+    1,
+    "report-baseline",
+    head_projections=2,
+    head_projection_rows=8,
+)
+'''
+
+# A `def` nested inside the collected test is not collected either, so its tie
+# cannot be the owner.
+OWNER_NESTED_DEF_SOURCE = '''
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_rows(head, base, scenario):
+    def _check():
+        assert head.counts["projection_calls"] == scenario.head_projections
+        assert head.counts["projection_rows"] == 8
+
+    _check()
+
+
+Scenario(
+    "report-baseline-edge-four-object",
+    fixture,
+    command,
+    1,
+    "report-baseline",
+    head_projections=2,
+    head_projection_rows=8,
+)
+'''
+
+# A bool is an int subtype but not a row count, so `== True` does not pin it.
+OWNER_TRUE_ROWS_SOURCE = '''
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_rows(head, base, scenario):
+    assert head.counts["projection_calls"] == scenario.head_projections
+    assert head.counts["projection_rows"] == True
+
+
+Scenario(
+    "report-baseline-edge-four-object",
+    fixture,
+    command,
+    1,
+    "report-baseline",
+    head_projections=2,
+    head_projection_rows=8,
+)
+'''
+
+# `== False` is the same bool, not a row count.
+OWNER_FALSE_ROWS_SOURCE = '''
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_rows(head, base, scenario):
+    assert head.counts["projection_calls"] == scenario.head_projections
+    assert head.counts["projection_rows"] == False
+
+
+Scenario(
+    "report-baseline-edge-four-object",
+    fixture,
+    command,
+    1,
+    "report-baseline",
+    head_projections=2,
+    head_projection_rows=8,
+)
+'''
+
+# A float compares equal to an int count at runtime, but the declared row count
+# is an int and the float is not a literal int pin.
+OWNER_FLOAT_ROWS_SOURCE = '''
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_rows(head, base, scenario):
+    assert head.counts["projection_calls"] == scenario.head_projections
+    assert head.counts["projection_rows"] == 8.0
+
+
+Scenario(
+    "report-baseline-edge-four-object",
+    fixture,
+    command,
+    1,
+    "report-baseline",
+    head_projections=2,
+    head_projection_rows=8,
+)
+'''
+
+# A name expected value is not a literal and is not the row field, so it cannot
+# be tied to the scenario's declared count.
+OWNER_NAME_ROWS_SOURCE = '''
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_rows(head, base, scenario):
+    assert head.counts["projection_calls"] == scenario.head_projections
+    assert head.counts["projection_rows"] == expected_rows
+
+
+Scenario(
+    "report-baseline-edge-four-object",
+    fixture,
+    command,
+    1,
+    "report-baseline",
+    head_projections=2,
+    head_projection_rows=8,
+)
+'''
+
+# A chained comparison is two comparisons, not one equality at the top level.
+OWNER_CHAINED_ROWS_SOURCE = '''
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_rows(head, base, scenario):
+    assert head.counts["projection_calls"] == scenario.head_projections
+    assert 8 == head.counts["projection_rows"] == 8
+
+
+Scenario(
+    "report-baseline-edge-four-object",
+    fixture,
+    command,
+    1,
+    "report-baseline",
+    head_projections=2,
+    head_projection_rows=8,
+)
+'''
+
+# `not (...)` is a unary negation of the comparison, not the comparison itself.
+OWNER_NOT_ROWS_SOURCE = '''
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_rows(head, base, scenario):
+    assert head.counts["projection_calls"] == scenario.head_projections
+    assert not (head.counts["projection_rows"] == 8)
+
+
+Scenario(
+    "report-baseline-edge-four-object",
+    fixture,
+    command,
+    1,
+    "report-baseline",
+    head_projections=2,
+    head_projection_rows=8,
+)
+'''
+
+# A tuple is a container, not the integer count.
+OWNER_TUPLE_ROWS_SOURCE = '''
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_rows(head, base, scenario):
+    assert head.counts["projection_calls"] == scenario.head_projections
+    assert head.counts["projection_rows"] == (8,)
+
+
+Scenario(
+    "report-baseline-edge-four-object",
+    fixture,
+    command,
+    1,
+    "report-baseline",
+    head_projections=2,
+    head_projection_rows=8,
+)
+'''
+
+# Reversed sides: the read is the right operand of `==`, which is the same pin.
+OWNER_REVERSED_ROWS_SOURCE = '''
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_rows(head, base, scenario):
+    assert head.counts["projection_calls"] == scenario.head_projections
+    assert 8 == head.counts["projection_rows"]
+
+
+Scenario(
+    "report-baseline-edge-four-object",
+    fixture,
+    command,
+    1,
+    "report-baseline",
+    head_projections=2,
+    head_projection_rows=8,
+)
+'''
+
+# Parentheses around the read do not change the comparison.
+OWNER_PARENTHESIZED_ROWS_SOURCE = '''
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_rows(head, base, scenario):
+    assert head.counts["projection_calls"] == scenario.head_projections
+    assert (head.counts["projection_rows"]) == 8
+
+
+Scenario(
+    "report-baseline-edge-four-object",
+    fixture,
+    command,
+    1,
+    "report-baseline",
+    head_projections=2,
+    head_projection_rows=8,
+)
+'''
+
+# `.get("projection_rows")` names the same counter as a subscript.
+OWNER_GET_ROWS_SOURCE = '''
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_rows(head, base, scenario):
+    assert head.counts["projection_calls"] == scenario.head_projections
+    assert head.counts.get("projection_rows") == 8
+
+
+Scenario(
+    "report-baseline-edge-four-object",
+    fixture,
+    command,
+    1,
+    "report-baseline",
+    head_projections=2,
+    head_projection_rows=8,
+)
+'''
+
+
 # The page sentence that owns the five baseline 250-member rows. The live page
 # writes `report --baseline` with and without backticks, so both are accepted.
 BASELINE_DEADLINE = re.compile(
@@ -2018,11 +2259,12 @@ def _parametrized_over_scenarios(
 def _own_body_asserts(
     function: ast.FunctionDef | ast.AsyncFunctionDef,
 ) -> list[ast.Assert]:
-    """Asserts in the function's own statements, not a nested def or dead branch.
+    """Asserts on the function's own reachable path, not a nested scope.
 
-    This walks the body and prunes nested `def`/`class` scopes and `if`
-    branches whose test is statically false. It does not follow `return` or
-    `raise`, so an assert textually after an early exit is still included.
+    This prunes nested scopes (`def`, `async def`, `class` and `lambda`) and
+    only `if` branches whose test is statically false. It does not follow
+    `return` or `raise`, so an assert textually after an early exit is still
+    included.
     """
     return [node for node in _walk_own(function.body) if isinstance(node, ast.Assert)]
 
@@ -2041,14 +2283,14 @@ def _pins_projection_rows(assert_node: ast.Assert) -> bool:
     """True when the assert's whole test compares `projection_rows` for equality.
 
     The read must be one side of an `==` at the top level of the assert test,
-    and the other side must be a literal int or a scenario field such as
-    `scenario.head_projection_rows`. A bare `assert counts["projection_rows"]`
-    passes for any non-zero count, a `BoolOp` wrapper such as `... == 8 or True`
-    can never fail, a comparison of another key pins the wrong counter, and
-    `!=`, `in` or a chained comparison does not tie the count to one expected
-    value. The receiver is not checked: the live read is `head.counts[...]`,
-    and which mapping carries the counter does not change whether the
-    comparison is real.
+    and the other side must be a literal non-bool int or the
+    `head_projection_rows` attribute. A bare
+    `assert counts["projection_rows"]` passes for any non-zero count, a
+    `BoolOp` wrapper such as `... == 8 or True` can never fail, a comparison of
+    another key pins the wrong counter, and `!=`, `in` or a chained comparison
+    does not tie the count to one expected value. The receiver is deliberately
+    unchecked: the live read is `head.counts[...]`, and which mapping carries
+    the counter does not change whether the comparison is real.
     """
     compare = assert_node.test
     if not isinstance(compare, ast.Compare):
@@ -2075,20 +2317,36 @@ def _pins_projection_rows(assert_node: ast.Assert) -> bool:
     return False
 
 
-def _projection_owners(tree: ast.AST) -> list[ast.FunctionDef | ast.AsyncFunctionDef]:
-    """Functions that own the scenario's `projection_calls` pin.
+def _module_level_tests(tree: ast.AST) -> list[ast.FunctionDef | ast.AsyncFunctionDef]:
+    """The module-level `test_` functions, the only functions pytest collects.
 
-    The owner is found by its assert, not by a parametrize argument name: an
-    assert that compares `projection_calls` to the scenario's declared
-    `head_projections` is the pin the four-object control feeds. That keeps a
-    renamed parameter, a keyword `argnames` table and an `async def` visible.
-    Other tests that pin projection counts on their own failure fixtures do not
-    own the scenario row, so they are not owners.
+    A helper such as `_verify(...)` or a `def` nested inside a test is never
+    collected, so it cannot own the scenario row even when it asserts the tie.
+    """
+    if not isinstance(tree, ast.Module):
+        return []
+    return [
+        node
+        for node in tree.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and node.name.startswith("test_")
+    ]
+
+
+def _projection_owners(tree: ast.AST) -> list[ast.FunctionDef | ast.AsyncFunctionDef]:
+    """Collected tests that own the scenario's `projection_calls` pin.
+
+    Only a module-level `test_` function is collected by pytest, so a helper
+    such as `_verify(...)` or a nested `def` is not an owner even when it
+    asserts the tie. The owner is found by its assert, not by a parametrize
+    argument name: an assert that compares `projection_calls` to the scenario's
+    declared `head_projections` is the pin the four-object control feeds. That
+    keeps a renamed parameter, a keyword `argnames` table and an `async def`
+    visible. Other tests that pin projection counts on their own failure
+    fixtures do not own the scenario row, so they are not owners.
     """
     owners: list[ast.FunctionDef | ast.AsyncFunctionDef] = []
-    for node in ast.walk(tree):
-        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            continue
+    for node in _module_level_tests(tree):
         for assert_node in _own_body_asserts(node):
             if "projection_calls" not in _keys_in_assert(assert_node):
                 continue
@@ -2129,9 +2387,10 @@ def pin_problems(
     each be asserted, so deleting a total fails instead of silently disabling
     the split under it. The read split must add up to `read_member_manifest`,
     the parse split must add up to `parse_manifest_source`, only one
-    parametrize table is readable, and the function that asserts the scenario's
-    `projection_calls` must compare `projection_rows` to a literal int or a
-    scenario field.
+    parametrize table is readable, and a collected module-level `test_`
+    function that asserts the scenario's `projection_calls` must compare
+    `projection_rows` to a literal non-bool int or the `head_projection_rows`
+    attribute. The receiver of that read is deliberately unchecked.
     """
     problems: list[str] = []
     scale_tree = ast.parse(scale_source, filename=scale_path)
@@ -2692,6 +2951,57 @@ def test_pin_tables_distinguish_their_cases():
             "decomposition_fixture.py",
         )
         assert weak_rows == [owner_rows_message]
+
+    # A module-level helper and a nested def are never collected, so neither
+    # can be the owner; with no collected test asserting the tie, the owner
+    # list is empty and the guard must say so.
+    no_owner_message = (
+        "decomposition_fixture.py: no function asserts the scenario "
+        "projection_calls against head_projections, so no test owns "
+        "projection_rows"
+    )
+    for source in (OWNER_MODULE_HELPER_SOURCE, OWNER_NESTED_DEF_SOURCE):
+        uncollected_owner = pin_problems(
+            VALID_SCALE_SOURCE,
+            "scale_fixture.py",
+            source,
+            "decomposition_fixture.py",
+        )
+        assert uncollected_owner == [no_owner_message]
+
+    # An expected side that is a bool, a float, a name, a chain, a negation or
+    # a tuple does not tie the row count to the scenario's declared int.
+    for source in (
+        OWNER_TRUE_ROWS_SOURCE,
+        OWNER_FALSE_ROWS_SOURCE,
+        OWNER_FLOAT_ROWS_SOURCE,
+        OWNER_NAME_ROWS_SOURCE,
+        OWNER_CHAINED_ROWS_SOURCE,
+        OWNER_NOT_ROWS_SOURCE,
+        OWNER_TUPLE_ROWS_SOURCE,
+    ):
+        unpinned_rows = pin_problems(
+            VALID_SCALE_SOURCE,
+            "scale_fixture.py",
+            source,
+            "decomposition_fixture.py",
+        )
+        assert unpinned_rows == [owner_rows_message]
+
+    # Reversed sides, redundant parentheses and `.get("projection_rows")` are
+    # the same pin as the live subscript form.
+    for source in (
+        OWNER_REVERSED_ROWS_SOURCE,
+        OWNER_PARENTHESIZED_ROWS_SOURCE,
+        OWNER_GET_ROWS_SOURCE,
+    ):
+        same_pin = pin_problems(
+            VALID_SCALE_SOURCE,
+            "scale_fixture.py",
+            source,
+            "decomposition_fixture.py",
+        )
+        assert same_pin == []
 
     # The live scenario-field shape and a direct literal are the accepted
     # forms: an equality at the top level of the owner's own assert.
