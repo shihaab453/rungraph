@@ -1042,7 +1042,7 @@ def test_a_successful_refresh_writes_three_pages_and_leaves_no_temporary(tmp_pat
     assert _temporaries(tmp_path) == []
 
 
-def test_a_staging_fdopen_failure_after_closing_the_descriptor_reports_the_error(
+def test_a_staging_fdopen_failure_reports_the_original_error(
     tmp_path, monkeypatch, capsys
 ):
     """A staging fdopen that fails keeps the original error either way.
@@ -1099,7 +1099,7 @@ def test_a_staging_fdopen_failure_after_closing_the_descriptor_reports_the_error
     assert "injected open staging fdopen failure" in printed
     assert seen and closed == seen
     with pytest.raises(OSError):
-        real_close(seen[0])
+        os.fstat(seen[0])
     assert _page_snapshot(tmp_path, module) == before
     assert _temporaries(tmp_path) == []
 
@@ -1279,7 +1279,13 @@ def test_a_successful_refresh_fsyncs_each_staged_file_and_its_parent(
         descriptor = staged_fds[index]
         identity = staged_identity[index]
         _, temporary, destination = replaces[index]
-        write_at = events.index(("write", index))
+        writes = [
+            position
+            for position, event in enumerate(events)
+            if event == ("write", index)
+        ]
+        assert len(writes) == 1
+        write_at = writes[0]
         fsyncs = [
             event
             for event in events
@@ -1303,12 +1309,18 @@ def test_a_successful_refresh_fsyncs_each_staged_file_and_its_parent(
                 for position, event in enumerate(events)
                 if event == ("directory fsync", page.parent)
             ]
-            # Exactly the earlier pages' parents have been fsynced so far, so
-            # this page's directory fsync still follows its own replace.
+            # Exactly the earlier pages that share this parent have been
+            # fsynced so far, so this page's directory fsync still follows its
+            # own replace.
             before = [
                 position for position in directory_positions if position < replace_at
             ]
-            assert len(before) == index
+            expected_before = sum(
+                1
+                for earlier in module.COUNT_PAGES[:index]
+                if (tmp_path / earlier).parent.resolve() == page.parent
+            )
+            assert len(before) == expected_before
             assert any(position > replace_at for position in directory_positions)
     if os.name != "nt":
         assert len(directory_fsynced) == len(module.COUNT_PAGES)
