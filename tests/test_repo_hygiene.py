@@ -659,6 +659,124 @@ def test_full_set_baseline_250_rows(scale_fixtures, variant, output_bytes, proje
     assert facts["output_sha256"] == "a"
 '''
 
+# The live total compares to a name, and the only literal is in a dead branch.
+# Reading the dead literal would look like a pin, so the values walk must skip it.
+LIVE_TOTAL_NON_LITERAL_SOURCE = '''
+@pytest.mark.parametrize(
+    "variant,output_bytes,projections,output_sha256",
+    [("identical", 161_424, 500, "a")],
+)
+def test_full_set_baseline_250_rows(scale_fixtures, variant, output_bytes, projections, output_sha256):
+    facts = {}
+    assert facts["read_member_manifest"] == total
+    if False:
+        assert facts["read_member_manifest"] == 750
+    assert facts["target_reads"] == 500
+    assert facts["baseline_reads"] == 250
+    assert facts["parse_manifest_source"] == 750
+    assert facts["target_parses"] == 500
+    assert facts["baseline_parses"] == 250
+    assert facts["output_sha256"] == "a"
+'''
+
+# A defaulted `.get` is not a pin: the fallback makes the comparison pass even
+# when the key is absent.
+DEFAULTED_GET_SPLIT_SOURCE = '''
+@pytest.mark.parametrize(
+    "variant,output_bytes,projections,output_sha256",
+    [("identical", 161_424, 500, "a")],
+)
+def test_full_set_baseline_250_rows(scale_fixtures, variant, output_bytes, projections, output_sha256):
+    facts = {}
+    assert facts["read_member_manifest"] == 750
+    assert facts.get("target_reads", 0) == 500
+    assert facts["baseline_reads"] == 250
+    assert facts["parse_manifest_source"] == 750
+    assert facts["target_parses"] == 500
+    assert facts["baseline_parses"] == 250
+    assert facts["output_sha256"] == "a"
+'''
+
+# A dead `projection_rows` assert is not on the executed path, so the owner
+# still lacks the row pin.
+OWNER_DEAD_ROWS_SOURCE = '''
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_rows(head, base, scenario):
+    assert head.counts["projection_calls"] == scenario.head_projections
+    if False:
+        assert head.counts["projection_rows"] == 8
+
+
+Scenario(
+    "report-baseline-edge-four-object",
+    fixture,
+    command,
+    1,
+    "report-baseline",
+    head_projections=2,
+    head_projection_rows=8,
+)
+'''
+
+# A slice drops the last row, which is the four-object control, so it is not
+# the SCENARIOS binding.
+OWNER_SLICED_SCENARIOS_SOURCE = '''
+@pytest.mark.parametrize("scenario", SCENARIOS[:-1])
+def test_rows(head, base, scenario):
+    assert head.counts["projection_calls"] == scenario.head_projections
+    assert head.counts["projection_rows"] == 8
+
+
+Scenario(
+    "report-baseline-edge-four-object",
+    fixture,
+    command,
+    1,
+    "report-baseline",
+    head_projections=2,
+    head_projection_rows=8,
+)
+'''
+
+# An indirect table passes request names, not the rows, so it is not the
+# SCENARIOS binding either.
+OWNER_INDIRECT_SOURCE = '''
+@pytest.mark.parametrize("scenario", SCENARIOS, indirect=True)
+def test_rows(head, base, scenario):
+    assert head.counts["projection_calls"] == scenario.head_projections
+    assert head.counts["projection_rows"] == 8
+
+
+Scenario(
+    "report-baseline-edge-four-object",
+    fixture,
+    command,
+    1,
+    "report-baseline",
+    head_projections=2,
+    head_projection_rows=8,
+)
+'''
+
+# `list(SCENARIOS)` is the same table, so it binds the owner.
+OWNER_LIST_SCENARIOS_SOURCE = '''
+@pytest.mark.parametrize("scenario", list(SCENARIOS))
+def test_rows(head, base, scenario):
+    assert head.counts["projection_calls"] == scenario.head_projections
+    assert head.counts["projection_rows"] == 8
+
+
+Scenario(
+    "report-baseline-edge-four-object",
+    fixture,
+    command,
+    1,
+    "report-baseline",
+    head_projections=2,
+    head_projection_rows=8,
+)
+'''
+
 # The owner reads `SCENARIOS[0]` in its body but is not parametrized over the
 # table, so the control row never runs in the owner.
 OWNER_NOT_PARAMETRIZED_SOURCE = '''
@@ -1439,6 +1557,13 @@ def _parametrized_over_scenarios(
     never runs that row, so its projection tie is not the scenario pin.
     """
     for decorator in _parametrize_calls(function):
+        if any(
+            keyword.arg == "indirect"
+            and isinstance(keyword.value, ast.Constant)
+            and keyword.value.value is True
+            for keyword in decorator.keywords
+        ):
+            continue
         if len(decorator.args) >= 2:
             argvalues = decorator.args[1]
         else:
@@ -1452,9 +1577,16 @@ def _parametrized_over_scenarios(
             )
         if argvalues is None:
             continue
-        if any(
-            isinstance(child, ast.Name) and child.id == "SCENARIOS"
-            for child in ast.walk(argvalues)
+        if isinstance(argvalues, ast.Name) and argvalues.id == "SCENARIOS":
+            return True
+        if (
+            isinstance(argvalues, ast.Call)
+            and isinstance(argvalues.func, ast.Name)
+            and argvalues.func.id == "list"
+            and len(argvalues.args) == 1
+            and not argvalues.keywords
+            and isinstance(argvalues.args[0], ast.Name)
+            and argvalues.args[0].id == "SCENARIOS"
         ):
             return True
     return False
@@ -1463,20 +1595,8 @@ def _parametrized_over_scenarios(
 def _own_body_asserts(
     function: ast.FunctionDef | ast.AsyncFunctionDef,
 ) -> list[ast.Assert]:
-    """Asserts in the function's own body, not in a nested def or class."""
-    found: list[ast.Assert] = []
-    stack: list[ast.AST] = list(function.body)
-    while stack:
-        node = stack.pop()
-        if isinstance(
-            node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
-        ):
-            continue
-        if isinstance(node, ast.Assert):
-            found.append(node)
-            continue
-        stack.extend(ast.iter_child_nodes(node))
-    return found
+    """Asserts on the function's own executed path, not a nested def or dead branch."""
+    return [node for node in _walk_own(function.body) if isinstance(node, ast.Assert)]
 
 
 def _keys_in_assert(node: ast.Assert) -> set[str]:
@@ -2022,6 +2142,32 @@ def test_pin_tables_distinguish_their_cases():
         "compare each to one literal int, so the split cannot be summed"
     ]
 
+    # A dead-branch literal must not stand in for a live non-literal total.
+    live_non_literal = pin_problems(
+        LIVE_TOTAL_NON_LITERAL_SOURCE,
+        "scale_fixture.py",
+        VALID_DECOMPOSITION_SOURCE,
+        "decomposition_fixture.py",
+    )
+    assert live_non_literal == [
+        "scale_fixture.py: test_full_set_baseline_250_rows reads "
+        "read_member_manifest, target_reads and baseline_reads but does not "
+        "compare each to one literal int, so the split cannot be summed"
+    ]
+
+    # A defaulted `.get` is not a pin, so the split key is missing.
+    defaulted_get = pin_problems(
+        DEFAULTED_GET_SPLIT_SOURCE,
+        "scale_fixture.py",
+        VALID_DECOMPOSITION_SOURCE,
+        "decomposition_fixture.py",
+    )
+    assert defaulted_get == [
+        "scale_fixture.py: test_full_set_baseline_250_rows pins the total "
+        "read_member_manifest but not target_reads and baseline_reads, so any "
+        "split with the same total passes"
+    ]
+
     # An owner that reads SCENARIOS in its body but is not parametrized over
     # the table never runs the control row.
     not_parametrized = pin_problems(
@@ -2048,6 +2194,41 @@ def test_pin_tables_distinguish_their_cases():
         "but its parametrize table does not reference SCENARIOS, so the control "
         "row never runs in the owner"
     ]
+
+    # A dead `projection_rows` assert is not an owner pin.
+    dead_rows = pin_problems(
+        VALID_SCALE_SOURCE,
+        "scale_fixture.py",
+        OWNER_DEAD_ROWS_SOURCE,
+        "decomposition_fixture.py",
+    )
+    assert dead_rows == [
+        "decomposition_fixture.py: test_rows pins projection_calls but not "
+        "projection_rows; a second test cannot lend its key"
+    ]
+
+    # A slice, an indirect table and any other token shape is not the binding.
+    for source in (OWNER_SLICED_SCENARIOS_SOURCE, OWNER_INDIRECT_SOURCE):
+        not_bound = pin_problems(
+            VALID_SCALE_SOURCE,
+            "scale_fixture.py",
+            source,
+            "decomposition_fixture.py",
+        )
+        assert not_bound == [
+            "decomposition_fixture.py: test_rows asserts the scenario "
+            "projection_calls but its parametrize table does not reference "
+            "SCENARIOS, so the control row never runs in the owner"
+        ]
+
+    # `list(SCENARIOS)` is the same table and binds the owner.
+    list_scenarios = pin_problems(
+        VALID_SCALE_SOURCE,
+        "scale_fixture.py",
+        OWNER_LIST_SCENARIOS_SOURCE,
+        "decomposition_fixture.py",
+    )
+    assert list_scenarios == []
 
 
 def _literal_keyword_values(function: ast.AST, keyword_name: str) -> set[int]:
