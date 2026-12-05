@@ -1109,6 +1109,70 @@ Scenario(
 )
 '''
 
+
+# `!=` mentions the calls key but does not tie it, so the test does not own the
+# scenario row even though it pins the row count.
+OWNER_NOT_EQUAL_CALLS_SOURCE = '''
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_rows(head, base, scenario):
+    assert head.counts["projection_calls"] != scenario.head_projections
+    assert head.counts["projection_rows"] == 8
+
+
+Scenario(
+    "report-baseline-edge-four-object",
+    fixture,
+    command,
+    1,
+    "report-baseline",
+    head_projections=2,
+    head_projection_rows=8,
+)
+'''
+
+# A boolean wrapper can never fail, so it is not the calls tie either.
+OWNER_OR_CALLS_SOURCE = '''
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_rows(head, base, scenario):
+    assert head.counts["projection_calls"] == scenario.head_projections or True
+    assert head.counts["projection_rows"] == 8
+
+
+Scenario(
+    "report-baseline-edge-four-object",
+    fixture,
+    command,
+    1,
+    "report-baseline",
+    head_projections=2,
+    head_projection_rows=8,
+)
+'''
+
+# A later definition with the same name shadows the owner in the module pytest
+# collects, so the shadowed first definition cannot own the row.
+OWNER_SHADOWED_SOURCE = '''
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_rows(head, base, scenario):
+    assert head.counts["projection_calls"] == scenario.head_projections
+    assert head.counts["projection_rows"] == 8
+
+
+def test_rows():
+    pass
+
+
+Scenario(
+    "report-baseline-edge-four-object",
+    fixture,
+    command,
+    1,
+    "report-baseline",
+    head_projections=2,
+    head_projection_rows=8,
+)
+'''
+
 # A bool is an int subtype but not a row count, so `== True` does not pin it.
 OWNER_TRUE_ROWS_SOURCE = '''
 @pytest.mark.parametrize("scenario", SCENARIOS)
@@ -2261,8 +2325,9 @@ def _own_body_asserts(
 ) -> list[ast.Assert]:
     """Asserts on the function's own reachable path, not a nested scope.
 
-    This prunes nested scopes (`def`, `async def`, `class` and `lambda`) and
-    only `if` branches whose test is statically false. It does not follow
+    This prunes nested scopes (`def`, `async def`, `class` and `lambda`), the
+    `if` branch whose test is statically false, and the `else` of an `if` whose
+    test is statically true. It does not follow
     `return` or `raise`, so an assert textually after an early exit is still
     included.
     """
@@ -2325,37 +2390,63 @@ def _module_level_tests(tree: ast.AST) -> list[ast.FunctionDef | ast.AsyncFuncti
     """
     if not isinstance(tree, ast.Module):
         return []
-    return [
-        node
-        for node in tree.body
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-        and node.name.startswith("test_")
-    ]
+    tests: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {}
+    for node in tree.body:
+        if (
+            isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and node.name.startswith("test_")
+        ):
+            # A later definition with the same name shadows an earlier one in
+            # the module namespace pytest collects from.
+            tests[node.name] = node
+    return list(tests.values())
+
+
+def _pins_projection_calls(assert_node: ast.Assert) -> bool:
+    """True when the assert's whole test ties `projection_calls` for equality.
+
+    The row-side pin already requires a top-level `==`; the calls side is the
+    same tie. A bare read, `!=`, a boolean wrapper or a comparison to another
+    field does not own the scenario row, even though it mentions
+    `projection_calls`.
+    """
+    compare = assert_node.test
+    if not isinstance(compare, ast.Compare):
+        return False
+    if len(compare.ops) != 1 or not isinstance(compare.ops[0], ast.Eq):
+        return False
+    for read, expected in (
+        (compare.left, compare.comparators[0]),
+        (compare.comparators[0], compare.left),
+    ):
+        if _pin_key(read) != "projection_calls":
+            continue
+        if isinstance(expected, ast.Attribute) and expected.attr == "head_projections":
+            return True
+    return False
 
 
 def _projection_owners(tree: ast.AST) -> list[ast.FunctionDef | ast.AsyncFunctionDef]:
     """Collected tests that own the scenario's `projection_calls` pin.
 
-    Only a module-level `test_` function is collected by pytest, so a helper
-    such as `_verify(...)` or a nested `def` is not an owner even when it
-    asserts the tie. The owner is found by its assert, not by a parametrize
-    argument name: an assert that compares `projection_calls` to the scenario's
-    declared `head_projections` is the pin the four-object control feeds. That
-    keeps a renamed parameter, a keyword `argnames` table and an `async def`
-    visible. Other tests that pin projection counts on their own failure
+    Only a module-level `test_` function that this guard recognizes can own the
+    row, so a helper such as `_verify(...)`, a nested `def`, a `Test*` class
+    method or a `test_` inside a block is not an owner even when it asserts the
+    tie. The restriction is deliberate: pytest may collect some of those, but a
+    loud no-owner failure is safer than a silent pass. The owner is found by its
+    assert, not by a parametrize argument name: an equality between
+    `projection_calls` and the scenario's declared `head_projections` is the pin
+    the four-object control feeds. That keeps a renamed parameter, a keyword
+    `argnames` table and an `async def` visible. Other tests that pin projection counts on their own failure
     fixtures do not own the scenario row, so they are not owners.
     """
     owners: list[ast.FunctionDef | ast.AsyncFunctionDef] = []
     for node in _module_level_tests(tree):
-        for assert_node in _own_body_asserts(node):
-            if "projection_calls" not in _keys_in_assert(assert_node):
-                continue
-            if any(
-                isinstance(child, ast.Attribute) and child.attr == "head_projections"
-                for child in ast.walk(assert_node.test)
-            ):
-                owners.append(node)
-                break
+        if any(
+            _pins_projection_calls(assert_node)
+            for assert_node in _own_body_asserts(node)
+        ):
+            owners.append(node)
     return owners
 
 
@@ -2543,7 +2634,7 @@ def pin_problems(
     owners = _projection_owners(decomposition_tree)
     if not owners:
         problems.append(
-            f"{decomposition_path}: no function asserts the scenario "
+            f"{decomposition_path}: no collected test asserts the scenario "
             f"projection_calls against head_projections, so no test owns "
             f"projection_rows"
         )
@@ -2797,7 +2888,7 @@ def test_pin_tables_distinguish_their_cases():
         "decomposition_fixture.py",
     )
     assert no_owner == [
-        "decomposition_fixture.py: no function asserts the scenario "
+        "decomposition_fixture.py: no collected test asserts the scenario "
         "projection_calls against head_projections, so no test owns "
         "projection_rows"
     ]
@@ -2956,11 +3047,17 @@ def test_pin_tables_distinguish_their_cases():
     # can be the owner; with no collected test asserting the tie, the owner
     # list is empty and the guard must say so.
     no_owner_message = (
-        "decomposition_fixture.py: no function asserts the scenario "
+        "decomposition_fixture.py: no collected test asserts the scenario "
         "projection_calls against head_projections, so no test owns "
         "projection_rows"
     )
-    for source in (OWNER_MODULE_HELPER_SOURCE, OWNER_NESTED_DEF_SOURCE):
+    for source in (
+        OWNER_MODULE_HELPER_SOURCE,
+        OWNER_NESTED_DEF_SOURCE,
+        OWNER_NOT_EQUAL_CALLS_SOURCE,
+        OWNER_OR_CALLS_SOURCE,
+        OWNER_SHADOWED_SOURCE,
+    ):
         uncollected_owner = pin_problems(
             VALID_SCALE_SOURCE,
             "scale_fixture.py",
