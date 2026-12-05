@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import re
@@ -450,6 +451,44 @@ COUNTS_FAILURE = (
 )
 
 
+REFERENCE_MODULES = (
+    "fcntl",
+    "jsonschema",
+    "runevidence_tensorboard",
+    "runevidence_sacred",
+    "runevidence_lightning",
+)
+
+
+def _nested_env() -> dict[str, str]:
+    """Environment for a child pytest, without inherited addopts."""
+    env = {key: value for key, value in os.environ.items() if key != "PYTEST_ADDOPTS"}
+    env["GIT_NO_LAZY_FETCH"] = "1"
+    return env
+
+
+def _reference_collection_problem() -> str | None:
+    """Why this platform cannot reproduce the POSIX reference collection, if so.
+
+    The block is the collection of a POSIX checkout with every adapter extra.
+    Windows and macOS collect fewer nodes because several modules skip at
+    import, and a checkout without an extra does the same, so the guard would
+    report a drift that is really a platform or install difference.
+    """
+    if os.name != "posix":
+        return (
+            "the counts block is the POSIX collection with fcntl; "
+            "this platform skips fcntl-only modules"
+        )
+    for name in REFERENCE_MODULES:
+        if importlib.util.find_spec(name) is None:
+            return (
+                f"the counts block assumes every adapter extra; {name} is not "
+                f"installed in this checkout"
+            )
+    return None
+
+
 def test_qualification_counts_match_collection():
     """docs/qualification.md must carry the counts the tree actually collects.
 
@@ -457,16 +496,21 @@ def test_qualification_counts_match_collection():
     deselected and selected totals and the ten-family breakdown, and compares
     the page. The recorded-run line is checked through its own invariant,
     passed + skipped == selected, so a stale record fails here instead of on a
-    later docs refresh.
+    later docs refresh. The reference collection is POSIX with every adapter,
+    so the check skips where that cannot be reproduced; the required Ubuntu
+    jobs still enforce it.
     """
+    problem = _reference_collection_problem()
+    if problem is not None:
+        pytest.skip(problem)
     completed = subprocess.run(
         [sys.executable, str(REFRESH_COUNTS), "--check"],
         cwd=REPO,
         capture_output=True,
         text=True,
-        timeout=900,
+        timeout=300,
         check=False,
-        env={**os.environ, "GIT_NO_LAZY_FETCH": "1"},
+        env=_nested_env(),
     )
     assert completed.returncode == 0, (
         f"{COUNTS_FAILURE}\n--- stdout ---\n{completed.stdout}\n"
@@ -480,9 +524,9 @@ def _run_refresh(root: Path, *arguments: str) -> subprocess.CompletedProcess[str
         cwd=root,
         capture_output=True,
         text=True,
-        timeout=600,
+        timeout=300,
         check=False,
-        env={**os.environ, "GIT_NO_LAZY_FETCH": "1"},
+        env=_nested_env(),
     )
 
 
@@ -545,8 +589,9 @@ def test_refresh_counts_generates_and_detects_drift_on_a_fixture_tree(tmp_path):
         cwd=tmp_path,
         capture_output=True,
         text=True,
-        timeout=600,
+        timeout=120,
         check=False,
+        env=_nested_env(),
     )
     assert ran.returncode == 0, ran.stdout + ran.stderr
 
