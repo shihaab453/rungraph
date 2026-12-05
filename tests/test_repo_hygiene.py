@@ -138,17 +138,32 @@ def test_doc_citations_resolve_at_declared_base():
 '''
 
 # The mirror image: the skip is in the `else` of a branch that is always true.
+# It sits under `if not seen:` so it would be read as the zero guard if the
+# truthy fold were removed.
 TRUTHY_ELSE_GUARD_SOURCE = '''
 def test_doc_citations_resolve_at_declared_base():
     seen = 0
     problems: list[str] = []
     for match in DOC_CITATION.finditer(text):
         seen += 1
-    if True:
-        pass
-    else:
-        pytest.skip("nothing to check")
+    if not seen:
+        if True:
+            pass
+        else:
+            pytest.skip("nothing to check")
     assert not problems
+'''
+
+# An assert that mentions problems but cannot fail is not the final guard.
+VACUOUS_ASSERT_SOURCE = '''
+def test_doc_citations_resolve_at_declared_base():
+    seen = 0
+    problems: list[str] = []
+    for match in DOC_CITATION.finditer(text):
+        seen += 1
+    if not seen:
+        pytest.skip("nothing to check")
+    assert not problems or True
 '''
 
 # `compared += 0` adds nothing, so it is not an outcome and not an increment.
@@ -484,12 +499,13 @@ NESTED_SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef
 
 def _branch_truth(test: ast.expr) -> bool | None:
     """The literal truth of a condition, or None when it is not a constant."""
-    if isinstance(test, ast.Constant):
-        return bool(test.value)
     if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
         inner = _branch_truth(test.operand)
         return None if inner is None else not inner
-    return None
+    try:
+        return bool(ast.literal_eval(test))
+    except (ValueError, TypeError):
+        return None
 
 
 def _statically_false(test: ast.expr) -> bool:
@@ -586,9 +602,12 @@ def _final_assert_problems(
     for statement in function.body:
         if not isinstance(statement, ast.Assert) or statement.lineno <= loop_end:
             continue
-        if any(
-            isinstance(node, ast.Name) and node.id == "problems"
-            for node in ast.walk(statement.test)
+        test = statement.test
+        if (
+            isinstance(test, ast.UnaryOp)
+            and isinstance(test.op, ast.Not)
+            and isinstance(test.operand, ast.Name)
+            and test.operand.id == "problems"
         ):
             final = statement
             break
@@ -708,6 +727,11 @@ def test_docs_contract_guard_fails_closed():
     assert guard_problems(NESTED_CLASS_GUARD_SOURCE, "fixture.py") == [zero_guard]
     assert guard_problems(DEAD_GUARD_SOURCE, "fixture.py") == [zero_guard]
     assert guard_problems(TRUTHY_ELSE_GUARD_SOURCE, "fixture.py") == [zero_guard]
+    assert guard_problems(VACUOUS_ASSERT_SOURCE, "fixture.py") == [
+        "fixture.py: test_doc_citations_resolve_at_declared_base has no final "
+        "assert on problems after the loop, so a recorded problem can still "
+        "exit green"
+    ]
 
     # `compared += 0` adds nothing: it is neither an outcome record nor the
     # increment the zero guard depends on.
