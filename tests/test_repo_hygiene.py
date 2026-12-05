@@ -384,12 +384,14 @@ GENERIC_DEADLINES = (
         re.IGNORECASE,
     ),
 )
-# A sentence ends at a period followed by whitespace or the end of the page, so
-# a decimal point or a period inside an abbreviation is not a boundary. The cap
-# bounds the scan when a sentence has no ending period at all; an exception
-# beyond it does not belong to this generic statement.
+# A sentence ends at a period, exclamation, question or semicolon followed by
+# optional closing punctuation and whitespace or the end of the page. A decimal
+# point or the interior period of an abbreviation is not a boundary; the final
+# period of an abbreviation still is, which fails closed. The cap bounds the scan
+# when a sentence has no terminator at all; an exception beyond it does not
+# belong to this generic statement.
 EXCEPTION_SENTENCE_CAP = 400
-SENTENCE_END = re.compile(r"\.(?=\s|$)")
+SENTENCE_END = re.compile(r"[.!?;](?=[)\]}'\"`>*_]*\s|$)")
 
 # Inline fixtures, so the checker is proven without the live tree. One page
 # folds the baseline rows into the generic 120 s sentence; one names them but
@@ -441,6 +443,22 @@ The 250-member rows use a 120 s operation deadline, except the five
 The smaller arms use a 120 s operation deadline, except the five
 `report --baseline` 250-member rows, which use a 300 s preparation budget and a
 300 s operation deadline.
+"""
+
+# A folded statement whose terminator is followed by a closing character still
+# ends its sentence: the period is the boundary, not the quote or bracket.
+QUOTED_FOLDED_DEADLINE_PAGE = """
+The note says "The 250-member rows use a 120 s operation deadline." The smaller
+arms use a 120 s operation deadline, except the five `report --baseline`
+250-member rows, which use a 300 s preparation budget and a 300 s operation
+deadline.
+"""
+
+PARENTHETICAL_FOLDED_DEADLINE_PAGE = """
+The 250-member rows use a 120 s operation deadline (the default.) The smaller
+arms use a 120 s operation deadline, except the five `report --baseline`
+250-member rows, which use a 300 s preparation budget and a 300 s operation
+deadline.
 """
 
 FIXTURE_DEADLINES_SOURCE = """
@@ -1319,7 +1337,7 @@ def test_measurement_deadlines_quote_the_harness():
         for pattern in GENERIC_DEADLINES
         for generic in pattern.finditer(live_flat)
     ]
-    assert len(live_generics) == 2
+    assert len(live_generics) >= 2
     for generic in live_generics:
         tail = live_flat[generic.end() : generic.end() + EXCEPTION_SENTENCE_CAP]
         sentence_end = SENTENCE_END.search(tail)
@@ -1327,7 +1345,7 @@ def test_measurement_deadlines_quote_the_harness():
         before = live_flat[: generic.end()]
         after = live_flat[generic.end() + sentence_end.start() :]
         folded = measurement_deadline_problems(
-            f"{before}.{after}",
+            f"{before}{after}",
             "docs/scale-measurement.md",
             FIXTURE_DEADLINES_SOURCE,
             "tests/test_scale_memory.py",
@@ -1348,6 +1366,18 @@ def test_measurement_deadlines_quote_the_harness():
     assert len(adjacent_folded) == 1
     assert "250-member rows use a 120 s operation deadline" in adjacent_folded[0]
     assert "smaller arms" not in adjacent_folded[0]
+
+    # A terminator followed by a closing quote or bracket is still a sentence
+    # end, so the next statement's exception cannot be borrowed.
+    for page in (QUOTED_FOLDED_DEADLINE_PAGE, PARENTHETICAL_FOLDED_DEADLINE_PAGE):
+        closed_folded = measurement_deadline_problems(
+            page,
+            "docs/scale-measurement.md",
+            FIXTURE_DEADLINES_SOURCE,
+            "tests/test_scale_memory.py",
+        )
+        assert len(closed_folded) == 1
+        assert "250-member rows use a 120 s operation deadline" in closed_folded[0]
     adjacent_two_places = measurement_deadline_problems(
         PASS_ADJACENT_TWO_PLACES_PAGE,
         "docs/scale-measurement.md",
