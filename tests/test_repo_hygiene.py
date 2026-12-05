@@ -511,14 +511,23 @@ GENERIC_DEADLINES = (
         re.IGNORECASE,
     ),
 )
-# A sentence ends at a period, exclamation, question or semicolon followed by
-# optional closing punctuation and whitespace or the end of the page. A decimal
-# point or the interior period of an abbreviation is not a boundary; the final
-# period of an abbreviation still is, which fails closed. The cap bounds the scan
-# when a sentence has no terminator at all; an exception beyond it does not
-# belong to this generic statement.
+# A sentence ends at a period, exclamation, question, semicolon or ellipsis
+# followed by a run of closing characters (brackets, quotes, the curly closing
+# quotes, the guillemet, emphasis marks), an optional `[^...]` footnote marker,
+# and whitespace or the end of the page. A decimal point or the interior period
+# of an abbreviation is not a boundary; the final period of an abbreviation
+# still is, which fails closed. The cap bounds the scan when a sentence has no
+# terminator at all; an exception beyond it does not belong to this generic
+# statement.
 EXCEPTION_SENTENCE_CAP = 400
-SENTENCE_END = re.compile(r"[.!?;](?=[)\]}'\"`>*_]*\s|$)")
+SENTENCE_CLOSERS = r"[)\]}>'\"`*_\u2019\u201d\u00bb]"
+SENTENCE_END = re.compile(
+    rf"[.!?;\u2026]{SENTENCE_CLOSERS}*(?:\[\^[^\]\s]+\])?{SENTENCE_CLOSERS}*(?=\s|$)"
+)
+# The pattern this guard used before the closing forms above were added. It is
+# kept so a fixture can prove the open shapes fail on it and pass on
+# `SENTENCE_END`, rather than only asserting the new pattern.
+LEGACY_SENTENCE_END = re.compile(r"[.!?;](?=[)\]}'\"`>*_]*\s|$)")
 
 # Inline fixtures, so the checker is proven without the live tree. One page
 # folds the baseline rows into the generic 120 s sentence; one names them but
@@ -586,6 +595,50 @@ The 250-member rows use a 120 s operation deadline (the default.) The smaller
 arms use a 120 s operation deadline, except the five `report --baseline`
 250-member rows, which use a 300 s preparation budget and a 300 s operation
 deadline.
+"""
+
+# The closer run already covered a bracket and a backtick before the extension,
+# but no fixture pinned either. The fold must still be reported.
+BRACKET_FOLDED_DEADLINE_PAGE = """
+The 250-member rows use a 120 s operation deadline.] The smaller arms use a
+120 s operation deadline, except the five `report --baseline` 250-member rows,
+which use a 300 s preparation budget and a 300 s operation deadline.
+"""
+
+BACKTICK_FOLDED_DEADLINE_PAGE = """
+`The 250-member rows use a 120 s operation deadline.` The smaller arms use a
+120 s operation deadline, except the five `report --baseline` 250-member rows,
+which use a 300 s preparation budget and a 300 s operation deadline.
+"""
+
+# The closing forms this extension adds. A curly closing quote, a guillemet, a
+# footnote marker after the period and a Unicode ellipsis each end the folded
+# statement, so the next statement's exception cannot be borrowed.
+CURLY_QUOTED_FOLDED_DEADLINE_PAGE = """
+The note says “The 250-member rows use a 120 s operation deadline.” The smaller
+arms use a 120 s operation deadline, except the five `report --baseline`
+250-member rows, which use a 300 s preparation budget and a 300 s operation
+deadline.
+"""
+
+GUILLEMET_FOLDED_DEADLINE_PAGE = """
+The 250-member rows use a 120 s operation deadline.» The smaller arms use a
+120 s operation deadline, except the five `report --baseline` 250-member rows,
+which use a 300 s preparation budget and a 300 s operation deadline.
+"""
+
+FOOTNOTE_FOLDED_DEADLINE_PAGE = """
+The 250-member rows use a 120 s operation deadline.[^1] The smaller arms use a
+120 s operation deadline, except the five `report --baseline` 250-member rows,
+which use a 300 s preparation budget and a 300 s operation deadline.
+
+[^1]: The generic 250-member row deadline.
+"""
+
+ELLIPSIS_FOLDED_DEADLINE_PAGE = """
+The 250-member rows use a 120 s operation deadline… The smaller arms use a
+120 s operation deadline, except the five `report --baseline` 250-member rows,
+which use a 300 s preparation budget and a 300 s operation deadline.
 """
 
 FIXTURE_DEADLINES_SOURCE = """
@@ -1550,6 +1603,7 @@ def measurement_deadline_problems(
     page_path: str,
     scale_source: str,
     scale_path: str,
+    sentence_end: re.Pattern[str] = SENTENCE_END,
 ) -> list[str]:
     """Return every page deadline sentence that disagrees with the harness."""
     tree = ast.parse(scale_source, filename=scale_path)
@@ -1578,11 +1632,13 @@ def measurement_deadline_problems(
     for pattern in GENERIC_DEADLINES:
         for generic in pattern.finditer(flat):
             # Only this statement's own sentence can carry its exception. A
-            # folded sentence ends at the first period after the generic match,
-            # long before an adjacent statement's exception, so it fails.
+            # folded sentence ends at the first terminator after the generic
+            # match, long before an adjacent statement's exception, so it fails.
             tail = flat[generic.end() : generic.end() + EXCEPTION_SENTENCE_CAP]
-            sentence_end = SENTENCE_END.search(tail)
-            sentence = tail[: sentence_end.start()] if sentence_end else tail
+            sentence_end_match = sentence_end.search(tail)
+            sentence = (
+                tail[: sentence_end_match.start()] if sentence_end_match else tail
+            )
             if BASELINE_DEADLINE.search(sentence) is not None:
                 continue
             problems.append(
@@ -1726,6 +1782,54 @@ def test_measurement_deadlines_quote_the_harness():
         "tests/test_scale_memory.py",
     )
     assert adjacent_two_places == []
+
+    # Every closing form ends the folded statement. `]` and a backtick were
+    # already in the closer run and are pinned here; the curly quote, guillemet,
+    # footnote marker and ellipsis are the shapes that used to fail open.
+    def folded_count(page: str, pattern: re.Pattern[str]) -> int:
+        found = measurement_deadline_problems(
+            page,
+            "docs/scale-measurement.md",
+            FIXTURE_DEADLINES_SOURCE,
+            "tests/test_scale_memory.py",
+            sentence_end=pattern,
+        )
+        return sum("folds the five baseline 250-member rows" in p for p in found)
+
+    for page in (BRACKET_FOLDED_DEADLINE_PAGE, BACKTICK_FOLDED_DEADLINE_PAGE):
+        # Handled before this change, so both patterns must report the fold.
+        assert folded_count(page, LEGACY_SENTENCE_END) == 1
+        assert folded_count(page, SENTENCE_END) == 1
+
+    for page in (
+        CURLY_QUOTED_FOLDED_DEADLINE_PAGE,
+        GUILLEMET_FOLDED_DEADLINE_PAGE,
+        FOOTNOTE_FOLDED_DEADLINE_PAGE,
+        ELLIPSIS_FOLDED_DEADLINE_PAGE,
+    ):
+        # The old pattern sees no sentence end and borrows the next statement's
+        # exception, so it reports zero; the extended pattern reports one.
+        assert folded_count(page, LEGACY_SENTENCE_END) == 0
+        assert folded_count(page, SENTENCE_END) == 1
+
+    # Each fixture must report exactly the folded statement and nothing else.
+    for page in (
+        BRACKET_FOLDED_DEADLINE_PAGE,
+        BACKTICK_FOLDED_DEADLINE_PAGE,
+        CURLY_QUOTED_FOLDED_DEADLINE_PAGE,
+        GUILLEMET_FOLDED_DEADLINE_PAGE,
+        FOOTNOTE_FOLDED_DEADLINE_PAGE,
+        ELLIPSIS_FOLDED_DEADLINE_PAGE,
+    ):
+        closed = measurement_deadline_problems(
+            page,
+            "docs/scale-measurement.md",
+            FIXTURE_DEADLINES_SOURCE,
+            "tests/test_scale_memory.py",
+        )
+        assert len(closed) == 1
+        assert "250-member rows use a 120 s operation deadline" in closed[0]
+        assert "smaller arms" not in closed[0]
 
     # A dedicated sentence with the wrong numbers is reported stale, naming
     # both files.
