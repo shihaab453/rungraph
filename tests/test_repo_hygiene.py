@@ -17,17 +17,25 @@ total read count with no target/baseline split, and a projection count with no
 row count each pass while the behaviour they describe changes. This module
 parses the parametrize table and the asserted counter keys, and fails when a
 row cannot tell its own cases apart.
+
+The harness owns the fixture deadlines, and the scale page describes them in
+prose. A page that folds the five `report --baseline` 250-member rows into the
+generic 120 s sentence describes a fixture that no longer exists, so this
+module reads the constants from the test's AST and requires the page's own
+sentence to quote them.
 """
 
 from __future__ import annotations
 
 import ast
+import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 CONTRACT = ROOT / "tests" / "test_docs_contract.py"
 CITATION_TEST = "test_doc_citations_resolve_at_declared_base"
 SCALE_MEMORY = ROOT / "tests" / "test_scale_memory.py"
+SCALE_PAGE = ROOT / "docs" / "scale-measurement.md"
 DECOMPOSITION = ROOT / "tests" / "test_full_set_decomposition.py"
 BASELINE_ROWS = "test_full_set_baseline_250_rows"
 
@@ -111,6 +119,71 @@ Scenario(
     head_projection_rows=8,
 )
 '''
+
+# The page sentence that owns the five baseline 250-member rows. The live page
+# writes `report --baseline` with and without backticks, so both are accepted.
+BASELINE_DEADLINE = re.compile(
+    r"the five\s+`?report --baseline`?\s+250-member rows,?\s+which use an?\s+"
+    r"([\d,]+)\s*s preparation budget and an?\s+([\d,]+)\s*s operation deadline",
+    re.IGNORECASE,
+)
+# The two generic sentences that cover the 250-member rows: the V7 wording
+# lists the row kinds, the V8 wording says "smaller arms". Each must carry the
+# baseline exception, not just one of them.
+GENERIC_DEADLINES = (
+    re.compile(
+        r"the 250-member[^.]{0,200}?rows use an?\s+([\d,]+)\s*s operation deadline",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"the smaller arms use an?\s+([\d,]+)\s*s operation deadline",
+        re.IGNORECASE,
+    ),
+)
+EXCEPTION_WINDOW = 400
+
+# Inline fixtures, so the checker is proven without the live tree. One page
+# folds the baseline rows into the generic 120 s sentence; one names them but
+# quotes the wrong preparation value. The harness source is fixed at 300 s.
+FAIL_FOLDED_DEADLINE_PAGE = """
+The 250-member, small failed/duplicate, rich-object, near-cap and control rows
+use a 120 s operation deadline.
+"""
+
+FAIL_STALE_DEADLINE_PAGE = """
+The 250-member rows use a 120 s operation deadline, except the five
+`report --baseline` 250-member rows, which use a 120 s preparation budget and a
+300 s operation deadline.
+"""
+
+FAIL_ONE_FOLDED_DEADLINE_PAGE = """
+The 250-member rows use a 120 s operation deadline, except the five
+`report --baseline` 250-member rows, which use a 300 s preparation budget and a
+300 s operation deadline.
+
+The smaller arms use a 120 s operation deadline.
+"""
+
+PASS_TWO_PLACES_PAGE = """
+The 250-member rows use a 120 s operation deadline, except the five
+`report --baseline` 250-member rows, which use a 300 s preparation budget and a
+300 s operation deadline.
+
+The smaller arms use a 120 s operation deadline, except the five
+`report --baseline` 250-member rows, which use a 300 s preparation budget and a
+300 s operation deadline.
+"""
+
+FIXTURE_DEADLINES_SOURCE = """
+def test_full_set_baseline_250_rows(scale_fixtures):
+    _full_set_measure(
+        scale_fixtures,
+        "fixture",
+        root,
+        prepare_budget_s=300,
+        operation_deadline_s=300,
+    )
+"""
 
 
 def _increments_counter(statement: ast.stmt) -> bool:
@@ -604,4 +677,171 @@ def test_pin_tables_distinguish_their_cases():
         "scale_fixture.py: variants ['identical', 're-pathed'] all pin "
         "output_bytes=161424 and no digest column is asserted, so the digests "
         "are never compared"
+    ]
+
+
+def _literal_keyword_values(function: ast.AST, keyword_name: str) -> set[int]:
+    """Every literal integer passed as `keyword_name` inside the function."""
+    values: set[int] = set()
+    for node in ast.walk(function):
+        if not isinstance(node, ast.Call):
+            continue
+        for keyword in node.keywords:
+            if keyword.arg != keyword_name:
+                continue
+            value = keyword.value
+            if (
+                isinstance(value, ast.Constant)
+                and isinstance(value.value, int)
+                and not isinstance(value.value, bool)
+            ):
+                values.add(value.value)
+    return values
+
+
+def measurement_deadline_problems(
+    page_source: str,
+    page_path: str,
+    scale_source: str,
+    scale_path: str,
+) -> list[str]:
+    """Return every page deadline sentence that disagrees with the harness."""
+    tree = ast.parse(scale_source, filename=scale_path)
+    function = _function_named(tree, BASELINE_ROWS)
+    if function is None:
+        return [f"{scale_path}: no {BASELINE_ROWS} whose deadlines can be read"]
+    prepare = _literal_keyword_values(function, "prepare_budget_s")
+    operation = _literal_keyword_values(function, "operation_deadline_s")
+    if len(prepare) != 1 or len(operation) != 1:
+        return [
+            f"{scale_path}: {BASELINE_ROWS} must declare exactly one literal "
+            f"prepare_budget_s and one literal operation_deadline_s, found "
+            f"prepare={sorted(prepare)} operation={sorted(operation)}"
+        ]
+    prepare_value = next(iter(prepare))
+    operation_value = next(iter(operation))
+
+    flat = re.sub(r"\s+", " ", page_source)
+    stated = BASELINE_DEADLINE.findall(flat)
+    problems: list[str] = []
+    if not stated:
+        problems.append(
+            f"{page_path} has no sentence naming the five `report --baseline` "
+            f"250-member rows and their deadlines"
+        )
+    for pattern in GENERIC_DEADLINES:
+        for generic in pattern.finditer(flat):
+            window = flat[generic.end() : generic.end() + EXCEPTION_WINDOW]
+            if BASELINE_DEADLINE.search(window) is not None:
+                continue
+            problems.append(
+                f"{page_path} folds the five baseline 250-member rows into the "
+                f"generic {generic.group(1)} s sentence "
+                f"{generic.group(0)!r}, but {scale_path}::{BASELINE_ROWS} uses "
+                f"{prepare_value} s / {operation_value} s"
+            )
+    for stated_prepare, stated_operation in stated:
+        numbers = (
+            int(stated_prepare.replace(",", "")),
+            int(stated_operation.replace(",", "")),
+        )
+        if numbers != (prepare_value, operation_value):
+            problems.append(
+                f"{page_path} says {stated_prepare} s preparation and "
+                f"{stated_operation} s operation for the five baseline 250-member "
+                f"rows, but {scale_path}::{BASELINE_ROWS} uses {prepare_value} s / "
+                f"{operation_value} s"
+            )
+    return problems
+
+
+def test_measurement_deadlines_quote_the_harness():
+    """The page must quote the deadlines the fixture harness actually uses.
+
+    The five `report --baseline` 250-member rows use a 300 s preparation budget
+    and a 300 s operation deadline. The page once folded them into the generic
+    120 s sentence for the other 250-member rows, and only a later wording PR
+    fixed it with no check behind it. The harness is the owner, so this test
+    reads the two constants from the test's AST and requires the page's
+    dedicated sentence to quote both, naming the page and the test when it does
+    not.
+    """
+    scale_source = SCALE_MEMORY.read_text(encoding="utf-8")
+    scale_path = str(SCALE_MEMORY.relative_to(ROOT))
+    page_path = str(SCALE_PAGE.relative_to(ROOT))
+    problems = measurement_deadline_problems(
+        SCALE_PAGE.read_text(encoding="utf-8"),
+        page_path,
+        scale_source,
+        scale_path,
+    )
+    assert not problems, (
+        "the scale page must quote the harness deadlines:\n"
+        + "\n".join(f"FAIL: {problem}" for problem in problems)
+    )
+
+    # Inline proof: a page that folds the rows into the generic 120 s sentence
+    # is rejected without reading the live tree.
+    folded = measurement_deadline_problems(
+        FAIL_FOLDED_DEADLINE_PAGE,
+        "docs/scale-measurement.md",
+        FIXTURE_DEADLINES_SOURCE,
+        "tests/test_scale_memory.py",
+    )
+    assert any("has no sentence naming" in problem for problem in folded)
+    assert sum(
+        "folds the five baseline 250-member rows" in problem for problem in folded
+    ) == 1
+    assert all(
+        "uses 300 s / 300 s" in problem
+        for problem in folded
+        if "folds the five baseline 250-member rows" in problem
+    )
+
+    # The rule appears twice on the page. Folding only one of the two places
+    # must fail, and both places carrying the exception must pass.
+    one_folded = measurement_deadline_problems(
+        FAIL_ONE_FOLDED_DEADLINE_PAGE,
+        "docs/scale-measurement.md",
+        FIXTURE_DEADLINES_SOURCE,
+        "tests/test_scale_memory.py",
+    )
+    assert len(one_folded) == 1
+    assert "smaller arms use a 120 s operation deadline" in one_folded[0]
+    assert "uses 300 s / 300 s" in one_folded[0]
+
+    two_places = measurement_deadline_problems(
+        PASS_TWO_PLACES_PAGE,
+        "docs/scale-measurement.md",
+        FIXTURE_DEADLINES_SOURCE,
+        "tests/test_scale_memory.py",
+    )
+    assert two_places == []
+
+    # A dedicated sentence with the wrong numbers is reported stale, naming
+    # both files.
+    stale = measurement_deadline_problems(
+        FAIL_STALE_DEADLINE_PAGE,
+        "docs/scale-measurement.md",
+        FIXTURE_DEADLINES_SOURCE,
+        "tests/test_scale_memory.py",
+    )
+    assert stale == [
+        "docs/scale-measurement.md says 120 s preparation and 300 s operation "
+        "for the five baseline 250-member rows, but tests/test_scale_memory.py::"
+        "test_full_set_baseline_250_rows uses 300 s / 300 s"
+    ]
+
+    # The constants are the harness contract; a function that does not declare
+    # both fails loudly instead of passing on an empty read.
+    unreadable = measurement_deadline_problems(
+        FAIL_FOLDED_DEADLINE_PAGE,
+        "docs/scale-measurement.md",
+        "def test_full_set_baseline_250_rows():\n    pass\n",
+        "tests/test_scale_memory.py",
+    )
+    assert unreadable == [
+        "tests/test_scale_memory.py: test_full_set_baseline_250_rows must "
+        "declare exactly one literal prepare_budget_s and one literal "
+        "operation_deadline_s, found prepare=[] operation=[]"
     ]
