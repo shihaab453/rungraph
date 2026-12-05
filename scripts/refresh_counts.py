@@ -38,8 +38,10 @@ import argparse
 import dataclasses
 import os
 import re
+import stat
 import subprocess
 import sys
+import tempfile
 import textwrap
 import xml.etree.ElementTree as ElementTree
 from pathlib import Path
@@ -602,6 +604,13 @@ def check(root: Path) -> int:
 
 
 def refresh(root: Path, counts: Counts, record: Record) -> int:
+    """Rewrite every count page only after all of them are staged.
+
+    Each rendered page is written to a temporary file beside its target, and
+    the targets are replaced only once every temporary write has succeeded. A
+    failure before that point removes the temporary files and leaves every
+    target byte-identical.
+    """
     if record.passed + record.skipped != counts.selected:
         print(
             f"FAIL: the recorded run has {record.passed:,} passed + "
@@ -654,15 +663,48 @@ def refresh(root: Path, counts: Counts, record: Record) -> int:
             print(f"FAIL: {problem}")
         print(CHECK_FAILURE)
         return 1
-    for relative, page_text in updated_pages:
-        (root / relative).write_text(page_text, encoding="utf-8", newline="\n")
-    for relative, page_text in updated_pages:
-        print(
-            f"wrote {root / relative}: {counts.collected:,} collected, "
-            f"{counts.selected:,} selected, {counts.deselected:,} deselected, "
-            f"{counts.full_set:,} full-set nodes, {counts.guarded:,} rows behind the guard"
-        )
-    return 0
+    staged: list[tuple[Path, Path]] = []
+    try:
+        for relative, page_text in updated_pages:
+            target = root / relative
+            temporary = None
+            try:
+                with tempfile.NamedTemporaryFile(
+                    mode="w",
+                    encoding="utf-8",
+                    newline="\n",
+                    dir=target.parent,
+                    prefix=f".{target.name}.",
+                    suffix=".tmp",
+                    delete=False,
+                ) as handle:
+                    temporary = Path(handle.name)
+                    handle.write(page_text)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                if os.name != "nt":
+                    os.chmod(temporary, stat.S_IMODE(target.stat().st_mode))
+            except OSError as error:
+                if temporary is not None:
+                    temporary.unlink(missing_ok=True)
+                print(f"FAIL: cannot write {target}: {error}")
+                return 2
+            staged.append((relative, temporary))
+        for relative, temporary in staged:
+            try:
+                os.replace(temporary, root / relative)
+            except OSError as error:
+                print(f"FAIL: cannot replace {root / relative}: {error}")
+                return 2
+            print(
+                f"wrote {root / relative}: {counts.collected:,} collected, "
+                f"{counts.selected:,} selected, {counts.deselected:,} deselected, "
+                f"{counts.full_set:,} full-set nodes, {counts.guarded:,} rows behind the guard"
+            )
+        return 0
+    finally:
+        for _, temporary in staged:
+            temporary.unlink(missing_ok=True)
 
 
 def main(argv: list[str] | None = None) -> int:
