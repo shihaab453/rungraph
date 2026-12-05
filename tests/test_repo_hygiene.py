@@ -69,6 +69,7 @@ def test_doc_citations_resolve_at_declared_base():
     for match in DOC_CITATION.finditer(text):
         token = match.group(1)
         return
+    assert not problems
 '''
 
 FAIL_OPEN_BREAK_SOURCE = '''
@@ -78,6 +79,7 @@ def test_doc_citations_resolve_at_declared_base():
     for match in DOC_CITATION.finditer(text):
         token = match.group(1)
         break
+    assert not problems
 '''
 
 # pytest runs the last definition, so a clean decoy cannot hide a fail-open real
@@ -107,6 +109,7 @@ def test_doc_citations_resolve_at_declared_base():
     if not seen:
         def helper():
             pytest.skip("nothing to check")
+    assert not problems
 '''
 
 NESTED_CLASS_GUARD_SOURCE = '''
@@ -118,6 +121,7 @@ def test_doc_citations_resolve_at_declared_base():
     if not seen:
         class Helper:
             pytest.skip("nothing to check")
+    assert not problems
 '''
 
 # The guard exists, but its only skip is behind `if False`, so it never runs.
@@ -130,6 +134,21 @@ def test_doc_citations_resolve_at_declared_base():
     if not seen:
         if False:
             pytest.skip("nothing to check")
+    assert not problems
+'''
+
+# The mirror image: the skip is in the `else` of a branch that is always true.
+TRUTHY_ELSE_GUARD_SOURCE = '''
+def test_doc_citations_resolve_at_declared_base():
+    seen = 0
+    problems: list[str] = []
+    for match in DOC_CITATION.finditer(text):
+        seen += 1
+    if True:
+        pass
+    else:
+        pytest.skip("nothing to check")
+    assert not problems
 '''
 
 # `compared += 0` adds nothing, so it is not an outcome and not an increment.
@@ -143,6 +162,7 @@ def test_doc_citations_resolve_at_declared_base():
         continue
     if not compared:
         pytest.skip("nothing to check")
+    assert not problems
 '''
 
 # A `return` after the loop is legal. A `break` is never legal inside the loop,
@@ -170,6 +190,43 @@ def test_doc_citations_resolve_at_declared_base():
         break
     if not seen:
         pytest.skip("nothing to check")
+    assert not problems
+'''
+
+# The final `assert not problems` is the guard's last line of defence. A guard
+# without it, or with an exit before it, still exits green.
+NO_FINAL_ASSERT_SOURCE = '''
+def test_doc_citations_resolve_at_declared_base():
+    compared = 0
+    for match in DOC_CITATION.finditer(text):
+        compared += 1
+    if not compared:
+        pytest.skip("nothing to check")
+'''
+
+RETURN_BEFORE_ASSERT_SOURCE = '''
+def test_doc_citations_resolve_at_declared_base():
+    compared = 0
+    for match in DOC_CITATION.finditer(text):
+        compared += 1
+    if not compared:
+        pytest.skip("nothing to check")
+    return
+    assert not problems
+'''
+
+ASYNC_DUPLICATE_SOURCE = '''
+def test_doc_citations_resolve_at_declared_base():
+    compared = 0
+    for match in DOC_CITATION.finditer(text):
+        compared += 1
+    if not compared:
+        pytest.skip("nothing to check")
+    assert not problems
+
+
+async def test_doc_citations_resolve_at_declared_base():
+    pass
 '''
 
 # One row of each fail-open shape: two variants that pin the same bytes with no
@@ -425,14 +482,19 @@ def _incremented_in_loop(loop: ast.For, name: str) -> bool:
 NESTED_SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)
 
 
+def _branch_truth(test: ast.expr) -> bool | None:
+    """The literal truth of a condition, or None when it is not a constant."""
+    if isinstance(test, ast.Constant):
+        return bool(test.value)
+    if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
+        inner = _branch_truth(test.operand)
+        return None if inner is None else not inner
+    return None
+
+
 def _statically_false(test: ast.expr) -> bool:
     """True for a branch that cannot run: `if False`, `if 0`, `if not True`."""
-    if isinstance(test, ast.Constant):
-        return not test.value
-    if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
-        if isinstance(test.operand, ast.Constant):
-            return bool(test.operand.value)
-    return False
+    return _branch_truth(test) is False
 
 
 def _walk_own(nodes: ast.AST | list[ast.stmt]):
@@ -447,9 +509,14 @@ def _walk_own(nodes: ast.AST | list[ast.stmt]):
         node = pending.pop()
         if isinstance(node, NESTED_SCOPES):
             continue
-        if isinstance(node, ast.If) and _statically_false(node.test):
-            pending.extend(node.orelse)
-            continue
+        if isinstance(node, ast.If):
+            truth = _branch_truth(node.test)
+            if truth is False:
+                pending.extend(node.orelse)
+                continue
+            if truth is True:
+                pending.extend(node.body)
+                continue
         yield node
         pending.extend(ast.iter_child_nodes(node))
 
@@ -510,13 +577,47 @@ def _citation_loops(function: ast.FunctionDef) -> list[ast.For]:
     return loops
 
 
+def _final_assert_problems(
+    function: ast.FunctionDef | ast.AsyncFunctionDef, loop: ast.For, path: str
+) -> list[str]:
+    """The final `assert not problems` must exist and be reachable."""
+    loop_end = loop.end_lineno or loop.lineno
+    final = None
+    for statement in function.body:
+        if not isinstance(statement, ast.Assert) or statement.lineno <= loop_end:
+            continue
+        if any(
+            isinstance(node, ast.Name) and node.id == "problems"
+            for node in ast.walk(statement.test)
+        ):
+            final = statement
+            break
+    if final is None:
+        return [
+            f"{path}: {CITATION_TEST} has no final assert on problems after the "
+            f"loop, so a recorded problem can still exit green"
+        ]
+    problems: list[str] = []
+    for node in _walk_own(function.body):
+        if (
+            isinstance(node, (ast.Return, ast.Raise))
+            and loop_end < node.lineno < final.lineno
+        ):
+            problems.append(
+                f"{path}:{node.lineno}: a return or raise after the loop and "
+                f"before the final assert makes the guard unreachable"
+            )
+    return problems
+
+
 def guard_problems(source: str, path: str) -> list[str]:
     """Return every fail-open shape in the citation guard, as `path:line` text."""
     tree = ast.parse(source, filename=path)
     functions = [
         node
         for node in ast.walk(tree)
-        if isinstance(node, ast.FunctionDef) and node.name == CITATION_TEST
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and node.name == CITATION_TEST
     ]
     if not functions:
         return [f"{path}: no {CITATION_TEST} to guard"]
@@ -545,6 +646,7 @@ def guard_problems(source: str, path: str) -> list[str]:
             f"on a counter the loop increments, so a tree that resolves documents "
             f"but compares no citation passes"
         )
+    problems.extend(_final_assert_problems(function, loop, path))
     return problems
 
 
@@ -554,9 +656,10 @@ def test_docs_contract_guard_fails_closed():
     The citation test walks each `token` at `path:line` in the docs. Each visit
     must land in a bucket: compared, filtered by a declared shape rule, excepted
     by the recorded baseline, or reported in `problems`. A bare `continue` is a
-    silent fifth bucket, so a checkout with no compareable citation looks like a
-    pass. The test also has to skip when it saw none, so an empty or fully
-    filtered run cannot look green either.
+    silent fifth bucket, and a `break` or `return` drops every remaining
+    citation. The test also has to skip when it saw none, and its final
+    `assert not problems` has to exist and be reachable, so an empty, filtered
+    or truncated run cannot look green either.
     """
     relative = str(CONTRACT.relative_to(ROOT))
     problems = guard_problems(CONTRACT.read_text(encoding="utf-8"), relative)
@@ -604,6 +707,7 @@ def test_docs_contract_guard_fails_closed():
     assert guard_problems(NESTED_DEF_GUARD_SOURCE, "fixture.py") == [zero_guard]
     assert guard_problems(NESTED_CLASS_GUARD_SOURCE, "fixture.py") == [zero_guard]
     assert guard_problems(DEAD_GUARD_SOURCE, "fixture.py") == [zero_guard]
+    assert guard_problems(TRUTHY_ELSE_GUARD_SOURCE, "fixture.py") == [zero_guard]
 
     # `compared += 0` adds nothing: it is neither an outcome record nor the
     # increment the zero guard depends on.
@@ -619,6 +723,21 @@ def test_docs_contract_guard_fails_closed():
         "fixture.py:9: a 'break' in the citation loop skips the rest of the "
         "guard and every remaining citation"
     ]
+
+    # The final assert must exist and must not be preceded by an exit.
+    assert guard_problems(NO_FINAL_ASSERT_SOURCE, "fixture.py") == [
+        "fixture.py: test_doc_citations_resolve_at_declared_base has no final "
+        "assert on problems after the loop, so a recorded problem can still "
+        "exit green"
+    ]
+    assert guard_problems(RETURN_BEFORE_ASSERT_SOURCE, "fixture.py") == [
+        "fixture.py:8: a return or raise after the loop and before the final "
+        "assert makes the guard unreachable"
+    ]
+    assert any(
+        "2 definitions of test_doc_citations_resolve_at_declared_base" in problem
+        for problem in guard_problems(ASYNC_DUPLICATE_SOURCE, "fixture.py")
+    )
 
 
 def _function_named(tree: ast.AST, name: str) -> ast.FunctionDef | None:
