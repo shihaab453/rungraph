@@ -1018,6 +1018,28 @@ Scenario(
 )
 '''
 
+
+# An attribute with another name is not the row field, even though the shape
+# is a comparison to an attribute: the declared row count is the
+# `head_projection_rows` field.
+OWNER_WRONG_FIELD_ROWS_SOURCE = '''
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_rows(head, base, scenario):
+    assert head.counts["projection_calls"] == scenario.head_projections
+    assert head.counts["projection_rows"] == scenario.head_projections
+
+
+Scenario(
+    "report-baseline-edge-four-object",
+    fixture,
+    command,
+    1,
+    "report-baseline",
+    head_projections=2,
+    head_projection_rows=8,
+)
+'''
+
 # The live shape: the row count is compared to the scenario field on both
 # sides, at the top level of its own assert.
 OWNER_SCENARIO_FIELD_ROWS_SOURCE = '''
@@ -2045,7 +2067,10 @@ def _pins_projection_rows(assert_node: ast.Assert) -> bool:
             and not isinstance(expected.value, bool)
         ):
             return True
-        if isinstance(expected, ast.Attribute):
+        if (
+            isinstance(expected, ast.Attribute)
+            and expected.attr == "head_projection_rows"
+        ):
             return True
     return False
 
@@ -2658,6 +2683,7 @@ def test_pin_tables_distinguish_their_cases():
         OWNER_OTHER_KEY_ROWS_SOURCE,
         OWNER_NOT_EQUAL_ROWS_SOURCE,
         OWNER_IN_ROWS_SOURCE,
+        OWNER_WRONG_FIELD_ROWS_SOURCE,
     ):
         weak_rows = pin_problems(
             VALID_SCALE_SOURCE,
