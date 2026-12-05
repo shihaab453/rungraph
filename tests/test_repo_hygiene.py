@@ -897,6 +897,170 @@ Scenario(
 )
 '''
 
+# The `projection_rows` key is not the pin: a bare truthiness assert passes for
+# any non-zero count and never compares the row value.
+OWNER_BARE_ROWS_SOURCE = '''
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_rows(head, base, scenario):
+    assert head.counts["projection_calls"] == scenario.head_projections
+    assert head.counts["projection_rows"]
+
+
+Scenario(
+    "report-baseline-edge-four-object",
+    fixture,
+    command,
+    1,
+    "report-baseline",
+    head_projections=2,
+    head_projection_rows=8,
+)
+'''
+
+# `== 8 or True` is a `BoolOp`, so the comparison is not the assert's whole
+# test and the assert cannot fail.
+OWNER_OR_TRUE_ROWS_SOURCE = '''
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_rows(head, base, scenario):
+    assert head.counts["projection_calls"] == scenario.head_projections
+    assert head.counts["projection_rows"] == 8 or True
+
+
+Scenario(
+    "report-baseline-edge-four-object",
+    fixture,
+    command,
+    1,
+    "report-baseline",
+    head_projections=2,
+    head_projection_rows=8,
+)
+'''
+
+# The conjunction form is the same wrapper: the equality is one operand.
+OWNER_AND_ROWS_SOURCE = '''
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_rows(head, base, scenario):
+    assert head.counts["projection_calls"] == scenario.head_projections
+    assert head.counts["projection_rows"] == 8 and base.stdout == ""
+
+
+Scenario(
+    "report-baseline-edge-four-object",
+    fixture,
+    command,
+    1,
+    "report-baseline",
+    head_projections=2,
+    head_projection_rows=8,
+)
+'''
+
+# The only equality compares another counter; the row count is read but never
+# compared. The old key-presence reader accepted the shape, and an equality on
+# an unrelated key still does not pin the rows.
+OWNER_OTHER_KEY_ROWS_SOURCE = '''
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_rows(head, base, scenario):
+    assert head.counts["projection_calls"] == scenario.head_projections
+    assert head.counts["projection_rows"]
+    assert head.counts["read_member_manifest"] == 8
+
+
+Scenario(
+    "report-baseline-edge-four-object",
+    fixture,
+    command,
+    1,
+    "report-baseline",
+    head_projections=2,
+    head_projection_rows=8,
+)
+'''
+
+# `!=` reads the row count, but it is satisfied by every other value, so it
+# does not pin the count the scenario declares.
+OWNER_NOT_EQUAL_ROWS_SOURCE = '''
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_rows(head, base, scenario):
+    assert head.counts["projection_calls"] == scenario.head_projections
+    assert head.counts["projection_rows"] != 8
+
+
+Scenario(
+    "report-baseline-edge-four-object",
+    fixture,
+    command,
+    1,
+    "report-baseline",
+    head_projections=2,
+    head_projection_rows=8,
+)
+'''
+
+# `in` is membership, not an equality, so a set that contains the value reads
+# the row count without pinning it to the declared one.
+OWNER_IN_ROWS_SOURCE = '''
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_rows(head, base, scenario):
+    assert head.counts["projection_calls"] == scenario.head_projections
+    assert head.counts["projection_rows"] in {8}
+
+
+Scenario(
+    "report-baseline-edge-four-object",
+    fixture,
+    command,
+    1,
+    "report-baseline",
+    head_projections=2,
+    head_projection_rows=8,
+)
+'''
+
+
+# An attribute with another name is not the row field, even though the shape
+# is a comparison to an attribute: the declared row count is the
+# `head_projection_rows` field.
+OWNER_WRONG_FIELD_ROWS_SOURCE = '''
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_rows(head, base, scenario):
+    assert head.counts["projection_calls"] == scenario.head_projections
+    assert head.counts["projection_rows"] == scenario.head_projections
+
+
+Scenario(
+    "report-baseline-edge-four-object",
+    fixture,
+    command,
+    1,
+    "report-baseline",
+    head_projections=2,
+    head_projection_rows=8,
+)
+'''
+
+# The live shape: the row count is compared to the scenario field on both
+# sides, at the top level of its own assert.
+OWNER_SCENARIO_FIELD_ROWS_SOURCE = '''
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_rows(head, base, scenario):
+    assert head.counts["projection_calls"] == scenario.head_projections, scenario.name
+    assert head.counts["projection_rows"] == scenario.head_projection_rows, scenario.name
+    assert base.counts["projection_rows"] == scenario.head_projection_rows, scenario.name
+
+
+Scenario(
+    "report-baseline-edge-four-object",
+    fixture,
+    command,
+    1,
+    "report-baseline",
+    head_projections=2,
+    head_projection_rows=8,
+)
+'''
+
 # The page sentence that owns the five baseline 250-member rows. The live page
 # writes `report --baseline` with and without backticks, so both are accepted.
 BASELINE_DEADLINE = re.compile(
@@ -921,10 +1085,13 @@ GENERIC_DEADLINES = (
 )
 # A sentence ends at a terminator (period, exclamation, question, semicolon,
 # colon, or ellipsis), a spaced en or em dash, or a Markdown hard break (two
-# spaces or a backslash before a newline, or `<br>`), followed by any run of
-# closing forms (brackets, quotes, the curly closing quotes, the guillemets,
-# emphasis marks, tildes, footnote markers with or without spaces, numeric
-# references, and HTML superscripts) and then whitespace or the end of the page.
+# spaces or a backslash before a newline, or `<br>`) that starts a new sentence:
+# the next line begins with an optional opening quote and then a capital letter,
+# so a break before lowercase or a digit stays inside the sentence. Each
+# boundary is followed by any run of closing forms (brackets, quotes, the curly
+# closing quotes, the guillemets, emphasis marks, tildes, footnote markers with
+# or without spaces, numeric references, and HTML superscripts) and then
+# whitespace or the end of the page.
 # A decimal point, the interior period of an abbreviation, or a single wrapped
 # newline is not a boundary; the final period of an abbreviation still is,
 # which fails closed. A colon or a spaced dash is a boundary, so an exception
@@ -1176,6 +1343,16 @@ HARD_BREAK_IN_GENERIC_DEADLINE_PAGE = (
     "operation deadline. The smaller arms use a 120 s operation deadline, "
     "except the five `report --baseline` 250-member rows, which use a 300 s "
     "preparation budget and a 300 s operation deadline.\n"
+)
+
+# A break inside the generic statement whose next line starts a capital is a
+# boundary, so it becomes a sentinel. The generic words straddle it and only
+# the scan copy, where the sentinel is a space, finds the sentence; the page
+# still folds the 250-member rows into 120 s.
+HARD_BREAK_CAPITAL_IN_GENERIC_DEADLINE_PAGE = (
+    "The 250-member rows use a 120 s  \n"
+    "Operation deadline. The five `report --baseline` 250-member rows, which "
+    "use a 300 s preparation budget and a 300 s operation deadline.\n"
 )
 
 # A hard break inside the dedicated exception sentence must not reject valid
@@ -1860,12 +2037,42 @@ def _keys_in_assert(node: ast.Assert) -> set[str]:
     return keys
 
 
-def _keys_in_asserts(nodes: list[ast.Assert]) -> set[str]:
-    """Every string key read in a group of asserts."""
-    keys: set[str] = set()
-    for node in nodes:
-        keys.update(_keys_in_assert(node))
-    return keys
+def _pins_projection_rows(assert_node: ast.Assert) -> bool:
+    """True when the assert's whole test compares `projection_rows` for equality.
+
+    The read must be one side of an `==` at the top level of the assert test,
+    and the other side must be a literal int or a scenario field such as
+    `scenario.head_projection_rows`. A bare `assert counts["projection_rows"]`
+    passes for any non-zero count, a `BoolOp` wrapper such as `... == 8 or True`
+    can never fail, a comparison of another key pins the wrong counter, and
+    `!=`, `in` or a chained comparison does not tie the count to one expected
+    value. The receiver is not checked: the live read is `head.counts[...]`,
+    and which mapping carries the counter does not change whether the
+    comparison is real.
+    """
+    compare = assert_node.test
+    if not isinstance(compare, ast.Compare):
+        return False
+    if len(compare.ops) != 1 or not isinstance(compare.ops[0], ast.Eq):
+        return False
+    for read, expected in (
+        (compare.left, compare.comparators[0]),
+        (compare.comparators[0], compare.left),
+    ):
+        if _pin_key(read) != "projection_rows":
+            continue
+        if (
+            isinstance(expected, ast.Constant)
+            and isinstance(expected.value, int)
+            and not isinstance(expected.value, bool)
+        ):
+            return True
+        if (
+            isinstance(expected, ast.Attribute)
+            and expected.attr == "head_projection_rows"
+        ):
+            return True
+    return False
 
 
 def _projection_owners(tree: ast.AST) -> list[ast.FunctionDef | ast.AsyncFunctionDef]:
@@ -1922,8 +2129,9 @@ def pin_problems(
     each be asserted, so deleting a total fails instead of silently disabling
     the split under it. The read split must add up to `read_member_manifest`,
     the parse split must add up to `parse_manifest_source`, only one
-    parametrize table is readable, and `projection_rows` must live in the
-    function that asserts the scenario's `projection_calls`.
+    parametrize table is readable, and the function that asserts the scenario's
+    `projection_calls` must compare `projection_rows` to a literal int or a
+    scenario field.
     """
     problems: list[str] = []
     scale_tree = ast.parse(scale_source, filename=scale_path)
@@ -2081,7 +2289,7 @@ def pin_problems(
             f"projection_rows"
         )
     for owner in owners:
-        if "projection_rows" not in _keys_in_asserts(_own_body_asserts(owner)):
+        if not any(_pins_projection_rows(node) for node in _own_body_asserts(owner)):
             problems.append(
                 f"{decomposition_path}: {owner.name} pins projection_calls but not "
                 f"projection_rows; a second test cannot lend its key"
@@ -2126,9 +2334,9 @@ def test_pin_tables_distinguish_their_cases():
     projection count did not record rows, so a projection that dropped an
     identical evidence object was invisible. The bytes need a digest per
     variant, both totals must be asserted outright and their splits must sum,
-    `projection_rows` must sit in the function that asserts the scenario's
-    `projection_calls` (found by that assert, not a parameter name), and a
-    second stacked parametrize table, bare or qualified, must be reported
+    `projection_rows` must be compared in the function that asserts the
+    scenario's `projection_calls` (found by that assert, not a parameter name),
+    and a second stacked parametrize table, bare or qualified, must be reported
     rather than ignored.
     """
     problems = pin_problems(
@@ -2461,6 +2669,41 @@ def test_pin_tables_distinguish_their_cases():
         "projection_rows; a second test cannot lend its key"
     ]
 
+    # Reading the key is not a pin. A bare truthiness assert, a boolean
+    # wrapper, a comparison of another key and a non-equality each read
+    # `projection_rows` and still cannot fail on a wrong row count.
+    owner_rows_message = (
+        "decomposition_fixture.py: test_rows pins projection_calls but not "
+        "projection_rows; a second test cannot lend its key"
+    )
+    for source in (
+        OWNER_BARE_ROWS_SOURCE,
+        OWNER_OR_TRUE_ROWS_SOURCE,
+        OWNER_AND_ROWS_SOURCE,
+        OWNER_OTHER_KEY_ROWS_SOURCE,
+        OWNER_NOT_EQUAL_ROWS_SOURCE,
+        OWNER_IN_ROWS_SOURCE,
+        OWNER_WRONG_FIELD_ROWS_SOURCE,
+    ):
+        weak_rows = pin_problems(
+            VALID_SCALE_SOURCE,
+            "scale_fixture.py",
+            source,
+            "decomposition_fixture.py",
+        )
+        assert weak_rows == [owner_rows_message]
+
+    # The live scenario-field shape and a direct literal are the accepted
+    # forms: an equality at the top level of the owner's own assert.
+    for source in (OWNER_SCENARIO_FIELD_ROWS_SOURCE, VALID_DECOMPOSITION_SOURCE):
+        strong_rows = pin_problems(
+            VALID_SCALE_SOURCE,
+            "scale_fixture.py",
+            source,
+            "decomposition_fixture.py",
+        )
+        assert strong_rows == []
+
     # A slice, an indirect table and any other token shape is not the binding.
     # Every indirect form must be rejected like `indirect=True`, including the
     # positional third argument and a `**mapping` that can hide the keyword.
@@ -2522,9 +2765,10 @@ def measurement_deadline_problems(
 ) -> list[str]:
     """Return every page deadline sentence that disagrees with the harness.
 
-    The page is flattened for scanning, but a Markdown hard break is first
-    replaced by a non-whitespace sentinel and a separator space because the
-    flattening would erase it. `SENTENCE_END` treats the sentinel as both a
+    The page is flattened for scanning, but a Markdown hard break that starts a
+    new sentence is first replaced by a non-whitespace sentinel and a separator
+    space because the flattening would erase it; a break inside a sentence
+    becomes a plain space. `SENTENCE_END` treats the sentinel as both a
     terminator and a closing form, so a period immediately before a hard break
     still ends the sentence.
     """
@@ -2788,12 +3032,28 @@ def test_measurement_deadlines_quote_the_harness():
         assert "smaller arms" not in closed[0]
 
     # A period immediately before a hard break is one boundary, not two, and
-    # the period is the boundary the search finds, not the sentinel. The period
-    # already closed this page for the legacy pattern, so it is a control.
+    # the period is the boundary the search finds, not the sentinel. The
+    # flattened page carries the sentinel after the period, and dropping the
+    # sentinel from the closing-form run makes the sentinel the first boundary
+    # character instead. The period already closed this page for the legacy
+    # pattern, so it is a control.
     period_break = HARD_BREAK_PERIOD_FOLDED_DEADLINE_PAGE
-    period_match = SENTENCE_END.search(period_break)
+    period_flat = _flatten_page(period_break)
+    period_match = SENTENCE_END.search(period_flat)
     assert period_match is not None
-    assert period_break[period_match.start()] == "."
+    assert period_flat[period_match.start()] == "."
+    assert period_flat[period_match.start() + 1] == HARD_BREAK_SENTINEL
+    without_sentinel_markers = SENTENCE_MARKERS.replace(
+        "|" + re.escape(HARD_BREAK_SENTINEL), ""
+    )
+    assert without_sentinel_markers != SENTENCE_MARKERS
+    without_sentinel_end = re.compile(
+        rf"(?:[.!?;:\u2026]|{re.escape(HARD_BREAK_SENTINEL)}|"
+        rf"(?<=\s)[\u2013\u2014]){without_sentinel_markers}(?=\s|$)"
+    )
+    sentinel_match = without_sentinel_end.search(period_flat)
+    assert sentinel_match is not None
+    assert period_flat[sentinel_match.start()] == HARD_BREAK_SENTINEL
     closed_period_break = measurement_deadline_problems(
         period_break,
         "docs/scale-measurement.md",
@@ -2820,6 +3080,20 @@ def test_measurement_deadlines_quote_the_harness():
         "tests/test_scale_memory.py",
     )
     assert in_exception == []
+
+    # A boundary break inside the generic statement leaves a sentinel where a
+    # word separator belongs. Only the scan copy, which turns the sentinel into
+    # a space, can find the generic words; reverting the copy to the flattened
+    # text makes this page report no fold.
+    capital_break = measurement_deadline_problems(
+        HARD_BREAK_CAPITAL_IN_GENERIC_DEADLINE_PAGE,
+        "docs/scale-measurement.md",
+        FIXTURE_DEADLINES_SOURCE,
+        "tests/test_scale_memory.py",
+    )
+    assert len(capital_break) == 1
+    assert "folds the five baseline 250-member rows" in capital_break[0]
+    assert "120 s" in capital_break[0]
 
     # A dedicated sentence with the wrong numbers is reported stale, naming
     # both files.
