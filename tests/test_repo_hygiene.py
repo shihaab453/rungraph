@@ -21,9 +21,11 @@ ROOT = Path(__file__).resolve().parents[1]
 CONTRACT = ROOT / "tests" / "test_docs_contract.py"
 CITATION_TEST = "test_doc_citations_resolve_at_declared_base"
 
-# A visited citation is accounted for when the iteration updates one of these
-# counters or appends a message to `problems`.
-COUNTERS = frozenset({"seen", "compared", "checked", "filtered", "excepted"})
+# A visited citation is accounted for when the iteration records an outcome:
+# it was compared, filtered by a declared shape rule, excepted by the baseline,
+# or reported in `problems`. `seen` is not here: it counts entries, not
+# outcomes, so `seen += 1` followed by a `continue` would still compare nothing.
+COUNTERS = frozenset({"compared", "checked", "filtered", "excepted"})
 
 # The counters that may carry the "nothing was compared" skip. `filtered` and
 # `excepted` cannot: every citation could be filtered or excepted and the guard
@@ -44,6 +46,7 @@ def test_doc_citations_resolve_at_declared_base():
 def _increments_counter(statement: ast.stmt) -> bool:
     return (
         isinstance(statement, ast.AugAssign)
+        and isinstance(statement.op, ast.Add)
         and isinstance(statement.target, ast.Name)
         and statement.target.id in COUNTERS
     )
@@ -61,17 +64,15 @@ def _appends_problem(statement: ast.stmt) -> bool:
 
 
 def _records_outcome(statement: ast.stmt | None) -> bool:
-    """True when this statement counts the citation or reports it as a problem."""
+    """True when this statement itself counts the citation or reports a problem.
+
+    An `if` does not count: its body runs on one branch only, so it cannot
+    account for a `continue` on every path. The guard is written so each
+    `continue` is directly preceded by the record it belongs to.
+    """
     if statement is None:
         return False
-    if _increments_counter(statement) or _appends_problem(statement):
-        return True
-    if isinstance(statement, ast.If):
-        return any(
-            _increments_counter(inner) or _appends_problem(inner)
-            for inner in statement.body
-        )
-    return False
+    return _increments_counter(statement) or _appends_problem(statement)
 
 
 def _statement_blocks(
@@ -100,8 +101,13 @@ def _statement_blocks(
 
 
 def _bare_continues(loop: ast.For) -> list[ast.Continue]:
-    """Every `continue` whose iteration was not counted or reported first."""
-    parents, blocks = _statement_blocks(loop)
+    """Every `continue` whose iteration did not record an outcome first.
+
+    The record must be the previous statement in the same block. An earlier
+    `if` does not count, and neither does a counter one level up: only a record
+    on the path that reaches this `continue` does.
+    """
+    _parents, blocks = _statement_blocks(loop)
     offenders: list[ast.Continue] = []
     for node in ast.walk(loop):
         if not isinstance(node, ast.Continue):
@@ -109,40 +115,73 @@ def _bare_continues(loop: ast.For) -> list[ast.Continue]:
         block, index = blocks[id(node)]
         if index and _records_outcome(block[index - 1]):
             continue
-        # `if problem is None: continue` follows an `if judged: compared += 1`
-        # one level up; the citation was judged and counted just before it.
-        ancestor = parents.get(id(node))
-        while ancestor is not None and not isinstance(ancestor, ast.If):
-            ancestor = parents.get(id(ancestor))
-        if ancestor is not None:
-            outer_block, outer_index = blocks[id(ancestor)]
-            if outer_index and _records_outcome(outer_block[outer_index - 1]):
-                continue
         offenders.append(node)
     return offenders
 
 
-def _has_zero_guard(function: ast.FunctionDef) -> bool:
-    """True when a `not <counter>` branch skips or fails the run."""
-    for node in ast.walk(function):
+def _incremented_in_loop(loop: ast.For, name: str) -> bool:
+    return any(
+        isinstance(node, ast.AugAssign)
+        and isinstance(node.op, ast.Add)
+        and isinstance(node.target, ast.Name)
+        and node.target.id == name
+        for node in ast.walk(loop)
+    )
+
+
+def _walk_own(function: ast.FunctionDef):
+    """Walk the function's own statements, not a nested def's."""
+    pending: list[ast.AST] = [function]
+    while pending:
+        node = pending.pop()
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+                continue
+            yield child
+            pending.append(child)
+
+
+def _has_zero_guard(function: ast.FunctionDef, loop: ast.For) -> bool:
+    """True when a `not <counter>` branch after the loop skips or raises.
+
+    The counter must be incremented inside the citation loop, so a guard on a
+    variable that is never updated always skips, and the guard must come after
+    the loop so it can see the final count. A guard inside an unused nested
+    def does not count.
+    """
+    loop_end = loop.end_lineno or loop.lineno
+    for node in _walk_own(function):
         if not isinstance(node, ast.If) or not isinstance(node.test, ast.UnaryOp):
             continue
         if not isinstance(node.test.op, ast.Not):
             continue
         if not isinstance(node.test.operand, ast.Name):
             continue
-        if node.test.operand.id not in GUARD_COUNTERS:
+        name = node.test.operand.id
+        if name not in GUARD_COUNTERS:
+            continue
+        if node.lineno <= loop_end:
+            continue
+        if not _incremented_in_loop(loop, name):
             continue
         for statement in node.body:
             for inner in ast.walk(statement):
-                if isinstance(inner, ast.Attribute) and inner.attr in {"skip", "fail"}:
+                if isinstance(inner, (ast.Raise, ast.Assert)):
                     return True
-                if isinstance(inner, ast.Raise):
+                if (
+                    isinstance(inner, ast.Call)
+                    and isinstance(inner.func, ast.Attribute)
+                    and inner.func.attr in {"skip", "fail"}
+                    and isinstance(inner.func.value, ast.Name)
+                    and inner.func.value.id == "pytest"
+                ):
                     return True
     return False
 
 
-def _citation_loop(function: ast.FunctionDef) -> ast.For | None:
+def _citation_loops(function: ast.FunctionDef) -> list[ast.For]:
+    """Every `DOC_CITATION.finditer` loop, matched exactly, not any finditer."""
+    loops: list[ast.For] = []
     for node in ast.walk(function):
         if not isinstance(node, ast.For):
             continue
@@ -151,9 +190,11 @@ def _citation_loop(function: ast.FunctionDef) -> ast.For | None:
             isinstance(call, ast.Call)
             and isinstance(call.func, ast.Attribute)
             and call.func.attr == "finditer"
+            and isinstance(call.func.value, ast.Name)
+            and call.func.value.id == "DOC_CITATION"
         ):
-            return node
-    return None
+            loops.append(node)
+    return loops
 
 
 def guard_problems(source: str, path: str) -> list[str]:
@@ -169,29 +210,37 @@ def guard_problems(source: str, path: str) -> list[str]:
     )
     if function is None:
         return [f"{path}: no {CITATION_TEST} to guard"]
-    loop = _citation_loop(function)
-    if loop is None:
-        return [f"{path}: {CITATION_TEST} has no citation loop"]
+    loops = _citation_loops(function)
+    if not loops:
+        return [f"{path}: {CITATION_TEST} has no DOC_CITATION.finditer loop"]
+    if len(loops) > 1:
+        return [
+            f"{path}:{loop.lineno}: more than one DOC_CITATION.finditer loop; "
+            f"the guard must have exactly one"
+            for loop in loops[1:]
+        ]
+    loop = loops[0]
     problems = [
         f"{path}:{node.lineno}: a citation is skipped without being counted or reported"
         for node in _bare_continues(loop)
     ]
-    if not _has_zero_guard(function):
+    if not _has_zero_guard(function, loop):
         problems.append(
-            f"{path}: {CITATION_TEST} has no zero-compared guard, so a tree that "
-            f"resolves documents but compares no citation passes"
+            f"{path}: {CITATION_TEST} has no zero-compared guard after the loop "
+            f"on a counter the loop increments, so a tree that resolves documents "
+            f"but compares no citation passes"
         )
     return problems
 
 
 def test_docs_contract_guard_fails_closed():
-    """Every citation the guard visits is compared or reported, never dropped.
+    """Every citation the guard visits records an outcome, never drops it.
 
     The citation test walks each `token` at `path:line` in the docs. Each visit
     must land in a bucket: compared, filtered by a declared shape rule, excepted
     by the recorded baseline, or reported in `problems`. A bare `continue` is a
     silent fifth bucket, so a checkout with no compareable citation looks like a
-    pass. The test also has to skip when it compared none, so an empty or fully
+    pass. The test also has to skip when it saw none, so an empty or fully
     filtered run cannot look green either.
     """
     relative = str(CONTRACT.relative_to(ROOT))
