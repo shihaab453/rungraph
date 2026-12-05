@@ -145,8 +145,8 @@ def test_doc_citations_resolve_at_declared_base():
         pytest.skip("nothing to check")
 '''
 
-# A `return` after the loop is legal, and an exit preceded by its own outcome
-# record is the recorded form the rule allows.
+# A `return` after the loop is legal. A `break` is never legal inside the loop,
+# even when the current citation was recorded first.
 RETURN_AFTER_LOOP_SOURCE = '''
 def test_doc_citations_resolve_at_declared_base():
     seen = 0
@@ -370,13 +370,13 @@ EXIT_LABELS = {ast.Continue: "continue", ast.Break: "break", ast.Return: "return
 
 
 def _bare_exits(loop: ast.For) -> list[ast.stmt]:
-    """Every loop exit whose iteration did not record an outcome first.
+    """Every `continue` without an outcome, plus every `break` and `return`.
 
-    The record must be the previous statement in the same block. An earlier
-    `if` does not count, and neither does a counter one level up: only a record
-    on the path that reaches this exit does. A `return` also skips the final
-    `assert not problems`, and a `break` skips the remaining citations, so both
-    are held to the same rule as `continue`. A `return` after the loop is legal
+    A `continue` is legal when this iteration recorded an outcome first; the
+    record must be the previous statement in the same block. A `break` or
+    `return` is never legal inside the citation loop: even after recording the
+    current citation it drops every remaining citation, and a `return` also
+    skips the final `assert not problems`. A `return` after the loop is legal
     and is not visited here.
     """
     _parents, blocks = _statement_blocks(loop)
@@ -384,9 +384,10 @@ def _bare_exits(loop: ast.For) -> list[ast.stmt]:
     for node in _walk_own(loop):
         if type(node) not in EXIT_LABELS:
             continue
-        block, index = blocks[id(node)]
-        if index and _records_outcome(block[index - 1]):
-            continue
+        if isinstance(node, ast.Continue):
+            block, index = blocks[id(node)]
+            if index and _records_outcome(block[index - 1]):
+                continue
         offenders.append(node)
     return offenders
 
@@ -402,11 +403,11 @@ def _exit_problem(node: ast.stmt, path: str) -> str:
     if keyword == "return":
         return (
             f"{path}:{node.lineno}: a 'return' in the citation loop skips the rest "
-            f"of the guard and its final assert without recording an outcome"
+            f"of the guard and its final assert"
         )
     return (
         f"{path}:{node.lineno}: a 'break' in the citation loop skips the rest of "
-        f"the guard without recording an outcome"
+        f"the guard and every remaining citation"
     )
 
 
@@ -581,12 +582,12 @@ def test_docs_contract_guard_fails_closed():
     # break drops every remaining citation. Both are silent exits.
     assert guard_problems(FAIL_OPEN_RETURN_SOURCE, "fixture.py") == [
         "fixture.py:7: a 'return' in the citation loop skips the rest of the "
-        "guard and its final assert without recording an outcome",
+        "guard and its final assert",
         zero_guard,
     ]
     assert guard_problems(FAIL_OPEN_BREAK_SOURCE, "fixture.py") == [
         "fixture.py:7: a 'break' in the citation loop skips the rest of the "
-        "guard without recording an outcome",
+        "guard and every remaining citation",
         zero_guard,
     ]
 
@@ -611,10 +612,13 @@ def test_docs_contract_guard_fails_closed():
         zero_guard,
     ]
 
-    # The legal shapes stay legal: a return after the loop, and an exit whose
-    # own iteration was recorded first.
+    # A return after the loop is legal. A break is not, even when the current
+    # citation was recorded first, because it drops the rest.
     assert guard_problems(RETURN_AFTER_LOOP_SOURCE, "fixture.py") == []
-    assert guard_problems(RECORDED_BREAK_SOURCE, "fixture.py") == []
+    assert guard_problems(RECORDED_BREAK_SOURCE, "fixture.py") == [
+        "fixture.py:9: a 'break' in the citation loop skips the rest of the "
+        "guard and every remaining citation"
+    ]
 
 
 def _function_named(tree: ast.AST, name: str) -> ast.FunctionDef | None:
