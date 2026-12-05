@@ -796,6 +796,46 @@ Scenario(
 )
 '''
 
+# The third positional argument of `parametrize` is `indirect`, so a truthy
+# value there is indirect too.
+OWNER_INDIRECT_POSITIONAL_SOURCE = '''
+@pytest.mark.parametrize("scenario", SCENARIOS, True)
+def test_rows(head, base, scenario):
+    assert head.counts["projection_calls"] == scenario.head_projections
+    assert head.counts["projection_rows"] == 8
+
+
+Scenario(
+    "report-baseline-edge-four-object",
+    fixture,
+    command,
+    1,
+    "report-baseline",
+    head_projections=2,
+    head_projection_rows=8,
+)
+'''
+
+# A `**mapping` can hide `indirect`, so its keys cannot be read statically and
+# the table does not bind.
+OWNER_INDIRECT_MAPPING_SOURCE = '''
+@pytest.mark.parametrize("scenario", SCENARIOS, **{"indirect": True})
+def test_rows(head, base, scenario):
+    assert head.counts["projection_calls"] == scenario.head_projections
+    assert head.counts["projection_rows"] == 8
+
+
+Scenario(
+    "report-baseline-edge-four-object",
+    fixture,
+    command,
+    1,
+    "report-baseline",
+    head_projections=2,
+    head_projection_rows=8,
+)
+'''
+
 # `list(SCENARIOS)` is the same table, so it binds the owner.
 OWNER_LIST_SCENARIOS_SOURCE = '''
 @pytest.mark.parametrize("scenario", list(SCENARIOS))
@@ -1592,11 +1632,14 @@ def _parametrized_over_scenarios(
 
     The control row is one entry of `SCENARIOS`. An owner that reads
     `SCENARIOS[0]` in its body, or carries a table over a different constant,
-    never runs that row, so its projection tie is not the scenario pin. A
-    parametrize call with an `indirect` keyword set to anything other than the
-    literal `False` also never runs the rows themselves, so it does not bind.
+    never runs that row, so its projection tie is not the scenario pin. An
+    `indirect` keyword, positional third argument or `**mapping` that is not
+    the literal `False` also never runs the rows themselves, so it does not
+    bind; a `**mapping` is refused because its keys cannot be read statically.
     """
     for decorator in _parametrize_calls(function):
+        if any(keyword.arg is None for keyword in decorator.keywords):
+            continue
         if any(
             keyword.arg == "indirect"
             and not (
@@ -1604,6 +1647,11 @@ def _parametrized_over_scenarios(
                 and keyword.value.value is False
             )
             for keyword in decorator.keywords
+        ):
+            continue
+        if len(decorator.args) >= 3 and not (
+            isinstance(decorator.args[2], ast.Constant)
+            and decorator.args[2].value is False
         ):
             continue
         if len(decorator.args) >= 2:
@@ -2258,12 +2306,15 @@ def test_pin_tables_distinguish_their_cases():
     ]
 
     # A slice, an indirect table and any other token shape is not the binding.
-    # The indirect list and string forms must be rejected like `indirect=True`.
+    # Every indirect form must be rejected like `indirect=True`, including the
+    # positional third argument and a `**mapping` that can hide the keyword.
     for source in (
         OWNER_SLICED_SCENARIOS_SOURCE,
         OWNER_INDIRECT_SOURCE,
         OWNER_INDIRECT_LIST_SOURCE,
         OWNER_INDIRECT_STRING_SOURCE,
+        OWNER_INDIRECT_POSITIONAL_SOURCE,
+        OWNER_INDIRECT_MAPPING_SOURCE,
     ):
         not_bound = pin_problems(
             VALID_SCALE_SOURCE,
