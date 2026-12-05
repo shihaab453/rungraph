@@ -1366,6 +1366,226 @@ Scenario(
 '''
 
 
+# A skipped owner may never run, so its pin cannot own the scenario row. Both
+# the unconditional and the conditional marker are reported by name.
+OWNER_SKIP_SOURCE = '''
+@pytest.mark.skip(reason="not collected on this platform")
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_rows(head, base, scenario):
+    assert head.counts["projection_calls"] == scenario.head_projections
+    assert head.counts["projection_rows"] == 8
+
+
+Scenario(
+    "report-baseline-edge-four-object",
+    fixture,
+    command,
+    1,
+    "report-baseline",
+    head_projections=2,
+    head_projection_rows=8,
+)
+'''
+
+OWNER_SKIPIF_SOURCE = '''
+@pytest.mark.skipif(sys.platform == "win32", reason="posix only")
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_rows(head, base, scenario):
+    assert head.counts["projection_calls"] == scenario.head_projections
+    assert head.counts["projection_rows"] == 8
+
+
+Scenario(
+    "report-baseline-edge-four-object",
+    fixture,
+    command,
+    1,
+    "report-baseline",
+    head_projections=2,
+    head_projection_rows=8,
+)
+'''
+
+# An assert after a `return` or `raise` in the same block never runs, so it
+# cannot be the rows pin even though the calls tie above it does run.
+OWNER_RETURN_ROWS_SOURCE = '''
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_rows(head, base, scenario):
+    assert head.counts["projection_calls"] == scenario.head_projections
+    return
+    assert head.counts["projection_rows"] == 8
+
+
+Scenario(
+    "report-baseline-edge-four-object",
+    fixture,
+    command,
+    1,
+    "report-baseline",
+    head_projections=2,
+    head_projection_rows=8,
+)
+'''
+
+OWNER_RAISE_ROWS_SOURCE = '''
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_rows(head, base, scenario):
+    assert head.counts["projection_calls"] == scenario.head_projections
+    raise RuntimeError("unreachable")
+    assert head.counts["projection_rows"] == 8
+
+
+Scenario(
+    "report-baseline-edge-four-object",
+    fixture,
+    command,
+    1,
+    "report-baseline",
+    head_projections=2,
+    head_projection_rows=8,
+)
+'''
+
+# A `while False` body never runs, and neither does a `for` body over a
+# statically empty literal iterable.
+OWNER_WHILE_FALSE_ROWS_SOURCE = '''
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_rows(head, base, scenario):
+    assert head.counts["projection_calls"] == scenario.head_projections
+    while False:
+        assert head.counts["projection_rows"] == 8
+
+
+Scenario(
+    "report-baseline-edge-four-object",
+    fixture,
+    command,
+    1,
+    "report-baseline",
+    head_projections=2,
+    head_projection_rows=8,
+)
+'''
+
+OWNER_EMPTY_FOR_ROWS_SOURCE = '''
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_rows(head, base, scenario):
+    assert head.counts["projection_calls"] == scenario.head_projections
+    for _ in ():
+        assert head.counts["projection_rows"] == 8
+
+
+Scenario(
+    "report-baseline-edge-four-object",
+    fixture,
+    command,
+    1,
+    "report-baseline",
+    head_projections=2,
+    head_projection_rows=8,
+)
+'''
+
+# A dict-literal read is a tautology: it compares the literal it just built.
+# The row pin must read the scenario counts attribute instead.
+OWNER_DICT_LITERAL_ROWS_SOURCE = '''
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_rows(head, base, scenario):
+    assert head.counts["projection_calls"] == scenario.head_projections
+    assert {"projection_rows": 8}["projection_rows"] == 8
+
+
+Scenario(
+    "report-baseline-edge-four-object",
+    fixture,
+    command,
+    1,
+    "report-baseline",
+    head_projections=2,
+    head_projection_rows=8,
+)
+'''
+
+# A read from another receiver is not the scenario counts mapping, even when
+# the key and the value are right.
+OWNER_OTHER_RECEIVER_ROWS_SOURCE = '''
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_rows(head, base, scenario):
+    assert head.counts["projection_calls"] == scenario.head_projections
+    assert facts["projection_rows"] == 8
+
+
+Scenario(
+    "report-baseline-edge-four-object",
+    fixture,
+    command,
+    1,
+    "report-baseline",
+    head_projections=2,
+    head_projection_rows=8,
+)
+'''
+
+# A literal non-bool int ties the calls count just as the declared
+# `head_projections` field does, so this owner is accepted.
+OWNER_LITERAL_CALLS_SOURCE = '''
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_rows(head, base, scenario):
+    assert head.counts["projection_calls"] == 2
+    assert head.counts["projection_rows"] == 8
+
+
+Scenario(
+    "report-baseline-edge-four-object",
+    fixture,
+    command,
+    1,
+    "report-baseline",
+    head_projections=2,
+    head_projection_rows=8,
+)
+'''
+
+# A literal calls tie in a test that is not parametrized over SCENARIOS does
+# not own the scenario row: it may be a failure fixture counting its own
+# projections, so the literal is only accepted for a bound test.
+OWNER_LITERAL_CALLS_UNBOUND_SOURCE = '''
+def test_failure_rows(head, base):
+    assert head.counts["projection_calls"] == 1
+    assert head.counts["projection_rows"] == 8
+
+
+Scenario(
+    "report-baseline-edge-four-object",
+    fixture,
+    command,
+    1,
+    "report-baseline",
+    head_projections=2,
+    head_projection_rows=8,
+)
+'''
+
+# A dict-literal calls read is not the counts mapping, so it does not own the
+# row even when the test is parametrized over SCENARIOS.
+OWNER_DICT_CALLS_SOURCE = '''
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_rows(head, base, scenario):
+    assert {"projection_calls": 2}["projection_calls"] == 2
+    assert head.counts["projection_rows"] == 8
+
+
+Scenario(
+    "report-baseline-edge-four-object",
+    fixture,
+    command,
+    1,
+    "report-baseline",
+    head_projections=2,
+    head_projection_rows=8,
+)
+'''
+
 # The page sentence that owns the five baseline 250-member rows. The live page
 # writes `report --baseline` with and without backticks, so both are accepted.
 BASELINE_DEADLINE = re.compile(
@@ -1886,28 +2106,69 @@ def _statically_false(test: ast.expr) -> bool:
     return _branch_truth(test) is False
 
 
+def _statically_empty(test: ast.expr) -> bool:
+    """True for a literal iterable with no elements: `()`, `[]`, `""`, `{}`."""
+    try:
+        value = ast.literal_eval(test)
+    except (ValueError, TypeError):
+        return False
+    return (
+        isinstance(value, (str, bytes, list, tuple, dict, set, frozenset))
+        and not value
+    )
+
+
+def _child_blocks(node: ast.AST):
+    """The statement blocks and expression children under one statement node."""
+    for _field, value in ast.iter_fields(node):
+        if isinstance(value, list):
+            if all(isinstance(item, ast.stmt) for item in value):
+                yield value
+            else:
+                for item in value:
+                    if isinstance(item, ast.AST):
+                        yield [item]
+        elif isinstance(value, ast.AST):
+            yield [value]
+
+
+def _walk_node(node: ast.AST):
+    """Yield one reachable node and everything it still runs."""
+    if isinstance(node, NESTED_SCOPES):
+        return
+    if isinstance(node, ast.If):
+        truth = _branch_truth(node.test)
+        if truth is False:
+            yield from _walk_own(node.orelse)
+            return
+        if truth is True:
+            yield from _walk_own(node.body)
+            return
+    if isinstance(node, ast.While) and _statically_false(node.test):
+        yield from _walk_own(node.orelse)
+        return
+    if isinstance(node, ast.For) and _statically_empty(node.iter):
+        yield from _walk_own(node.orelse)
+        return
+    yield node
+    for block in _child_blocks(node):
+        yield from _walk_own(block)
+
+
 def _walk_own(nodes: ast.AST | list[ast.stmt]):
-    """Walk the statements this scope can reach, not a nested def/class or a dead branch.
+    """Walk the statements this scope can reach, not dead code or a nested scope.
 
     A guard body is only a guard on the path that runs. A `pytest.skip` inside
-    a nested `def`, a nested `class`, or under `if False` never runs as part of
-    this function, so it cannot stand in for the zero guard.
+    a nested `def`, a nested `class` or under `if False` never runs as part of
+    this function, so it cannot stand in for the zero guard. The same holds for
+    an assert after a `return` or `raise` in its own block and for the body of
+    a `while False` or a `for` over a statically empty literal.
     """
-    pending: list[ast.AST] = list(nodes) if isinstance(nodes, list) else [nodes]
-    while pending:
-        node = pending.pop()
-        if isinstance(node, NESTED_SCOPES):
-            continue
-        if isinstance(node, ast.If):
-            truth = _branch_truth(node.test)
-            if truth is False:
-                pending.extend(node.orelse)
-                continue
-            if truth is True:
-                pending.extend(node.body)
-                continue
-        yield node
-        pending.extend(ast.iter_child_nodes(node))
+    block = list(nodes) if isinstance(nodes, list) else [nodes]
+    for node in block:
+        yield from _walk_node(node)
+        if isinstance(node, (ast.Return, ast.Raise)):
+            return
 
 
 def _has_zero_guard(function: ast.FunctionDef, loop: ast.For) -> bool:
@@ -2229,6 +2490,24 @@ def _pin_key(node: ast.AST) -> str | None:
     return None
 
 
+def _counts_read_key(node: ast.AST) -> str | None:
+    """The key of a read from an attribute named `counts`, e.g. `head.counts["k"]`.
+
+    `_pin_key` names a mapping access by key alone, which also accepts a dict
+    literal such as `{"projection_rows": 8}["projection_rows"]` and any other
+    receiver. The owner's row pin must read the scenario counts mapping, so the
+    value must be a subscript or `.get` on an attribute named `counts`. The
+    scale pins keep reading `facts[...]` through `_pin_key`.
+    """
+    key = _pin_key(node)
+    if key is None:
+        return None
+    receiver = node.value if isinstance(node, ast.Subscript) else node.func.value
+    if isinstance(receiver, ast.Attribute) and receiver.attr == "counts":
+        return key
+    return None
+
+
 def _asserted_keys(
     function: ast.FunctionDef | ast.AsyncFunctionDef,
 ) -> set[str]:
@@ -2375,9 +2654,9 @@ def _own_body_asserts(
 
     This prunes nested scopes (`def`, `async def`, `class` and `lambda`), the
     `if` branch whose test is statically false, and the `else` of an `if` whose
-    test is statically true. It does not follow
-    `return` or `raise`, so an assert textually after an early exit is still
-    included.
+    test is statically true. A block ends at an unconditional `return` or
+    `raise`, so an assert after it is not on this path, and the body of
+    `while False` or a statically empty `for` is not walked either.
     """
     return [node for node in _walk_own(function.body) if isinstance(node, ast.Assert)]
 
@@ -2401,9 +2680,9 @@ def _pins_projection_rows(assert_node: ast.Assert) -> bool:
     `assert counts["projection_rows"]` passes for any non-zero count, a
     `BoolOp` wrapper such as `... == 8 or True` can never fail, a comparison of
     another key pins the wrong counter, and `!=`, `in` or a chained comparison
-    does not tie the count to one expected value. The receiver is deliberately
-    unchecked: the live read is `head.counts[...]`, and which mapping carries
-    the counter does not change whether the comparison is real.
+    does not tie the count to one expected value. The read must be a subscript
+    or `.get` on an attribute named `counts`, so a dict literal tautology or a
+    read from another receiver does not count.
     """
     compare = assert_node.test
     if not isinstance(compare, ast.Compare):
@@ -2414,7 +2693,7 @@ def _pins_projection_rows(assert_node: ast.Assert) -> bool:
         (compare.left, compare.comparators[0]),
         (compare.comparators[0], compare.left),
     ):
-        if _pin_key(read) != "projection_rows":
+        if _counts_read_key(read) != "projection_rows":
             continue
         if (
             isinstance(expected, ast.Constant)
@@ -2453,13 +2732,35 @@ def _module_level_tests(tree: ast.AST) -> list[ast.FunctionDef | ast.AsyncFuncti
     return list(tests.values())
 
 
-def _pins_projection_calls(assert_node: ast.Assert) -> bool:
+SKIP_MARKS = frozenset({"skip", "skipif"})
+
+
+def _skip_mark(function: ast.FunctionDef | ast.AsyncFunctionDef) -> str | None:
+    """The skip marker on a test, when its body may never run.
+
+    `@pytest.mark.skip`, `@pytest.mark.skipif(...)`, `@mark.skip` and a bare
+    `@skip` all withhold the body for the selected run, so such a test cannot
+    own the scenario row.
+    """
+    for decorator in function.decorator_list:
+        target = decorator.func if isinstance(decorator, ast.Call) else decorator
+        if isinstance(target, ast.Attribute) and target.attr in SKIP_MARKS:
+            return target.attr
+        if isinstance(target, ast.Name) and target.id in SKIP_MARKS:
+            return target.id
+    return None
+
+
+def _pins_projection_calls(assert_node: ast.Assert, allow_literal: bool) -> bool:
     """True when the assert's whole test ties `projection_calls` for equality.
 
     The row-side pin already requires a top-level `==`; the calls side is the
-    same tie. A bare read, `!=`, a boolean wrapper or a comparison to another
-    field does not own the scenario row, even though it mentions
-    `projection_calls`.
+    same tie, and the expected value is the `head_projections` attribute, or a
+    literal non-bool int only when the test is parametrized over `SCENARIOS`.
+    The literal is allowed only there, so an unrelated failure fixture that
+    counts its own projections cannot become an owner. A bare read, `!=`, a
+    boolean wrapper or a comparison to another field does not own the scenario
+    row, even though it mentions `projection_calls`.
     """
     compare = assert_node.test
     if not isinstance(compare, ast.Compare):
@@ -2470,9 +2771,15 @@ def _pins_projection_calls(assert_node: ast.Assert) -> bool:
         (compare.left, compare.comparators[0]),
         (compare.comparators[0], compare.left),
     ):
-        if _pin_key(read) != "projection_calls":
+        if _counts_read_key(read) != "projection_calls":
             continue
         if isinstance(expected, ast.Attribute) and expected.attr == "head_projections":
+            return True
+        if allow_literal and (
+            isinstance(expected, ast.Constant)
+            and isinstance(expected.value, int)
+            and not isinstance(expected.value, bool)
+        ):
             return True
     return False
 
@@ -2487,15 +2794,18 @@ def _projection_owners(tree: ast.AST) -> list[ast.FunctionDef | ast.AsyncFunctio
     loud no-owner failure is safer than a silent pass. The owner is found by its
     assert, not by a parametrize argument name: an equality between
     `projection_calls` and the scenario's declared `head_projections` is the pin
-    the four-object control feeds. That keeps a renamed parameter, a keyword
-    `argnames` table and an `async def` visible. Other tests that pin projection
-    counts on their own failure fixtures do not own the scenario row, so they
-    are not owners.
+    the four-object control feeds. A literal expected value counts only when the
+    test is parametrized over `SCENARIOS`, so an unrelated failure fixture that
+    counts its own projections is not an owner. That keeps a renamed parameter,
+    a keyword `argnames` table and an `async def` visible. Other tests that pin
+    projection counts on their own failure fixtures do not own the scenario row,
+    so they are not owners.
     """
     owners: list[ast.FunctionDef | ast.AsyncFunctionDef] = []
     for node in _module_level_tests(tree):
+        bound = _parametrized_over_scenarios(node)
         if any(
-            _pins_projection_calls(assert_node)
+            _pins_projection_calls(assert_node, bound)
             for assert_node in _own_body_asserts(node)
         ):
             owners.append(node)
@@ -2533,7 +2843,8 @@ def pin_problems(
     parametrize table is readable, and a collected module-level `test_`
     function that asserts the scenario's `projection_calls` must compare
     `projection_rows` to a literal non-bool int or the `head_projection_rows`
-    attribute. The receiver of that read is deliberately unchecked.
+    attribute. That read must be a subscript or `.get` on an attribute named
+    `counts`.
     """
     problems: list[str] = []
     scale_tree = ast.parse(scale_source, filename=scale_path)
@@ -2691,6 +3002,14 @@ def pin_problems(
             f"projection_rows"
         )
     for owner in owners:
+        skip_mark = _skip_mark(owner)
+        if skip_mark is not None:
+            problems.append(
+                f"{decomposition_path}: {owner.name} is decorated with "
+                f"pytest.mark.{skip_mark}, so it may never run and cannot own "
+                f"projection_rows"
+            )
+            continue
         if not any(_pins_projection_rows(node) for node in _own_body_asserts(owner)):
             problems.append(
                 f"{decomposition_path}: {owner.name} pins projection_calls but not "
@@ -3109,6 +3428,8 @@ def test_pin_tables_distinguish_their_cases():
         OWNER_NOT_EQUAL_CALLS_SOURCE,
         OWNER_OR_CALLS_SOURCE,
         OWNER_SHADOWED_SOURCE,
+        OWNER_LITERAL_CALLS_UNBOUND_SOURCE,
+        OWNER_DICT_CALLS_SOURCE,
     ):
         uncollected_owner = pin_problems(
             VALID_SCALE_SOURCE,
@@ -3162,6 +3483,64 @@ def test_pin_tables_distinguish_their_cases():
             "decomposition_fixture.py",
         )
         assert strong_rows == []
+
+    # A skipped or skipif-decorated test may never run, so it cannot own the
+    # scenario row. The guard names the marker instead of accepting the pin.
+    for source, mark in (
+        (OWNER_SKIP_SOURCE, "skip"),
+        (OWNER_SKIPIF_SOURCE, "skipif"),
+    ):
+        skipped_owner = pin_problems(
+            VALID_SCALE_SOURCE,
+            "scale_fixture.py",
+            source,
+            "decomposition_fixture.py",
+        )
+        assert skipped_owner == [
+            f"decomposition_fixture.py: test_rows is decorated with "
+            f"pytest.mark.{mark}, so it may never run and cannot own "
+            f"projection_rows"
+        ]
+
+    # Asserts after a return or raise, and inside `while False` or a `for` over
+    # a statically empty literal, never run, so none of them is the rows pin.
+    for source in (
+        OWNER_RETURN_ROWS_SOURCE,
+        OWNER_RAISE_ROWS_SOURCE,
+        OWNER_WHILE_FALSE_ROWS_SOURCE,
+        OWNER_EMPTY_FOR_ROWS_SOURCE,
+    ):
+        unreachable_rows = pin_problems(
+            VALID_SCALE_SOURCE,
+            "scale_fixture.py",
+            source,
+            "decomposition_fixture.py",
+        )
+        assert unreachable_rows == [owner_rows_message]
+
+    # The rows read must name an attribute called `counts`: a dict-literal read
+    # is a tautology, and a read from another receiver is not the counts map.
+    for source in (
+        OWNER_DICT_LITERAL_ROWS_SOURCE,
+        OWNER_OTHER_RECEIVER_ROWS_SOURCE,
+    ):
+        non_counts_rows = pin_problems(
+            VALID_SCALE_SOURCE,
+            "scale_fixture.py",
+            source,
+            "decomposition_fixture.py",
+        )
+        assert non_counts_rows == [owner_rows_message]
+
+    # A literal non-bool int on the calls side ties the count exactly as the
+    # declared `head_projections` field does, so it is a valid owner.
+    literal_calls = pin_problems(
+        VALID_SCALE_SOURCE,
+        "scale_fixture.py",
+        OWNER_LITERAL_CALLS_SOURCE,
+        "decomposition_fixture.py",
+    )
+    assert literal_calls == []
 
     # A slice, an indirect table and any other token shape is not the binding.
     # Every indirect form must be rejected like `indirect=True`, including the
