@@ -373,7 +373,7 @@ BASELINE_DEADLINE = re.compile(
 )
 # The two generic sentences that cover the 250-member rows: the V7 wording
 # lists the row kinds, the V8 wording says "smaller arms". Each must carry the
-# baseline exception, not just one of them.
+# baseline exception in its own sentence, not just one of them.
 GENERIC_DEADLINES = (
     re.compile(
         r"the 250-member[^.]{0,200}?rows use an?\s+([\d,]+)\s*s operation deadline",
@@ -384,7 +384,12 @@ GENERIC_DEADLINES = (
         re.IGNORECASE,
     ),
 )
-EXCEPTION_WINDOW = 400
+# A sentence ends at a period followed by whitespace or the end of the page, so
+# a decimal point or a period inside an abbreviation is not a boundary. The cap
+# bounds the scan when a sentence has no ending period at all; an exception
+# beyond it does not belong to this generic statement.
+EXCEPTION_SENTENCE_CAP = 400
+SENTENCE_END = re.compile(r"\.(?=\s|$)")
 
 # Inline fixtures, so the checker is proven without the live tree. One page
 # folds the baseline rows into the generic 120 s sentence; one names them but
@@ -413,6 +418,26 @@ The 250-member rows use a 120 s operation deadline, except the five
 `report --baseline` 250-member rows, which use a 300 s preparation budget and a
 300 s operation deadline.
 
+The smaller arms use a 120 s operation deadline, except the five
+`report --baseline` 250-member rows, which use a 300 s preparation budget and a
+300 s operation deadline.
+"""
+
+# The mirror of the adjacent window: the folded first statement sits directly
+# before a second statement that carries the exception. A fixed character
+# window would let the first borrow the second's exception; own-sentence scope
+# must not.
+FAIL_ADJACENT_FOLDED_DEADLINE_PAGE = """
+The 250-member rows use a 120 s operation deadline.
+The smaller arms use a 120 s operation deadline, except the five
+`report --baseline` 250-member rows, which use a 300 s preparation budget and a
+300 s operation deadline.
+"""
+
+PASS_ADJACENT_TWO_PLACES_PAGE = """
+The 250-member rows use a 120 s operation deadline, except the five
+`report --baseline` 250-member rows, which use a 300 s preparation budget and a
+300 s operation deadline.
 The smaller arms use a 120 s operation deadline, except the five
 `report --baseline` 250-member rows, which use a 300 s preparation budget and a
 300 s operation deadline.
@@ -1193,8 +1218,13 @@ def measurement_deadline_problems(
         )
     for pattern in GENERIC_DEADLINES:
         for generic in pattern.finditer(flat):
-            window = flat[generic.end() : generic.end() + EXCEPTION_WINDOW]
-            if BASELINE_DEADLINE.search(window) is not None:
+            # Only this statement's own sentence can carry its exception. A
+            # folded sentence ends at the first period after the generic match,
+            # long before an adjacent statement's exception, so it fails.
+            tail = flat[generic.end() : generic.end() + EXCEPTION_SENTENCE_CAP]
+            sentence_end = SENTENCE_END.search(tail)
+            sentence = tail[: sentence_end.start()] if sentence_end else tail
+            if BASELINE_DEADLINE.search(sentence) is not None:
                 continue
             problems.append(
                 f"{page_path} folds the five baseline 250-member rows into the "
@@ -1279,6 +1309,52 @@ def test_measurement_deadlines_quote_the_harness():
         "tests/test_scale_memory.py",
     )
     assert two_places == []
+
+    # Each of the two live statements owns its exception. Folding one place at
+    # a time, with the other place left correct, must report exactly that place
+    # and not the other.
+    live_flat = re.sub(r"\s+", " ", SCALE_PAGE.read_text(encoding="utf-8"))
+    live_generics = [
+        generic
+        for pattern in GENERIC_DEADLINES
+        for generic in pattern.finditer(live_flat)
+    ]
+    assert len(live_generics) == 2
+    for generic in live_generics:
+        tail = live_flat[generic.end() : generic.end() + EXCEPTION_SENTENCE_CAP]
+        sentence_end = SENTENCE_END.search(tail)
+        assert sentence_end is not None
+        before = live_flat[: generic.end()]
+        after = live_flat[generic.end() + sentence_end.start() :]
+        folded = measurement_deadline_problems(
+            f"{before}.{after}",
+            "docs/scale-measurement.md",
+            FIXTURE_DEADLINES_SOURCE,
+            "tests/test_scale_memory.py",
+        )
+        assert len(folded) == 1
+        assert generic.group(0) in folded[0]
+        assert "uses 300 s / 300 s" in folded[0]
+
+    # Adjacent mirror: the first statement is folded and the second carries
+    # the exception. A fixed character window accepts that page; own-sentence
+    # scope must report the first statement alone.
+    adjacent_folded = measurement_deadline_problems(
+        FAIL_ADJACENT_FOLDED_DEADLINE_PAGE,
+        "docs/scale-measurement.md",
+        FIXTURE_DEADLINES_SOURCE,
+        "tests/test_scale_memory.py",
+    )
+    assert len(adjacent_folded) == 1
+    assert "250-member rows use a 120 s operation deadline" in adjacent_folded[0]
+    assert "smaller arms" not in adjacent_folded[0]
+    adjacent_two_places = measurement_deadline_problems(
+        PASS_ADJACENT_TWO_PLACES_PAGE,
+        "docs/scale-measurement.md",
+        FIXTURE_DEADLINES_SOURCE,
+        "tests/test_scale_memory.py",
+    )
+    assert adjacent_two_places == []
 
     # A dedicated sentence with the wrong numbers is reported stale, naming
     # both files.
