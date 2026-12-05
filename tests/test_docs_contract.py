@@ -376,13 +376,12 @@ def test_doc_citations_resolve_at_declared_base():
             )
             if judged:
                 compared += 1
-            if problem is None:
-                continue
-            key = f"{doc.relative_to(REPO)}|{real}|{token}|{lineno}"
-            if key in baseline:
-                excepted += 1
-                continue
-            problems.append(f"{doc.relative_to(REPO)}:{docline}: {problem}")
+            if problem is not None:
+                key = f"{doc.relative_to(REPO)}|{real}|{token}|{lineno}"
+                if key in baseline:
+                    excepted += 1
+                else:
+                    problems.append(f"{doc.relative_to(REPO)}:{docline}: {problem}")
 
     print(
         f"doc citations: {seen} seen, {compared} compared, {filtered} filtered "
