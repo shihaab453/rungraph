@@ -1395,8 +1395,9 @@ GENERIC_DEADLINES = (
 # so a break before lowercase or a digit stays inside the sentence. Each
 # boundary is followed by any run of closing forms (brackets, quotes, the curly
 # closing quotes, the guillemets, emphasis marks, tildes, footnote markers with
-# or without spaces, numeric references, and HTML superscripts) and then
-# whitespace or the end of the page.
+# or without spaces, numeric references (a single number or a comma-separated
+# list), and HTML superscripts with optional attributes) and then whitespace or
+# the end of the page.
 # A decimal point, the interior period of an abbreviation, or a single wrapped
 # newline is not a boundary; the final period of an abbreviation still is,
 # which fails closed. A colon or a spaced dash is a boundary, so an exception
@@ -1426,8 +1427,8 @@ def _replace_hard_break(match: re.Match[str]) -> str:
         return HARD_BREAK_SENTINEL + " "
     return " "
 SENTENCE_MARKERS = (
-    rf"(?:{SENTENCE_CLOSERS}|\[\^[^\]]*\]|\[\d+\]|<sup>[^<]*</sup>|"
-    rf"{re.escape(HARD_BREAK_SENTINEL)})*"
+    rf"(?:{SENTENCE_CLOSERS}|\[\^[^\]]*\]|\[\d+(?:\s*,\s*\d+)*\]|"
+    rf"<sup(?:\s[^>]*)?>[^<]*</sup>|{re.escape(HARD_BREAK_SENTINEL)})*"
 )
 SENTENCE_END = re.compile(
     rf"(?:[.!?;:\u2026]|{re.escape(HARD_BREAK_SENTINEL)}|(?<=\s)[\u2013\u2014])"
@@ -1608,6 +1609,22 @@ HTML_SUPERSCRIPT_FOLDED_DEADLINE_PAGE = """
 The 250-member rows use a 120 s operation deadline.<sup>1</sup> The smaller arms
 use a 120 s operation deadline, except the five `report --baseline` 250-member
 rows, which use a 300 s preparation budget and a 300 s operation deadline.
+"""
+
+# Two closer shapes the earlier set left open: a `<sup>` with any attributes
+# (quoted or bare) and a comma-separated numeric reference. Each sits after the
+# generic period, so the legacy pattern sees no boundary.
+SUP_ATTRIBUTES_FOLDED_DEADLINE_PAGE = """
+The 250-member rows use a 120 s operation deadline.<sup class="1">1</sup><sup id=ref>2</sup>
+The smaller arms use a 120 s operation deadline, except the five
+`report --baseline` 250-member rows, which use a 300 s preparation budget and a
+300 s operation deadline.
+"""
+
+NUMERIC_REFERENCE_LIST_FOLDED_DEADLINE_PAGE = """
+The 250-member rows use a 120 s operation deadline.[1, 2] The smaller arms use a
+120 s operation deadline, except the five `report --baseline` 250-member rows,
+which use a 300 s preparation budget and a 300 s operation deadline.
 """
 
 COLON_FOLDED_DEADLINE_PAGE = """
@@ -3412,8 +3429,9 @@ def test_measurement_deadlines_quote_the_harness():
         assert "250-member rows use a 120 s operation deadline" in closed[0]
         assert "smaller arms" not in closed[0]
 
-    # The eleven shapes the 2026-12-05-4 pass proved still open. Each fixture
-    # must report exactly its own fold, and the legacy pattern must report none.
+    # The closer shapes the earlier extension left open, plus the attribute and
+    # comma-list forms. Each fixture must report exactly its own fold, and the
+    # legacy pattern must report none.
     extended_closer_pages = (
         SPACED_FOOTNOTE_FOLDED_DEADLINE_PAGE,
         SECOND_FOOTNOTE_FOLDED_DEADLINE_PAGE,
@@ -3423,6 +3441,8 @@ def test_measurement_deadlines_quote_the_harness():
         STRIKETHROUGH_FOLDED_DEADLINE_PAGE,
         NUMERIC_REFERENCE_FOLDED_DEADLINE_PAGE,
         HTML_SUPERSCRIPT_FOLDED_DEADLINE_PAGE,
+        SUP_ATTRIBUTES_FOLDED_DEADLINE_PAGE,
+        NUMERIC_REFERENCE_LIST_FOLDED_DEADLINE_PAGE,
         COLON_FOLDED_DEADLINE_PAGE,
         SPACED_DASH_FOLDED_DEADLINE_PAGE,
         HARD_BREAK_FOLDED_DEADLINE_PAGE,
@@ -3441,6 +3461,21 @@ def test_measurement_deadlines_quote_the_harness():
         assert len(closed) == 1
         assert "250-member rows use a 120 s operation deadline" in closed[0]
         assert "smaller arms" not in closed[0]
+
+    # The extension must not swallow ordinary text. An unclosed `<sup` and a
+    # bracketed word are not closers, so the period before one does not end the
+    # sentence; the legacy pattern agrees, so this is the existing behavior, not
+    # a new boundary.
+    for text in (
+        'The rows use a 120 s deadline.<sup class="1">1 and the text runs on',
+        "The rows use a 120 s deadline.[note] and the text runs on",
+        "The rows use a 120 s deadline.<supx>1</sup> and the text runs on",
+        "The rows use a 120 s deadline.[1, 2, ] and the text runs on",
+        "The rows use a 120 s deadline.[1,2 and the text runs on",
+        "The rows use a 120 s deadline.[1.5] and the text runs on",
+    ):
+        assert LEGACY_SENTENCE_END.search(text) is None
+        assert SENTENCE_END.search(text) is None
 
     # A period immediately before a hard break is one boundary, not two, and
     # the period is the boundary the search finds, not the sentinel. The
