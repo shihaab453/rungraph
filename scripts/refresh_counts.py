@@ -619,7 +619,8 @@ def _restore_bytes(real: Path, original: bytes) -> None:
             handle.write(original)
             handle.flush()
             os.fsync(handle.fileno())
-        os.chmod(temporary, stat.S_IMODE(real.stat().st_mode))
+        if os.name != "nt":
+            os.chmod(temporary, stat.S_IMODE(real.stat().st_mode))
         os.replace(temporary, real)
     finally:
         temporary.unlink(missing_ok=True)
