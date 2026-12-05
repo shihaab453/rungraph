@@ -477,6 +477,8 @@ def test_citation_line_must_be_inside_the_base(
     # A config value is checkable only as a whole key and number on the line.
     assert _is_checkable_token("timeout-minutes: 12")
     assert _is_checkable_token("timeout-minutes:12")
+    # The gap after the key may be spaces or tabs.
+    assert _is_checkable_token("timeout-minutes:\t12")
     assert not _is_checkable_token("timeout-minutes:\n12")
     assert not _is_checkable_token("db-export")
     assert not _is_checkable_token("PEAK_BUDGET_MB = 300.0")
@@ -494,6 +496,13 @@ def test_citation_line_must_be_inside_the_base(
     )
     assert (
         _citation_result(config_line, "minutes: 12", 1, real="x", base="b")[0]
+        is False
+    )
+    # A dot before the key means a longer dotted key holds this number.
+    assert (
+        _citation_result(
+            ["x.timeout-minutes: 12"], "timeout-minutes: 12", 1, real="x", base="b"
+        )[0]
         is False
     )
     for tail in ("12.5", "12-13"):
