@@ -258,12 +258,14 @@ def _token_present(line: str, token: str) -> bool:
     """True when the line holds the token as a whole, not as a prefix of a longer one.
 
     A config value needs boundaries on both sides so `timeout-minutes: 1` does
-    not match `timeout-minutes: 12` and `minutes: 12` does not match
-    `timeout-minutes: 12`. Other tokens keep the historical substring rule.
+    not match `timeout-minutes: 12`, `minutes: 12` does not match
+    `timeout-minutes: 12`, and `timeout-minutes: 12` does not match
+    `timeout-minutes: 12.5` or `timeout-minutes: 12-13`. Other tokens keep the
+    historical substring rule.
     """
     if not CONFIG_VALUE.fullmatch(token):
         return token in line
-    pattern = re.compile(r"(?<![\w.-])" + re.escape(token) + r"(?!\w)")
+    pattern = re.compile(r"(?<![\w.-])" + re.escape(token) + r"(?![\w.-])")
     return pattern.search(line) is not None
 
 
@@ -475,6 +477,7 @@ def test_citation_line_must_be_inside_the_base(
     # A config value is checkable only as a whole key and number on the line.
     assert _is_checkable_token("timeout-minutes: 12")
     assert _is_checkable_token("timeout-minutes:12")
+    assert not _is_checkable_token("timeout-minutes:\n12")
     assert not _is_checkable_token("db-export")
     assert not _is_checkable_token("PEAK_BUDGET_MB = 300.0")
     assert not _is_checkable_token("try")
@@ -493,6 +496,17 @@ def test_citation_line_must_be_inside_the_base(
         _citation_result(config_line, "minutes: 12", 1, real="x", base="b")[0]
         is False
     )
+    for tail in ("12.5", "12-13"):
+        assert (
+            _citation_result(
+                [f"timeout-minutes: {tail}"],
+                "timeout-minutes: 12",
+                1,
+                real="x",
+                base="b",
+            )[0]
+            is False
+        )
 
 
 # --- generated full-suite counts ------------------------------------------
