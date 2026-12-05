@@ -7,6 +7,7 @@ import importlib.util
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -1013,4 +1014,237 @@ def test_a_successful_refresh_writes_three_pages_and_leaves_no_temporary(tmp_pat
     page = (tmp_path / module.DOC).read_text(encoding="utf-8")
     assert "2 collected and 1 selected" in page
     assert _temporaries(tmp_path) == []
+
+
+def test_a_staging_fdopen_failure_after_closing_the_descriptor_reports_the_error(
+    tmp_path, monkeypatch, capsys
+):
+    """A staging fdopen that closes its descriptor and raises keeps the original error.
+
+    ``fdopen`` may consume the descriptor before it fails, so the guard closes it a
+    second time and suppresses that error. The injected failure, not the second
+    close, must be reported, with every page untouched and no temporary left.
+    """
+    module = _load_refresh_module()
+    _write_fixture_tree(tmp_path)
+    before = _page_snapshot(tmp_path, module)
+
+    def close_then_fail(descriptor, *args, **kwargs):
+        os.close(descriptor)
+        raise OSError("injected staging fdopen failure")
+
+    monkeypatch.setattr(module, "os", _OsProxy(fdopen=close_then_fail))
+
+    result = module.refresh(tmp_path, _fixture_counts(module), _fixture_record(module))
+
+    printed = capsys.readouterr().out
+    assert result == 2
+    assert f"FAIL: cannot write {tmp_path / module.DOC}:" in printed
+    assert "injected staging fdopen failure" in printed
+    assert _page_snapshot(tmp_path, module) == before
+    assert _temporaries(tmp_path) == []
+
+
+def test_an_originals_read_failure_leaves_every_page_untouched(
+    tmp_path, monkeypatch, capsys
+):
+    """A target that cannot be read before any replace exits 2 without changing a page.
+
+    All three pages are staged first, then their previous bytes are read. A read
+    failure there is before the first replace, so the pages stay byte-identical and
+    the staged temporary files are removed.
+    """
+    module = _load_refresh_module()
+    _write_fixture_tree(tmp_path)
+    before = _page_snapshot(tmp_path, module)
+    unreadable = (tmp_path / module.SCALE_DOC).resolve()
+    real_read_bytes = Path.read_bytes
+
+    def read_bytes_then_fail(path):
+        if path == unreadable:
+            raise OSError("injected originals read failure")
+        return real_read_bytes(path)
+
+    monkeypatch.setattr(Path, "read_bytes", read_bytes_then_fail)
+    try:
+        result = module.refresh(tmp_path, _fixture_counts(module), _fixture_record(module))
+        printed = capsys.readouterr().out
+    finally:
+        monkeypatch.undo()
+
+    assert result == 2
+    assert f"FAIL: cannot read {tmp_path / module.SCALE_DOC}:" in printed
+    assert "injected originals read failure" in printed
+    assert _page_snapshot(tmp_path, module) == before
+    assert _temporaries(tmp_path) == []
+
+
+@pytest.mark.skipif(os.name == "nt", reason="a dangling symlink is a POSIX path")
+def test_a_target_that_disappears_after_the_read_fails_closed(
+    tmp_path, monkeypatch, capsys
+):
+    """A page swapped for a dangling link after the read exits 2, not with a traceback.
+
+    The link resolves to a path that does not exist, which is the window the
+    existence check before staging was written for. The pages that are still
+    regular files keep their bytes and no temporary is left behind.
+    """
+    module = _load_refresh_module()
+    _write_fixture_tree(tmp_path)
+    before = _page_snapshot(tmp_path, module)
+    vanished_page = tmp_path / module.SCALE_DOC
+    real_scan = module.scan_unmarked_statement
+    swapped = False
+
+    def scan_then_swap(relative, text, counts):
+        nonlocal swapped
+        problems = real_scan(relative, text, counts)
+        if not swapped:
+            vanished_page.unlink()
+            vanished_page.symlink_to(tmp_path / "missing-page.md")
+            swapped = True
+        return problems
+
+    monkeypatch.setattr(module, "scan_unmarked_statement", scan_then_swap)
+
+    result = module.refresh(tmp_path, _fixture_counts(module), _fixture_record(module))
+
+    printed = capsys.readouterr().out
+    assert swapped
+    assert result == 2
+    assert f"FAIL: cannot write {vanished_page}: target disappeared" in printed
+    assert vanished_page.is_symlink()
+    assert not vanished_page.exists()
+    assert (tmp_path / module.DOC).read_bytes() == before[module.DOC]
+    assert (tmp_path / module.FULL_SET_RFC).read_bytes() == before[module.FULL_SET_RFC]
+    assert _temporaries(tmp_path) == []
+
+
+@pytest.mark.skipif(os.name != "posix", reason="file modes are POSIX")
+def test_a_successful_refresh_preserves_the_target_mode(tmp_path, capsys):
+    """A replaced page keeps the mode the target had before the rewrite."""
+    module = _load_refresh_module()
+    _write_fixture_tree(tmp_path)
+    page = tmp_path / module.SCALE_DOC
+    page.chmod(0o640)
+
+    result = module.refresh(tmp_path, _fixture_counts(module), _fixture_record(module))
+
+    capsys.readouterr()
+    assert result == 0
+    assert stat.S_IMODE(page.stat().st_mode) == 0o640
+    assert _temporaries(tmp_path) == []
+
+
+def test_a_successful_refresh_fsyncs_each_staged_file_and_its_parent(
+    tmp_path, monkeypatch, capsys
+):
+    """Every staged file and its parent directory is fsynced before success."""
+    module = _load_refresh_module()
+    _write_fixture_tree(tmp_path)
+    real_open = os.open
+    real_fsync = os.fsync
+    real_close = os.close
+    open_directories: dict[int, Path] = {}
+    file_fsynced: list[int] = []
+    directory_fsynced: list[Path] = []
+
+    def record_open(path, flags, *args, **kwargs):
+        descriptor = real_open(path, flags, *args, **kwargs)
+        open_directories[descriptor] = Path(path)
+        return descriptor
+
+    def record_fsync(descriptor):
+        if descriptor in open_directories:
+            directory_fsynced.append(open_directories[descriptor])
+        else:
+            file_fsynced.append(descriptor)
+        return real_fsync(descriptor)
+
+    def record_close(descriptor):
+        open_directories.pop(descriptor, None)
+        return real_close(descriptor)
+
+    monkeypatch.setattr(
+        module,
+        "os",
+        _OsProxy(open=record_open, fsync=record_fsync, close=record_close),
+    )
+
+    result = module.refresh(tmp_path, _fixture_counts(module), _fixture_record(module))
+
+    capsys.readouterr()
+    assert result == 0
+    assert len(file_fsynced) == len(module.COUNT_PAGES)
+    if os.name != "nt":
+        assert len(directory_fsynced) == len(module.COUNT_PAGES)
+        assert {path.resolve() for path in directory_fsynced} == {
+            (tmp_path / relative.parent).resolve() for relative in module.COUNT_PAGES
+        }
+    assert _temporaries(tmp_path) == []
+
+
+def test_a_total_restore_failure_reports_restored_zero(tmp_path, monkeypatch, capsys):
+    """When no rolled-back page can be restored, the transcript still says so.
+
+    The third replace fails after two pages were swapped in, and both restores
+    then fail. Each per-page failure is reported and the summary line states that
+    zero pages were restored, rather than staying silent.
+    """
+    module = _load_refresh_module()
+    _write_fixture_tree(tmp_path)
+    real_fdopen = os.fdopen
+    real_replace = os.replace
+    replace_calls = []
+
+    def replace_then_fail(source, destination):
+        replace_calls.append(destination)
+        if len(replace_calls) == 3:
+            raise OSError("injected replace failure")
+        return real_replace(source, destination)
+
+    def fdopen_that_fails_on_restore(descriptor, *args, **kwargs):
+        if args and args[0] == "wb":
+            os.close(descriptor)
+            raise OSError("injected restore failure")
+        return real_fdopen(descriptor, *args, **kwargs)
+
+    monkeypatch.setattr(
+        module,
+        "os",
+        _OsProxy(
+            fdopen=fdopen_that_fails_on_restore,
+            replace=replace_then_fail,
+        ),
+    )
+
+    result = module.refresh(tmp_path, _fixture_counts(module), _fixture_record(module))
+
+    printed = capsys.readouterr().out
+    assert result == 2
+    assert "FAIL: cannot replace" in printed
+    assert "injected replace failure" in printed
+    assert printed.count("FAIL: cannot restore") == 2
+    assert "injected restore failure" in printed
+    assert "restored 0 replaced page(s)" in printed
+    assert "restored 1 replaced page(s)" not in printed
+    assert _temporaries(tmp_path) == []
+
+
+def test_fsync_directory_survives_a_close_error(tmp_path, monkeypatch):
+    """A close failure after the directory fsync is suppressed, not raised.
+
+    The helper is best effort by contract: a platform that cannot close the
+    descriptor must not turn a completed rewrite into a traceback.
+    """
+    module = _load_refresh_module()
+    real_close = os.close
+
+    def close_then_fail(descriptor):
+        real_close(descriptor)
+        raise OSError("injected close failure")
+
+    monkeypatch.setattr(module, "os", _OsProxy(close=close_then_fail))
+
+    module._fsync_directory(tmp_path)
 

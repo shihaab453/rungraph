@@ -622,7 +622,10 @@ def _fsync_directory(directory: Path) -> None:
     except OSError:
         pass
     finally:
-        os.close(descriptor)
+        try:
+            os.close(descriptor)
+        except OSError:
+            pass
 
 
 def _remove_temporary(temporary: Path) -> None:
@@ -800,8 +803,7 @@ def refresh(root: Path, counts: Counts, record: Record) -> int:
                         print(f"FAIL: cannot restore {done_real}: {restore_error}")
                     else:
                         restored += 1
-                if restored:
-                    print(f"restored {restored} replaced page(s)")
+                print(f"restored {restored} replaced page(s)")
                 return 2
             replaced.append((real, originals[index]))
             # A rename is durable only once the parent directory is fsynced.
