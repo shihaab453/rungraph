@@ -900,8 +900,9 @@ Scenario(
 # The page sentence that owns the five baseline 250-member rows. The live page
 # writes `report --baseline` with and without backticks, so both are accepted.
 BASELINE_DEADLINE = re.compile(
-    r"the five\s+`?report --baseline`?\s+250-member rows,?\s+which use an?\s+"
-    r"([\d,]+)\s*s preparation budget and an?\s+([\d,]+)\s*s operation deadline",
+    r"the\s+five\s+`?report --baseline`?\s+250-member\s+rows,?\s+which\s+use\s+"
+    r"an?\s+([\d,]+)\s*s\s+preparation\s+budget\s+and\s+an?\s+([\d,]+)\s*s\s+"
+    r"operation\s+deadline",
     re.IGNORECASE,
 )
 # The two generic sentences that cover the 250-member rows: the V7 wording
@@ -909,11 +910,12 @@ BASELINE_DEADLINE = re.compile(
 # baseline exception in its own sentence, not just one of them.
 GENERIC_DEADLINES = (
     re.compile(
-        r"the 250-member[^.]{0,200}?rows use an?\s+([\d,]+)\s*s operation deadline",
+        r"the\s+250-member[^.]{0,200}?rows\s+use\s+an?\s+([\d,]+)\s*s\s+"
+        r"operation\s+deadline",
         re.IGNORECASE,
     ),
     re.compile(
-        r"the smaller arms use an?\s+([\d,]+)\s*s operation deadline",
+        r"the\s+smaller\s+arms\s+use\s+an?\s+([\d,]+)\s*s\s+operation\s+deadline",
         re.IGNORECASE,
     ),
 )
@@ -925,18 +927,32 @@ GENERIC_DEADLINES = (
 # references, and HTML superscripts) and then whitespace or the end of the page.
 # A decimal point, the interior period of an abbreviation, or a single wrapped
 # newline is not a boundary; the final period of an abbreviation still is,
-# which fails closed. The cap bounds the scan when a sentence has no terminator
-# at all; an exception beyond it does not belong to this generic statement.
+# which fails closed. A colon or a spaced dash is a boundary, so an exception
+# introduced by one belongs to the next statement and does not count as this
+# statement's exception. The cap bounds the scan when a sentence has no
+# terminator at all; an exception beyond it does not belong to this generic
+# statement.
 EXCEPTION_SENTENCE_CAP = 400
 SENTENCE_CLOSERS = r"[)\]}>'\"`*_~\u2019\u201d\u00bb\u203a\u3015\u301e]"
-# A Markdown hard break is a boundary, but the `\s+` flattening below would
-# erase it. Replace it with a non-whitespace sentinel plus a separator space
-# before flattening, then treat the sentinel as both a terminator and a closing
-# form. The space keeps the sentinel separate from a next line that starts at
-# column zero. U+2029 cannot be used because Python's `re` counts it as
-# whitespace.
+# A Markdown hard break is a sentence boundary only when the next line starts
+# a new sentence, meaning an optional opening quote and then a capital letter;
+# otherwise it is a line break inside the sentence, as in an exception that
+# wraps after a code span. The `\s+` flattening below would erase the break, so
+# a boundary break becomes a non-whitespace sentinel plus a separator space,
+# and the sentinel is both a terminator and a closing form. A non-boundary
+# break becomes a single space. The space keeps the sentinel separate from a
+# next line that starts at column zero. U+2029 cannot be used because Python's
+# `re` counts it as whitespace.
 HARD_BREAK = re.compile(r"(?: {2,}|\\)\n|<br\s*/?>", re.IGNORECASE)
 HARD_BREAK_SENTINEL = "\ue000"
+
+
+def _replace_hard_break(match: re.Match[str]) -> str:
+    """A boundary break becomes the sentinel; a line break becomes a space."""
+    rest = match.string[match.end() :]
+    if re.match(r"\s*[`\"'\u201c\u2018]?[A-Z]", rest) is not None:
+        return HARD_BREAK_SENTINEL + " "
+    return " "
 SENTENCE_MARKERS = (
     rf"(?:{SENTENCE_CLOSERS}|\[\^[^\]]*\]|\[\d+\]|<sup>[^<]*</sup>|"
     rf"{re.escape(HARD_BREAK_SENTINEL)})*"
@@ -949,6 +965,11 @@ SENTENCE_END = re.compile(
 # kept so a fixture can prove the open shapes fail on it and pass on
 # `SENTENCE_END`, rather than only asserting the new pattern.
 LEGACY_SENTENCE_END = re.compile(r"[.!?;](?=[)\]}'\"`>*_]*\s|$)")
+
+def _flatten_page(page_source: str) -> str:
+    """Collapse the page's whitespace, keeping a hard break visible as a sentinel."""
+    return re.sub(r"\s+", " ", HARD_BREAK.sub(_replace_hard_break, page_source))
+
 
 # Inline fixtures, so the checker is proven without the live tree. One page
 # folds the baseline rows into the generic 120 s sentence; one names them but
@@ -1138,9 +1159,43 @@ HARD_BREAK_FOLDED_DEADLINE_PAGE = (
     "budget and a 300 s operation deadline.\n"
 )
 
-# A period before the hard break is still one boundary, not two.
+# A period before the hard break is still one boundary, not two. The period
+# was already a boundary for the legacy pattern, so this is a control, not a
+# shape the legacy pattern misses.
 HARD_BREAK_PERIOD_FOLDED_DEADLINE_PAGE = (
     "The 250-member rows use a 120 s operation deadline.  \n"
+    "The smaller arms use a 120 s operation deadline, except the five "
+    "`report --baseline` 250-member rows, which use a 300 s preparation "
+    "budget and a 300 s operation deadline.\n"
+)
+
+# A hard break inside the generic statement must not hide it from the word
+# patterns: the words are still one sentence, and it has no exception.
+HARD_BREAK_IN_GENERIC_DEADLINE_PAGE = (
+    "The 250-member rows use a 120 s  \n"
+    "operation deadline. The smaller arms use a 120 s operation deadline, "
+    "except the five `report --baseline` 250-member rows, which use a 300 s "
+    "preparation budget and a 300 s operation deadline.\n"
+)
+
+# A hard break inside the dedicated exception sentence must not reject valid
+# text: the exception is still this statement's own.
+HARD_BREAK_IN_EXCEPTION_DEADLINE_PAGE = (
+    "The 250-member rows use a 120 s operation deadline, except the five "
+    "`report --baseline`  \n250-member rows, which use a 300 s preparation "
+    "budget and a 300 s operation deadline.\n"
+)
+
+# `<br>` and a backslash break are the other hard-break forms.
+BR_TAG_FOLDED_DEADLINE_PAGE = (
+    "The 250-member rows use a 120 s operation deadline.<br>"
+    "The smaller arms use a 120 s operation deadline, except the five "
+    "`report --baseline` 250-member rows, which use a 300 s preparation "
+    "budget and a 300 s operation deadline.\n"
+)
+
+BACKSLASH_FOLDED_DEADLINE_PAGE = (
+    "The 250-member rows use a 120 s operation deadline.\\\n"
     "The smaller arms use a 120 s operation deadline, except the five "
     "`report --baseline` 250-member rows, which use a 300 s preparation "
     "budget and a 300 s operation deadline.\n"
@@ -2488,12 +2543,11 @@ def measurement_deadline_problems(
     prepare_value = next(iter(prepare))
     operation_value = next(iter(operation))
 
-    flat = re.sub(
-        r"\s+",
-        " ",
-        HARD_BREAK.sub(HARD_BREAK_SENTINEL + " ", page_source),
-    )
-    stated = BASELINE_DEADLINE.findall(flat)
+    flat = _flatten_page(page_source)
+    # The sentinel is a boundary but not a word separator, so the word
+    # patterns run on a same-length copy where it is a space.
+    scan_text = flat.replace(HARD_BREAK_SENTINEL, " ")
+    stated = BASELINE_DEADLINE.findall(scan_text)
     problems: list[str] = []
     if not stated:
         problems.append(
@@ -2501,7 +2555,7 @@ def measurement_deadline_problems(
             f"250-member rows and their deadlines"
         )
     for pattern in GENERIC_DEADLINES:
-        for generic in pattern.finditer(flat):
+        for generic in pattern.finditer(scan_text):
             # Only this statement's own sentence can carry its exception. A
             # folded sentence ends at the first terminator after the generic
             # match, long before an adjacent statement's exception, so it fails.
@@ -2599,19 +2653,20 @@ def test_measurement_deadlines_quote_the_harness():
     # Each of the two live statements owns its exception. Folding one place at
     # a time, with the other place left correct, must report exactly that place
     # and not the other.
-    live_flat = re.sub(r"\s+", " ", SCALE_PAGE.read_text(encoding="utf-8"))
+    live_flat = _flatten_page(SCALE_PAGE.read_text(encoding="utf-8"))
+    live_scan = live_flat.replace(HARD_BREAK_SENTINEL, " ")
     live_generics = [
         generic
         for pattern in GENERIC_DEADLINES
-        for generic in pattern.finditer(live_flat)
+        for generic in pattern.finditer(live_scan)
     ]
     assert len(live_generics) >= 2
     for generic in live_generics:
         tail = live_flat[generic.end() : generic.end() + EXCEPTION_SENTENCE_CAP]
         sentence_end = SENTENCE_END.search(tail)
         assert sentence_end is not None
-        before = live_flat[: generic.end()]
-        after = live_flat[generic.end() + sentence_end.start() :]
+        before = live_scan[: generic.end()]
+        after = live_scan[generic.end() + sentence_end.start() :]
         folded = measurement_deadline_problems(
             f"{before}{after}",
             "docs/scale-measurement.md",
@@ -2716,6 +2771,8 @@ def test_measurement_deadlines_quote_the_harness():
         COLON_FOLDED_DEADLINE_PAGE,
         SPACED_DASH_FOLDED_DEADLINE_PAGE,
         HARD_BREAK_FOLDED_DEADLINE_PAGE,
+        BR_TAG_FOLDED_DEADLINE_PAGE,
+        BACKSLASH_FOLDED_DEADLINE_PAGE,
     )
     for page in extended_closer_pages:
         assert folded_count(page, LEGACY_SENTENCE_END) == 0
@@ -2730,10 +2787,13 @@ def test_measurement_deadlines_quote_the_harness():
         assert "250-member rows use a 120 s operation deadline" in closed[0]
         assert "smaller arms" not in closed[0]
 
-    # A period immediately before a hard break is one boundary, not two.
+    # A period immediately before a hard break is one boundary, not two, and
+    # the period is the boundary the search finds, not the sentinel. The period
+    # already closed this page for the legacy pattern, so it is a control.
     period_break = HARD_BREAK_PERIOD_FOLDED_DEADLINE_PAGE
-    assert folded_count(period_break, LEGACY_SENTENCE_END) == 0
-    assert folded_count(period_break, SENTENCE_END) == 1
+    period_match = SENTENCE_END.search(period_break)
+    assert period_match is not None
+    assert period_break[period_match.start()] == "."
     closed_period_break = measurement_deadline_problems(
         period_break,
         "docs/scale-measurement.md",
@@ -2741,6 +2801,25 @@ def test_measurement_deadlines_quote_the_harness():
         "tests/test_scale_memory.py",
     )
     assert len(closed_period_break) == 1
+
+    # A break inside the generic statement is still one sentence with no
+    # exception, so the fold is reported; a break inside the exception is
+    # still this statement's own exception, so nothing is reported.
+    in_generic = measurement_deadline_problems(
+        HARD_BREAK_IN_GENERIC_DEADLINE_PAGE,
+        "docs/scale-measurement.md",
+        FIXTURE_DEADLINES_SOURCE,
+        "tests/test_scale_memory.py",
+    )
+    assert len(in_generic) == 1
+    assert "folds the five baseline" in in_generic[0]
+    in_exception = measurement_deadline_problems(
+        HARD_BREAK_IN_EXCEPTION_DEADLINE_PAGE,
+        "docs/scale-measurement.md",
+        FIXTURE_DEADLINES_SOURCE,
+        "tests/test_scale_memory.py",
+    )
+    assert in_exception == []
 
     # A dedicated sentence with the wrong numbers is reported stale, naming
     # both files.
