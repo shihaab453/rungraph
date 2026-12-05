@@ -796,8 +796,10 @@ Scenario(
 )
 '''
 
-# The third positional argument of `parametrize` is `indirect`, so a truthy
-# value there is indirect too.
+# pytest 8 reads the third positional argument of `parametrize` as `indirect`;
+# pytest 9 makes `indirect` keyword-only, so a third positional is a collection
+# error there. Either way a truthy third positional is indirect, not the
+# SCENARIOS binding, and must be refused.
 OWNER_INDIRECT_POSITIONAL_SOURCE = '''
 @pytest.mark.parametrize("scenario", SCENARIOS, True)
 def test_rows(head, base, scenario):
@@ -915,18 +917,33 @@ GENERIC_DEADLINES = (
         re.IGNORECASE,
     ),
 )
-# A sentence ends at a period, exclamation, question, semicolon or ellipsis
-# followed by a run of closing characters (brackets, quotes, the curly closing
-# quotes, the guillemet, emphasis marks), an optional `[^...]` footnote marker,
-# and whitespace or the end of the page. A decimal point or the interior period
-# of an abbreviation is not a boundary; the final period of an abbreviation
-# still is, which fails closed. The cap bounds the scan when a sentence has no
-# terminator at all; an exception beyond it does not belong to this generic
-# statement.
+# A sentence ends at a terminator (period, exclamation, question, semicolon,
+# colon, or ellipsis), a spaced en or em dash, or a Markdown hard break (two
+# spaces or a backslash before a newline, or `<br>`), followed by any run of
+# closing forms (brackets, quotes, the curly closing quotes, the guillemets,
+# emphasis marks, tildes, footnote markers with or without spaces, numeric
+# references, and HTML superscripts) and then whitespace or the end of the page.
+# A decimal point, the interior period of an abbreviation, or a single wrapped
+# newline is not a boundary; the final period of an abbreviation still is,
+# which fails closed. The cap bounds the scan when a sentence has no terminator
+# at all; an exception beyond it does not belong to this generic statement.
 EXCEPTION_SENTENCE_CAP = 400
-SENTENCE_CLOSERS = r"[)\]}>'\"`*_\u2019\u201d\u00bb]"
+SENTENCE_CLOSERS = r"[)\]}>'\"`*_~\u2019\u201d\u00bb\u203a\u3015\u301e]"
+# A Markdown hard break is a boundary, but the `\s+` flattening below would
+# erase it. Replace it with a non-whitespace sentinel plus a separator space
+# before flattening, then treat the sentinel as both a terminator and a closing
+# form. The space keeps the sentinel separate from a next line that starts at
+# column zero. U+2029 cannot be used because Python's `re` counts it as
+# whitespace.
+HARD_BREAK = re.compile(r"(?: {2,}|\\)\n|<br\s*/?>", re.IGNORECASE)
+HARD_BREAK_SENTINEL = "\ue000"
+SENTENCE_MARKERS = (
+    rf"(?:{SENTENCE_CLOSERS}|\[\^[^\]]*\]|\[\d+\]|<sup>[^<]*</sup>|"
+    rf"{re.escape(HARD_BREAK_SENTINEL)})*"
+)
 SENTENCE_END = re.compile(
-    rf"[.!?;\u2026]{SENTENCE_CLOSERS}*(?:\[\^[^\]\s]+\])?{SENTENCE_CLOSERS}*(?=\s|$)"
+    rf"(?:[.!?;:\u2026]|{re.escape(HARD_BREAK_SENTINEL)}|(?<=\s)[\u2013\u2014])"
+    rf"{SENTENCE_MARKERS}(?=\s|$)"
 )
 # The pattern this guard used before the closing forms above were added. It is
 # kept so a fixture can prove the open shapes fail on it and pass on
@@ -1044,6 +1061,90 @@ The 250-member rows use a 120 s operation deadline… The smaller arms use a
 120 s operation deadline, except the five `report --baseline` 250-member rows,
 which use a 300 s preparation budget and a 300 s operation deadline.
 """
+
+# The 2026-12-05-4 pass proved these eleven shapes still borrowed the next
+# statement's exception. Each fixture ends the generic sentence at one shape.
+SPACED_FOOTNOTE_FOLDED_DEADLINE_PAGE = """
+The 250-member rows use a 120 s operation deadline.[^ 1] The smaller arms use a
+120 s operation deadline, except the five `report --baseline` 250-member rows,
+which use a 300 s preparation budget and a 300 s operation deadline.
+
+[^ 1]: The generic 250-member row deadline.
+"""
+
+SECOND_FOOTNOTE_FOLDED_DEADLINE_PAGE = """
+The 250-member rows use a 120 s operation deadline.[^1][^2] The smaller arms use
+a 120 s operation deadline, except the five `report --baseline` 250-member rows,
+which use a 300 s preparation budget and a 300 s operation deadline.
+
+[^1]: The generic 250-member row deadline.
+[^2]: The generic deadline again.
+"""
+
+SINGLE_GUILLEMET_FOLDED_DEADLINE_PAGE = """
+The 250-member rows use a 120 s operation deadline.› The smaller arms use a
+120 s operation deadline, except the five `report --baseline` 250-member rows,
+which use a 300 s preparation budget and a 300 s operation deadline.
+"""
+
+GETA_BRACKET_FOLDED_DEADLINE_PAGE = """
+The 250-member rows use a 120 s operation deadline.〕 The smaller arms use a
+120 s operation deadline, except the five `report --baseline` 250-member rows,
+which use a 300 s preparation budget and a 300 s operation deadline.
+"""
+
+DOUBLE_PRIME_FOLDED_DEADLINE_PAGE = """
+The 250-member rows use a 120 s operation deadline.〞 The smaller arms use a
+120 s operation deadline, except the five `report --baseline` 250-member rows,
+which use a 300 s preparation budget and a 300 s operation deadline.
+"""
+
+STRIKETHROUGH_FOLDED_DEADLINE_PAGE = """
+The 250-member rows use a 120 s operation deadline.~~ The smaller arms use a
+120 s operation deadline, except the five `report --baseline` 250-member rows,
+which use a 300 s preparation budget and a 300 s operation deadline.
+"""
+
+NUMERIC_REFERENCE_FOLDED_DEADLINE_PAGE = """
+The 250-member rows use a 120 s operation deadline.[1] The smaller arms use a
+120 s operation deadline, except the five `report --baseline` 250-member rows,
+which use a 300 s preparation budget and a 300 s operation deadline.
+"""
+
+HTML_SUPERSCRIPT_FOLDED_DEADLINE_PAGE = """
+The 250-member rows use a 120 s operation deadline.<sup>1</sup> The smaller arms
+use a 120 s operation deadline, except the five `report --baseline` 250-member
+rows, which use a 300 s preparation budget and a 300 s operation deadline.
+"""
+
+COLON_FOLDED_DEADLINE_PAGE = """
+The 250-member rows use a 120 s operation deadline: The smaller arms use a
+120 s operation deadline, except the five `report --baseline` 250-member rows,
+which use a 300 s preparation budget and a 300 s operation deadline.
+"""
+
+SPACED_DASH_FOLDED_DEADLINE_PAGE = """
+The 250-member rows use a 120 s operation deadline — The smaller arms use a
+120 s operation deadline, except the five `report --baseline` 250-member rows,
+which use a 300 s preparation budget and a 300 s operation deadline.
+"""
+
+# Two trailing spaces before the newline are a Markdown hard break, which the
+# whitespace flattening would otherwise erase.
+HARD_BREAK_FOLDED_DEADLINE_PAGE = (
+    "The 250-member rows use a 120 s operation deadline  \n"
+    "The smaller arms use a 120 s operation deadline, except the five "
+    "`report --baseline` 250-member rows, which use a 300 s preparation "
+    "budget and a 300 s operation deadline.\n"
+)
+
+# A period before the hard break is still one boundary, not two.
+HARD_BREAK_PERIOD_FOLDED_DEADLINE_PAGE = (
+    "The 250-member rows use a 120 s operation deadline.  \n"
+    "The smaller arms use a 120 s operation deadline, except the five "
+    "`report --baseline` 250-member rows, which use a 300 s preparation "
+    "budget and a 300 s operation deadline.\n"
+)
 
 FIXTURE_DEADLINES_SOURCE = """
 def test_full_set_baseline_250_rows(scale_fixtures):
@@ -2364,7 +2465,14 @@ def measurement_deadline_problems(
     scale_path: str,
     sentence_end: re.Pattern[str] = SENTENCE_END,
 ) -> list[str]:
-    """Return every page deadline sentence that disagrees with the harness."""
+    """Return every page deadline sentence that disagrees with the harness.
+
+    The page is flattened for scanning, but a Markdown hard break is first
+    replaced by a non-whitespace sentinel and a separator space because the
+    flattening would erase it. `SENTENCE_END` treats the sentinel as both a
+    terminator and a closing form, so a period immediately before a hard break
+    still ends the sentence.
+    """
     tree = ast.parse(scale_source, filename=scale_path)
     function = _function_named(tree, BASELINE_ROWS)
     if function is None:
@@ -2380,7 +2488,11 @@ def measurement_deadline_problems(
     prepare_value = next(iter(prepare))
     operation_value = next(iter(operation))
 
-    flat = re.sub(r"\s+", " ", page_source)
+    flat = re.sub(
+        r"\s+",
+        " ",
+        HARD_BREAK.sub(HARD_BREAK_SENTINEL + " ", page_source),
+    )
     stated = BASELINE_DEADLINE.findall(flat)
     problems: list[str] = []
     if not stated:
@@ -2589,6 +2701,46 @@ def test_measurement_deadlines_quote_the_harness():
         assert len(closed) == 1
         assert "250-member rows use a 120 s operation deadline" in closed[0]
         assert "smaller arms" not in closed[0]
+
+    # The eleven shapes the 2026-12-05-4 pass proved still open. Each fixture
+    # must report exactly its own fold, and the legacy pattern must report none.
+    extended_closer_pages = (
+        SPACED_FOOTNOTE_FOLDED_DEADLINE_PAGE,
+        SECOND_FOOTNOTE_FOLDED_DEADLINE_PAGE,
+        SINGLE_GUILLEMET_FOLDED_DEADLINE_PAGE,
+        GETA_BRACKET_FOLDED_DEADLINE_PAGE,
+        DOUBLE_PRIME_FOLDED_DEADLINE_PAGE,
+        STRIKETHROUGH_FOLDED_DEADLINE_PAGE,
+        NUMERIC_REFERENCE_FOLDED_DEADLINE_PAGE,
+        HTML_SUPERSCRIPT_FOLDED_DEADLINE_PAGE,
+        COLON_FOLDED_DEADLINE_PAGE,
+        SPACED_DASH_FOLDED_DEADLINE_PAGE,
+        HARD_BREAK_FOLDED_DEADLINE_PAGE,
+    )
+    for page in extended_closer_pages:
+        assert folded_count(page, LEGACY_SENTENCE_END) == 0
+        assert folded_count(page, SENTENCE_END) == 1
+        closed = measurement_deadline_problems(
+            page,
+            "docs/scale-measurement.md",
+            FIXTURE_DEADLINES_SOURCE,
+            "tests/test_scale_memory.py",
+        )
+        assert len(closed) == 1
+        assert "250-member rows use a 120 s operation deadline" in closed[0]
+        assert "smaller arms" not in closed[0]
+
+    # A period immediately before a hard break is one boundary, not two.
+    period_break = HARD_BREAK_PERIOD_FOLDED_DEADLINE_PAGE
+    assert folded_count(period_break, LEGACY_SENTENCE_END) == 0
+    assert folded_count(period_break, SENTENCE_END) == 1
+    closed_period_break = measurement_deadline_problems(
+        period_break,
+        "docs/scale-measurement.md",
+        FIXTURE_DEADLINES_SOURCE,
+        "tests/test_scale_memory.py",
+    )
+    assert len(closed_period_break) == 1
 
     # A dedicated sentence with the wrong numbers is reported stale, naming
     # both files.
