@@ -718,10 +718,11 @@ Scenario(
 )
 '''
 
-# A slice drops the last row, which is the four-object control, so it is not
-# the SCENARIOS binding.
+# A slice that stops at index 36 drops the four-object control, which the live
+# table keeps at index 36, not last, and every row after it, so the slice is
+# not the SCENARIOS binding.
 OWNER_SLICED_SCENARIOS_SOURCE = '''
-@pytest.mark.parametrize("scenario", SCENARIOS[:-1])
+@pytest.mark.parametrize("scenario", SCENARIOS[:36])
 def test_rows(head, base, scenario):
     assert head.counts["projection_calls"] == scenario.head_projections
     assert head.counts["projection_rows"] == 8
@@ -739,9 +740,46 @@ Scenario(
 '''
 
 # An indirect table passes request names, not the rows, so it is not the
-# SCENARIOS binding either.
+# SCENARIOS binding either. The list and string forms are indirect too, and a
+# keyword that is not the literal `False` must not be read as direct.
 OWNER_INDIRECT_SOURCE = '''
 @pytest.mark.parametrize("scenario", SCENARIOS, indirect=True)
+def test_rows(head, base, scenario):
+    assert head.counts["projection_calls"] == scenario.head_projections
+    assert head.counts["projection_rows"] == 8
+
+
+Scenario(
+    "report-baseline-edge-four-object",
+    fixture,
+    command,
+    1,
+    "report-baseline",
+    head_projections=2,
+    head_projection_rows=8,
+)
+'''
+
+OWNER_INDIRECT_LIST_SOURCE = '''
+@pytest.mark.parametrize("scenario", SCENARIOS, indirect=["scenario"])
+def test_rows(head, base, scenario):
+    assert head.counts["projection_calls"] == scenario.head_projections
+    assert head.counts["projection_rows"] == 8
+
+
+Scenario(
+    "report-baseline-edge-four-object",
+    fixture,
+    command,
+    1,
+    "report-baseline",
+    head_projections=2,
+    head_projection_rows=8,
+)
+'''
+
+OWNER_INDIRECT_STRING_SOURCE = '''
+@pytest.mark.parametrize("scenario", SCENARIOS, indirect="scenario")
 def test_rows(head, base, scenario):
     assert head.counts["projection_calls"] == scenario.head_projections
     assert head.counts["projection_rows"] == 8
@@ -1550,17 +1588,21 @@ def _parametrize_calls(
 def _parametrized_over_scenarios(
     function: ast.FunctionDef | ast.AsyncFunctionDef,
 ) -> bool:
-    """True when a parametrize table on the function reads `SCENARIOS`.
+    """True when the function's table is exactly `SCENARIOS` or `list(SCENARIOS)`.
 
     The control row is one entry of `SCENARIOS`. An owner that reads
     `SCENARIOS[0]` in its body, or carries a table over a different constant,
-    never runs that row, so its projection tie is not the scenario pin.
+    never runs that row, so its projection tie is not the scenario pin. A
+    parametrize call with an `indirect` keyword set to anything other than the
+    literal `False` also never runs the rows themselves, so it does not bind.
     """
     for decorator in _parametrize_calls(function):
         if any(
             keyword.arg == "indirect"
-            and isinstance(keyword.value, ast.Constant)
-            and keyword.value.value is True
+            and not (
+                isinstance(keyword.value, ast.Constant)
+                and keyword.value.value is False
+            )
             for keyword in decorator.keywords
         ):
             continue
@@ -1595,7 +1637,12 @@ def _parametrized_over_scenarios(
 def _own_body_asserts(
     function: ast.FunctionDef | ast.AsyncFunctionDef,
 ) -> list[ast.Assert]:
-    """Asserts on the function's own executed path, not a nested def or dead branch."""
+    """Asserts in the function's own statements, not a nested def or dead branch.
+
+    This walks the body and prunes nested `def`/`class` scopes and `if`
+    branches whose test is statically false. It does not follow `return` or
+    `raise`, so an assert textually after an early exit is still included.
+    """
     return [node for node in _walk_own(function.body) if isinstance(node, ast.Assert)]
 
 
@@ -1760,9 +1807,12 @@ def pin_problems(
             f"read_member_manifest, so the read total is not pinned"
         )
     elif not read_split <= keys:
+        missing = [
+            key for key in ("target_reads", "baseline_reads") if key not in keys
+        ]
         problems.append(
             f"{scale_path}: {BASELINE_ROWS} pins the total read_member_manifest but "
-            f"not target_reads and baseline_reads, so any split with the same "
+            f"not {' and '.join(missing)}, so any split with the same "
             f"total passes"
         )
     else:
@@ -2164,8 +2214,8 @@ def test_pin_tables_distinguish_their_cases():
     )
     assert defaulted_get == [
         "scale_fixture.py: test_full_set_baseline_250_rows pins the total "
-        "read_member_manifest but not target_reads and baseline_reads, so any "
-        "split with the same total passes"
+        "read_member_manifest but not target_reads, so any split with the same "
+        "total passes"
     ]
 
     # An owner that reads SCENARIOS in its body but is not parametrized over
@@ -2208,7 +2258,13 @@ def test_pin_tables_distinguish_their_cases():
     ]
 
     # A slice, an indirect table and any other token shape is not the binding.
-    for source in (OWNER_SLICED_SCENARIOS_SOURCE, OWNER_INDIRECT_SOURCE):
+    # The indirect list and string forms must be rejected like `indirect=True`.
+    for source in (
+        OWNER_SLICED_SCENARIOS_SOURCE,
+        OWNER_INDIRECT_SOURCE,
+        OWNER_INDIRECT_LIST_SOURCE,
+        OWNER_INDIRECT_STRING_SOURCE,
+    ):
         not_bound = pin_problems(
             VALID_SCALE_SOURCE,
             "scale_fixture.py",
