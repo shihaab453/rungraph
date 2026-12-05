@@ -1396,8 +1396,9 @@ GENERIC_DEADLINES = (
 # boundary is followed by any run of closing forms (brackets, quotes, the curly
 # closing quotes, the guillemets, emphasis marks, tildes, footnote markers with
 # or without spaces, numeric references (a single number or a comma-separated
-# list), and HTML superscripts with optional attributes) and then whitespace or
-# the end of the page.
+# list, with an optional trailing comma), and HTML superscripts in either case,
+# with optional attributes, nested inline tags and a spaced close) and then
+# whitespace or the end of the page.
 # A decimal point, the interior period of an abbreviation, or a single wrapped
 # newline is not a boundary; the final period of an abbreviation still is,
 # which fails closed. A colon or a spaced dash is a boundary, so an exception
@@ -1427,8 +1428,9 @@ def _replace_hard_break(match: re.Match[str]) -> str:
         return HARD_BREAK_SENTINEL + " "
     return " "
 SENTENCE_MARKERS = (
-    rf"(?:{SENTENCE_CLOSERS}|\[\^[^\]]*\]|\[\d+(?:\s*,\s*\d+)*\]|"
-    rf"<sup(?:\s[^>]*)?>[^<]*</sup>|{re.escape(HARD_BREAK_SENTINEL)})*"
+    rf"(?:{SENTENCE_CLOSERS}|\[\^[^\]]*\]|\[\d+(?:\s*,\s*\d+)*,?\s*\]|"
+    rf"(?i:<sup(?:\s[^>]*)?>(?:[^<]|<(?!/?sup[\s>])[^>]*>)*</sup\s*>)|"
+    rf"{re.escape(HARD_BREAK_SENTINEL)})*"
 )
 SENTENCE_END = re.compile(
     rf"(?:[.!?;:\u2026]|{re.escape(HARD_BREAK_SENTINEL)}|(?<=\s)[\u2013\u2014])"
@@ -1556,8 +1558,8 @@ The 250-member rows use a 120 s operation deadline… The smaller arms use a
 which use a 300 s preparation budget and a 300 s operation deadline.
 """
 
-# The 2026-12-05-4 pass proved these eleven shapes still borrowed the next
-# statement's exception. Each fixture ends the generic sentence at one shape.
+# Each fixture ends the generic sentence at one closing shape, so the next
+# statement's exception cannot be borrowed.
 SPACED_FOOTNOTE_FOLDED_DEADLINE_PAGE = """
 The 250-member rows use a 120 s operation deadline.[^ 1] The smaller arms use a
 120 s operation deadline, except the five `report --baseline` 250-member rows,
@@ -1624,6 +1626,35 @@ The smaller arms use a 120 s operation deadline, except the five
 NUMERIC_REFERENCE_LIST_FOLDED_DEADLINE_PAGE = """
 The 250-member rows use a 120 s operation deadline.[1, 2] The smaller arms use a
 120 s operation deadline, except the five `report --baseline` 250-member rows,
+which use a 300 s preparation budget and a 300 s operation deadline.
+"""
+
+# The rendered footnote can be uppercase, carry a nested inline tag, or close
+# with a space before the `>`, and a numeric list can end with a trailing comma.
+# Each shape ends the generic sentence, so the next statement's exception cannot
+# be borrowed.
+UPPERCASE_SUP_FOLDED_DEADLINE_PAGE = """
+The 250-member rows use a 120 s operation deadline.<SUP>1</SUP> The smaller arms
+use a 120 s operation deadline, except the five `report --baseline` 250-member
+rows, which use a 300 s preparation budget and a 300 s operation deadline.
+"""
+
+NESTED_SUP_FOLDED_DEADLINE_PAGE = """
+The 250-member rows use a 120 s operation deadline.<sup><a href="#fn1">1</a></sup>
+The smaller arms use a 120 s operation deadline, except the five
+`report --baseline` 250-member rows, which use a 300 s preparation budget and a
+300 s operation deadline.
+"""
+
+SPACED_SUP_CLOSE_FOLDED_DEADLINE_PAGE = """
+The 250-member rows use a 120 s operation deadline.<sup>1</sup > The smaller arms
+use a 120 s operation deadline, except the five `report --baseline` 250-member
+rows, which use a 300 s preparation budget and a 300 s operation deadline.
+"""
+
+NUMERIC_REFERENCE_TRAILING_COMMA_FOLDED_DEADLINE_PAGE = """
+The 250-member rows use a 120 s operation deadline.[1, 2, ] The smaller arms use
+a 120 s operation deadline, except the five `report --baseline` 250-member rows,
 which use a 300 s preparation budget and a 300 s operation deadline.
 """
 
@@ -3443,6 +3474,10 @@ def test_measurement_deadlines_quote_the_harness():
         HTML_SUPERSCRIPT_FOLDED_DEADLINE_PAGE,
         SUP_ATTRIBUTES_FOLDED_DEADLINE_PAGE,
         NUMERIC_REFERENCE_LIST_FOLDED_DEADLINE_PAGE,
+        UPPERCASE_SUP_FOLDED_DEADLINE_PAGE,
+        NESTED_SUP_FOLDED_DEADLINE_PAGE,
+        SPACED_SUP_CLOSE_FOLDED_DEADLINE_PAGE,
+        NUMERIC_REFERENCE_TRAILING_COMMA_FOLDED_DEADLINE_PAGE,
         COLON_FOLDED_DEADLINE_PAGE,
         SPACED_DASH_FOLDED_DEADLINE_PAGE,
         HARD_BREAK_FOLDED_DEADLINE_PAGE,
@@ -3462,15 +3497,15 @@ def test_measurement_deadlines_quote_the_harness():
         assert "250-member rows use a 120 s operation deadline" in closed[0]
         assert "smaller arms" not in closed[0]
 
-    # The extension must not swallow ordinary text. An unclosed `<sup` and a
-    # bracketed word are not closers, so the period before one does not end the
-    # sentence; the legacy pattern agrees, so this is the existing behavior, not
-    # a new boundary.
+    # The extension must not swallow ordinary text. An unclosed `<sup`, a
+    # `<supx>` tag, a bracketed word, an unclosed numeric list and a decimal are
+    # not closers, so the period before one does not end the sentence; the
+    # legacy pattern agrees, so this is the existing behavior, not a new
+    # boundary.
     for text in (
         'The rows use a 120 s deadline.<sup class="1">1 and the text runs on',
         "The rows use a 120 s deadline.[note] and the text runs on",
         "The rows use a 120 s deadline.<supx>1</sup> and the text runs on",
-        "The rows use a 120 s deadline.[1, 2, ] and the text runs on",
         "The rows use a 120 s deadline.[1,2 and the text runs on",
         "The rows use a 120 s deadline.[1.5] and the text runs on",
     ):
