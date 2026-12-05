@@ -37,6 +37,12 @@ DOC_CITATION = re.compile(
     r"`([^`]+)`\s+at\s+`([\w./-]+\.(?:py|yml|yaml|json|md)):(\d+)`"
 )
 
+# A workflow or config key with a non-negative integer value, such as
+# `timeout-minutes: 12`. This shape is a checkable code token even though it
+# contains a space: an exact base line holds the key and the number. Quoted keys,
+# slash keys, units, negatives, decimals and trailing comments stay filtered.
+CONFIG_VALUE = re.compile(r"[\w.-]+:[ \t]*\d+")
+
 PAGES = {
     "0.5": "schema-0.5-tensorboard.md",
     "0.6": "schema-0.6-tensorboard-strings.md",
@@ -241,6 +247,28 @@ def _base_is_present(base: str) -> bool:
     return _git("cat-file", "-e", f"{base}^{{commit}}").returncode == 0
 
 
+def _is_checkable_token(token: str) -> bool:
+    """True when a token can name code expected on one exact line of the base."""
+    if CONFIG_VALUE.fullmatch(token):
+        return True
+    return " " not in token and any(char in token for char in "(_.")
+
+
+def _token_present(line: str, token: str) -> bool:
+    """True when the line holds the token as a whole, not as a prefix of a longer one.
+
+    A config value needs boundaries on both sides so `timeout-minutes: 1` does
+    not match `timeout-minutes: 12`, `minutes: 12` does not match
+    `timeout-minutes: 12`, and `timeout-minutes: 12` does not match
+    `timeout-minutes: 12.5` or `timeout-minutes: 12-13`. Other tokens keep the
+    historical substring rule.
+    """
+    if not CONFIG_VALUE.fullmatch(token):
+        return token in line
+    pattern = re.compile(r"(?<![\w.-])" + re.escape(token) + r"(?![\w.-])")
+    return pattern.search(line) is not None
+
+
 def _citation_result(
     source: list[str], token: str, lineno: int, *, real: str, base: str
 ) -> tuple[bool, str | None]:
@@ -254,9 +282,11 @@ def _citation_result(
     from the base at every line is also a problem, because the citation claims it
     is there; `compared` is False for that case because there was no line to judge.
     """
-    if 1 <= lineno <= len(source) and token in source[lineno - 1]:
+    if 1 <= lineno <= len(source) and _token_present(source[lineno - 1], token):
         return True, None
-    located = [number + 1 for number, line in enumerate(source) if token in line]
+    located = [
+        number + 1 for number, line in enumerate(source) if _token_present(line, token)
+    ]
     if not located:
         return False, (
             f"{token!r} cited at {real}:{lineno}, but base {base[:7]} does not "
@@ -306,8 +336,9 @@ def test_doc_citations_resolve_at_declared_base():
     file, including line 0, is stale for the same reason and is never a pass. A
     token that is absent from the base, or a path that is not in it, is also a
     problem: the citation claims the token is there. Citations whose shape is not
-    a code token (command names, config keys, bare words) are counted as filtered,
-    not checked, and the run prints how many it dropped.
+    a code token (command names, assignments, bare words) are counted as filtered,
+    not checked, and the run prints how many it dropped. A config value keeps its
+    space and is still checked: the base line must hold that key and number.
 
     Accepted exceptions live in tests/data/doc-citation-baseline.json; each added
     entry needs a reason and a recorded panel approval. The test counts every
@@ -338,11 +369,14 @@ def test_doc_citations_resolve_at_declared_base():
         tree = _BaseTree(base)
         for match in DOC_CITATION.finditer(text):
             token, path, lineno = match.group(1), match.group(2), int(match.group(3))
-            if " " in token or not any(char in token for char in "(_."):
-                # Command names (`db-export`), config keys (`timeout-minutes: 15`)
-                # and bare words (`try`, `discover`) are not code tokens at an exact
-                # line. Keep the filter explicit so a new shape is a decision, and
-                # count what it drops so the run cannot look fully covered.
+            if not _is_checkable_token(token):
+                # Command names (`db-export`), assignments
+                # (`PEAK_BUDGET_MB = 300.0`) and bare words (`try`, `discover`)
+                # are not code tokens at an exact line. A config value
+                # (`timeout-minutes: 12`) is, even with its space, because the
+                # base line must hold that key and number. Keep the filter
+                # explicit so a new shape is a decision, and count what it drops
+                # so the run cannot look fully covered.
                 filtered += 1
                 continue
             seen += 1
@@ -439,6 +473,40 @@ def test_citation_line_must_be_inside_the_base(
     else:
         assert got_problem is not None
         assert problem in got_problem
+
+    # A config value is checkable only as a whole key and number on the line.
+    assert _is_checkable_token("timeout-minutes: 12")
+    assert _is_checkable_token("timeout-minutes:12")
+    assert not _is_checkable_token("timeout-minutes:\n12")
+    assert not _is_checkable_token("db-export")
+    assert not _is_checkable_token("PEAK_BUDGET_MB = 300.0")
+    assert not _is_checkable_token("try")
+
+    config_line = ["    timeout-minutes: 12"]
+    assert _citation_result(
+        config_line, "timeout-minutes: 12", 1, real="x", base="b"
+    ) == (True, None)
+    assert (
+        _citation_result(
+            config_line, "timeout-minutes: 1", 1, real="x", base="b"
+        )[0]
+        is False
+    )
+    assert (
+        _citation_result(config_line, "minutes: 12", 1, real="x", base="b")[0]
+        is False
+    )
+    for tail in ("12.5", "12-13"):
+        assert (
+            _citation_result(
+                [f"timeout-minutes: {tail}"],
+                "timeout-minutes: 12",
+                1,
+                real="x",
+                base="b",
+            )[0]
+            is False
+        )
 
 
 # --- generated full-suite counts ------------------------------------------
