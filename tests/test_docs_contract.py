@@ -37,6 +37,11 @@ DOC_CITATION = re.compile(
     r"`([^`]+)`\s+at\s+`([\w./-]+\.(?:py|yml|yaml|json|md)):(\d+)`"
 )
 
+# A workflow or config key with a numeric value, such as `timeout-minutes: 12`.
+# This shape is a checkable code token even though it contains a space: an exact
+# base line holds the key and the number, so the citation can be compared.
+CONFIG_VALUE = re.compile(r"[\w.-]+:\s*\d+")
+
 PAGES = {
     "0.5": "schema-0.5-tensorboard.md",
     "0.6": "schema-0.6-tensorboard-strings.md",
@@ -241,6 +246,13 @@ def _base_is_present(base: str) -> bool:
     return _git("cat-file", "-e", f"{base}^{{commit}}").returncode == 0
 
 
+def _is_checkable_token(token: str) -> bool:
+    """True when a token can name code expected on one exact line of the base."""
+    if CONFIG_VALUE.fullmatch(token):
+        return True
+    return " " not in token and any(char in token for char in "(_.")
+
+
 def _citation_result(
     source: list[str], token: str, lineno: int, *, real: str, base: str
 ) -> tuple[bool, str | None]:
@@ -306,8 +318,9 @@ def test_doc_citations_resolve_at_declared_base():
     file, including line 0, is stale for the same reason and is never a pass. A
     token that is absent from the base, or a path that is not in it, is also a
     problem: the citation claims the token is there. Citations whose shape is not
-    a code token (command names, config keys, bare words) are counted as filtered,
-    not checked, and the run prints how many it dropped.
+    a code token (command names, assignments, bare words) are counted as filtered,
+    not checked, and the run prints how many it dropped. A config value keeps its
+    space and is still checked: the base line must hold that key and number.
 
     Accepted exceptions live in tests/data/doc-citation-baseline.json; each added
     entry needs a reason and a recorded panel approval. The test counts every
@@ -338,11 +351,14 @@ def test_doc_citations_resolve_at_declared_base():
         tree = _BaseTree(base)
         for match in DOC_CITATION.finditer(text):
             token, path, lineno = match.group(1), match.group(2), int(match.group(3))
-            if " " in token or not any(char in token for char in "(_."):
-                # Command names (`db-export`), config keys (`timeout-minutes: 15`)
-                # and bare words (`try`, `discover`) are not code tokens at an exact
-                # line. Keep the filter explicit so a new shape is a decision, and
-                # count what it drops so the run cannot look fully covered.
+            if not _is_checkable_token(token):
+                # Command names (`db-export`), assignments
+                # (`PEAK_BUDGET_MB = 300.0`) and bare words (`try`, `discover`)
+                # are not code tokens at an exact line. A config value
+                # (`timeout-minutes: 12`) is, even with its space, because the
+                # base line must hold that key and number. Keep the filter
+                # explicit so a new shape is a decision, and count what it drops
+                # so the run cannot look fully covered.
                 filtered += 1
                 continue
             seen += 1
