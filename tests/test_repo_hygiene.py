@@ -154,6 +154,23 @@ def test_doc_citations_resolve_at_declared_base():
     assert not problems
 '''
 
+# The same mirror image, but the truthy branch is a container literal that only
+# `ast.literal_eval` folds, not an `ast.Constant`. A Constant-only fold walks the
+# `else` branch and reads its skip as the zero guard.
+LITERAL_FOLD_GUARD_SOURCE = '''
+def test_doc_citations_resolve_at_declared_base():
+    seen = 0
+    problems: list[str] = []
+    for match in DOC_CITATION.finditer(text):
+        seen += 1
+    if not seen:
+        if [0]:
+            pass
+        else:
+            pytest.skip("nothing to check")
+    assert not problems
+'''
+
 # An assert that mentions problems but cannot fail is not the final guard.
 VACUOUS_ASSERT_SOURCE = '''
 def test_doc_citations_resolve_at_declared_base():
@@ -285,6 +302,49 @@ def test_full_set_baseline_250_rows(scale_fixtures, variant, output_bytes, proje
     assert facts["read_member_manifest"] == 750
     assert facts["target_reads"] == 500
     assert facts["baseline_reads"] == 250
+'''
+
+# A bare-name row is not a tuple or pytest.param, so the checker cannot read it.
+BARE_NAME_ROW_SOURCE = '''
+@pytest.mark.parametrize(
+    "variant,output_bytes,projections,output_sha256",
+    [BARE_ROW],
+)
+def test_full_set_baseline_250_rows(scale_fixtures, variant, output_bytes, projections, output_sha256):
+    facts = {}
+    assert facts["read_member_manifest"] == 750
+    assert facts["target_reads"] == 500
+    assert facts["baseline_reads"] == 250
+    assert facts["output_sha256"] == "a"
+'''
+
+# A tuple row whose digest is computed at import time is not a literal.
+NON_LITERAL_ROW_SOURCE = '''
+@pytest.mark.parametrize(
+    "variant,output_bytes,projections,output_sha256",
+    [("re-pathed", 161_424, 500, compute_digest())],
+)
+def test_full_set_baseline_250_rows(scale_fixtures, variant, output_bytes, projections, output_sha256):
+    facts = {}
+    assert facts["read_member_manifest"] == 750
+    assert facts["target_reads"] == 500
+    assert facts["baseline_reads"] == 250
+    assert facts["output_sha256"] == "a"
+'''
+
+# Two variants share the bytes and the same digest, so the digest column cannot
+# tell them apart even though it is read.
+DUPLICATE_DIGEST_SOURCE = '''
+@pytest.mark.parametrize(
+    "variant,output_bytes,projections,output_sha256",
+    [("identical", 161_424, 500, "a"), ("re-pathed", 161_424, 500, "a")],
+)
+def test_full_set_baseline_250_rows(scale_fixtures, variant, output_bytes, projections, output_sha256):
+    facts = {}
+    assert facts["read_member_manifest"] == 750
+    assert facts["target_reads"] == 500
+    assert facts["baseline_reads"] == 250
+    assert facts["output_sha256"] == "a"
 '''
 
 VALID_DECOMPOSITION_SOURCE = '''
@@ -727,6 +787,7 @@ def test_docs_contract_guard_fails_closed():
     assert guard_problems(NESTED_CLASS_GUARD_SOURCE, "fixture.py") == [zero_guard]
     assert guard_problems(DEAD_GUARD_SOURCE, "fixture.py") == [zero_guard]
     assert guard_problems(TRUTHY_ELSE_GUARD_SOURCE, "fixture.py") == [zero_guard]
+    assert guard_problems(LITERAL_FOLD_GUARD_SOURCE, "fixture.py") == [zero_guard]
     assert guard_problems(VACUOUS_ASSERT_SOURCE, "fixture.py") == [
         "fixture.py: test_doc_citations_resolve_at_declared_base has no final "
         "assert on problems after the loop, so a recorded problem can still "
@@ -1040,6 +1101,44 @@ def test_pin_tables_distinguish_their_cases():
         "scale_fixture.py: variants ['identical', 're-pathed'] all pin "
         "output_bytes=161424 and no digest column is asserted, so the digests "
         "are never compared"
+    ]
+
+    # A row the checker cannot read must be reported, not skipped.
+    bare_name = pin_problems(
+        BARE_NAME_ROW_SOURCE,
+        "scale_fixture.py",
+        VALID_DECOMPOSITION_SOURCE,
+        "decomposition_fixture.py",
+    )
+    assert bare_name == [
+        "scale_fixture.py: a row in test_full_set_baseline_250_rows is not a "
+        "literal tuple or pytest.param, so it cannot be checked"
+    ]
+
+    # A tuple row with a non-literal value must be reported, not skipped.
+    non_literal = pin_problems(
+        NON_LITERAL_ROW_SOURCE,
+        "scale_fixture.py",
+        VALID_DECOMPOSITION_SOURCE,
+        "decomposition_fixture.py",
+    )
+    assert non_literal == [
+        "scale_fixture.py: a row in test_full_set_baseline_250_rows has a "
+        "non-literal value, so it cannot be checked"
+    ]
+
+    # A digest column that does not differ inside a shared-bytes group cannot
+    # tell the variants apart, even when it is asserted.
+    duplicate_digest = pin_problems(
+        DUPLICATE_DIGEST_SOURCE,
+        "scale_fixture.py",
+        VALID_DECOMPOSITION_SOURCE,
+        "decomposition_fixture.py",
+    )
+    assert duplicate_digest == [
+        "scale_fixture.py: variants ['identical', 're-pathed'] all pin "
+        "output_bytes=161424 and output_sha256 does not differ, so the row "
+        "cannot tell them apart"
     ]
 
 
