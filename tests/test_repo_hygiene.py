@@ -58,7 +58,10 @@ def test_doc_citations_resolve_at_declared_base():
 FAIL_OPEN_PIN_SOURCE = '''
 @pytest.mark.parametrize(
     "variant,output_bytes,projections",
-    [("identical", 161_424, 500), ("re-pathed", 161_424, 500)],
+    [
+        pytest.param("identical", 161_424, 500, id="identical"),
+        pytest.param("re-pathed", 161_424, 500, id="re-pathed"),
+    ],
 )
 def test_full_set_baseline_250_rows(scale_fixtures, variant, output_bytes, projections):
     facts = {}
@@ -68,6 +71,45 @@ def test_full_set_baseline_250_rows(scale_fixtures, variant, output_bytes, proje
 FAIL_OPEN_DECOMPOSITION_SOURCE = '''
 def test_rows(head, base):
     assert head.counts["projection_calls"] == 500
+
+
+Scenario(
+    "report-baseline-edge-four-object",
+    fixture,
+    command,
+    1,
+    "report-baseline",
+    head_projections=2,
+)
+'''
+
+FAIL_OPEN_DIGEST_SOURCE = '''
+@pytest.mark.parametrize(
+    "variant,output_bytes,projections,output_sha256",
+    [("identical", 161_424, 500, "a"), ("re-pathed", 161_424, 500, "b")],
+)
+def test_full_set_baseline_250_rows(scale_fixtures, variant, output_bytes, projections, output_sha256):
+    facts = {}
+    assert facts["read_member_manifest"] == 750
+    assert facts["target_reads"] == 500
+    assert facts["baseline_reads"] == 250
+'''
+
+VALID_DECOMPOSITION_SOURCE = '''
+def test_rows(head, base):
+    assert head.counts["projection_calls"] == 500
+    assert head.counts["projection_rows"] == 8
+
+
+Scenario(
+    "report-baseline-edge-four-object",
+    fixture,
+    command,
+    1,
+    "report-baseline",
+    head_projections=2,
+    head_projection_rows=8,
+)
 '''
 
 
@@ -297,10 +339,23 @@ def _function_named(tree: ast.AST, name: str) -> ast.FunctionDef | None:
     )
 
 
+def _row_values(element: ast.expr) -> list[ast.expr] | None:
+    """The value expressions of one row, whether a tuple/list or pytest.param."""
+    if isinstance(element, (ast.Tuple, ast.List)):
+        return list(element.elts)
+    if (
+        isinstance(element, ast.Call)
+        and isinstance(element.func, ast.Attribute)
+        and element.func.attr == "param"
+    ):
+        return list(element.args)
+    return None
+
+
 def _parametrize_table(
-    function: ast.FunctionDef,
-) -> tuple[list[str], list[tuple]] | None:
-    """The argument names and literal rows of the function's parametrize table."""
+    function: ast.FunctionDef, path: str
+) -> tuple[list[str], list[tuple], list[str]] | None:
+    """The argument names, literal rows and unreadable-row problems."""
     for decorator in function.decorator_list:
         if not isinstance(decorator, ast.Call):
             continue
@@ -317,12 +372,24 @@ def _parametrize_table(
         if not isinstance(cases, (ast.List, ast.Tuple)):
             continue
         argnames = [name.strip() for name in names.value.split(",")]
-        rows = [
-            tuple(ast.literal_eval(value) for value in element.elts)
-            for element in cases.elts
-            if isinstance(element, ast.Tuple)
-        ]
-        return argnames, rows
+        rows: list[tuple] = []
+        problems: list[str] = []
+        for element in cases.elts:
+            values = _row_values(element)
+            if values is None:
+                problems.append(
+                    f"{path}: a row in {BASELINE_ROWS} is not a literal tuple or "
+                    f"pytest.param, so it cannot be checked"
+                )
+                continue
+            try:
+                rows.append(tuple(ast.literal_eval(value) for value in values))
+            except ValueError:
+                problems.append(
+                    f"{path}: a row in {BASELINE_ROWS} has a non-literal value, "
+                    f"so it cannot be checked"
+                )
+        return argnames, rows, problems
     return None
 
 
@@ -342,6 +409,21 @@ def _asserted_keys(tree: ast.AST) -> set[str]:
     return keys
 
 
+def _scenario_named(tree: ast.AST, name: str) -> ast.Call | None:
+    """The `Scenario("<name>", ...)` call, if it exists."""
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        if not (isinstance(node.func, ast.Name) and node.func.id == "Scenario"):
+            continue
+        if not node.args:
+            continue
+        first = node.args[0]
+        if isinstance(first, ast.Constant) and first.value == name:
+            return node
+    return None
+
+
 def pin_problems(
     scale_source: str,
     scale_path: str,
@@ -355,31 +437,68 @@ def pin_problems(
     if function is None:
         return [f"{scale_path}: no {BASELINE_ROWS} to guard"]
 
-    table = _parametrize_table(function)
+    table = _parametrize_table(function, scale_path)
     if table is None:
         problems.append(
             f"{scale_path}: {BASELINE_ROWS} has no readable parametrize table"
         )
     else:
-        argnames, rows = table
-        digest_names = [name for name in argnames if "sha" in name or "digest" in name]
-        if "output_bytes" in argnames and not digest_names:
+        argnames, rows, row_problems = table
+        problems.extend(row_problems)
+        digest_names = [
+            name
+            for name in argnames
+            if name.endswith("sha256") or "digest" in name
+        ]
+        if "output_bytes" in argnames:
             bytes_index = argnames.index("output_bytes")
             variant_index = argnames.index("variant") if "variant" in argnames else 0
-            by_bytes: dict[int, list[str]] = {}
+            tables_keys = _asserted_keys(function)
+            by_bytes: dict[int, list[tuple[str, tuple]]] = {}
             for row in rows:
                 if len(row) <= bytes_index:
                     continue
                 by_bytes.setdefault(row[bytes_index], []).append(
-                    str(row[variant_index])
+                    (str(row[variant_index]), row)
                 )
-            for value, variants in by_bytes.items():
-                if len(variants) > 1:
+            for value, entries in by_bytes.items():
+                if len(entries) < 2:
+                    continue
+                variants = [name for name, _row in entries]
+                if not digest_names:
                     problems.append(
                         f"{scale_path}: variants {variants} all pin output_bytes="
                         f"{value} and the table has no digest column, so the row "
                         f"cannot tell them apart"
                     )
+                    continue
+                for name in digest_names:
+                    index = argnames.index(name)
+                    digests = [
+                        row[index] if index < len(row) else None
+                        for _variant, row in entries
+                    ]
+                    if any(digest is None for digest in digests):
+                        problems.append(
+                            f"{scale_path}: variants {variants} all pin "
+                            f"output_bytes={value} and {name} has no value, so the "
+                            f"row cannot tell them apart"
+                        )
+                        break
+                    if len(set(map(str, digests))) != len(digests):
+                        problems.append(
+                            f"{scale_path}: variants {variants} all pin "
+                            f"output_bytes={value} and {name} does not differ, so "
+                            f"the row cannot tell them apart"
+                        )
+                        break
+                else:
+                    if not any(name in tables_keys for name in digest_names):
+                        problems.append(
+                            f"{scale_path}: variants {variants} all pin "
+                            f"output_bytes={value} and no digest column is asserted, "
+                            f"so the digests are never compared"
+                        )
 
     keys = _asserted_keys(function)
     if "read_member_manifest" in keys and not {
@@ -405,6 +524,27 @@ def pin_problems(
             f"projection_rows, so a projection that drops an identical evidence "
             f"object is invisible"
         )
+
+    control = _scenario_named(decomposition_tree, "report-baseline-edge-four-object")
+    if control is None:
+        problems.append(
+            f"{decomposition_path}: no report-baseline-edge-four-object scenario, "
+            f"so no row pins projection_rows"
+        )
+    else:
+        keywords = {kw.arg: kw.value for kw in control.keywords if kw.arg}
+        rows_value = keywords.get("head_projection_rows")
+        pinned = False
+        if rows_value is not None:
+            try:
+                pinned = ast.literal_eval(rows_value) is not None
+            except ValueError:
+                pinned = False
+        if not pinned:
+            problems.append(
+                f"{decomposition_path}: the four-object control does not set a "
+                f"literal head_projection_rows, so the row-count pin never runs"
+            )
     return problems
 
 
@@ -450,4 +590,18 @@ def test_pin_tables_distinguish_their_cases():
         "decomposition_fixture.py: projection_calls is pinned but no row "
         "records projection_rows, so a projection that drops an identical "
         "evidence object is invisible",
+        "decomposition_fixture.py: the four-object control does not set a "
+        "literal head_projection_rows, so the row-count pin never runs",
+    ]
+
+    unasserted_digest = pin_problems(
+        FAIL_OPEN_DIGEST_SOURCE,
+        "scale_fixture.py",
+        VALID_DECOMPOSITION_SOURCE,
+        "decomposition_fixture.py",
+    )
+    assert unasserted_digest == [
+        "scale_fixture.py: variants ['identical', 're-pathed'] all pin "
+        "output_bytes=161424 and no digest column is asserted, so the digests "
+        "are never compared"
     ]
