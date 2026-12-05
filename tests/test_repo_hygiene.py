@@ -2383,10 +2383,13 @@ def _pins_projection_rows(assert_node: ast.Assert) -> bool:
 
 
 def _module_level_tests(tree: ast.AST) -> list[ast.FunctionDef | ast.AsyncFunctionDef]:
-    """The module-level `test_` functions, the only functions pytest collects.
+    """The module-level `test_` functions this guard recognizes.
 
     A helper such as `_verify(...)` or a `def` nested inside a test is never
     collected, so it cannot own the scenario row even when it asserts the tie.
+    Pytest also collects shapes this guard ignores, such as a `Test*` class
+    method or a name that only starts with `test`; that is a deliberate
+    conservative subset, not everything pytest collects.
     """
     if not isinstance(tree, ast.Module):
         return []
@@ -2437,8 +2440,9 @@ def _projection_owners(tree: ast.AST) -> list[ast.FunctionDef | ast.AsyncFunctio
     assert, not by a parametrize argument name: an equality between
     `projection_calls` and the scenario's declared `head_projections` is the pin
     the four-object control feeds. That keeps a renamed parameter, a keyword
-    `argnames` table and an `async def` visible. Other tests that pin projection counts on their own failure
-    fixtures do not own the scenario row, so they are not owners.
+    `argnames` table and an `async def` visible. Other tests that pin projection
+    counts on their own failure fixtures do not own the scenario row, so they
+    are not owners.
     """
     owners: list[ast.FunctionDef | ast.AsyncFunctionDef] = []
     for node in _module_level_tests(tree):

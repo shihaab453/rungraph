@@ -830,6 +830,31 @@ class _WriteFails:
         raise OSError("injected staging write failure")
 
 
+class _RecordWriting:
+    """A staging handle that records each write in a shared event log."""
+
+    def __init__(self, handle, record):
+        self._handle = handle
+        self._record = record
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
+        return self._handle.__exit__(*exc_info)
+
+    def write(self, text):
+        written = self._handle.write(text)
+        self._record()
+        return written
+
+    def flush(self):
+        return self._handle.flush()
+
+    def fileno(self):
+        return self._handle.fileno()
+
+
 @pytest.mark.skipif(os.name == "nt", reason="a symlink loop is a POSIX path")
 def test_a_page_that_resolves_to_a_symlink_loop_fails_closed(tmp_path, monkeypatch, capsys):
     """A page swapped for a symlink loop after the read exits 2, not with a traceback.
@@ -1011,6 +1036,7 @@ def test_a_successful_refresh_writes_three_pages_and_leaves_no_temporary(tmp_pat
     assert len(wrote) == 3
     for relative in module.COUNT_PAGES:
         assert any(line.startswith(f"wrote {tmp_path / relative}:") for line in wrote)
+    assert "restored" not in printed
     page = (tmp_path / module.DOC).read_text(encoding="utf-8")
     assert "2 collected and 1 selected" in page
     assert _temporaries(tmp_path) == []
@@ -1019,11 +1045,12 @@ def test_a_successful_refresh_writes_three_pages_and_leaves_no_temporary(tmp_pat
 def test_a_staging_fdopen_failure_after_closing_the_descriptor_reports_the_error(
     tmp_path, monkeypatch, capsys
 ):
-    """A staging fdopen that closes its descriptor and raises keeps the original error.
+    """A staging fdopen that fails keeps the original error either way.
 
     ``fdopen`` may consume the descriptor before it fails, so the guard closes it a
-    second time and suppresses that error. The injected failure, not the second
-    close, must be reported, with every page untouched and no temporary left.
+    second time and suppresses that error. When the failure leaves the descriptor
+    open instead, the guard closes it. Either way the injected failure, not a
+    close error, must be reported, with every page untouched and no temporary left.
     """
     module = _load_refresh_module()
     _write_fixture_tree(tmp_path)
@@ -1041,6 +1068,38 @@ def test_a_staging_fdopen_failure_after_closing_the_descriptor_reports_the_error
     assert result == 2
     assert f"FAIL: cannot write {tmp_path / module.DOC}:" in printed
     assert "injected staging fdopen failure" in printed
+    assert _page_snapshot(tmp_path, module) == before
+    assert _temporaries(tmp_path) == []
+
+    # The other half of the guard: the failure leaves the descriptor open, so
+    # the guard itself must close it before re-raising the original error.
+    real_close = os.close
+    seen: list[int] = []
+    closed: list[int] = []
+
+    def record_close(descriptor):
+        closed.append(descriptor)
+        return real_close(descriptor)
+
+    def fail_without_closing(descriptor, *args, **kwargs):
+        seen.append(descriptor)
+        raise OSError("injected open staging fdopen failure")
+
+    monkeypatch.setattr(
+        module,
+        "os",
+        _OsProxy(fdopen=fail_without_closing, close=record_close),
+    )
+
+    result = module.refresh(tmp_path, _fixture_counts(module), _fixture_record(module))
+
+    printed = capsys.readouterr().out
+    assert result == 2
+    assert f"FAIL: cannot write {tmp_path / module.DOC}:" in printed
+    assert "injected open staging fdopen failure" in printed
+    assert seen and closed == seen
+    with pytest.raises(OSError):
+        real_close(seen[0])
     assert _page_snapshot(tmp_path, module) == before
     assert _temporaries(tmp_path) == []
 
@@ -1139,15 +1198,27 @@ def test_a_successful_refresh_preserves_the_target_mode(tmp_path, capsys):
 def test_a_successful_refresh_fsyncs_each_staged_file_and_its_parent(
     tmp_path, monkeypatch, capsys
 ):
-    """Every staged file and its parent directory is fsynced before success."""
+    """Every staged file and its parent directory is fsynced around its replace.
+
+    A page's staged file is fsynced after its temporary is written and before
+    its replace, and the parent directory is fsynced after the replace. The
+    fsynced file descriptor belongs to that page's own temporary and the
+    directory path is that page's parent.
+    """
     module = _load_refresh_module()
     _write_fixture_tree(tmp_path)
     real_open = os.open
     real_fsync = os.fsync
     real_close = os.close
+    real_fdopen = os.fdopen
+    real_replace = os.replace
     open_directories: dict[int, Path] = {}
     file_fsynced: list[int] = []
     directory_fsynced: list[Path] = []
+    events: list[tuple] = []
+    staged_fds: list[int] = []
+    staged_identity: list[tuple[int, int]] = []
+    replace_identity: dict[Path, tuple[int, int]] = {}
 
     def record_open(path, flags, *args, **kwargs):
         descriptor = real_open(path, flags, *args, **kwargs)
@@ -1156,26 +1227,89 @@ def test_a_successful_refresh_fsyncs_each_staged_file_and_its_parent(
 
     def record_fsync(descriptor):
         if descriptor in open_directories:
-            directory_fsynced.append(open_directories[descriptor])
+            path = open_directories[descriptor]
+            directory_fsynced.append(path)
+            events.append(("directory fsync", path))
         else:
             file_fsynced.append(descriptor)
+            stats = os.fstat(descriptor)
+            events.append(("file fsync", descriptor, (stats.st_dev, stats.st_ino)))
         return real_fsync(descriptor)
 
     def record_close(descriptor):
         open_directories.pop(descriptor, None)
         return real_close(descriptor)
 
+    def record_fdopen(descriptor, *args, **kwargs):
+        handle = real_fdopen(descriptor, *args, **kwargs)
+        stats = os.fstat(descriptor)
+        staged_fds.append(descriptor)
+        staged_identity.append((stats.st_dev, stats.st_ino))
+        index = len(staged_fds) - 1
+        return _RecordWriting(handle, lambda: events.append(("write", index)))
+
+    def record_replace(source, destination):
+        stats = os.stat(source)
+        replace_identity[Path(destination)] = (stats.st_dev, stats.st_ino)
+        events.append(("replace", Path(source), Path(destination)))
+        return real_replace(source, destination)
+
     monkeypatch.setattr(
         module,
         "os",
-        _OsProxy(open=record_open, fsync=record_fsync, close=record_close),
+        _OsProxy(
+            open=record_open,
+            fsync=record_fsync,
+            close=record_close,
+            fdopen=record_fdopen,
+            replace=record_replace,
+        ),
     )
 
     result = module.refresh(tmp_path, _fixture_counts(module), _fixture_record(module))
 
     capsys.readouterr()
     assert result == 0
+    assert len(staged_fds) == len(module.COUNT_PAGES)
     assert len(file_fsynced) == len(module.COUNT_PAGES)
+    replaces = [event for event in events if event[0] == "replace"]
+    assert len(replaces) == len(module.COUNT_PAGES)
+    for index, relative in enumerate(module.COUNT_PAGES):
+        page = (tmp_path / relative).resolve()
+        descriptor = staged_fds[index]
+        identity = staged_identity[index]
+        _, temporary, destination = replaces[index]
+        write_at = events.index(("write", index))
+        fsyncs = [
+            event
+            for event in events
+            if event[0] == "file fsync" and event[2] == identity
+        ]
+        assert len(fsyncs) == 1
+        # The descriptor number may be reused after a handle closes, so the
+        # inode identity, not the number alone, ties the fsync to this page.
+        assert fsyncs[0][1] == descriptor
+        fsync_at = events.index(fsyncs[0])
+        replace_at = events.index(replaces[index])
+        assert write_at < fsync_at < replace_at
+        assert Path(destination) == page
+        assert Path(temporary).parent == page.parent
+        assert Path(temporary).name.startswith(f".{page.name}.")
+        assert Path(temporary).name.endswith(".tmp")
+        assert replace_identity[Path(destination)] == identity
+        if os.name != "nt":
+            directory_positions = [
+                position
+                for position, event in enumerate(events)
+                if event == ("directory fsync", page.parent)
+            ]
+            # Exactly the earlier pages' parents have been fsynced so far, so
+            # this page's directory fsync still follows its own replace.
+            before = [
+                position for position in directory_positions if position < replace_at
+            ]
+            assert len(before) == index
+            assert any(position > replace_at for position in directory_positions)
     if os.name != "nt":
         assert len(directory_fsynced) == len(module.COUNT_PAGES)
         assert {path.resolve() for path in directory_fsynced} == {
@@ -1231,6 +1365,9 @@ def test_a_total_restore_failure_reports_restored_zero(tmp_path, monkeypatch, ca
     assert _temporaries(tmp_path) == []
 
 
+@pytest.mark.skipif(
+    os.name == "nt", reason="_fsync_directory returns before the close on Windows"
+)
 def test_fsync_directory_survives_a_close_error(tmp_path, monkeypatch):
     """A close failure after the directory fsync is suppressed, not raised.
 
