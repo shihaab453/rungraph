@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -752,4 +753,264 @@ def test_refresh_counts_derives_the_ten_families_from_node_ids():
     }
     with pytest.raises(module.CountError):
         module.family_of("tests/test_unknown_scale.py::test_x")
+
+
+# --- atomic count-page writes ---------------------------------------------
+
+
+def _load_refresh_module():
+    """Import scripts/refresh_counts.py from this checkout, without the CLI."""
+    spec = importlib.util.spec_from_file_location(
+        "refresh_counts_atomic_under_test", REFRESH_COUNTS
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _fixture_counts(module):
+    """Two collected nodes, one selected, with a complete family row."""
+    return module.Counts(
+        collected=2,
+        selected=1,
+        deselected=1,
+        families=tuple(
+            (family, 1 if family == "earlier scale" else 0)
+            for family in module.FAMILY_ORDER
+        ),
+        full_set=0,
+        guarded=0,
+    )
+
+
+def _fixture_record(module):
+    return module.Record(passed=1, skipped=0, subtests=0)
+
+
+def _page_snapshot(root: Path, module) -> dict[Path, bytes]:
+    return {
+        relative: (root / relative).read_bytes()
+        for relative in module.COUNT_PAGES
+    }
+
+
+def _temporaries(root: Path) -> list[Path]:
+    return sorted(path for path in root.rglob("*") if path.name.endswith(".tmp"))
+
+
+class _OsProxy:
+    """The real os module with a few names replaced for one refresh call."""
+
+    def __init__(self, **overrides):
+        self._overrides = overrides
+
+    def __getattr__(self, name):
+        try:
+            return self._overrides[name]
+        except KeyError:
+            return getattr(os, name)
+
+
+class _WriteFails:
+    """A text handle whose first write fails, as a full disk would."""
+
+    def __init__(self, handle):
+        self._handle = handle
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
+        return self._handle.__exit__(*exc_info)
+
+    def write(self, text):
+        raise OSError("injected staging write failure")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="a symlink loop is a POSIX path")
+def test_a_page_that_resolves_to_a_symlink_loop_fails_closed(tmp_path, monkeypatch, capsys):
+    """A page swapped for a symlink loop after the read exits 2, not with a traceback.
+
+    The loop is introduced after every page has been read, which is the window
+    the route opening was written for: the earlier staging files must be
+    removed and the pages that are still regular files must keep their bytes.
+    """
+    module = _load_refresh_module()
+    _write_fixture_tree(tmp_path)
+    before = _page_snapshot(tmp_path, module)
+    loop_page = tmp_path / module.FULL_SET_RFC
+    real_scan = module.scan_unmarked_statement
+    swapped = False
+
+    def scan_then_swap(relative, text, counts):
+        nonlocal swapped
+        problems = real_scan(relative, text, counts)
+        if not swapped:
+            loop_page.unlink()
+            loop_page.symlink_to(loop_page.name)
+            swapped = True
+        return problems
+
+    monkeypatch.setattr(module, "scan_unmarked_statement", scan_then_swap)
+
+    result = module.refresh(tmp_path, _fixture_counts(module), _fixture_record(module))
+
+    printed = capsys.readouterr().out
+    assert swapped
+    assert result == 2
+    assert f"FAIL: cannot write {loop_page}:" in printed
+    assert loop_page.is_symlink()
+    assert os.readlink(loop_page) == loop_page.name
+    assert (tmp_path / module.DOC).read_bytes() == before[module.DOC]
+    assert (tmp_path / module.SCALE_DOC).read_bytes() == before[module.SCALE_DOC]
+    assert _temporaries(tmp_path) == []
+
+
+def test_a_staging_write_failure_leaves_every_page_untouched(tmp_path, monkeypatch, capsys):
+    """A failed temporary write exits 2 and removes the file it registered."""
+    module = _load_refresh_module()
+    _write_fixture_tree(tmp_path)
+    before = _page_snapshot(tmp_path, module)
+    real_fdopen = os.fdopen
+
+    def write_fails(descriptor, *args, **kwargs):
+        return _WriteFails(real_fdopen(descriptor, *args, **kwargs))
+
+    monkeypatch.setattr(module, "os", _OsProxy(fdopen=write_fails))
+
+    result = module.refresh(tmp_path, _fixture_counts(module), _fixture_record(module))
+
+    printed = capsys.readouterr().out
+    assert result == 2
+    assert f"FAIL: cannot write {tmp_path / module.DOC}:" in printed
+    assert _page_snapshot(tmp_path, module) == before
+    assert _temporaries(tmp_path) == []
+
+
+def test_a_restore_fdopen_failure_keeps_the_replace_error(tmp_path, monkeypatch, capsys):
+    """A rollback that cannot open its temporary reports the leftover and exits 2.
+
+    The first page is replaced, the second replace fails, and the restore of the
+    first page then fails in ``fdopen`` after closing the descriptor. The
+    replace error and the restore error must both be reported, the temporary
+    must be gone, and the failure must not become a traceback.
+    """
+    module = _load_refresh_module()
+    _write_fixture_tree(tmp_path)
+    real_fdopen = os.fdopen
+    real_replace = os.replace
+    replace_calls = []
+
+    def replace_then_fail(source, destination):
+        replace_calls.append(destination)
+        if len(replace_calls) == 2:
+            raise OSError("injected replace failure")
+        return real_replace(source, destination)
+
+    def fdopen_that_fails_on_restore(descriptor, *args, **kwargs):
+        if args and args[0] == "wb":
+            # fdopen may consume the descriptor before it fails; closing it here
+            # exercises the suppression of the second close in the restore path.
+            os.close(descriptor)
+            raise OSError("injected restore fdopen failure")
+        return real_fdopen(descriptor, *args, **kwargs)
+
+    monkeypatch.setattr(
+        module,
+        "os",
+        _OsProxy(
+            fdopen=fdopen_that_fails_on_restore,
+            replace=replace_then_fail,
+        ),
+    )
+
+    result = module.refresh(tmp_path, _fixture_counts(module), _fixture_record(module))
+
+    printed = capsys.readouterr().out
+    assert result == 2
+    assert "FAIL: cannot replace" in printed
+    assert "injected replace failure" in printed
+    assert "FAIL: cannot restore" in printed
+    assert "injected restore fdopen failure" in printed
+    assert "restored 1 replaced page(s)" not in printed
+    assert _temporaries(tmp_path) == []
+
+
+def test_a_mid_loop_replace_failure_restores_the_replaced_page(tmp_path, monkeypatch, capsys):
+    """A later replace failure rolls the earlier page back to its exact bytes.
+
+    The hash of every page before the call must match the hash after it, and the
+    page already swapped in must be counted in the restored line.
+    """
+    module = _load_refresh_module()
+    _write_fixture_tree(tmp_path)
+    before = _page_snapshot(tmp_path, module)
+    before_hashes = {
+        relative: hashlib.sha256(payload).hexdigest()
+        for relative, payload in before.items()
+    }
+    real_replace = os.replace
+    replace_calls = []
+
+    def replace_then_fail(source, destination):
+        replace_calls.append(destination)
+        if len(replace_calls) == 2:
+            raise OSError("injected replace failure")
+        return real_replace(source, destination)
+
+    monkeypatch.setattr(module, "os", _OsProxy(replace=replace_then_fail))
+
+    result = module.refresh(tmp_path, _fixture_counts(module), _fixture_record(module))
+
+    printed = capsys.readouterr().out
+    assert result == 2
+    assert "FAIL: cannot replace" in printed
+    assert "restored 1 replaced page(s)" in printed
+    after = _page_snapshot(tmp_path, module)
+    assert after == before
+    assert {
+        relative: hashlib.sha256(payload).hexdigest()
+        for relative, payload in after.items()
+    } == before_hashes
+    assert _temporaries(tmp_path) == []
+
+
+@pytest.mark.skipif(os.name != "posix", reason="read-only directory modes are POSIX")
+def test_remove_temporary_reports_a_failure_without_raising(tmp_path, capsys):
+    """A leftover the process cannot unlink is reported and exits quiet."""
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        pytest.skip("root can unlink inside a read-only directory")
+    module = _load_refresh_module()
+    directory = tmp_path / "readonly"
+    directory.mkdir()
+    leftover = directory / "leftover.tmp"
+    leftover.write_text("staged", encoding="utf-8")
+    directory.chmod(0o555)
+    try:
+        module._remove_temporary(leftover)
+        printed = capsys.readouterr().out
+        assert f"FAIL: cannot remove {leftover}:" in printed
+        assert leftover.exists()
+    finally:
+        directory.chmod(0o755)
+
+
+def test_a_successful_refresh_writes_three_pages_and_leaves_no_temporary(tmp_path, capsys):
+    """The staging path still reports every page and cleans up its files."""
+    module = _load_refresh_module()
+    _write_fixture_tree(tmp_path)
+
+    result = module.refresh(tmp_path, _fixture_counts(module), _fixture_record(module))
+
+    printed = capsys.readouterr().out
+    wrote = [line for line in printed.splitlines() if line.startswith("wrote ")]
+    assert result == 0
+    assert len(wrote) == 3
+    for relative in module.COUNT_PAGES:
+        assert any(line.startswith(f"wrote {tmp_path / relative}:") for line in wrote)
+    page = (tmp_path / module.DOC).read_text(encoding="utf-8")
+    assert "2 collected and 1 selected" in page
+    assert _temporaries(tmp_path) == []
 
