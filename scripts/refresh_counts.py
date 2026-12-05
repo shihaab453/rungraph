@@ -603,6 +603,36 @@ def check(root: Path) -> int:
     return 0
 
 
+def _fsync_directory(directory: Path) -> None:
+    """Make a completed rename durable, best effort.
+
+    A platform or filesystem that cannot open or fsync the directory must not
+    fail a rewrite whose files are in place.
+    """
+    if os.name == "nt":
+        return
+    try:
+        descriptor = os.open(
+            directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+        )
+    except OSError:
+        return
+    try:
+        os.fsync(descriptor)
+    except OSError:
+        pass
+    finally:
+        os.close(descriptor)
+
+
+def _remove_temporary(temporary: Path) -> None:
+    """Remove a staged file, reporting a failure without masking the cause."""
+    try:
+        temporary.unlink(missing_ok=True)
+    except OSError as error:
+        print(f"FAIL: cannot remove {temporary}: {error}")
+
+
 def _restore_bytes(real: Path, original: bytes) -> None:
     """Put the original bytes back through a temporary file and a rename."""
     descriptor, name = tempfile.mkstemp(
@@ -610,11 +640,16 @@ def _restore_bytes(real: Path, original: bytes) -> None:
     )
     temporary = Path(name)
     try:
-        handle = os.fdopen(descriptor, "wb")
-    except BaseException:
-        os.close(descriptor)
-        raise
-    try:
+        try:
+            handle = os.fdopen(descriptor, "wb")
+        except BaseException:
+            # fdopen may already have closed the descriptor before failing;
+            # suppress that second close so the original error is not masked.
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
+            raise
         with handle:
             handle.write(original)
             handle.flush()
@@ -622,8 +657,9 @@ def _restore_bytes(real: Path, original: bytes) -> None:
         if os.name != "nt":
             os.chmod(temporary, stat.S_IMODE(real.stat().st_mode))
         os.replace(temporary, real)
+        _fsync_directory(real.parent)
     finally:
-        temporary.unlink(missing_ok=True)
+        _remove_temporary(temporary)
 
 
 def refresh(root: Path, counts: Counts, record: Record) -> int:
@@ -724,7 +760,13 @@ def refresh(root: Path, counts: Counts, record: Record) -> int:
                         descriptor, "w", encoding="utf-8", newline="\n"
                     )
                 except BaseException:
-                    os.close(descriptor)
+                    # fdopen may already have closed the descriptor before
+                    # failing; suppress that second close so the original
+                    # error is not masked.
+                    try:
+                        os.close(descriptor)
+                    except OSError:
+                        pass
                     raise
                 with handle:
                     handle.write(page_text)
@@ -763,22 +805,7 @@ def refresh(root: Path, counts: Counts, record: Record) -> int:
                 return 2
             replaced.append((real, originals[index]))
             # A rename is durable only once the parent directory is fsynced.
-            # This is best effort: a platform or filesystem that cannot open or
-            # fsync the directory must not fail a rewrite whose files are in place.
-            if os.name != "nt":
-                try:
-                    directory = os.open(
-                        real.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
-                    )
-                except OSError:
-                    pass
-                else:
-                    try:
-                        os.fsync(directory)
-                    except OSError:
-                        pass
-                    finally:
-                        os.close(directory)
+            _fsync_directory(real.parent)
             print(
                 f"wrote {target}: {counts.collected:,} collected, "
                 f"{counts.selected:,} selected, {counts.deselected:,} deselected, "
@@ -787,7 +814,7 @@ def refresh(root: Path, counts: Counts, record: Record) -> int:
         return 0
     finally:
         for _, _, temporary in staged:
-            temporary.unlink(missing_ok=True)
+            _remove_temporary(temporary)
 
 
 def main(argv: list[str] | None = None) -> int:
