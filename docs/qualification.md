@@ -55,10 +55,12 @@ platform bounds, F3 and B6, listed under Limitations.
   above. Refresh it after a new run with
   `python scripts/refresh_counts.py --record REPORT.xml`.
 <!-- counts:end -->
+<!-- counts:historical:begin -->
 - **Historical runs**: the last Python 3.10 minimum-deps run with pydantic 2.6.4 recorded
   7,844 passed, 170 skipped, 236 deselected and 7 subtests, and the CI ubuntu 3.14 latest
   run also recorded 7,844 / 170 / 236. Those are recorded runs at the time they were
   taken, kept as history rather than derived from this tree.
+<!-- counts:historical:end -->
 - **Scale and memory (advisory)**: `tests/test_scale_memory.py` measures peak additional resident
   memory and wall time for an exact 128 MiB TensorBoard snapshot, its 128 MiB + 1 refusal, an exact
   50 MiB CSV snapshot and its +1 refusal, 10,000 TensorBoard results, a 16 MiB workspace document

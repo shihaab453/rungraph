@@ -129,28 +129,32 @@ _LEGACY_FULL_SUITE = re.compile(
 
 # A derived count stated in prose rather than inside a generated block. The
 # check reports it even when the number happens to match, because the next
-# feature would leave it behind.
+# feature would leave it behind. The number needs real word boundaries: without
+# them a comma list can be read as a number and `V8` as 8.
 _FAMILY_NAMES = "|".join(
     re.escape(family)
     for family in sorted(FAMILY_ORDER, key=len, reverse=True)
 )
+_COUNT = r"(?<![\w.,])(?P<number>\d{1,3}(?:,\d{3})*)(?![\w-])"
 _DERIVED_STATEMENTS = (
     (
         re.compile(
-            r"(?P<number>[\d,]+)\s+(?P<family>" + _FAMILY_NAMES + r")\s+(?:nodes|rows)"
+            _COUNT + r"\s+(?P<family>" + _FAMILY_NAMES + r")\s+(?:nodes|rows)"
         ),
         "family",
     ),
     (
-        re.compile(r"(?P<number>[\d,]+)\s+`?scale`?\s+nodes"),
+        re.compile(_COUNT + r"\s+`?scale`?\s+nodes"),
         "deselected",
     ),
     (
-        re.compile(r"(?P<number>[\d,]+)\s+rows behind the guard"),
+        re.compile(
+            _COUNT + r"\s+rows\s+behind\s+the\s+(?:`[^`\n]*`\s*)?guard"
+        ),
         "guarded",
     ),
     (
-        re.compile(r"These\s+(?P<number>[\d,]+)\s+nodes are the full-set"),
+        re.compile(r"These\s+" + _COUNT + r"\s+nodes\s+are\s+the\s+full-set"),
         "full-set",
     ),
 )
@@ -551,18 +555,32 @@ def check(root: Path) -> int:
             problems.append(str(error))
             continue
         if page_text is None:
+            problems.append(
+                f"{relative}: missing; it must carry a {FULL_SET_BEGIN} ... "
+                f"{FULL_SET_END} block with {counts.full_set:,} full-set nodes and "
+                f"{counts.guarded:,} rows behind the guard"
+            )
             continue
-        try:
-            page_block = extract_marked(page_text, relative, FULL_SET_BEGIN, FULL_SET_END)
-        except CountError as error:
-            problems.append(str(error))
-        else:
-            if page_block is not None and page_block != expected_full_set:
-                problems.append(
-                    f"{relative}: the full-set block is stale, expected "
-                    f"{counts.full_set:,} full-set nodes and {counts.guarded:,} rows "
-                    f"behind the guard"
+        if relative != DOC:
+            try:
+                page_block = extract_marked(
+                    page_text, relative, FULL_SET_BEGIN, FULL_SET_END
                 )
+            except CountError as error:
+                problems.append(str(error))
+            else:
+                if page_block is None:
+                    problems.append(
+                        f"{relative}: no {FULL_SET_BEGIN} ... {FULL_SET_END} block, "
+                        f"expected {counts.full_set:,} full-set nodes and "
+                        f"{counts.guarded:,} rows behind the guard"
+                    )
+                elif page_block != expected_full_set:
+                    problems.append(
+                        f"{relative}: the full-set block is stale, expected "
+                        f"{counts.full_set:,} full-set nodes and {counts.guarded:,} rows "
+                        f"behind the guard"
+                    )
         problems.extend(scan_unmarked_statement(relative, page_text, counts))
     if problems:
         for problem in problems:
@@ -599,12 +617,22 @@ def refresh(root: Path, counts: Counts, record: Record) -> int:
         text = read_page(root)
         updated_pages: list[tuple[Path, str]] = []
         for relative in COUNT_PAGES:
-            page_text = text if relative == DOC else _read_optional(root, relative)
-            if page_text is None:
-                continue
             if relative == DOC:
-                page_text = replace_block(page_text, render_block(counts, record))
-            if extract_marked(page_text, relative, FULL_SET_BEGIN, FULL_SET_END) is not None:
+                page_text = replace_block(text, render_block(counts, record))
+            else:
+                page_text = _read_optional(root, relative)
+                if page_text is None:
+                    raise CountError(
+                        f"{relative}: missing; it must carry a {FULL_SET_BEGIN} ... "
+                        f"{FULL_SET_END} block"
+                    )
+                if extract_marked(
+                    page_text, relative, FULL_SET_BEGIN, FULL_SET_END
+                ) is None:
+                    raise CountError(
+                        f"{relative}: no {FULL_SET_BEGIN} ... {FULL_SET_END} block to "
+                        f"replace; add one or restore it"
+                    )
                 page_text = replace_marked(
                     page_text,
                     render_full_set_block(counts),
