@@ -38,8 +38,8 @@ and **wall time of exactly one operation** at these limits:
 The claim is deliberately narrow: on Linux, for these four families, peak
 additional resident memory stays under 300 MB and, where the input dominates,
 under 2.5 times the input. The V5 declared-load, V6 declared-db, V7 row-route
-and V8 full-set families assert no peak or ratio bound and are not covered by
-that claim. The V7
+and V8 full-set families assert no 300 MiB peak budget or ratio bound and are not covered by
+that claim; the V8 1,000-member completion's ceiling is an address-space limit, not the budget. The V7
 row-route family does carry measured reduction medians for `stats`, `leaderboard`
 and canonical `compare`, labelled as medians on one host, not as bounds. This page
 makes no claim about 10,000-member wall time, macOS or Windows, a general
