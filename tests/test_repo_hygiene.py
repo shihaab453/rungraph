@@ -127,10 +127,20 @@ BASELINE_DEADLINE = re.compile(
     r"([\d,]+)\s*s preparation budget and an?\s+([\d,]+)\s*s operation deadline",
     re.IGNORECASE,
 )
-GENERIC_250_DEADLINE = re.compile(
-    r"the 250-member[^.]*?rows use an?\s+([\d,]+)\s*s operation deadline",
-    re.IGNORECASE,
+# The two generic sentences that cover the 250-member rows: the V7 wording
+# lists the row kinds, the V8 wording says "smaller arms". Each must carry the
+# baseline exception, not just one of them.
+GENERIC_DEADLINES = (
+    re.compile(
+        r"the 250-member[^.]{0,200}?rows use an?\s+([\d,]+)\s*s operation deadline",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"the smaller arms use an?\s+([\d,]+)\s*s operation deadline",
+        re.IGNORECASE,
+    ),
 )
+EXCEPTION_WINDOW = 400
 
 # Inline fixtures, so the checker is proven without the live tree. One page
 # folds the baseline rows into the generic 120 s sentence; one names them but
@@ -143,6 +153,24 @@ use a 120 s operation deadline.
 FAIL_STALE_DEADLINE_PAGE = """
 The 250-member rows use a 120 s operation deadline, except the five
 `report --baseline` 250-member rows, which use a 120 s preparation budget and a
+300 s operation deadline.
+"""
+
+FAIL_ONE_FOLDED_DEADLINE_PAGE = """
+The 250-member rows use a 120 s operation deadline, except the five
+`report --baseline` 250-member rows, which use a 300 s preparation budget and a
+300 s operation deadline.
+
+The smaller arms use a 120 s operation deadline.
+"""
+
+PASS_TWO_PLACES_PAGE = """
+The 250-member rows use a 120 s operation deadline, except the five
+`report --baseline` 250-member rows, which use a 300 s preparation budget and a
+300 s operation deadline.
+
+The smaller arms use a 120 s operation deadline, except the five
+`report --baseline` 250-member rows, which use a 300 s preparation budget and a
 300 s operation deadline.
 """
 
@@ -701,12 +729,16 @@ def measurement_deadline_problems(
             f"{page_path} has no sentence naming the five `report --baseline` "
             f"250-member rows and their deadlines"
         )
-        generic = GENERIC_250_DEADLINE.search(flat)
-        if generic is not None:
+    for pattern in GENERIC_DEADLINES:
+        for generic in pattern.finditer(flat):
+            window = flat[generic.end() : generic.end() + EXCEPTION_WINDOW]
+            if BASELINE_DEADLINE.search(window) is not None:
+                continue
             problems.append(
                 f"{page_path} folds the five baseline 250-member rows into the "
-                f"generic {generic.group(1)} s sentence, but {scale_path}::"
-                f"{BASELINE_ROWS} uses {prepare_value} s / {operation_value} s"
+                f"generic {generic.group(1)} s sentence "
+                f"{generic.group(0)!r}, but {scale_path}::{BASELINE_ROWS} uses "
+                f"{prepare_value} s / {operation_value} s"
             )
     for stated_prepare, stated_operation in stated:
         numbers = (
@@ -757,11 +789,34 @@ def test_measurement_deadlines_quote_the_harness():
         "tests/test_scale_memory.py",
     )
     assert any("has no sentence naming" in problem for problem in folded)
-    assert (
-        "docs/scale-measurement.md folds the five baseline 250-member rows into "
-        "the generic 120 s sentence, but tests/test_scale_memory.py::"
-        "test_full_set_baseline_250_rows uses 300 s / 300 s"
-    ) in folded
+    assert sum(
+        "folds the five baseline 250-member rows" in problem for problem in folded
+    ) == 1
+    assert all(
+        "uses 300 s / 300 s" in problem
+        for problem in folded
+        if "folds the five baseline 250-member rows" in problem
+    )
+
+    # The rule appears twice on the page. Folding only one of the two places
+    # must fail, and both places carrying the exception must pass.
+    one_folded = measurement_deadline_problems(
+        FAIL_ONE_FOLDED_DEADLINE_PAGE,
+        "docs/scale-measurement.md",
+        FIXTURE_DEADLINES_SOURCE,
+        "tests/test_scale_memory.py",
+    )
+    assert len(one_folded) == 1
+    assert "smaller arms use a 120 s operation deadline" in one_folded[0]
+    assert "uses 300 s / 300 s" in one_folded[0]
+
+    two_places = measurement_deadline_problems(
+        PASS_TWO_PLACES_PAGE,
+        "docs/scale-measurement.md",
+        FIXTURE_DEADLINES_SOURCE,
+        "tests/test_scale_memory.py",
+    )
+    assert two_places == []
 
     # A dedicated sentence with the wrong numbers is reported stale, naming
     # both files.
