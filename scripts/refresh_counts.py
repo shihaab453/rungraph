@@ -603,13 +603,39 @@ def check(root: Path) -> int:
     return 0
 
 
+def _restore_bytes(real: Path, original: bytes) -> None:
+    """Put the original bytes back through a temporary file and a rename."""
+    descriptor, name = tempfile.mkstemp(
+        dir=real.parent, prefix=f".{real.name}.", suffix=".tmp"
+    )
+    temporary = Path(name)
+    try:
+        handle = os.fdopen(descriptor, "wb")
+    except BaseException:
+        os.close(descriptor)
+        raise
+    try:
+        with handle:
+            handle.write(original)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(temporary, stat.S_IMODE(real.stat().st_mode))
+        os.replace(temporary, real)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 def refresh(root: Path, counts: Counts, record: Record) -> int:
     """Rewrite every count page only after all of them are staged.
 
     Each rendered page is written to a temporary file beside its target, and
     the targets are replaced only once every temporary write has succeeded. A
     failure before that point removes the temporary files and leaves every
-    target byte-identical.
+    target byte-identical. If a replace fails partway through, the pages
+    already replaced are restored from bytes kept before the first replace.
+    That rollback is best effort: a fault that stops a rename can also stop the
+    write that would undo it, so each restore is attempted on its own and the
+    original failure is still reported.
     """
     if record.passed + record.skipped != counts.selected:
         print(
@@ -671,25 +697,35 @@ def refresh(root: Path, counts: Counts, record: Record) -> int:
     try:
         for relative, page_text in updated_pages:
             target = root / relative
-            real = target.resolve()
-            if not real.exists():
+            try:
+                real = target.resolve()
+                exists = real.exists()
+            except (OSError, RuntimeError) as error:
+                print(f"FAIL: cannot write {target}: {error}")
+                return 2
+            if not exists:
                 print(f"FAIL: cannot write {target}: target disappeared")
                 return 2
-            temporary = None
             try:
-                with tempfile.NamedTemporaryFile(
-                    mode="w",
-                    encoding="utf-8",
-                    newline="\n",
+                descriptor, name = tempfile.mkstemp(
                     dir=real.parent,
                     prefix=f".{real.name}.",
                     suffix=".tmp",
-                    delete=False,
-                ) as handle:
-                    temporary = Path(handle.name)
-                    # Register before writing: an interrupt or a non-OSError
-                    # during the write must still be removed by the finally.
-                    staged.append((target, real, temporary))
+                )
+                temporary = Path(name)
+                # mkstemp creates the path and returns its name together, so
+                # it is registered before the descriptor is wrapped. An
+                # interrupt or a non-OSError during the write must still be
+                # removed by the finally, and no path may exist unregistered.
+                staged.append((target, real, temporary))
+                try:
+                    handle = os.fdopen(
+                        descriptor, "w", encoding="utf-8", newline="\n"
+                    )
+                except BaseException:
+                    os.close(descriptor)
+                    raise
+                with handle:
                     handle.write(page_text)
                     handle.flush()
                     os.fsync(handle.fileno())
@@ -698,12 +734,33 @@ def refresh(root: Path, counts: Counts, record: Record) -> int:
             except OSError as error:
                 print(f"FAIL: cannot write {target}: {error}")
                 return 2
-        for target, real, temporary in staged:
+        # Keep what each target held before the first replace, so a replace
+        # that fails later can undo the pages already swapped in.
+        originals: list[bytes] = []
+        for target, real, _ in staged:
+            try:
+                originals.append(real.read_bytes())
+            except OSError as error:
+                print(f"FAIL: cannot read {target}: {error}")
+                return 2
+        replaced: list[tuple[Path, bytes]] = []
+        for index, (target, real, temporary) in enumerate(staged):
             try:
                 os.replace(temporary, real)
             except OSError as error:
                 print(f"FAIL: cannot replace {real}: {error}")
+                restored = 0
+                for done_real, original in reversed(replaced):
+                    try:
+                        _restore_bytes(done_real, original)
+                    except OSError as restore_error:
+                        print(f"FAIL: cannot restore {done_real}: {restore_error}")
+                    else:
+                        restored += 1
+                if restored:
+                    print(f"restored {restored} replaced page(s)")
                 return 2
+            replaced.append((real, originals[index]))
             # A rename is durable only once the parent directory is fsynced.
             # This is best effort: a platform or filesystem that cannot open or
             # fsync the directory must not fail a rewrite whose files are in place.
