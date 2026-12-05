@@ -552,6 +552,13 @@ The generated block follows.
 <!-- counts:end -->
 """
 
+_FIXTURE_FULL_SET_PAGE = """\
+# Fixture full-set record
+
+<!-- counts:full-set:begin -->
+<!-- counts:full-set:end -->
+"""
+
 
 def _write_fixture_tree(root: Path) -> None:
     (root / "tests").mkdir()
@@ -562,6 +569,8 @@ def _write_fixture_tree(root: Path) -> None:
     )
     (root / "tests" / "test_scale_memory.py").write_text(_FIXTURE_TESTS, encoding="utf-8")
     (root / "docs" / "qualification.md").write_text(_FIXTURE_PAGE, encoding="utf-8")
+    for name in ("scale-measurement.md", "full-set-decomposition-rfc.md"):
+        (root / "docs" / name).write_text(_FIXTURE_FULL_SET_PAGE, encoding="utf-8")
 
 
 def test_refresh_counts_generates_and_detects_drift_on_a_fixture_tree(tmp_path):
@@ -603,6 +612,24 @@ def test_refresh_counts_generates_and_detects_drift_on_a_fixture_tree(tmp_path):
 
     clean = _run_refresh(tmp_path, "--check")
     assert clean.returncode == 0, clean.stdout + clean.stderr
+
+    sibling = tmp_path / "docs" / "scale-measurement.md"
+    sibling_text = sibling.read_text(encoding="utf-8")
+    sibling.write_text(
+        sibling_text.replace("<!-- counts:full-set:begin -->", "").replace(
+            "<!-- counts:full-set:end -->", ""
+        ),
+        encoding="utf-8",
+    )
+    missing_block = _run_refresh(tmp_path, "--check")
+    assert missing_block.returncode != 0
+    assert "no <!-- counts:full-set:begin -->" in missing_block.stdout
+
+    sibling.write_text(sibling_text + "\nThe 9 full-set nodes are hand typed.\n", encoding="utf-8")
+    hand_typed = _run_refresh(tmp_path, "--check")
+    assert hand_typed.returncode != 0
+    assert "outside a generated block" in hand_typed.stdout
+    sibling.write_text(sibling_text, encoding="utf-8")
 
     with (tmp_path / "tests" / "test_scale_memory.py").open("a", encoding="utf-8") as handle:
         handle.write("\n\ndef test_two_plain():\n    assert True\n")

@@ -1,14 +1,24 @@
 #!/usr/bin/env python3
-"""Generate and verify the full-suite counts block in ``docs/qualification.md``.
+"""Generate and verify every page that states a suite count.
 
-The block is the single owner of the suite counts. It is derived from the live
-test collection, never typed:
+``docs/qualification.md`` owns the full-suite block: collected, selected, the
+deselected total and the ten-family breakdown. ``docs/scale-measurement.md`` and
+``docs/full-set-decomposition-rfc.md`` quote the full-set family and the
+guarded-row count through their own marked blocks. Every number is derived from
+the live collection, never typed:
 
 * ``pytest --collect-only -q -o addopts=`` gives every collected node;
 * the same command with ``-m scale`` gives the nodes the default
   ``addopts = "-ra -m \\"not scale\\""`` clause deselects;
 * the selected total is collected minus deselected;
-* the ten-family breakdown is counted from the scale node ids.
+* the ten-family breakdown is counted from the scale node ids;
+* the full-set family is the ``test_full_set_`` nodes, and the guarded rows are
+  that family minus the band-formula node.
+
+``--check`` also scans the three pages for a derived count stated outside a
+generated block, so a page cannot keep a hand-typed copy beside the generated
+one. Historical counts stay when they are wrapped in
+``<!-- counts:historical:begin -->`` ... ``<!-- counts:historical:end -->``.
 
 ``passed`` and ``skipped`` cannot be derived from the tree, so they live in a
 separate "last recorded full-suite run" line. That line is filled from a real
@@ -17,7 +27,7 @@ pytest JUnit XML report (``--record``) and the check enforces
 
 Usage::
 
-    python scripts/refresh_counts.py                     # rewrite the block
+    python scripts/refresh_counts.py                     # rewrite every block
     python scripts/refresh_counts.py --check             # verify, nonzero on drift
     python scripts/refresh_counts.py --record report.xml # record a run, then rewrite
 """
@@ -36,9 +46,16 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DOC = Path("docs") / "qualification.md"
+SCALE_DOC = Path("docs") / "scale-measurement.md"
+FULL_SET_RFC = Path("docs") / "full-set-decomposition-rfc.md"
+COUNT_PAGES = (DOC, SCALE_DOC, FULL_SET_RFC)
 
 BEGIN = "<!-- counts:begin -->"
 END = "<!-- counts:end -->"
+FULL_SET_BEGIN = "<!-- counts:full-set:begin -->"
+FULL_SET_END = "<!-- counts:full-set:end -->"
+HISTORY_BEGIN = "<!-- counts:historical:begin -->"
+HISTORY_END = "<!-- counts:historical:end -->"
 
 CHECK_FAILURE = (
     "docs/qualification.md counts do not match the tree; "
@@ -63,6 +80,8 @@ FAMILY_ORDER = (
 )
 
 SCALE_MEMORY = "tests/test_scale_memory.py"
+FULL_SET_PREFIX = "test_full_set_"
+BAND_FORMULA_NODE = "test_full_set_band_formula_is_the_section_7_rule"
 
 # Whole files that hold one family each.
 FILE_FAMILIES = {
@@ -84,6 +103,17 @@ PREFIX_FAMILIES = (
 
 _COLLECTED = re.compile(r"(?:(\d+)/)?(\d+) tests? collected")
 _BLOCK = re.compile(re.escape(BEGIN) + r".*?" + re.escape(END), re.S)
+_MARKED = re.compile(
+    "|".join(
+        re.escape(begin) + r".*?" + re.escape(end)
+        for begin, end in (
+            (BEGIN, END),
+            (FULL_SET_BEGIN, FULL_SET_END),
+            (HISTORY_BEGIN, HISTORY_END),
+        )
+    ),
+    re.S,
+)
 _RECORD = re.compile(
     r"\*\*Last recorded full-suite run\*\*:\s*"
     r"([\d,]+) passed,\s*([\d,]+) skipped and\s*([\d,]+) subtests,.*?"
@@ -97,6 +127,38 @@ _LEGACY_FULL_SUITE = re.compile(
     r"Full suite\*\*:\s*([\d,]+) passed,\s*([\d,]+) skipped,\s*([\d,]+) deselected"
 )
 
+# A derived count stated in prose rather than inside a generated block. The
+# check reports it even when the number happens to match, because the next
+# feature would leave it behind. The number needs real word boundaries: without
+# them a comma list can be read as a number and `V8` as 8.
+_FAMILY_NAMES = "|".join(
+    re.escape(family)
+    for family in sorted(FAMILY_ORDER, key=len, reverse=True)
+)
+_COUNT = r"(?<![\w.,])(?P<number>\d{1,3}(?:,\d{3})*)(?![\w-])"
+_DERIVED_STATEMENTS = (
+    (
+        re.compile(
+            _COUNT + r"\s+(?P<family>" + _FAMILY_NAMES + r")\s+(?:nodes|rows)"
+        ),
+        "family",
+    ),
+    (
+        re.compile(_COUNT + r"\s+`?scale`?\s+nodes"),
+        "deselected",
+    ),
+    (
+        re.compile(
+            _COUNT + r"\s+rows\s+behind\s+the\s+(?:`[^`\n]*`\s*)?guard"
+        ),
+        "guarded",
+    ),
+    (
+        re.compile(r"These\s+" + _COUNT + r"\s+nodes\s+are\s+the\s+full-set"),
+        "full-set",
+    ),
+)
+
 
 class CountError(RuntimeError):
     """The tree or the page could not be read as expected."""
@@ -108,6 +170,8 @@ class Counts:
     selected: int
     deselected: int
     families: tuple[tuple[str, int], ...]
+    full_set: int
+    guarded: int
 
 
 @dataclasses.dataclass(frozen=True)
@@ -125,7 +189,7 @@ def _family_part(family: str, count: int) -> str:
     return f"{_number(count)} {family} {'node' if count == 1 else 'nodes'}"
 
 
-def _wrap(paragraph: str) -> str:
+def _wrap(paragraph: str, subsequent_indent: str = "  ") -> str:
     """Wrap prose without splitting an inline code span across lines."""
     parts = paragraph.split("`")
     protected = [
@@ -134,7 +198,7 @@ def _wrap(paragraph: str) -> str:
     filled = textwrap.fill(
         "`".join(protected),
         width=WRAP_WIDTH,
-        subsequent_indent="  ",
+        subsequent_indent=subsequent_indent,
         break_long_words=False,
         break_on_hyphens=False,
     )
@@ -234,11 +298,26 @@ def collect_counts(root: Path) -> Counts:
     families = count_families(node_ids)
     if sum(count for _, count in families) != deselected:
         raise CountError("the family breakdown does not sum to the deselected total")
+    full_set_ids = [
+        node_id
+        for node_id in node_ids
+        if node_id.partition("::")[0] == SCALE_MEMORY
+        and node_id.partition("::")[2].startswith(FULL_SET_PREFIX)
+    ]
+    full_set = len(full_set_ids)
+    if dict(families)["full-set"] != full_set:
+        raise CountError(
+            f"the full-set family has {dict(families)['full-set']} nodes, but "
+            f"{full_set} test_full_set_ node ids were parsed"
+        )
+    guarded = sum(1 for node_id in full_set_ids if BAND_FORMULA_NODE not in node_id)
     return Counts(
         collected=collected,
         selected=collected - deselected,
         deselected=deselected,
         families=families,
+        full_set=full_set,
+        guarded=guarded,
     )
 
 
@@ -298,6 +377,16 @@ def render_block(counts: Counts, record: Record) -> str:
     return f"{BEGIN}\n{body}\n{END}"
 
 
+def render_full_set_block(counts: Counts) -> str:
+    """The shared full-set sentence quoted by the sibling pages."""
+    sentence = (
+        f"The full-set family has {_number(counts.full_set)} nodes and "
+        f"{_number(counts.guarded)} rows behind the guard. Generated by "
+        f"`python scripts/refresh_counts.py`; do not edit this block by hand."
+    )
+    return f"{FULL_SET_BEGIN}\n{_wrap(sentence, subsequent_indent='')}\n{FULL_SET_END}"
+
+
 def parse_record(block: str) -> Record:
     match = _RECORD.search(block)
     if match is None:
@@ -332,6 +421,82 @@ def replace_block(text: str, block: str) -> str:
     if replacements != 1:
         raise CountError(f"no {BEGIN} ... {END} block to replace")
     return updated
+
+
+def _read_optional(root: Path, relative: Path) -> str | None:
+    page = root / relative
+    try:
+        return page.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        raise CountError(f"cannot read {page}: {error}") from error
+
+
+def _marked_pattern(begin: str, end: str) -> re.Pattern[str]:
+    return re.compile(re.escape(begin) + r".*?" + re.escape(end), re.S)
+
+
+def extract_marked(text: str, path: Path, begin: str, end: str) -> str | None:
+    """Return the marked block, or None when the page has no markers."""
+    if begin not in text and end not in text:
+        return None
+    matches = _marked_pattern(begin, end).findall(text)
+    if not matches:
+        raise CountError(f"unclosed {begin} ... {end} block in {path}")
+    if len(matches) > 1:
+        raise CountError(f"more than one {begin} ... {end} block in {path}")
+    return matches[0]
+
+
+def replace_marked(text: str, block: str, path: Path, begin: str, end: str) -> str:
+    updated, replacements = _marked_pattern(begin, end).subn(lambda _: block, text, count=1)
+    if replacements != 1:
+        raise CountError(f"no {begin} ... {end} block to replace in {path}")
+    return updated
+
+
+def _blank_marked(text: str) -> str:
+    """Remove generated and historical regions, keeping line numbers stable."""
+
+    def blank(match: re.Match[str]) -> str:
+        return "".join("\n" if character == "\n" else " " for character in match.group(0))
+
+    return _MARKED.sub(blank, text)
+
+
+def scan_unmarked_statement(page: Path, text: str, counts: Counts) -> list[str]:
+    """Report every derived count stated outside a generated or historical block."""
+    blanked = _blank_marked(text)
+    families = dict(counts.families)
+    expected_by_kind = {
+        "deselected": counts.deselected,
+        "guarded": counts.guarded,
+        "full-set": counts.full_set,
+    }
+    problems: list[str] = []
+    taken: list[tuple[int, int]] = []
+    for pattern, kind in _DERIVED_STATEMENTS:
+        for match in pattern.finditer(blanked):
+            start, end = match.span()
+            if any(start < other_end and other_start < end for other_start, other_end in taken):
+                continue
+            taken.append((start, end))
+            number = int(match.group("number").replace(",", ""))
+            family = match.groupdict().get("family")
+            expected = families[family] if family is not None else expected_by_kind[kind]
+            label = family if family is not None else {
+                "deselected": "the deselected total",
+                "guarded": "the rows behind the guard",
+                "full-set": "the full-set family",
+            }[kind]
+            line = blanked.count("\n", 0, start) + 1
+            problems.append(
+                f"{page}:{line}: states {_number(number)} for {label} outside a "
+                f"generated block, the collection has {_number(expected)}; move it "
+                f"into a generated block or drop the number"
+            )
+    return problems
 
 
 def _legacy_snapshot(text: str) -> str | None:
@@ -371,32 +536,72 @@ def check(root: Path) -> int:
         if record is not None:
             expected = render_block(counts, record)
             if block != expected:
-                problems.append("the generated block is stale")
+                problems.append(
+                    f"{DOC}: the generated block is stale, expected "
+                    f"{counts.collected:,} collected, {counts.selected:,} selected, "
+                    f"{counts.deselected:,} deselected and {counts.full_set:,} full-set nodes"
+                )
             if record.passed + record.skipped != counts.selected:
                 problems.append(
                     f"the recorded run has {record.passed:,} passed + "
                     f"{record.skipped:,} skipped = {record.passed + record.skipped:,}, "
                     f"but the tree selects {counts.selected:,}"
                 )
+    expected_full_set = render_full_set_block(counts)
+    for relative in COUNT_PAGES:
+        try:
+            page_text = text if relative == DOC else _read_optional(root, relative)
+        except CountError as error:
+            problems.append(str(error))
+            continue
+        if page_text is None:
+            problems.append(
+                f"{relative}: missing; it must carry a {FULL_SET_BEGIN} ... "
+                f"{FULL_SET_END} block with {counts.full_set:,} full-set nodes and "
+                f"{counts.guarded:,} rows behind the guard"
+            )
+            continue
+        if relative != DOC:
+            try:
+                page_block = extract_marked(
+                    page_text, relative, FULL_SET_BEGIN, FULL_SET_END
+                )
+            except CountError as error:
+                problems.append(str(error))
+            else:
+                if page_block is None:
+                    problems.append(
+                        f"{relative}: no {FULL_SET_BEGIN} ... {FULL_SET_END} block, "
+                        f"expected {counts.full_set:,} full-set nodes and "
+                        f"{counts.guarded:,} rows behind the guard"
+                    )
+                elif page_block != expected_full_set:
+                    problems.append(
+                        f"{relative}: the full-set block is stale, expected "
+                        f"{counts.full_set:,} full-set nodes and {counts.guarded:,} rows "
+                        f"behind the guard"
+                    )
+        problems.extend(scan_unmarked_statement(relative, page_text, counts))
     if problems:
         for problem in problems:
             print(f"FAIL: {problem}")
         print(
             f"collection: {counts.collected:,} collected, {counts.selected:,} selected, "
-            f"{counts.deselected:,} deselected"
+            f"{counts.deselected:,} deselected, {counts.full_set:,} full-set nodes, "
+            f"{counts.guarded:,} rows behind the guard"
         )
         print(CHECK_FAILURE)
         return 1
     print(
         f"PASS: {counts.collected:,} collected, {counts.selected:,} selected, "
-        f"{counts.deselected:,} deselected, families "
+        f"{counts.deselected:,} deselected, {counts.full_set:,} full-set nodes, "
+        f"{counts.guarded:,} rows behind the guard, families "
         + ", ".join(f"{family}={count:,}" for family, count in counts.families)
     )
     return 0
 
 
 def refresh(root: Path, counts: Counts, record: Record) -> int:
-    text = read_page(root)
     if record.passed + record.skipped != counts.selected:
         print(
             f"FAIL: the recorded run has {record.passed:,} passed + "
@@ -408,13 +613,55 @@ def refresh(root: Path, counts: Counts, record: Record) -> int:
             "--record <pytest-junit-xml>"
         )
         return 1
-    block = render_block(counts, record)
-    updated = replace_block(text, block)
-    (root / DOC).write_text(updated, encoding="utf-8", newline="\n")
-    print(
-        f"wrote {root / DOC}: {counts.collected:,} collected, {counts.selected:,} "
-        f"selected, {counts.deselected:,} deselected"
-    )
+    try:
+        text = read_page(root)
+        updated_pages: list[tuple[Path, str]] = []
+        for relative in COUNT_PAGES:
+            if relative == DOC:
+                page_text = replace_block(text, render_block(counts, record))
+            else:
+                page_text = _read_optional(root, relative)
+                if page_text is None:
+                    raise CountError(
+                        f"{relative}: missing; it must carry a {FULL_SET_BEGIN} ... "
+                        f"{FULL_SET_END} block"
+                    )
+                if extract_marked(
+                    page_text, relative, FULL_SET_BEGIN, FULL_SET_END
+                ) is None:
+                    raise CountError(
+                        f"{relative}: no {FULL_SET_BEGIN} ... {FULL_SET_END} block to "
+                        f"replace; add one or restore it"
+                    )
+                page_text = replace_marked(
+                    page_text,
+                    render_full_set_block(counts),
+                    relative,
+                    FULL_SET_BEGIN,
+                    FULL_SET_END,
+                )
+            updated_pages.append((relative, page_text))
+        for relative, page_text in updated_pages:
+            (root / relative).write_text(page_text, encoding="utf-8", newline="\n")
+    except CountError as error:
+        print(f"FAIL: {error}")
+        return 2
+    for relative, page_text in updated_pages:
+        print(
+            f"wrote {root / relative}: {counts.collected:,} collected, "
+            f"{counts.selected:,} selected, {counts.deselected:,} deselected, "
+            f"{counts.full_set:,} full-set nodes, {counts.guarded:,} rows behind the guard"
+        )
+    problems = [
+        problem
+        for relative, page_text in updated_pages
+        for problem in scan_unmarked_statement(relative, page_text, counts)
+    ]
+    if problems:
+        for problem in problems:
+            print(f"FAIL: {problem}")
+        print(CHECK_FAILURE)
+        return 1
     return 0
 
 
