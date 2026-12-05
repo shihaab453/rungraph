@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import re
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -438,3 +440,213 @@ def test_citation_line_must_be_inside_the_base(
     else:
         assert got_problem is not None
         assert problem in got_problem
+
+
+# --- generated full-suite counts ------------------------------------------
+
+REFRESH_COUNTS = REPO / "scripts" / "refresh_counts.py"
+COUNTS_FAILURE = (
+    "docs/qualification.md counts do not match the tree; "
+    "run python scripts/refresh_counts.py"
+)
+
+
+REFERENCE_MODULES = (
+    "fcntl",
+    "jsonschema",
+    "runevidence_tensorboard",
+    "runevidence_sacred",
+    "runevidence_lightning",
+)
+
+
+def _nested_env() -> dict[str, str]:
+    """Environment for a child pytest, without inherited addopts."""
+    env = {key: value for key, value in os.environ.items() if key != "PYTEST_ADDOPTS"}
+    env["GIT_NO_LAZY_FETCH"] = "1"
+    return env
+
+
+def _reference_collection_problem() -> str | None:
+    """Why this platform cannot reproduce the POSIX reference collection, if so.
+
+    The block is the collection of a POSIX checkout with every adapter extra.
+    Windows and macOS collect fewer nodes because several modules skip at
+    import, and a checkout without an extra does the same, so the guard would
+    report a drift that is really a platform or install difference.
+    """
+    if os.name != "posix":
+        return (
+            "the counts block is the POSIX collection with fcntl; "
+            "this platform skips fcntl-only modules"
+        )
+    for name in REFERENCE_MODULES:
+        if importlib.util.find_spec(name) is None:
+            return (
+                f"the counts block assumes every adapter extra; {name} is not "
+                f"installed in this checkout"
+            )
+    return None
+
+
+def test_qualification_counts_match_collection():
+    """docs/qualification.md must carry the counts the tree actually collects.
+
+    The script is the single owner: it collects the suite, derives the
+    deselected and selected totals and the ten-family breakdown, and compares
+    the page. The recorded-run line is checked through its own invariant,
+    passed + skipped == selected, so a stale record fails here instead of on a
+    later docs refresh. The reference collection is POSIX with every adapter,
+    so the check skips where that cannot be reproduced; the required Ubuntu
+    jobs still enforce it.
+    """
+    problem = _reference_collection_problem()
+    if problem is not None:
+        pytest.skip(problem)
+    completed = subprocess.run(
+        [sys.executable, str(REFRESH_COUNTS), "--check"],
+        cwd=REPO,
+        capture_output=True,
+        text=True,
+        timeout=300,
+        check=False,
+        env=_nested_env(),
+    )
+    assert completed.returncode == 0, (
+        f"{COUNTS_FAILURE}\n--- stdout ---\n{completed.stdout}\n"
+        f"--- stderr ---\n{completed.stderr}"
+    )
+
+
+def _run_refresh(root: Path, *arguments: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, str(REFRESH_COUNTS), "--root", str(root), *arguments],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        timeout=300,
+        check=False,
+        env=_nested_env(),
+    )
+
+
+_FIXTURE_TESTS = """\
+import pytest
+
+
+def test_one_plain():
+    assert True
+
+
+@pytest.mark.scale
+def test_one_scale():
+    assert True
+"""
+
+_FIXTURE_PAGE = """\
+# Fixture qualification record
+
+The generated block follows.
+
+<!-- counts:begin -->
+<!-- counts:end -->
+"""
+
+
+def _write_fixture_tree(root: Path) -> None:
+    (root / "tests").mkdir()
+    (root / "docs").mkdir()
+    (root / "pyproject.toml").write_text(
+        '[tool.pytest.ini_options]\nmarkers = ["scale: fixture measurement"]\n',
+        encoding="utf-8",
+    )
+    (root / "tests" / "test_scale_memory.py").write_text(_FIXTURE_TESTS, encoding="utf-8")
+    (root / "docs" / "qualification.md").write_text(_FIXTURE_PAGE, encoding="utf-8")
+
+
+def test_refresh_counts_generates_and_detects_drift_on_a_fixture_tree(tmp_path):
+    """The generator is tested on a two-test tree, without the real collection.
+
+    The fixture run produces a real JUnit report, so the recorded line is
+    derived rather than typed. Adding one selected test then moves the tree
+    count and the recorded sum apart, which must fail with the documented
+    message.
+    """
+    _write_fixture_tree(tmp_path)
+    report = tmp_path / "report.xml"
+    ran = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-q",
+            "-m",
+            "not scale",
+            "-p",
+            "no:cacheprovider",
+            f"--junitxml={report}",
+        ],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+        env=_nested_env(),
+    )
+    assert ran.returncode == 0, ran.stdout + ran.stderr
+
+    recorded = _run_refresh(tmp_path, "--record", str(report))
+    assert recorded.returncode == 0, recorded.stdout + recorded.stderr
+    page = (tmp_path / "docs" / "qualification.md").read_text(encoding="utf-8")
+    assert "2 collected and 1 selected" in page
+    assert "1 passed, 0 skipped" in page
+
+    clean = _run_refresh(tmp_path, "--check")
+    assert clean.returncode == 0, clean.stdout + clean.stderr
+
+    with (tmp_path / "tests" / "test_scale_memory.py").open("a", encoding="utf-8") as handle:
+        handle.write("\n\ndef test_two_plain():\n    assert True\n")
+
+    drifted = _run_refresh(tmp_path, "--check")
+    assert drifted.returncode != 0
+    assert COUNTS_FAILURE in drifted.stdout
+
+
+def test_refresh_counts_derives_the_ten_families_from_node_ids():
+    """Family counts come from node ids, and an unknown file is a refusal."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("refresh_counts_under_test", REFRESH_COUNTS)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+
+    node_ids = [
+        "tests/test_scale_memory.py::test_v1_check",
+        "tests/test_scale_memory.py::test_reset_proof",
+        "tests/test_scale_memory.py::test_discover_boundary_json",
+        "tests/test_scale_memory.py::test_declared_row_a[2000]",
+        "tests/test_scale_memory.py::test_declared_db[db-check-small]",
+        "tests/test_scale_memory.py::test_row_route_stats[heavy-1000]",
+        "tests/test_scale_memory.py::test_full_set_route_rows[validate-heavy-250]",
+        "tests/test_single_pass_detail.py::test_a",
+        "tests/test_write_side_cap.py::test_b",
+        "tests/test_full_set_base_arm.py::test_c",
+        "tests/test_pre_cap_read.py::test_d",
+    ]
+    assert dict(module.count_families(node_ids)) == {
+        "earlier scale": 2,
+        "discover preflight": 1,
+        "declared-load": 1,
+        "declared-db": 1,
+        "row-route": 1,
+        "full-set": 1,
+        "single-pass": 1,
+        "write-side cap": 1,
+        "full-set base arm": 1,
+        "pre-cap read": 1,
+    }
+    with pytest.raises(module.CountError):
+        module.family_of("tests/test_unknown_scale.py::test_x")
+
