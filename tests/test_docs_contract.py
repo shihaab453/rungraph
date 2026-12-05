@@ -2,14 +2,38 @@
 
 from __future__ import annotations
 
+import json
+import os
 import re
+import subprocess
 from pathlib import Path
+
+import pytest
 
 from runevidence.migrate import TARGET_VERSIONS
 
 REPO = Path(__file__).resolve().parents[1]
 README = (REPO / "README.md").read_text(encoding="utf-8")
 GUIDE = (REPO / "docs" / "tensorboard-guide.md").read_text(encoding="utf-8")
+
+# Accepted stale citations, as `doc|path|token|line` keys. An entry is an
+# exception, not a fix: adding one needs a reason and a recorded panel approval.
+DOC_CITATION_BASELINE = REPO / "tests" / "data" / "doc-citation-baseline.json"
+
+# How a design page names the commit its `path:line` claims are true in.
+DOC_BASE_PATTERNS = (
+    r"written against `main` at\s+`([0-9a-f]{7,40})`",
+    r"based on (?:the )?source(?: review)? of `main` at\s+`([0-9a-f]{7,40})`",
+    r"(?i)base `main` at\s+`([0-9a-f]{7,40})`",
+    r"(?i)base `main` `([0-9a-f]{7,40})`",
+    r"declared `([0-9a-f]{7,40})` base",
+    r"`main` at\s+`([0-9a-f]{7,40})`",
+)
+
+# `token` at `path:line`: the token is expected on that line of the base blob.
+DOC_CITATION = re.compile(
+    r"`([^`]+)`\s+at\s+`([\w./-]+\.(?:py|yml|yaml|json|md)):(\d+)`"
+)
 
 PAGES = {
     "0.5": "schema-0.5-tensorboard.md",
@@ -189,3 +213,228 @@ def test_qualification_and_completion_documents_stay_distinct():
     assert "## Capability status" in qualification
     assert "## 2. Capability matrix" in completion
     assert qualification != completion
+
+
+def _git(*args: str) -> subprocess.CompletedProcess[str]:
+    # GIT_NO_LAZY_FETCH keeps a partial clone from fetching a missing blob.
+    return subprocess.run(
+        ("git", *args),
+        cwd=REPO,
+        capture_output=True,
+        text=True,
+        check=False,
+        env={**os.environ, "GIT_NO_LAZY_FETCH": "1"},
+    )
+
+
+def _declared_base(text: str) -> str | None:
+    for pattern in DOC_BASE_PATTERNS:
+        match = re.search(pattern, text)
+        if match:
+            return match.group(1)
+    return None
+
+
+def _base_is_present(base: str) -> bool:
+    return _git("cat-file", "-e", f"{base}^{{commit}}").returncode == 0
+
+
+def _citation_result(
+    source: list[str], token: str, lineno: int, *, real: str, base: str
+) -> tuple[bool, str | None]:
+    """Resolve one checkable `token` at `path:line` citation against the base blob.
+
+    Returns `(compared, problem)`. `compared` is True when the base gave the
+    citation a line to judge. `problem` is None for a correct citation and a
+    message for a stale one. A line outside the base file is never a pass: a line
+    past the end usually came from a newer, longer revision, and line 0 would
+    otherwise read the last line through negative indexing. A token that is absent
+    from the base at every line is also a problem, because the citation claims it
+    is there; `compared` is False for that case because there was no line to judge.
+    """
+    if 1 <= lineno <= len(source) and token in source[lineno - 1]:
+        return True, None
+    located = [number + 1 for number, line in enumerate(source) if token in line]
+    if not located:
+        return False, (
+            f"{token!r} cited at {real}:{lineno}, but base {base[:7]} does not "
+            f"contain it"
+        )
+    if not 1 <= lineno <= len(source):
+        return True, (
+            f"{token!r} cited at {real}:{lineno}, but base {base[:7]} has "
+            f"{len(source)} lines and the token at {located[:3]}"
+        )
+    return True, (
+        f"{token!r} cited at {real}:{lineno}, but base {base[:7]} has it at "
+        f"{located[:3]}"
+    )
+
+
+class _BaseTree:
+    """Read blobs from one declared base commit, resolving bare file names."""
+
+    def __init__(self, base: str) -> None:
+        self.base = base
+        self._listing: list[str] | None = None
+        self._blobs: dict[str, list[str] | None] = {}
+
+    def blob(self, path: str) -> list[str] | None:
+        if path not in self._blobs:
+            shown = _git("show", f"{self.base}:{path}")
+            self._blobs[path] = shown.stdout.splitlines() if shown.returncode == 0 else None
+        return self._blobs[path]
+
+    def resolve(self, path: str) -> str | None:
+        if self.blob(path) is not None:
+            return path
+        if self.blob(f"src/runevidence/{path}") is not None:
+            return f"src/runevidence/{path}"
+        if self._listing is None:
+            self._listing = _git("ls-tree", "-r", "--name-only", self.base).stdout.splitlines()
+        matches = [entry for entry in self._listing if entry.endswith("/" + path)]
+        return matches[0] if len(matches) == 1 else None
+
+
+def test_doc_citations_resolve_at_declared_base():
+    """A `token` at `path:line` must name a token on that line of the declared base.
+
+    A token that exists on another line of the base is a stale citation: the
+    prose was written against a different revision. A cited line outside the base
+    file, including line 0, is stale for the same reason and is never a pass. A
+    token that is absent from the base, or a path that is not in it, is also a
+    problem: the citation claims the token is there. Citations whose shape is not
+    a code token (command names, config keys, bare words) are counted as filtered,
+    not checked, and the run prints how many it dropped.
+
+    Accepted exceptions live in tests/data/doc-citation-baseline.json; each added
+    entry needs a reason and a recorded panel approval. The test counts every
+    checkable citation it sees and skips only when it saw none, so a resolved
+    document cannot pass without its citations being examined.
+    """
+    baseline: set[str] = set()
+    if DOC_CITATION_BASELINE.exists():
+        for entry in json.loads(DOC_CITATION_BASELINE.read_text(encoding="utf-8")):
+            baseline.add(entry if isinstance(entry, str) else entry["key"])
+
+    resolved = 0
+    seen = 0
+    compared = 0
+    filtered = 0
+    excepted = 0
+    skipped: list[str] = []
+    problems: list[str] = []
+    for doc in sorted((REPO / "docs").glob("*.md")):
+        text = doc.read_text(encoding="utf-8")
+        base = _declared_base(text)
+        if base is None:
+            continue
+        if not _base_is_present(base):
+            skipped.append(f"{doc.name} (base {base[:7]})")
+            continue
+        resolved += 1
+        tree = _BaseTree(base)
+        for match in DOC_CITATION.finditer(text):
+            token, path, lineno = match.group(1), match.group(2), int(match.group(3))
+            if " " in token or not any(char in token for char in "(_."):
+                # Command names (`db-export`), config keys (`timeout-minutes: 15`)
+                # and bare words (`try`, `discover`) are not code tokens at an exact
+                # line. Keep the filter explicit so a new shape is a decision, and
+                # count what it drops so the run cannot look fully covered.
+                filtered += 1
+                continue
+            seen += 1
+            docline = text[: match.start()].count("\n") + 1
+            real = tree.resolve(path)
+            if real is None:
+                key = f"{doc.relative_to(REPO)}|{path}|{token}|{lineno}"
+                if key in baseline:
+                    excepted += 1
+                    continue
+                problems.append(
+                    f"{doc.relative_to(REPO)}:{docline}: {token!r} cited at "
+                    f"{path}:{lineno}, but that path is not in base {base[:7]}"
+                )
+                continue
+            source = tree.blob(real)
+            if source is None:
+                # resolve() listed the path but the blob is unreadable, which only
+                # happens in a partial clone.
+                key = f"{doc.relative_to(REPO)}|{real}|{token}|{lineno}"
+                if key in baseline:
+                    excepted += 1
+                    continue
+                problems.append(
+                    f"{doc.relative_to(REPO)}:{docline}: {token!r} cited at "
+                    f"{real}:{lineno}, but its blob is unreadable at base {base[:7]}"
+                )
+                continue
+            judged, problem = _citation_result(
+                source, token, lineno, real=real, base=base
+            )
+            if judged:
+                compared += 1
+            if problem is None:
+                continue
+            key = f"{doc.relative_to(REPO)}|{real}|{token}|{lineno}"
+            if key in baseline:
+                excepted += 1
+                continue
+            problems.append(f"{doc.relative_to(REPO)}:{docline}: {problem}")
+
+    print(
+        f"doc citations: {seen} seen, {compared} compared, {filtered} filtered "
+        f"(non-code shapes), {excepted} excepted, {resolved} document(s) with base "
+        f"present, {len(skipped)} skipped (base absent)"
+    )
+    for name in skipped:
+        print(f"  skipped: {name}")
+    if not resolved:
+        pytest.skip(
+            "no declared base commit in docs/*.md is present in this checkout; "
+            "fetch a base or run in a full clone"
+        )
+    if not seen:
+        pytest.skip(
+            f"no checkable token at path:line citation in the covered documents; "
+            f"{filtered} non-code shape(s) were not checked"
+        )
+    assert not problems, (
+        "citations that do not resolve at the declared base; cite the line in the "
+        "declared base, or the symbol name:\n" + "\n".join(problems)
+    )
+
+
+@pytest.mark.parametrize(
+    ("token", "lineno", "compared", "problem"),
+    [
+        ("target()", 2, True, None),
+        ("target()", 1, True, "has it at [2]"),
+        ("target()", 0, True, "has 3 lines"),
+        ("target()", -1, True, "has 3 lines"),
+        ("target()", 4, True, "has 3 lines"),
+        ("target()", 99_999, True, "has 3 lines"),
+        ("absent()", 2, False, "does not contain it"),
+        ("absent()", 0, False, "does not contain it"),
+    ],
+)
+def test_citation_line_must_be_inside_the_base(
+    token: str, lineno: int, compared: bool, problem: str | None
+) -> None:
+    """A line outside the base file is stale, and an absent token is a problem.
+
+    A line past the end is what a citation copied from a newer, longer revision
+    looks like against an older base; line 0 would otherwise index the last line
+    of the file through Python's negative indexing. A token that is nowhere in the
+    base is a broken citation, not a silent skip.
+    """
+    source = ["alpha", "target()", "gamma"]
+    got_compared, got_problem = _citation_result(
+        source, token, lineno, real="src/x.py", base="11432aa"
+    )
+    assert got_compared is compared
+    if problem is None:
+        assert got_problem is None
+    else:
+        assert got_problem is not None
+        assert problem in got_problem
