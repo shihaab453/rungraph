@@ -302,6 +302,9 @@ def test_full_set_baseline_250_rows(scale_fixtures, variant, output_bytes, proje
     assert facts["read_member_manifest"] == 750
     assert facts["target_reads"] == 500
     assert facts["baseline_reads"] == 250
+    assert facts["parse_manifest_source"] == 750
+    assert facts["target_parses"] == 500
+    assert facts["baseline_parses"] == 250
 '''
 
 # A bare-name row is not a tuple or pytest.param, so the checker cannot read it.
@@ -315,6 +318,9 @@ def test_full_set_baseline_250_rows(scale_fixtures, variant, output_bytes, proje
     assert facts["read_member_manifest"] == 750
     assert facts["target_reads"] == 500
     assert facts["baseline_reads"] == 250
+    assert facts["parse_manifest_source"] == 750
+    assert facts["target_parses"] == 500
+    assert facts["baseline_parses"] == 250
     assert facts["output_sha256"] == "a"
 '''
 
@@ -329,6 +335,9 @@ def test_full_set_baseline_250_rows(scale_fixtures, variant, output_bytes, proje
     assert facts["read_member_manifest"] == 750
     assert facts["target_reads"] == 500
     assert facts["baseline_reads"] == 250
+    assert facts["parse_manifest_source"] == 750
+    assert facts["target_parses"] == 500
+    assert facts["baseline_parses"] == 250
     assert facts["output_sha256"] == "a"
 '''
 
@@ -344,6 +353,124 @@ def test_full_set_baseline_250_rows(scale_fixtures, variant, output_bytes, proje
     assert facts["read_member_manifest"] == 750
     assert facts["target_reads"] == 500
     assert facts["baseline_reads"] == 250
+    assert facts["parse_manifest_source"] == 750
+    assert facts["target_parses"] == 500
+    assert facts["baseline_parses"] == 250
+    assert facts["output_sha256"] == "a"
+'''
+
+# A complete table whose read and parse splits sum. Every new pin gap fixture
+# pairs against this one so a single intended problem is reported.
+VALID_SCALE_SOURCE = '''
+@pytest.mark.parametrize(
+    "variant,output_bytes,projections,output_sha256",
+    [("identical", 161_424, 500, "a"), ("re-pathed", 161_424, 500, "b")],
+)
+def test_full_set_baseline_250_rows(scale_fixtures, variant, output_bytes, projections, output_sha256):
+    facts = {}
+    assert facts["read_member_manifest"] == 750
+    assert facts["target_reads"] == 500
+    assert facts["baseline_reads"] == 250
+    assert facts["parse_manifest_source"] == 750
+    assert facts["target_parses"] == 500
+    assert facts["baseline_parses"] == 250
+    assert facts["output_sha256"] == "a"
+'''
+
+# A split of 1 and 1 against 999 has the right keys but not the right total.
+BAD_READ_SPLIT_SOURCE = '''
+@pytest.mark.parametrize(
+    "variant,output_bytes,projections,output_sha256",
+    [("identical", 161_424, 500, "a")],
+)
+def test_full_set_baseline_250_rows(scale_fixtures, variant, output_bytes, projections, output_sha256):
+    facts = {}
+    assert facts["read_member_manifest"] == 999
+    assert facts["target_reads"] == 1
+    assert facts["baseline_reads"] == 1
+    assert facts["parse_manifest_source"] == 999
+    assert facts["target_parses"] == 999
+    assert facts["baseline_parses"] == 0
+    assert facts["output_sha256"] == "a"
+'''
+
+# The read split is required, so the parse split must be present and sum too.
+# This one drops baseline_parses while the read split still sums.
+MISSING_PARSE_SPLIT_SOURCE = '''
+@pytest.mark.parametrize(
+    "variant,output_bytes,projections,output_sha256",
+    [("identical", 161_424, 500, "a")],
+)
+def test_full_set_baseline_250_rows(scale_fixtures, variant, output_bytes, projections, output_sha256):
+    facts = {}
+    assert facts["read_member_manifest"] == 750
+    assert facts["target_reads"] == 500
+    assert facts["baseline_reads"] == 250
+    assert facts["parse_manifest_source"] == 750
+    assert facts["target_parses"] == 500
+    assert facts["output_sha256"] == "a"
+'''
+
+# Every parse key is present, but the parse split does not add up.
+BAD_PARSE_SPLIT_SOURCE = '''
+@pytest.mark.parametrize(
+    "variant,output_bytes,projections,output_sha256",
+    [("identical", 161_424, 500, "a")],
+)
+def test_full_set_baseline_250_rows(scale_fixtures, variant, output_bytes, projections, output_sha256):
+    facts = {}
+    assert facts["read_member_manifest"] == 750
+    assert facts["target_reads"] == 500
+    assert facts["baseline_reads"] == 250
+    assert facts["parse_manifest_source"] == 750
+    assert facts["target_parses"] == 500
+    assert facts["baseline_parses"] == 249
+    assert facts["output_sha256"] == "a"
+'''
+
+# The scenario runner pins projection_calls but a second test lends the
+# projection_rows key, so the control row's own test never records the rows.
+STRAY_PROJECTION_ROWS_SOURCE = '''
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_head_rows_match_the_pinned_base(scenario):
+    head = run(scenario)
+    assert head.counts["projection_calls"] == scenario.head_projections
+
+
+def test_other_scenario(head):
+    assert head.counts["projection_rows"] == 8
+
+
+Scenario(
+    "report-baseline-edge-four-object",
+    fixture,
+    command,
+    1,
+    "report-baseline",
+    head_projections=2,
+    head_projection_rows=8,
+)
+'''
+
+# Only the first decorator is readable, so a second stacked table would be
+# invisible: the duplicate bytes in it are never compared.
+STACKED_PARAMETRIZE_SOURCE = '''
+@pytest.mark.parametrize(
+    "variant,output_bytes,projections,output_sha256",
+    [("identical", 161_424, 500, "a")],
+)
+@pytest.mark.parametrize(
+    "variant,output_bytes,projections,output_sha256",
+    [("re-pathed", 161_424, 500, "a")],
+)
+def test_full_set_baseline_250_rows(scale_fixtures, variant, output_bytes, projections, output_sha256):
+    facts = {}
+    assert facts["read_member_manifest"] == 750
+    assert facts["target_reads"] == 500
+    assert facts["baseline_reads"] == 250
+    assert facts["parse_manifest_source"] == 750
+    assert facts["target_parses"] == 500
+    assert facts["baseline_parses"] == 250
     assert facts["output_sha256"] == "a"
 '''
 
@@ -949,6 +1076,83 @@ def _asserted_keys(tree: ast.AST) -> set[str]:
     return keys
 
 
+def _asserted_int_values(tree: ast.AST) -> dict[str, set[int]]:
+    """Every literal int a string key is compared to with `==` inside an assert.
+
+    The read and parse splits are checked against the values the test actually
+    compares, not against a table copied into this checker. A key compared to a
+    name or an expression has no literal value, so the split cannot be summed.
+    """
+    values: dict[str, set[int]] = {}
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Assert):
+            continue
+        for compare in ast.walk(node.test):
+            if not isinstance(compare, ast.Compare) or len(compare.ops) != 1:
+                continue
+            if not isinstance(compare.ops[0], ast.Eq):
+                continue
+            left, right = compare.left, compare.comparators[0]
+            for key_node, value_node in ((left, right), (right, left)):
+                if not (
+                    isinstance(key_node, ast.Subscript)
+                    and isinstance(key_node.slice, ast.Constant)
+                    and isinstance(key_node.slice.value, str)
+                ):
+                    continue
+                if (
+                    isinstance(value_node, ast.Constant)
+                    and isinstance(value_node.value, int)
+                    and not isinstance(value_node.value, bool)
+                ):
+                    values.setdefault(key_node.slice.value, set()).add(
+                        value_node.value
+                    )
+    return values
+
+
+def _single_int(values: dict[str, set[int]], key: str) -> int | None:
+    """The one literal int asserted for a key, or None when it is not pinned once."""
+    found = values.get(key, set())
+    return next(iter(found)) if len(found) == 1 else None
+
+
+def _parametrize_calls(function: ast.FunctionDef) -> list[ast.Call]:
+    """Every `pytest.mark.parametrize` decorator on the function, in source order."""
+    return [
+        decorator
+        for decorator in function.decorator_list
+        if isinstance(decorator, ast.Call)
+        and isinstance(decorator.func, ast.Attribute)
+        and decorator.func.attr == "parametrize"
+    ]
+
+
+def _scenario_functions(tree: ast.AST) -> list[ast.FunctionDef]:
+    """Functions parametrized over the scenario table by argument name.
+
+    The scenario runner is the test where the four-object control's
+    `head_projections` pin actually runs, so `projection_rows` has to be
+    asserted in that same function rather than anywhere in the module.
+    """
+    functions: list[ast.FunctionDef] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.FunctionDef):
+            continue
+        for decorator in _parametrize_calls(node):
+            if not decorator.args:
+                continue
+            names = decorator.args[0]
+            if not isinstance(names, ast.Constant) or not isinstance(
+                names.value, str
+            ):
+                continue
+            if "scenario" in [name.strip() for name in names.value.split(",")]:
+                functions.append(node)
+                break
+    return functions
+
+
 def _scenario_named(tree: ast.AST, name: str) -> ast.Call | None:
     """The `Scenario("<name>", ...)` call, if it exists."""
     for node in ast.walk(tree):
@@ -970,12 +1174,27 @@ def pin_problems(
     decomposition_source: str,
     decomposition_path: str,
 ) -> list[str]:
-    """Return every pinned row that cannot distinguish the cases it lists."""
+    """Return every pinned row that cannot distinguish the cases it lists.
+
+    A split is checked against the literals the test asserts. The read split
+    must add up to `read_member_manifest`, the parse split must add up to
+    `parse_manifest_source`, only one parametrize decorator is readable, and
+    `projection_rows` must live in the scenario runner that pins
+    `projection_calls`.
+    """
     problems: list[str] = []
     scale_tree = ast.parse(scale_source, filename=scale_path)
     function = _function_named(scale_tree, BASELINE_ROWS)
     if function is None:
         return [f"{scale_path}: no {BASELINE_ROWS} to guard"]
+
+    parametrize_calls = _parametrize_calls(function)
+    if len(parametrize_calls) > 1:
+        problems.append(
+            f"{scale_path}: {BASELINE_ROWS} has {len(parametrize_calls)} "
+            f"parametrize decorators; only the first table is read, so a stacked "
+            f"table is never checked"
+        )
 
     table = _parametrize_table(function, scale_path)
     if table is None:
@@ -1041,29 +1260,83 @@ def pin_problems(
                         )
 
     keys = _asserted_keys(function)
-    if "read_member_manifest" in keys and not {
-        "target_reads",
-        "baseline_reads",
-    } <= keys:
-        problems.append(
-            f"{scale_path}: {BASELINE_ROWS} pins the total read_member_manifest but "
-            f"not target_reads and baseline_reads, so any split with the same "
-            f"total passes"
-        )
+    values = _asserted_int_values(function)
+    read_split = {"target_reads", "baseline_reads"}
+    if "read_member_manifest" in keys:
+        if not read_split <= keys:
+            problems.append(
+                f"{scale_path}: {BASELINE_ROWS} pins the total read_member_manifest but "
+                f"not target_reads and baseline_reads, so any split with the same "
+                f"total passes"
+            )
+        else:
+            total = _single_int(values, "read_member_manifest")
+            target = _single_int(values, "target_reads")
+            baseline = _single_int(values, "baseline_reads")
+            if total is None or target is None or baseline is None:
+                problems.append(
+                    f"{scale_path}: {BASELINE_ROWS} reads read_member_manifest, "
+                    f"target_reads and baseline_reads but does not compare each to "
+                    f"one literal int, so the split cannot be summed"
+                )
+            elif target + baseline != total:
+                problems.append(
+                    f"{scale_path}: {BASELINE_ROWS} pins read_member_manifest="
+                    f"{total} but target_reads + baseline_reads = {target} + "
+                    f"{baseline} = {target + baseline}, so the split does not sum"
+                )
+    if read_split <= keys:
+        parse_keys = {"parse_manifest_source", "target_parses", "baseline_parses"}
+        missing = sorted(parse_keys - keys)
+        if missing:
+            problems.append(
+                f"{scale_path}: {BASELINE_ROWS} pins the read split but not "
+                f"{', '.join(missing)}, so a parse split with the same total passes"
+            )
+        else:
+            parse_total = _single_int(values, "parse_manifest_source")
+            target_parses = _single_int(values, "target_parses")
+            baseline_parses = _single_int(values, "baseline_parses")
+            if (
+                parse_total is None
+                or target_parses is None
+                or baseline_parses is None
+            ):
+                problems.append(
+                    f"{scale_path}: {BASELINE_ROWS} reads parse_manifest_source, "
+                    f"target_parses and baseline_parses but does not compare each to "
+                    f"one literal int, so the split cannot be summed"
+                )
+            elif target_parses + baseline_parses != parse_total:
+                problems.append(
+                    f"{scale_path}: {BASELINE_ROWS} pins parse_manifest_source="
+                    f"{parse_total} but target_parses + baseline_parses = "
+                    f"{target_parses} + {baseline_parses} = "
+                    f"{target_parses + baseline_parses}, so the split does not sum"
+                )
 
     decomposition_tree = ast.parse(
         decomposition_source, filename=decomposition_path
     )
     decomposition_keys = _asserted_keys(decomposition_tree)
-    if (
-        "projection_calls" in decomposition_keys
-        and "projection_rows" not in decomposition_keys
-    ):
-        problems.append(
-            f"{decomposition_path}: projection_calls is pinned but no row records "
-            f"projection_rows, so a projection that drops an identical evidence "
-            f"object is invisible"
-        )
+    if "projection_calls" in decomposition_keys:
+        if "projection_rows" not in decomposition_keys:
+            problems.append(
+                f"{decomposition_path}: projection_calls is pinned but no row records "
+                f"projection_rows, so a projection that drops an identical evidence "
+                f"object is invisible"
+            )
+        else:
+            for scenario_function in _scenario_functions(decomposition_tree):
+                if "projection_calls" not in _asserted_keys(scenario_function):
+                    continue
+                if "projection_rows" in _asserted_keys(scenario_function):
+                    continue
+                problems.append(
+                    f"{decomposition_path}: {scenario_function.name} pins "
+                    f"projection_calls but not projection_rows; a second test cannot "
+                    f"lend its key"
+                )
 
     control = _scenario_named(decomposition_tree, "report-baseline-edge-four-object")
     if control is None:
@@ -1097,8 +1370,9 @@ def test_pin_tables_distinguish_their_cases():
     baseline split, so a redistribution with the same total passed; and the
     projection count did not record rows, so a projection that dropped an
     identical evidence object was invisible. The bytes need a digest per
-    variant, the reads need the split, and the four-object control needs
-    `projection_rows`.
+    variant, the read split must sum, the parse split must be present and sum,
+    `projection_rows` must sit in the same test as `projection_calls`, and a
+    second stacked parametrize table must be reported rather than ignored.
     """
     problems = pin_problems(
         SCALE_MEMORY.read_text(encoding="utf-8"),
@@ -1182,6 +1456,73 @@ def test_pin_tables_distinguish_their_cases():
         "scale_fixture.py: variants ['identical', 're-pathed'] all pin "
         "output_bytes=161424 and output_sha256 does not differ, so the row "
         "cannot tell them apart"
+    ]
+
+    # A split with the right keys but the wrong total is accepted today. It
+    # must fail with the total and both halves named.
+    bad_split = pin_problems(
+        BAD_READ_SPLIT_SOURCE,
+        "scale_fixture.py",
+        VALID_DECOMPOSITION_SOURCE,
+        "decomposition_fixture.py",
+    )
+    assert bad_split == [
+        "scale_fixture.py: test_full_set_baseline_250_rows pins "
+        "read_member_manifest=999 but target_reads + baseline_reads = 1 + 1 = 2, "
+        "so the split does not sum"
+    ]
+
+    # A read split without the parse split lets a parse redistribution pass.
+    missing_parse = pin_problems(
+        MISSING_PARSE_SPLIT_SOURCE,
+        "scale_fixture.py",
+        VALID_DECOMPOSITION_SOURCE,
+        "decomposition_fixture.py",
+    )
+    assert missing_parse == [
+        "scale_fixture.py: test_full_set_baseline_250_rows pins the read split "
+        "but not baseline_parses, so a parse split with the same total passes"
+    ]
+
+    # The parse split's total is the parse count, not the read count.
+    bad_parse = pin_problems(
+        BAD_PARSE_SPLIT_SOURCE,
+        "scale_fixture.py",
+        VALID_DECOMPOSITION_SOURCE,
+        "decomposition_fixture.py",
+    )
+    assert bad_parse == [
+        "scale_fixture.py: test_full_set_baseline_250_rows pins "
+        "parse_manifest_source=750 but target_parses + baseline_parses = 500 + "
+        "249 = 749, so the split does not sum"
+    ]
+
+    # projection_rows asserted in a second test no longer lends its key to the
+    # scenario runner that pins projection_calls.
+    stray_rows = pin_problems(
+        VALID_SCALE_SOURCE,
+        "scale_fixture.py",
+        STRAY_PROJECTION_ROWS_SOURCE,
+        "decomposition_fixture.py",
+    )
+    assert stray_rows == [
+        "decomposition_fixture.py: test_head_rows_match_the_pinned_base pins "
+        "projection_calls but not projection_rows; a second test cannot lend "
+        "its key"
+    ]
+
+    # A second stacked parametrize table is invisible to the first-decorator
+    # reader, so its duplicate bytes would never be compared. Report it.
+    stacked = pin_problems(
+        STACKED_PARAMETRIZE_SOURCE,
+        "scale_fixture.py",
+        VALID_DECOMPOSITION_SOURCE,
+        "decomposition_fixture.py",
+    )
+    assert stacked == [
+        "scale_fixture.py: test_full_set_baseline_250_rows has 2 parametrize "
+        "decorators; only the first table is read, so a stacked table is never "
+        "checked"
     ]
 
 
