@@ -80,8 +80,9 @@ platform bounds, F3 and B6, listed under Limitations.
   small failed/duplicate and streamed baseline fixtures, are scale-marked. The rows behind
   the guard are opt-in under `RUNEVIDENCE_SCALE_FULL_SET=1`, the measurement rows among them
   are record-only, and the remaining node checks the band formula only. No full-set row
-  asserts a peak or ratio bound. The generated block above is the only place these family
-  counts are stated.
+  asserts the 300 MiB peak budget or a ratio bound; the 1,000-member completion's one
+  peak-shaped assertion is an address-space ceiling equal to the child's `RLIMIT_AS`, not
+  the budget. The generated block above is the only place these family counts are stated.
   `docs/scale-measurement.md` records the method,
   its Linux-only limit and the budgets (F4 acceptance: `docs/product-completion.md:129`). The
   vectors run in the separate advisory `scale memory` job, not in the default suite.

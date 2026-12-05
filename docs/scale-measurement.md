@@ -472,7 +472,9 @@ unless `RUNEVIDENCE_SCALE_FULL_SET=1` is set;
 every measurement row among them is record-only for memory except the five admitted 250-member route
 cells below, and the remaining node asserts the RFC 7.2 band formula and measures nothing. A
 measurement row never calls `_assert_report` and never reads `PEAK_BUDGET_MB` or `RATIO_BUDGET`, so
-no full-set row asserts a peak or ratio bound.
+no full-set row asserts the 300 MiB peak budget or a ratio bound. The 1,000-member completion's
+one peak-shaped assertion is an address-space ceiling equal to the child's `RLIMIT_AS`, not the
+budget.
 
 The admitted scope is `validate`, `report` without `--baseline`, `impact` and `graph` except
 `--detail --format json`, including dot with or without `--detail`. Those routes run one streamed
@@ -481,7 +483,7 @@ its first parsed-model set and keeps id and duplicate sets, with its document an
 of the single member pass. `report --baseline` streams its baseline side as specified by
 `docs/report-baseline-rfc.md` while the target stays full-model, so the route keeps the target set and remains
 on the full-model path as a residual. `graph --detail --format json` stays outside this indexed set;
-the single-pass path below replaces it when that feature lands.
+the single-pass path below is the delivered route.
 
 The fixtures are:
 

@@ -641,17 +641,9 @@ def refresh(root: Path, counts: Counts, record: Record) -> int:
                     FULL_SET_END,
                 )
             updated_pages.append((relative, page_text))
-        for relative, page_text in updated_pages:
-            (root / relative).write_text(page_text, encoding="utf-8", newline="\n")
     except CountError as error:
         print(f"FAIL: {error}")
         return 2
-    for relative, page_text in updated_pages:
-        print(
-            f"wrote {root / relative}: {counts.collected:,} collected, "
-            f"{counts.selected:,} selected, {counts.deselected:,} deselected, "
-            f"{counts.full_set:,} full-set nodes, {counts.guarded:,} rows behind the guard"
-        )
     problems = [
         problem
         for relative, page_text in updated_pages
@@ -662,6 +654,14 @@ def refresh(root: Path, counts: Counts, record: Record) -> int:
             print(f"FAIL: {problem}")
         print(CHECK_FAILURE)
         return 1
+    for relative, page_text in updated_pages:
+        (root / relative).write_text(page_text, encoding="utf-8", newline="\n")
+    for relative, page_text in updated_pages:
+        print(
+            f"wrote {root / relative}: {counts.collected:,} collected, "
+            f"{counts.selected:,} selected, {counts.deselected:,} deselected, "
+            f"{counts.full_set:,} full-set nodes, {counts.guarded:,} rows behind the guard"
+        )
     return 0
 
 
@@ -679,22 +679,18 @@ def main(argv: list[str] | None = None) -> int:
     root = arguments.root.resolve()
     if arguments.check:
         return check(root)
-    text = read_page(root)
-    record = None
-    if arguments.record is not None:
-        try:
-            record = record_from_junit(arguments.record)
-        except CountError as error:
-            print(f"FAIL: {error}")
-            return 2
-    else:
-        try:
-            record = parse_record(extract_block(text))
-        except CountError as error:
-            print(f"FAIL: {error}")
-            print("record a run first: --record <pytest-junit-xml>")
-            return 2
     try:
+        text = read_page(root)
+        record = None
+        if arguments.record is not None:
+            record = record_from_junit(arguments.record)
+        else:
+            try:
+                record = parse_record(extract_block(text))
+            except CountError as error:
+                print(f"FAIL: {error}")
+                print("record a run first: --record <pytest-junit-xml>")
+                return 2
         counts = collect_counts(root)
         return refresh(root, counts, record)
     except CountError as error:
