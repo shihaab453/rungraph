@@ -60,6 +60,118 @@ def test_doc_citations_resolve_at_declared_base():
             continue
 '''
 
+# A `return` skips the final `assert not problems`, and a `break` skips the
+# remaining citations. Neither may stand in for an outcome record.
+FAIL_OPEN_RETURN_SOURCE = '''
+def test_doc_citations_resolve_at_declared_base():
+    seen = 0
+    problems: list[str] = []
+    for match in DOC_CITATION.finditer(text):
+        token = match.group(1)
+        return
+'''
+
+FAIL_OPEN_BREAK_SOURCE = '''
+def test_doc_citations_resolve_at_declared_base():
+    seen = 0
+    problems: list[str] = []
+    for match in DOC_CITATION.finditer(text):
+        token = match.group(1)
+        break
+'''
+
+# pytest runs the last definition, so a clean decoy cannot hide a fail-open real
+# guard: more than one definition is itself the problem.
+DUPLICATE_GUARD_SOURCE = '''
+def test_doc_citations_resolve_at_declared_base():
+    seen = 0
+    problems: list[str] = []
+    for match in DOC_CITATION.finditer(text):
+        seen += 1
+    if not seen:
+        pytest.skip("nothing to check")
+
+
+def test_doc_citations_resolve_at_declared_base():
+    return
+'''
+
+# A skip in a nested def or class never runs as part of this function, even
+# when it sits inside the guard body.
+NESTED_DEF_GUARD_SOURCE = '''
+def test_doc_citations_resolve_at_declared_base():
+    seen = 0
+    problems: list[str] = []
+    for match in DOC_CITATION.finditer(text):
+        seen += 1
+    if not seen:
+        def helper():
+            pytest.skip("nothing to check")
+'''
+
+NESTED_CLASS_GUARD_SOURCE = '''
+def test_doc_citations_resolve_at_declared_base():
+    seen = 0
+    problems: list[str] = []
+    for match in DOC_CITATION.finditer(text):
+        seen += 1
+    if not seen:
+        class Helper:
+            pytest.skip("nothing to check")
+'''
+
+# The guard exists, but its only skip is behind `if False`, so it never runs.
+DEAD_GUARD_SOURCE = '''
+def test_doc_citations_resolve_at_declared_base():
+    seen = 0
+    problems: list[str] = []
+    for match in DOC_CITATION.finditer(text):
+        seen += 1
+    if not seen:
+        if False:
+            pytest.skip("nothing to check")
+'''
+
+# `compared += 0` adds nothing, so it is not an outcome and not an increment.
+ZERO_INCREMENT_SOURCE = '''
+def test_doc_citations_resolve_at_declared_base():
+    compared = 0
+    problems: list[str] = []
+    for match in DOC_CITATION.finditer(text):
+        token = match.group(1)
+        compared += 0
+        continue
+    if not compared:
+        pytest.skip("nothing to check")
+'''
+
+# A `return` after the loop is legal, and an exit preceded by its own outcome
+# record is the recorded form the rule allows.
+RETURN_AFTER_LOOP_SOURCE = '''
+def test_doc_citations_resolve_at_declared_base():
+    seen = 0
+    problems: list[str] = []
+    for match in DOC_CITATION.finditer(text):
+        seen += 1
+    if not seen:
+        pytest.skip("nothing to check")
+    assert not problems
+    return
+'''
+
+RECORDED_BREAK_SOURCE = '''
+def test_doc_citations_resolve_at_declared_base():
+    seen = 0
+    problems: list[str] = []
+    for match in DOC_CITATION.finditer(text):
+        token = match.group(1)
+        seen += 1
+        problems.append(token)
+        break
+    if not seen:
+        pytest.skip("nothing to check")
+'''
+
 # One row of each fail-open shape: two variants that pin the same bytes with no
 # digest column, a total read count with no split, and a projection count with
 # no row count. The checker must report all three.
@@ -186,12 +298,23 @@ def test_full_set_baseline_250_rows(scale_fixtures):
 """
 
 
+def _nonzero_literal(node: ast.expr) -> bool:
+    """True for a literal number other than zero; `+= 0` records nothing."""
+    return (
+        isinstance(node, ast.Constant)
+        and isinstance(node.value, (int, float))
+        and not isinstance(node.value, bool)
+        and node.value != 0
+    )
+
+
 def _increments_counter(statement: ast.stmt) -> bool:
     return (
         isinstance(statement, ast.AugAssign)
         and isinstance(statement.op, ast.Add)
         and isinstance(statement.target, ast.Name)
         and statement.target.id in COUNTERS
+        and _nonzero_literal(statement.value)
     )
 
 
@@ -243,17 +366,23 @@ def _statement_blocks(
     return parents, blocks
 
 
-def _bare_continues(loop: ast.For) -> list[ast.Continue]:
-    """Every `continue` whose iteration did not record an outcome first.
+EXIT_LABELS = {ast.Continue: "continue", ast.Break: "break", ast.Return: "return"}
+
+
+def _bare_exits(loop: ast.For) -> list[ast.stmt]:
+    """Every loop exit whose iteration did not record an outcome first.
 
     The record must be the previous statement in the same block. An earlier
     `if` does not count, and neither does a counter one level up: only a record
-    on the path that reaches this `continue` does.
+    on the path that reaches this exit does. A `return` also skips the final
+    `assert not problems`, and a `break` skips the remaining citations, so both
+    are held to the same rule as `continue`. A `return` after the loop is legal
+    and is not visited here.
     """
     _parents, blocks = _statement_blocks(loop)
-    offenders: list[ast.Continue] = []
-    for node in ast.walk(loop):
-        if not isinstance(node, ast.Continue):
+    offenders: list[ast.stmt] = []
+    for node in _walk_own(loop):
+        if type(node) not in EXIT_LABELS:
             continue
         block, index = blocks[id(node)]
         if index and _records_outcome(block[index - 1]):
@@ -262,26 +391,66 @@ def _bare_continues(loop: ast.For) -> list[ast.Continue]:
     return offenders
 
 
+def _exit_problem(node: ast.stmt, path: str) -> str:
+    """The report for one exit, worded by what the exit skips."""
+    keyword = EXIT_LABELS[type(node)]
+    if keyword == "continue":
+        return (
+            f"{path}:{node.lineno}: a citation is skipped without being counted "
+            f"or reported"
+        )
+    if keyword == "return":
+        return (
+            f"{path}:{node.lineno}: a 'return' in the citation loop skips the rest "
+            f"of the guard and its final assert without recording an outcome"
+        )
+    return (
+        f"{path}:{node.lineno}: a 'break' in the citation loop skips the rest of "
+        f"the guard without recording an outcome"
+    )
+
+
 def _incremented_in_loop(loop: ast.For, name: str) -> bool:
     return any(
         isinstance(node, ast.AugAssign)
         and isinstance(node.op, ast.Add)
         and isinstance(node.target, ast.Name)
         and node.target.id == name
-        for node in ast.walk(loop)
+        and _nonzero_literal(node.value)
+        for node in _walk_own(loop)
     )
 
 
-def _walk_own(function: ast.FunctionDef):
-    """Walk the function's own statements, not a nested def's."""
-    pending: list[ast.AST] = [function]
+NESTED_SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)
+
+
+def _statically_false(test: ast.expr) -> bool:
+    """True for a branch that cannot run: `if False`, `if 0`, `if not True`."""
+    if isinstance(test, ast.Constant):
+        return not test.value
+    if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
+        if isinstance(test.operand, ast.Constant):
+            return bool(test.operand.value)
+    return False
+
+
+def _walk_own(nodes: ast.AST | list[ast.stmt]):
+    """Walk the statements this scope can reach, not a nested def/class or a dead branch.
+
+    A guard body is only a guard on the path that runs. A `pytest.skip` inside
+    a nested `def`, a nested `class`, or under `if False` never runs as part of
+    this function, so it cannot stand in for the zero guard.
+    """
+    pending: list[ast.AST] = list(nodes) if isinstance(nodes, list) else [nodes]
     while pending:
         node = pending.pop()
-        for child in ast.iter_child_nodes(node):
-            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
-                continue
-            yield child
-            pending.append(child)
+        if isinstance(node, NESTED_SCOPES):
+            continue
+        if isinstance(node, ast.If) and _statically_false(node.test):
+            pending.extend(node.orelse)
+            continue
+        yield node
+        pending.extend(ast.iter_child_nodes(node))
 
 
 def _has_zero_guard(function: ast.FunctionDef, loop: ast.For) -> bool:
@@ -290,10 +459,11 @@ def _has_zero_guard(function: ast.FunctionDef, loop: ast.For) -> bool:
     The counter must be incremented inside the citation loop, so a guard on a
     variable that is never updated always skips, and the guard must come after
     the loop so it can see the final count. A guard inside an unused nested
-    def does not count.
+    def, a nested class, or a dead `if False` branch does not count, and neither
+    does a skip that only runs inside one of them.
     """
     loop_end = loop.end_lineno or loop.lineno
-    for node in _walk_own(function):
+    for node in _walk_own(function.body):
         if not isinstance(node, ast.If) or not isinstance(node.test, ast.UnaryOp):
             continue
         if not isinstance(node.test.op, ast.Not):
@@ -307,18 +477,17 @@ def _has_zero_guard(function: ast.FunctionDef, loop: ast.For) -> bool:
             continue
         if not _incremented_in_loop(loop, name):
             continue
-        for statement in node.body:
-            for inner in ast.walk(statement):
-                if isinstance(inner, (ast.Raise, ast.Assert)):
-                    return True
-                if (
-                    isinstance(inner, ast.Call)
-                    and isinstance(inner.func, ast.Attribute)
-                    and inner.func.attr in {"skip", "fail"}
-                    and isinstance(inner.func.value, ast.Name)
-                    and inner.func.value.id == "pytest"
-                ):
-                    return True
+        for inner in _walk_own(node.body):
+            if isinstance(inner, (ast.Raise, ast.Assert)):
+                return True
+            if (
+                isinstance(inner, ast.Call)
+                and isinstance(inner.func, ast.Attribute)
+                and inner.func.attr in {"skip", "fail"}
+                and isinstance(inner.func.value, ast.Name)
+                and inner.func.value.id == "pytest"
+            ):
+                return True
     return False
 
 
@@ -343,16 +512,21 @@ def _citation_loops(function: ast.FunctionDef) -> list[ast.For]:
 def guard_problems(source: str, path: str) -> list[str]:
     """Return every fail-open shape in the citation guard, as `path:line` text."""
     tree = ast.parse(source, filename=path)
-    function = next(
-        (
-            node
-            for node in ast.walk(tree)
-            if isinstance(node, ast.FunctionDef) and node.name == CITATION_TEST
-        ),
-        None,
-    )
-    if function is None:
+    functions = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef) and node.name == CITATION_TEST
+    ]
+    if not functions:
         return [f"{path}: no {CITATION_TEST} to guard"]
+    if len(functions) > 1:
+        lines = ", ".join(str(node.lineno) for node in functions)
+        return [
+            f"{path}: {len(functions)} definitions of {CITATION_TEST} at lines "
+            f"{lines}; pytest runs the last one, so a clean decoy can hide a "
+            f"fail-open guard"
+        ]
+    function = functions[0]
     loops = _citation_loops(function)
     if not loops:
         return [f"{path}: {CITATION_TEST} has no DOC_CITATION.finditer loop"]
@@ -363,10 +537,7 @@ def guard_problems(source: str, path: str) -> list[str]:
             for loop in loops[1:]
         ]
     loop = loops[0]
-    problems = [
-        f"{path}:{node.lineno}: a citation is skipped without being counted or reported"
-        for node in _bare_continues(loop)
-    ]
+    problems = [_exit_problem(node, path) for node in _bare_exits(loop)]
     if not _has_zero_guard(function, loop):
         problems.append(
             f"{path}: {CITATION_TEST} has no zero-compared guard after the loop "
@@ -399,6 +570,51 @@ def test_docs_contract_guard_fails_closed():
     rejected = guard_problems(FAIL_OPEN_SOURCE, "fixture.py")
     assert "fixture.py:8: a citation is skipped without being counted or reported" in rejected
     assert any("has no zero-compared guard" in problem for problem in rejected)
+
+    zero_guard = (
+        "fixture.py: test_doc_citations_resolve_at_declared_base has no "
+        "zero-compared guard after the loop on a counter the loop increments, so "
+        "a tree that resolves documents but compares no citation passes"
+    )
+
+    # A return leaves the loop and the final assert on the same path, and a
+    # break drops every remaining citation. Both are silent exits.
+    assert guard_problems(FAIL_OPEN_RETURN_SOURCE, "fixture.py") == [
+        "fixture.py:7: a 'return' in the citation loop skips the rest of the "
+        "guard and its final assert without recording an outcome",
+        zero_guard,
+    ]
+    assert guard_problems(FAIL_OPEN_BREAK_SOURCE, "fixture.py") == [
+        "fixture.py:7: a 'break' in the citation loop skips the rest of the "
+        "guard without recording an outcome",
+        zero_guard,
+    ]
+
+    # pytest runs the last definition, so a clean decoy must not be allowed to
+    # hide a fail-open real guard.
+    assert guard_problems(DUPLICATE_GUARD_SOURCE, "fixture.py") == [
+        "fixture.py: 2 definitions of test_doc_citations_resolve_at_declared_base "
+        "at lines 2, 11; pytest runs the last one, so a clean decoy can hide a "
+        "fail-open guard"
+    ]
+
+    # A skip in a nested def or class never runs in this function, and a guard
+    # whose only skip is behind `if False` never runs either.
+    assert guard_problems(NESTED_DEF_GUARD_SOURCE, "fixture.py") == [zero_guard]
+    assert guard_problems(NESTED_CLASS_GUARD_SOURCE, "fixture.py") == [zero_guard]
+    assert guard_problems(DEAD_GUARD_SOURCE, "fixture.py") == [zero_guard]
+
+    # `compared += 0` adds nothing: it is neither an outcome record nor the
+    # increment the zero guard depends on.
+    assert guard_problems(ZERO_INCREMENT_SOURCE, "fixture.py") == [
+        "fixture.py:8: a citation is skipped without being counted or reported",
+        zero_guard,
+    ]
+
+    # The legal shapes stay legal: a return after the loop, and an exit whose
+    # own iteration was recorded first.
+    assert guard_problems(RETURN_AFTER_LOOP_SOURCE, "fixture.py") == []
+    assert guard_problems(RECORDED_BREAK_SOURCE, "fixture.py") == []
 
 
 def _function_named(tree: ast.AST, name: str) -> ast.FunctionDef | None:
