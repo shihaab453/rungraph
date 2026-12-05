@@ -663,47 +663,72 @@ def refresh(root: Path, counts: Counts, record: Record) -> int:
             print(f"FAIL: {problem}")
         print(CHECK_FAILURE)
         return 1
-    staged: list[tuple[Path, Path]] = []
+    # The display path is the page as the user names it; the real path is what
+    # gets replaced. Resolving first keeps a symlinked page a symlink: the old
+    # `write_text` followed the link, while `os.replace` on the link would swap
+    # it for a regular file.
+    staged: list[tuple[Path, Path, Path]] = []
     try:
         for relative, page_text in updated_pages:
             target = root / relative
+            real = target.resolve()
+            if not real.exists():
+                print(f"FAIL: cannot write {target}: target disappeared")
+                return 2
             temporary = None
             try:
                 with tempfile.NamedTemporaryFile(
                     mode="w",
                     encoding="utf-8",
                     newline="\n",
-                    dir=target.parent,
-                    prefix=f".{target.name}.",
+                    dir=real.parent,
+                    prefix=f".{real.name}.",
                     suffix=".tmp",
                     delete=False,
                 ) as handle:
                     temporary = Path(handle.name)
+                    # Register before writing: an interrupt or a non-OSError
+                    # during the write must still be removed by the finally.
+                    staged.append((target, real, temporary))
                     handle.write(page_text)
                     handle.flush()
                     os.fsync(handle.fileno())
                 if os.name != "nt":
-                    os.chmod(temporary, stat.S_IMODE(target.stat().st_mode))
+                    os.chmod(temporary, stat.S_IMODE(real.stat().st_mode))
             except OSError as error:
-                if temporary is not None:
-                    temporary.unlink(missing_ok=True)
                 print(f"FAIL: cannot write {target}: {error}")
                 return 2
-            staged.append((relative, temporary))
-        for relative, temporary in staged:
+        for target, real, temporary in staged:
             try:
-                os.replace(temporary, root / relative)
+                os.replace(temporary, real)
             except OSError as error:
-                print(f"FAIL: cannot replace {root / relative}: {error}")
+                print(f"FAIL: cannot replace {real}: {error}")
                 return 2
+            # A rename is durable only once the parent directory is fsynced.
+            # This is best effort: a platform or filesystem that cannot open or
+            # fsync the directory must not fail a rewrite whose files are in place.
+            if os.name != "nt":
+                try:
+                    directory = os.open(
+                        real.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+                    )
+                except OSError:
+                    pass
+                else:
+                    try:
+                        os.fsync(directory)
+                    except OSError:
+                        pass
+                    finally:
+                        os.close(directory)
             print(
-                f"wrote {root / relative}: {counts.collected:,} collected, "
+                f"wrote {target}: {counts.collected:,} collected, "
                 f"{counts.selected:,} selected, {counts.deselected:,} deselected, "
                 f"{counts.full_set:,} full-set nodes, {counts.guarded:,} rows behind the guard"
             )
         return 0
     finally:
-        for _, temporary in staged:
+        for _, _, temporary in staged:
             temporary.unlink(missing_ok=True)
 
 
