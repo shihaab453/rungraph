@@ -574,6 +574,11 @@ jobs:
   # This job runs the focused test, then nine single mutations that must each
   # turn it red, so a later edit cannot quietly restore the inert shape. It is
   # POSIX-only, so it is not part of the Windows matrix.
+  #
+  # This job is not in the recorded required checks, and a repository change
+  # cannot add it. The repository owner must add "durability mutations" to the
+  # required checks by hand; until then a failing harness does not block a
+  # merge. This workflow does not claim the job is required.
   durability-mutations:
     name: durability mutations
     runs-on: ubuntu-latest
