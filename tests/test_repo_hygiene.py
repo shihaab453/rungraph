@@ -1649,6 +1649,71 @@ OWNER_LIST_TUPLE_SUPPRESSOR_ALIAS_ROWS_SOURCE = (
     )
 )
 
+# A call through a name bound by a form the reader cannot classify is a
+# possible suppressor, so an unresolved argument there fails closed. The six
+# binding forms below are all unclassified.
+OWNER_LIST_TARGET_SUPPRESSOR_ROWS_SOURCE = (
+    "from errs import ERR\n"
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        '    assert head.counts["projection_rows"] == 8',
+        '    [quiet, other] = contextlib.suppress, None\n'
+        '    with quiet(ERR):\n'
+        '        assert head.counts["projection_rows"] == 8',
+        1,
+    )
+)
+OWNER_NESTED_TARGET_SUPPRESSOR_ROWS_SOURCE = (
+    "from errs import ERR\n"
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        '    assert head.counts["projection_rows"] == 8',
+        '    (a, (quiet, b)) = (1, (contextlib.suppress, 2))\n'
+        '    with quiet(ERR):\n'
+        '        assert head.counts["projection_rows"] == 8',
+        1,
+    )
+)
+OWNER_STARRED_TARGET_SUPPRESSOR_ROWS_SOURCE = (
+    "from errs import ERR\n"
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        '    assert head.counts["projection_rows"] == 8',
+        '    *rest, quiet = 1, 2, contextlib.suppress\n'
+        '    with quiet(ERR):\n'
+        '        assert head.counts["projection_rows"] == 8',
+        1,
+    )
+)
+OWNER_FOR_TARGET_SUPPRESSOR_ROWS_SOURCE = (
+    "from errs import ERR\n"
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        '    assert head.counts["projection_rows"] == 8',
+        '    for quiet in (contextlib.suppress,):\n'
+        '        pass\n'
+        '    with quiet(ERR):\n'
+        '        assert head.counts["projection_rows"] == 8',
+        1,
+    )
+)
+OWNER_SUBSCRIPT_SUPPRESSOR_ROWS_SOURCE = (
+    "from errs import ERR\n"
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        '    assert head.counts["projection_rows"] == 8',
+        '    quiet = [contextlib.suppress][0]\n'
+        '    with quiet(ERR):\n'
+        '        assert head.counts["projection_rows"] == 8',
+        1,
+    )
+)
+OWNER_BOOLOP_SUPPRESSOR_ROWS_SOURCE = (
+    "from errs import ERR\n"
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        '    assert head.counts["projection_rows"] == 8',
+        '    quiet = FLAG or contextlib.suppress\n'
+        '    with quiet(ERR):\n'
+        '        assert head.counts["projection_rows"] == 8',
+        1,
+    )
+)
+
 # The scale reader shares the catcher classifier and now runs the dynamic
 # filter with no accepted presence guard, so an aliased suppress and a total
 # under a dynamic `if` or a may-not-run loop body do not pin the total.
@@ -8189,6 +8254,8 @@ class _CatcherAliases:
         local_names: set[str] | None = None,
         module_suppressors: set[str] | None = None,
         local_suppressors: set[str] | None = None,
+        module_unknown: set[str] | None = None,
+        local_unknown: set[str] | None = None,
     ) -> None:
         self._module = module
         self._local = local if local is not None else {}
@@ -8198,6 +8265,12 @@ class _CatcherAliases:
         )
         self._local_suppressors = (
             local_suppressors if local_suppressors is not None else set()
+        )
+        self._module_unknown = (
+            module_unknown if module_unknown is not None else set()
+        )
+        self._local_unknown = (
+            local_unknown if local_unknown is not None else set()
         )
 
     def bound(self, name: str) -> bool:
@@ -8209,13 +8282,28 @@ class _CatcherAliases:
         )
 
     def suppresses(self, func: ast.AST) -> bool:
-        """True when a call target names a suppressor, directly or by alias."""
+        """True when a call target names a possible suppressor.
+
+        A known alias is a suppressor. A name bound in this scope by a form the
+        reader cannot classify is a possible suppressor too, so an unresolved
+        argument in that call fails closed. A local binding hides the module's.
+        """
         if isinstance(func, ast.Attribute):
             return func.attr in {"suppress", "raises"}
-        return isinstance(func, ast.Name) and (
-            func.id in {"suppress", "raises"}
-            or func.id in self._module_suppressors
-            or func.id in self._local_suppressors
+        if not isinstance(func, ast.Name):
+            return False
+        if func.id in {"suppress", "raises"}:
+            return True
+        if (
+            func.id in self._local_suppressors
+            or func.id in self._local_unknown
+        ):
+            return True
+        if func.id in self._local_names:
+            return False
+        return (
+            func.id in self._module_suppressors
+            or func.id in self._module_unknown
         )
 
     def resolve(self, name: str, line: int) -> bool | None:
@@ -8270,7 +8358,17 @@ def _suppressor_alias_nodes(roots: list[ast.AST]) -> list[ast.AST]:
             continue
         if isinstance(
             node,
-            (ast.Import, ast.ImportFrom, ast.Assign, ast.AnnAssign, ast.NamedExpr),
+            (
+                ast.Import,
+                ast.ImportFrom,
+                ast.Assign,
+                ast.AnnAssign,
+                ast.NamedExpr,
+                ast.For,
+                ast.AsyncFor,
+                ast.With,
+                ast.AsyncWith,
+            ),
         ):
             found.append(node)
         stack.extend(ast.iter_child_nodes(node))
@@ -8288,6 +8386,63 @@ def _is_suppressor_value(value: ast.AST, names: set[str]) -> bool:
             value.orelse, names
         )
     return False
+
+
+def _all_target_names(node: ast.AST) -> list[str]:
+    """Every name a binding target binds, including a list, tuple or starred."""
+    if isinstance(node, ast.Name):
+        return [node.id]
+    if isinstance(node, (ast.Tuple, ast.List)):
+        names: list[str] = []
+        for element in node.elts:
+            names.extend(_all_target_names(element))
+        return names
+    if isinstance(node, ast.Starred):
+        return _all_target_names(node.value)
+    return []
+
+
+def _unknown_suppressor_names(roots: list[ast.AST]) -> set[str]:
+    """Names bound by a form this reader cannot classify as a suppressor.
+
+    A call through such a name is a possible suppressor, so an unresolved
+    argument fails closed. A known suppressor value or a literal constant is
+    classified and not included. A non-builtins import is unclassified. A
+    `for` or `with` target is unclassified. A list, nested tuple or starred
+    target is unclassified even when one element is a known suppressor.
+    """
+    unknown: set[str] = set()
+    for node in _suppressor_alias_nodes(roots):
+        if isinstance(node, ast.NamedExpr) and isinstance(node.target, ast.Name):
+            if not _is_suppressor_value(node.value, set()) and not isinstance(
+                node.value, ast.Constant
+            ):
+                unknown.add(node.target.id)
+        elif isinstance(node, ast.Assign):
+            if _is_suppressor_value(node.value, set()) or isinstance(
+                node.value, ast.Constant
+            ):
+                continue
+            for target in node.targets:
+                unknown.update(_all_target_names(target))
+        elif isinstance(node, ast.AnnAssign):
+            if (
+                node.value is not None
+                and not _is_suppressor_value(node.value, set())
+                and not isinstance(node.value, ast.Constant)
+            ):
+                unknown.update(_all_target_names(node.target))
+        elif isinstance(node, ast.ImportFrom):
+            if node.module != "builtins":
+                for alias in node.names:
+                    unknown.add(alias.asname or alias.name)
+        elif isinstance(node, (ast.For, ast.AsyncFor)):
+            unknown.update(_all_target_names(node.target))
+        elif isinstance(node, (ast.With, ast.AsyncWith)):
+            for item in node.items:
+                if item.optional_vars is not None:
+                    unknown.update(_all_target_names(item.optional_vars))
+    return unknown
 
 
 def _suppressor_alias_names(nodes: list[ast.AST]) -> set[str]:
@@ -8572,10 +8727,13 @@ def _catcher_aliases(
     module_suppressors = _suppressor_alias_names(
         _suppressor_alias_nodes([tree])
     )
+    module_unknown = _unknown_suppressor_names([tree])
     module_bindings: dict[str, list[tuple[int, bool | None]]] = {}
     builtins_names: set[str] = {"builtins"}
     module_scope = _CatcherAliases(
-        module_bindings, module_suppressors=module_suppressors
+        module_bindings,
+        module_suppressors=module_suppressors,
+        module_unknown=module_unknown,
     )
     for statement in sorted(
         statements, key=lambda node: (node.lineno, node.col_offset)
@@ -8610,12 +8768,15 @@ def _catcher_aliases(
     local_suppressors = _suppressor_alias_names(
         _suppressor_alias_nodes(function.body)
     )
+    local_unknown = _unknown_suppressor_names(function.body)
     local_scope = _CatcherAliases(
         module_bindings,
         local_bindings,
         local_names,
         module_suppressors,
         local_suppressors,
+        module_unknown,
+        local_unknown,
     )
     for node in local_nodes:
         if isinstance(node, (ast.Import, ast.ImportFrom)):
@@ -13040,6 +13201,12 @@ def test_pin_tables_distinguish_their_cases():
         OWNER_MODULE_COMP_WALRUS_SUPPRESSOR_ALIAS_ROWS_SOURCE,
         OWNER_IFEXP_SUPPRESSOR_ALIAS_ROWS_SOURCE,
         OWNER_LIST_TUPLE_SUPPRESSOR_ALIAS_ROWS_SOURCE,
+        OWNER_LIST_TARGET_SUPPRESSOR_ROWS_SOURCE,
+        OWNER_NESTED_TARGET_SUPPRESSOR_ROWS_SOURCE,
+        OWNER_STARRED_TARGET_SUPPRESSOR_ROWS_SOURCE,
+        OWNER_FOR_TARGET_SUPPRESSOR_ROWS_SOURCE,
+        OWNER_SUBSCRIPT_SUPPRESSOR_ROWS_SOURCE,
+        OWNER_BOOLOP_SUPPRESSOR_ROWS_SOURCE,
     ):
         swallowed_rows = pin_problems(
             VALID_SCALE_SOURCE,
