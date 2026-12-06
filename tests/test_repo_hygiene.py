@@ -1836,6 +1836,83 @@ OWNER_BARE_RAISES_VALUE_ERROR_CONTROL_SOURCE = (
     )
 )
 
+# L8: a runtime rebind the reader cannot see. The static binding is the
+# `from contextlib import suppress` import, but the helper rebinds the module
+# name through `global` before the rows assert. The reader skips nested bodies,
+# so the call is still read as a known suppressor and the rows assert is
+# counted as a pin even though the runtime value swallows. This is a recorded
+# residual, not a correct pin: avoid rebinding the module name, or use a
+# statically bound module alias such as `c = contextlib`.
+OWNER_RUNTIME_GLOBAL_REBIND_ACCEPT_SOURCE = (
+    "from contextlib import suppress\n"
+    "class Quiet:\n"
+    "    def __enter__(self):\n"
+    "        return self\n"
+    "    def __exit__(self, *exc):\n"
+    "        return True\n"
+    "class Holder:\n"
+    "    def suppress(self, *errors):\n"
+    "        return Quiet()\n"
+    "holder = Holder()\n"
+    "def install():\n"
+    "    global suppress\n"
+    "    suppress = holder.suppress\n"
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        '    assert head.counts["projection_rows"] == 8',
+        '    install()\n'
+        '    with suppress(ValueError):\n'
+        '        assert head.counts["projection_rows"] == 8',
+        1,
+    )
+)
+# L8: the same static binding survives a `globals()` item store, because a
+# subscript target is not a plain-name store. The rebind runs when the module
+# loads, so the helper is not needed. This is a recorded residual, not a
+# correct pin; the accepted rewrite avoids rebinding the module name.
+OWNER_RUNTIME_GLOBALS_STORE_ACCEPT_SOURCE = (
+    "from contextlib import suppress\n"
+    "class Quiet:\n"
+    "    def __enter__(self):\n"
+    "        return self\n"
+    "    def __exit__(self, *exc):\n"
+    "        return True\n"
+    "class Holder:\n"
+    "    def suppress(self, *errors):\n"
+    "        return Quiet()\n"
+    "holder = Holder()\n"
+    "globals()[\"suppress\"] = holder.suppress\n"
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        '    assert head.counts["projection_rows"] == 8',
+        '    with suppress(ValueError):\n'
+        '        assert head.counts["projection_rows"] == 8',
+        1,
+    )
+)
+# L8: a `setattr` on the module is an expression, not a binding target, so it
+# is not read either and the static import binding remains in effect. This is a
+# recorded residual, not a correct pin; a statically bound module alias is the
+# accepted rewrite.
+OWNER_RUNTIME_SETATTR_REBIND_ACCEPT_SOURCE = (
+    "import sys\n"
+    "from contextlib import suppress\n"
+    "class Quiet:\n"
+    "    def __enter__(self):\n"
+    "        return self\n"
+    "    def __exit__(self, *exc):\n"
+    "        return True\n"
+    "class Holder:\n"
+    "    def suppress(self, *errors):\n"
+    "        return Quiet()\n"
+    "holder = Holder()\n"
+    "setattr(sys.modules[__name__], \"suppress\", holder.suppress)\n"
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        '    assert head.counts["projection_rows"] == 8',
+        '    with suppress(ValueError):\n'
+        '        assert head.counts["projection_rows"] == 8',
+        1,
+    )
+)
+
 # A decoy assigned on the calls assert's own line, before it, is still a rebind.
 OWNER_DECOY_SAME_LINE_REBIND_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
     '    assert head.counts["projection_calls"] == scenario.head_projections\n'
@@ -10688,8 +10765,12 @@ def _known_suppressor_call(
     An attribute is known only when its base resolves to `contextlib` or
     `pytest`, or to an alias of one of them, and its name is `suppress` or
     `raises`. Another base, such as `holder.suppress`, is not known: the
-    spelling alone does not prove the call cannot swallow. Unknown targets fail
-    closed.
+    spelling alone does not prove the call cannot swallow. A runtime rebind of
+    the module name through `global` in a called helper, a `globals()` item
+    store or a `setattr` on the module is not read, so the static import
+    binding remains in effect here; avoiding the rebind of the module name or
+    binding a statically bound module alias such as `c = contextlib` is the
+    accepted rewrite. Unknown targets fail closed.
     """
     if not isinstance(node, ast.Call):
         return False
@@ -10862,6 +10943,12 @@ def _swallowed_asserts(
     a real rows assert; the accepted rewrite is to open the manager outside the
     rows assert. `with contextlib.suppress(ValueError):` and
     `with open(path):` stay pins.
+
+    A runtime rebind of the module name through `global` in a called helper, a
+    `globals()` item store or a `setattr` on the module is not read, so the
+    static import binding remains in effect for this guard and the `with` stays
+    a pin; avoiding the rebind of the module name or binding a statically bound
+    module alias such as `c = contextlib` is the accepted rewrite.
     """
     swallowed: set[int] = set()
     try_types: tuple[type[ast.AST], ...] = (ast.Try,)
@@ -15416,6 +15503,26 @@ def test_pin_tables_distinguish_their_cases():
             "decomposition_fixture.py",
         )
         assert live_rows == []
+
+    # L8: a runtime rebind is not read, so the static import binding stays in
+    # effect. `global suppress` in a called helper, a `globals()` item store
+    # and a `setattr` on the module all leave the accepted static binding, and
+    # a `with suppress(ValueError):` rows assert is counted as a pin even
+    # though the runtime value swallows. These are recorded residuals, not
+    # correct pins. Avoid rebinding the module name, or use a statically bound
+    # module alias such as `c = contextlib`.
+    for source in (
+        OWNER_RUNTIME_GLOBAL_REBIND_ACCEPT_SOURCE,
+        OWNER_RUNTIME_GLOBALS_STORE_ACCEPT_SOURCE,
+        OWNER_RUNTIME_SETATTR_REBIND_ACCEPT_SOURCE,
+    ):
+        runtime_rebind_rows = pin_problems(
+            VALID_SCALE_SOURCE,
+            "scale_fixture.py",
+            source,
+            "decomposition_fixture.py",
+        )
+        assert runtime_rebind_rows == []
 
     # The owner-side filter is the rule the scale side must match. A swallowed
     # scale assert cannot pin a total or a split: the key is not read, and the
