@@ -2328,6 +2328,54 @@ OWNER_WHILE_COND_BREAK_ELSE_SKIP_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
     '    assert head.counts["projection_rows"] == 8',
     1,
 )
+# A continue reaches the next iteration before the trailing break, so the loop
+# can finish without breaking and its else runs. A direct exit in a finally runs
+# on every path, and this try's handlers cannot catch it.
+OWNER_FOR_CONTINUE_BREAK_ELSE_RETURN_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    for _ in [1]:\n'
+    '        if FLAG:\n'
+    '            continue\n'
+    '        break\n'
+    '    else:\n'
+    '        return\n'
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_FOR_CONTINUE_BREAK_ELSE_SKIP_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    for _ in [1]:\n'
+    '        if FLAG:\n'
+    '            continue\n'
+    '        break\n'
+    '    else:\n'
+    '        pytest.skip("no rows")\n'
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_FOR_TRY_CONTINUE_BREAK_ELSE_RETURN_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    for _ in [1]:\n'
+    '        try:\n'
+    '            f()\n'
+    '        except ValueError:\n'
+    '            continue\n'
+    '        break\n'
+    '    else:\n'
+    '        return\n'
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_TRY_FINALLY_DYNAMIC_SKIP_ROWS_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    try:\n'
+    '        f()\n'
+    '    finally:\n'
+    '        if FLAG:\n'
+    '            pytest.skip("no rows")\n'
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
 OWNER_CONTROL_NONE_FIELD_ROWS_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
     '    assert head.counts["projection_rows"] == 8',
     '    if scenario.head_reads is not None:\n'
@@ -7532,6 +7580,27 @@ def _may_exit(block: list[ast.stmt]) -> bool:
     return _may_return(block) or _may_direct_exit(block)
 
 
+def _block_may_continue(block: list[ast.stmt]) -> bool:
+    """True when a `continue` in this block belongs to the enclosing loop.
+
+    A `continue` inside a nested loop belongs to that loop and is skipped,
+    except in its `else`, which belongs to the enclosing loop. Nested defs,
+    classes, lambdas and comprehensions are other scopes.
+    """
+    stack = list(block)
+    while stack:
+        node = stack.pop()
+        if isinstance(node, NESTED_SCOPES):
+            continue
+        if isinstance(node, (ast.While, ast.For, ast.AsyncFor)):
+            stack.extend(node.orelse)
+            continue
+        if isinstance(node, ast.Continue):
+            return True
+        stack.extend(ast.iter_child_nodes(node))
+    return False
+
+
 def _block_always_breaks(block: list[ast.stmt]) -> bool:
     """True when every path through this loop body reaches a `break`.
 
@@ -7543,6 +7612,10 @@ def _block_always_breaks(block: list[ast.stmt]) -> bool:
     its `else`.
     """
     if not block:
+        return False
+    # A continue reaches the next iteration before the trailing break, so the
+    # loop body can finish without breaking.
+    if _block_may_continue(block):
         return False
     last = block[-1]
     if isinstance(last, ast.Break):
@@ -7583,7 +7656,8 @@ def _dynamic_guarded_asserts(
     through the body breaks. A skip or exit call in a `try`
     body, in a handler or in a `try` `else` is a named limit: a handler may
     catch the body's exception, and a sibling handler or the `else` runs on a
-    path the reader cannot prove. A statically true or false branch and a
+    path the reader cannot prove. A direct exit in a `finally` carries, because
+    it runs on every path and this `try`'s handlers cannot catch it. A statically true or false branch and a
     literal non-empty loop are folded as `_walk_own` folds them, and nested
     scopes are skipped.
     """
@@ -7696,7 +7770,7 @@ def _dynamic_guarded_asserts(
                     _may_return(handler.body) for handler in node.handlers
                 )
                 may_exit = may_exit or _may_return(node.orelse)
-                may_exit = may_exit or _may_return(node.finalbody)
+                may_exit = may_exit or _may_exit(node.finalbody)
                 continue
             if isinstance(node, ast.Match):
                 for case in node.cases:
@@ -11481,6 +11555,10 @@ def test_pin_tables_distinguish_their_cases():
         OWNER_FOR_ITEMS_ELSE_SKIP_SOURCE,
         OWNER_FOR_LITERAL_COND_BREAK_ELSE_SKIP_SOURCE,
         OWNER_WHILE_COND_BREAK_ELSE_SKIP_SOURCE,
+        OWNER_FOR_CONTINUE_BREAK_ELSE_RETURN_SOURCE,
+        OWNER_FOR_CONTINUE_BREAK_ELSE_SKIP_SOURCE,
+        OWNER_FOR_TRY_CONTINUE_BREAK_ELSE_RETURN_SOURCE,
+        OWNER_TRY_FINALLY_DYNAMIC_SKIP_ROWS_SOURCE,
     ):
         control_flow_rows = pin_problems(
             VALID_SCALE_SOURCE,
