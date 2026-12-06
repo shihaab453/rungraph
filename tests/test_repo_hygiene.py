@@ -1088,6 +1088,13 @@ Scenario(
 # The counts receiver must be a name the owning test binds. An unbound name
 # and a module-level object own nothing, while a parameter and the live local
 # `head` do. The `.get` spelling is the same read as a subscript.
+# The attribute form `head.counts.projection_rows` is a deliberate refusal:
+# the guard does not resolve attribute values, so the subscript form is needed.
+OWNER_ATTRIBUTE_READ_ROWS_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    assert head.counts.projection_rows == 8',
+    1,
+)
 OWNER_OTHER_COUNTS_ROWS_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
     '    assert head.counts["projection_rows"] == 8',
     '    assert other.counts["projection_rows"] == 8',
@@ -1921,6 +1928,15 @@ SCALE_STAR_IMPORT_BUILTIN_SUPPRESSOR_TOTAL_SOURCE = (
         '        assert facts["read_member_manifest"] == 750',
         1,
     )
+)
+
+# A compound scale comparison is a deliberate refusal: each key must be
+# compared to its own literal in a single comparison.
+COMPOUND_SCALE_PIN_SOURCE = VALID_SCALE_SOURCE.replace(
+    '    assert facts["read_member_manifest"] == 750',
+    '    assert facts["read_member_manifest"] == 750 and '
+    'facts["target_reads"] == 500',
+    1,
 )
 
 # The scale reader shares the catcher classifier and now runs the dynamic
@@ -8321,6 +8337,12 @@ def _asserted_int_values(
     loop body records nothing, because the dynamic filter runs with no accepted
     presence guard. A swallowed assert is not a pin, so its literal is not
     read either.
+
+    A compound comparison such as
+    `facts["read_member_manifest"] == 750 and facts["target_reads"] == 500` is
+    a deliberate fail-closed refusal: it is not read as two pins. Each key must
+    be compared to its own literal int in a single comparison, as in
+    `assert facts["read_member_manifest"] == 750`.
     """
     values: dict[str, set[int]] = {}
     for node in _own_body_asserts(
@@ -10009,6 +10031,11 @@ def _pins_projection_rows(
     from an unbound name, a module-level object and a different local object do
     not count. The reader proves the same name and no rebind between the two
     asserts, not that the name is the scenario head at runtime.
+
+    The attribute form `head.counts.projection_rows` is a deliberate
+    fail-closed refusal. The shape is unambiguous to a reader, but this guard
+    does not resolve attribute values, so refusing it is safe and costs only a
+    rewrite to the subscript form `head.counts["projection_rows"]`.
     """
     compare = assert_node.test
     if not isinstance(compare, ast.Compare):
@@ -12299,6 +12326,19 @@ def test_pin_tables_distinguish_their_cases():
         "compare each to one literal int, so the split cannot be summed"
     ]
 
+    # A compound comparison is a deliberate fail-closed refusal.
+    compound = pin_problems(
+        COMPOUND_SCALE_PIN_SOURCE,
+        "scale_fixture.py",
+        VALID_DECOMPOSITION_SOURCE,
+        "decomposition_fixture.py",
+    )
+    assert compound == [
+        "scale_fixture.py: test_full_set_baseline_250_rows reads "
+        "read_member_manifest, target_reads and baseline_reads but does not "
+        "compare each to one literal int, so the split cannot be summed"
+    ]
+
     # A dead-branch literal must not stand in for a live non-literal total.
     live_non_literal = pin_problems(
         LIVE_TOTAL_NON_LITERAL_SOURCE,
@@ -12379,6 +12419,7 @@ def test_pin_tables_distinguish_their_cases():
         OWNER_NOT_EQUAL_ROWS_SOURCE,
         OWNER_IN_ROWS_SOURCE,
         OWNER_WRONG_FIELD_ROWS_SOURCE,
+        OWNER_ATTRIBUTE_READ_ROWS_SOURCE,
     ):
         weak_rows = pin_problems(
             VALID_SCALE_SOURCE,
