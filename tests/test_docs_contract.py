@@ -1254,6 +1254,11 @@ def test_a_successful_refresh_fsyncs_each_staged_file_and_its_parent(
     then 0 for the middle page and 1 for the last, not the page index or a
     constant, and both sides of that compare resolve the full page path, so the
     symlink counts as its target directory.
+
+    Two further roots pin the staging error branches. A failed exclusive create
+    must keep its planted temporary and leave every page untouched, and a
+    directory under a page's temporary name must stop the sweep before any
+    replace happens.
     """
     module = _load_refresh_module()
     pages = _write_split_parent_fixture(tmp_path)
@@ -1426,6 +1431,49 @@ def test_a_successful_refresh_fsyncs_each_staged_file_and_its_parent(
         )
         assert all(flags & flag for flag in (os.O_CREAT, os.O_EXCL, os.O_WRONLY))
         assert mode == 0o600
+
+    # A failed exclusive create must drop that page's registration, or the
+    # cleanup would unlink the file the create refused to overwrite.
+    exclusive_root = tmp_path / "exclusive"
+    exclusive_root.mkdir()
+    _write_split_parent_fixture(exclusive_root)
+    exclusive_before = _page_snapshot(exclusive_root, module)
+    exclusive_page = (exclusive_root / pages[1]).resolve()
+    planted = module._temporary_path(exclusive_page, 1)
+    planted_bytes = b"planted before the exclusive create\n"
+    planted.write_bytes(planted_bytes)
+    with monkeypatch.context() as scoped:
+        scoped.setattr(module, "_sweep_stale_temporaries", lambda target, real: True)
+        refused_create = module.refresh(
+            exclusive_root, _fixture_counts(module), _fixture_record(module)
+        )
+    create_output = capsys.readouterr().out
+    assert refused_create == 2
+    assert "FAIL: cannot write" in create_output
+    assert planted.read_bytes() == planted_bytes
+    assert _page_snapshot(exclusive_root, module) == exclusive_before
+    assert _temporaries(exclusive_root) == [planted]
+
+    # A directory under a page's temporary name makes the sweep's unlink fail,
+    # which must stop the run before any page is replaced.
+    sweep_root = tmp_path / "sweep"
+    sweep_root.mkdir()
+    _write_split_parent_fixture(sweep_root)
+    sweep_before = _page_snapshot(sweep_root, module)
+    sweep_page = (sweep_root / pages[0]).resolve()
+    blocked = sweep_page.parent / f".{sweep_page.name}.{os.getpid()}-99.tmp"
+    blocked.mkdir()
+    replaces_before = len([event for event in events if event[0] == "replace"])
+    refused_sweep = module.refresh(
+        sweep_root, _fixture_counts(module), _fixture_record(module)
+    )
+    sweep_output = capsys.readouterr().out
+    assert refused_sweep == 2
+    assert "FAIL: cannot write" in sweep_output
+    assert _page_snapshot(sweep_root, module) == sweep_before
+    assert blocked.is_dir()
+    assert len([event for event in events if event[0] == "replace"]) == replaces_before
+    assert _temporaries(sweep_root) == [blocked]
 
 
 def test_a_total_restore_failure_reports_restored_zero(tmp_path, monkeypatch, capsys):

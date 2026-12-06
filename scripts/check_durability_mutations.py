@@ -13,11 +13,20 @@ a bite. A surviving mutation prints ``PASSES`` and turns the job red.
 
 Bytecode writing is disabled and the bytecode cache is redirected to a fresh
 temporary directory for every run, so a same-size source mutation cannot be
-masked by a stale timestamp ``.pyc``. That directory is removed at the end.
-Each file is restored byte for byte after its run, a ``SIGTERM`` handler
-restores the active file and exits 2 if the harness is interrupted mid-mutation,
-and a missing anchor also fails the job. A ``SIGKILL`` cannot be caught, so it
-can still leave the mutated file.
+masked by a stale timestamp ``.pyc``. That directory is removed at the end, and
+a run first removes every ``durability-pycache-*`` directory an earlier run left
+in the system temp directory after a ``SIGKILL`` skipped its cleanup, reporting
+each removal. Only that prefix is touched, and a removal failure warns without
+stopping the run. Each file is restored byte for byte after its run, a
+``SIGTERM`` handler restores the active file and exits 2 if the harness is
+interrupted mid-mutation, and a missing anchor also fails the job. A ``SIGKILL``
+cannot be caught, so it can still leave the mutated file.
+
+Six of the nine mutations expect ``assert len(before) == expected_before``,
+because they all break the same shared assertion. The exact-line check pins that
+assertion, not which of the six branches broke: the distinct mutated values and
+the other three assertions separate those behaviours, and the test's own
+fixture cases pin the staging error branches.
 """
 
 from __future__ import annotations
@@ -41,6 +50,7 @@ FOCUSED_TEST = (
     "test_a_successful_refresh_fsyncs_each_staged_file_and_its_parent"
 )
 TIMEOUT = 180
+CACHE_PREFIX = "durability-pycache-"
 ASSERTION = re.compile(
     r"^tests/test_docs_contract\.py:(\d+): AssertionError$", re.MULTILINE
 )
@@ -182,6 +192,32 @@ def _tail(result: subprocess.CompletedProcess[str]) -> str:
     return "\n".join(output.strip().splitlines()[-15:])
 
 
+def _sweep_cache_dirs() -> None:
+    """Remove cache directories a killed earlier run left in the temp directory.
+
+    Only directories whose name starts with ``CACHE_PREFIX`` are considered, so
+    no other entry is touched. A removal failure is reported and skipped: a
+    leftover directory must not stop this run.
+    """
+    directory = Path(tempfile.gettempdir())
+    try:
+        entries = sorted(directory.iterdir())
+    except OSError as error:
+        print(f"warning: cannot list {directory}: {error}")
+        return
+    for entry in entries:
+        if not entry.name.startswith(CACHE_PREFIX):
+            continue
+        try:
+            if not entry.is_dir() or entry.is_symlink():
+                continue
+            shutil.rmtree(entry)
+        except OSError as error:
+            print(f"warning: cannot remove stale cache directory {entry}: {error}")
+        else:
+            print(f"removed stale cache directory {entry}")
+
+
 def _expected_line(path: Path, snippet: str) -> int:
     """Return the one line in ``path`` whose stripped text is ``snippet``."""
     needle = snippet.strip()
@@ -265,7 +301,8 @@ def main(argv: list[str] | None = None) -> int:
         print("FAIL: the durability mutation harness is POSIX-only")
         return 2
     signal.signal(signal.SIGTERM, _on_sigterm)
-    pycache = Path(tempfile.mkdtemp(prefix="durability-pycache-"))
+    _sweep_cache_dirs()
+    pycache = Path(tempfile.mkdtemp(prefix=CACHE_PREFIX))
     try:
         baseline = _run(arguments.pytest, pycache)
         if baseline.returncode != 0:
