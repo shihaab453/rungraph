@@ -545,10 +545,17 @@ SCALE_FOR_ASSIGN_EXIT_BREAK_SOURCE = VALID_SCALE_SOURCE.replace(
     '    assert facts["output_sha256"] == "a"',
     1,
 )
-SCALE_TRY_BREAK_ACCEPT_SOURCE = VALID_SCALE_SOURCE.replace(
+SCALE_TRY_RETURN_BREAK_REJECTS_SOURCE = VALID_SCALE_SOURCE.replace(
     '    assert facts["output_sha256"] == "a"',
     '    while True:\n        try:\n            f()\n            break\n'
     '        except ValueError:\n            pass\n        return\n'
+    '    assert facts["output_sha256"] == "a"',
+    1,
+)
+SCALE_TRY_CONTINUE_ACCEPT_SOURCE = VALID_SCALE_SOURCE.replace(
+    '    assert facts["output_sha256"] == "a"',
+    '    while True:\n        try:\n            f()\n            break\n'
+    '        except ValueError:\n            continue\n'
     '    assert facts["output_sha256"] == "a"',
     1,
 )
@@ -1076,6 +1083,103 @@ Scenario(
     head_projection_rows=8,
 )
 '''
+
+# The counts receiver must be a name the owning test binds. An unbound name
+# and a module-level object own nothing, while a parameter and the live local
+# `head` do. The `.get` spelling is the same read as a subscript.
+OWNER_OTHER_COUNTS_ROWS_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    assert other.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_MODULE_COUNTS_ROWS_SOURCE = (
+    "COUNTS = object()\n"
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        '    assert head.counts["projection_rows"] == 8',
+        '    assert COUNTS.counts["projection_rows"] == 8',
+        1,
+    )
+)
+OWNER_GET_ROWS_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    assert head.counts.get("projection_rows") == 8',
+    1,
+)
+
+# An exception alias is a catcher in a context. A module assignment, a local
+# assignment and a `from builtins import ... as ...` import all swallow the
+# rows assert; an alias of ValueError does not.
+OWNER_MODULE_ALIAS_SUPPRESS_ROWS_SOURCE = (
+    "ERR = AssertionError\n"
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        '    assert head.counts["projection_rows"] == 8',
+        '    with contextlib.suppress(ERR):\n'
+        '        assert head.counts["projection_rows"] == 8',
+        1,
+    )
+)
+OWNER_LOCAL_ALIAS_SUPPRESS_ROWS_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    ERR = AssertionError\n'
+    '    with contextlib.suppress(ERR):\n'
+    '        assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_IMPORT_ALIAS_SUPPRESS_ROWS_SOURCE = (
+    "from builtins import AssertionError as ERR\n"
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        '    assert head.counts["projection_rows"] == 8',
+        '    with contextlib.suppress(ERR):\n'
+        '        assert head.counts["projection_rows"] == 8',
+        1,
+    )
+)
+OWNER_VALUE_ERROR_ALIAS_SUPPRESS_ROWS_SOURCE = (
+    "ERR = ValueError\n"
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        '    assert head.counts["projection_rows"] == 8',
+        '    with contextlib.suppress(ERR):\n'
+        '        assert head.counts["projection_rows"] == 8',
+        1,
+    )
+)
+
+# The scale reader shares the catcher classifier and now runs the dynamic
+# filter with no accepted presence guard, so an aliased suppress and a total
+# under a dynamic `if` or a may-not-run loop body do not pin the total.
+SCALE_MODULE_ALIAS_SUPPRESS_TOTAL_SOURCE = (
+    "ERR = AssertionError\n"
+    + VALID_SCALE_SOURCE.replace(
+        '    assert facts["read_member_manifest"] == 750',
+        '    with contextlib.suppress(ERR):\n'
+        '        assert facts["read_member_manifest"] == 750',
+        1,
+    )
+)
+SCALE_VALUE_ERROR_ALIAS_SUPPRESS_TOTAL_SOURCE = (
+    "ERR = ValueError\n"
+    + VALID_SCALE_SOURCE.replace(
+        '    assert facts["read_member_manifest"] == 750',
+        '    with contextlib.suppress(ERR):\n'
+        '        assert facts["read_member_manifest"] == 750',
+        1,
+    )
+)
+SCALE_DYNAMIC_IF_TOTAL_SOURCE = VALID_SCALE_SOURCE.replace(
+    '    assert facts["read_member_manifest"] == 750',
+    '    if FLAG:\n        assert facts["read_member_manifest"] == 750',
+    1,
+)
+SCALE_FOR_BODY_TOTAL_SOURCE = VALID_SCALE_SOURCE.replace(
+    '    assert facts["read_member_manifest"] == 750',
+    '    for _ in ITEMS:\n        assert facts["read_member_manifest"] == 750',
+    1,
+)
+SCALE_STATIC_BRANCH_TOTAL_SOURCE = VALID_SCALE_SOURCE.replace(
+    '    assert facts["read_member_manifest"] == 750',
+    '    if True:\n        assert facts["read_member_manifest"] == 750',
+    1,
+)
 
 OWNER_MODULE_TEST_FALSE_SOURCE = "__test__ = False\n" + VALID_DECOMPOSITION_SOURCE
 OWNER_LOCALS_ACCESS_SOURCE = (
@@ -7127,20 +7231,68 @@ def _pin_key(node: ast.AST) -> str | None:
     return None
 
 
-def _counts_read_key(node: ast.AST) -> str | None:
-    """The key of a read from an attribute named `counts`, e.g. `head.counts["k"]`.
+def _own_bound_names(
+    function: ast.FunctionDef | ast.AsyncFunctionDef,
+) -> frozenset[str]:
+    """Every name the function's own scope binds: parameters and local stores.
+
+    This is the receiver test for a counts read. A name the test never bound,
+    such as `other` or a module-level object, cannot be the row the test built,
+    so its `.counts` read is refused. The reader does not prove that a locally
+    bound name is the scenario's counts mapping; it only proves the test itself
+    bound the receiver. That is a named limit, and so is a receiver reached
+    through another attribute, which is refused outright.
+    """
+    names: set[str] = set()
+    arguments = function.args
+    for argument in (
+        *arguments.posonlyargs,
+        *arguments.args,
+        *arguments.kwonlyargs,
+    ):
+        names.add(argument.arg)
+    if arguments.vararg is not None:
+        names.add(arguments.vararg.arg)
+    if arguments.kwarg is not None:
+        names.add(arguments.kwarg.arg)
+    for node in _own_scope_nodes(function):
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+            names.add(node.id)
+        elif isinstance(node, ast.ExceptHandler) and node.name:
+            names.add(node.name)
+        elif isinstance(node, (ast.MatchAs, ast.MatchStar)) and node.name:
+            names.add(node.name)
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            for alias in node.names:
+                names.add(alias.asname or alias.name.split(".")[0])
+    return frozenset(names)
+
+
+def _counts_read_key(
+    node: ast.AST, bound_names: frozenset[str] = frozenset()
+) -> str | None:
+    """The key of a read from `counts` on a name the owning test binds.
 
     `_pin_key` names a mapping access by key alone, which also accepts a dict
     literal such as `{"projection_rows": 8}["projection_rows"]` and any other
     receiver. The owner's row pin must read the scenario counts mapping, so the
-    value must be a subscript or `.get` on an attribute named `counts`. The
-    scale pins keep reading `facts[...]` through `_pin_key`.
+    value must be a subscript or `.get` on `head.counts`, where `head` is bound
+    in the owning test's own scope. An unbound name such as `other` and a
+    module-level object are not bound there, so neither owns the row. A
+    receiver reached through another attribute, such as `state.head.counts`, is
+    refused; only the direct `name.counts` form is read. The scale pins keep
+    reading `facts[...]` through `_pin_key`.
     """
     key = _pin_key(node)
     if key is None:
         return None
     receiver = node.value if isinstance(node, ast.Subscript) else node.func.value
-    if isinstance(receiver, ast.Attribute) and receiver.attr == "counts":
+    if (
+        isinstance(receiver, ast.Attribute)
+        and receiver.attr == "counts"
+        and isinstance(receiver.value, ast.Name)
+        and receiver.value.id in bound_names
+    ):
         return key
     return None
 
@@ -7148,17 +7300,23 @@ def _counts_read_key(node: ast.AST) -> str | None:
 def _asserted_keys(
     function: ast.FunctionDef | ast.AsyncFunctionDef,
     aliases: frozenset[str] = frozenset(),
+    catcher_aliases: dict[str, bool] | None = None,
 ) -> set[str]:
     """Every string key read in a reachable assert, not a comment or a dead branch.
 
     Only the function's own reachable statements are read. A total under
     `if False:` or in an uncalled nested helper never runs, so it cannot pin
-    anything. An assert whose failure a handler or `suppress` context catches is
-    not a pin either, so a swallowed total is not read. Both `facts["key"]` and
+    anything. A total under a dynamic `if` or in a may-not-run loop body does
+    not pin anything either: the dynamic filter runs with no accepted presence
+    guard, because the scale reader has no control row to make a branch run. An
+    assert whose failure a handler or `suppress` context catches is not a pin
+    either, so a swallowed total is not read. Both `facts["key"]` and
     `facts.get("key")` name the counter.
     """
     keys: set[str] = set()
-    for node in _own_body_asserts(function, aliases):
+    for node in _own_body_asserts(
+        function, aliases, frozenset(), catcher_aliases
+    ):
         for child in ast.walk(node.test):
             key = _pin_key(child)
             if key is not None:
@@ -7169,6 +7327,7 @@ def _asserted_keys(
 def _asserted_int_values(
     function: ast.FunctionDef | ast.AsyncFunctionDef,
     aliases: frozenset[str] = frozenset(),
+    catcher_aliases: dict[str, bool] | None = None,
 ) -> dict[str, set[int]]:
     """Every literal int a string key is compared to with `==` in a reachable assert.
 
@@ -7177,11 +7336,15 @@ def _asserted_int_values(
     that is the whole assert test is a pin: `k == 750 or True` is one operand
     of a `BoolOp`, so the assert cannot fail and records no value. A key
     compared to a name or an expression has no literal value either, so the
-    split cannot be summed. A swallowed assert is not a pin, so its literal is
-    not read.
+    split cannot be summed. A total under a dynamic `if` or in a may-not-run
+    loop body records nothing, because the dynamic filter runs with no accepted
+    presence guard. A swallowed assert is not a pin, so its literal is not
+    read either.
     """
     values: dict[str, set[int]] = {}
-    for node in _own_body_asserts(function, aliases):
+    for node in _own_body_asserts(
+        function, aliases, frozenset(), catcher_aliases
+    ):
         compare = node.test
         if not isinstance(compare, ast.Compare) or len(compare.ops) != 1:
             continue
@@ -7330,29 +7493,185 @@ def _catches_assertion_error(node: ast.AST | None) -> bool:
     return True
 
 
-def _context_catches_assertion_error(node: ast.AST | None) -> bool:
+def _record_catcher_import(
+    node: ast.Import | ast.ImportFrom,
+    aliases: dict[str, bool],
+    builtins_names: set[str],
+) -> None:
+    """Record the catcher aliases and builtins module aliases one import binds."""
+    if isinstance(node, ast.Import):
+        for alias in node.names:
+            if alias.name == "builtins":
+                builtins_names.add(alias.asname or alias.name)
+        return
+    if node.module != "builtins":
+        return
+    for alias in node.names:
+        if alias.name in ASSERTION_ERROR_NAMES:
+            aliases[alias.asname or alias.name] = True
+        elif alias.name in NON_ASSERTION_EXCEPTIONS:
+            aliases[alias.asname or alias.name] = False
+
+
+def _catcher_alias_value(
+    node: ast.AST,
+    aliases: dict[str, bool],
+    builtins_names: set[str],
+) -> bool | None:
+    """True or False when an expression names a class this guard can classify."""
+    if isinstance(node, ast.Name):
+        if node.id in aliases:
+            return aliases[node.id]
+        if node.id in ASSERTION_ERROR_NAMES:
+            return True
+        if node.id in NON_ASSERTION_EXCEPTIONS:
+            return False
+        return None
+    if (
+        isinstance(node, ast.Attribute)
+        and isinstance(node.value, ast.Name)
+        and node.value.id in builtins_names
+    ):
+        if node.attr in ASSERTION_ERROR_NAMES:
+            return True
+        if node.attr in NON_ASSERTION_EXCEPTIONS:
+            return False
+    return None
+
+
+def _catcher_aliases(
+    tree: ast.AST,
+    function: ast.FunctionDef | ast.AsyncFunctionDef | None = None,
+) -> dict[str, bool]:
+    """Names bound to an exception class a context argument may catch.
+
+    A context argument is a value, not a handler type, so an unknown name stays
+    a non-catcher. An alias bound to `AssertionError`, `Exception` or
+    `BaseException` is a catcher, whether it is a module or function
+    assignment, a `builtins.` spelling such as `ERR = builtins.AssertionError`,
+    or a `from builtins import AssertionError as ERR` import. An alias bound to
+    a known non-catcher such as `ValueError` stays a non-catcher. The
+    function's own bindings override the module's, so a local alias shadows a
+    module alias. A binding through a tuple target, a call, a conditional or a
+    dynamic namespace write is not read here, which is a named limit.
+    """
+    aliases: dict[str, bool] = {}
+    builtins_names: set[str] = {"builtins"}
+    statements = tree.body if isinstance(tree, ast.Module) else []
+    for statement in statements:
+        if isinstance(statement, (ast.Import, ast.ImportFrom)):
+            _record_catcher_import(statement, aliases, builtins_names)
+        elif isinstance(statement, ast.Assign):
+            for target in statement.targets:
+                if not isinstance(target, ast.Name):
+                    continue
+                value = _catcher_alias_value(
+                    statement.value, aliases, builtins_names
+                )
+                if value is not None:
+                    aliases[target.id] = value
+        elif (
+            isinstance(statement, ast.AnnAssign)
+            and isinstance(statement.target, ast.Name)
+            and statement.value is not None
+        ):
+            value = _catcher_alias_value(
+                statement.value, aliases, builtins_names
+            )
+            if value is not None:
+                aliases[statement.target.id] = value
+    if function is None:
+        return aliases
+    local_aliases: dict[str, bool] = {}
+    local_builtins = set(builtins_names)
+    local_nodes = sorted(
+        (
+            node
+            for node in _own_scope_nodes(function)
+            if isinstance(
+                node, (ast.Import, ast.ImportFrom, ast.Assign, ast.AnnAssign)
+            )
+        ),
+        key=lambda node: (node.lineno, node.col_offset),
+    )
+    for node in local_nodes:
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            _record_catcher_import(node, local_aliases, local_builtins)
+        elif isinstance(node, ast.Assign):
+            for target in node.targets:
+                if not isinstance(target, ast.Name):
+                    continue
+                value = _catcher_alias_value(node.value, local_aliases, local_builtins)
+                if value is not None:
+                    local_aliases[target.id] = value
+        elif (
+            isinstance(node, ast.AnnAssign)
+            and isinstance(node.target, ast.Name)
+            and node.value is not None
+        ):
+            value = _catcher_alias_value(node.value, local_aliases, local_builtins)
+            if value is not None:
+                local_aliases[node.target.id] = value
+    aliases.update(local_aliases)
+    return aliases
+
+
+def _suppressor_call(node: ast.Call) -> bool:
+    """True when the call target is named `suppress` or `raises`.
+
+    A bare name this guard cannot resolve is a possible exception alias only in
+    a call that is meant to suppress or expect an exception. That keeps
+    `open(__file__)` and `mock.patch("f")` as controls while failing closed for
+    `contextlib.suppress(ERR)` when `ERR` is bound elsewhere.
+    """
+    if isinstance(node.func, ast.Attribute):
+        return node.func.attr in {"suppress", "raises"}
+    return isinstance(node.func, ast.Name) and node.func.id in {"suppress", "raises"}
+
+
+def _context_catches_assertion_error(
+    node: ast.AST | None,
+    aliases: dict[str, bool] | None = None,
+    unknown_is_catcher: bool = False,
+) -> bool:
     """True when a context-manager argument may be a catching exception type.
 
     A context argument is a value, not a handler type, so an unknown name is not
     assumed to be an exception: `open(path)` and `mock.patch("f")` must not look
     like suppressors. `AssertionError`, `Exception` and `BaseException` (and
-    their `builtins.` spellings) do. An aliased exception in a context is a named
-    limit. A starred argument such as `suppress(*ERRORS)` is assumed to catch it
-    because the sequence's elements cannot be read statically. A subscript such
-    as `suppress(ERRORS[0])`, a call, a conditional and every other computed
-    expression are assumed to catch it too: the value may be a catching class.
-    A literal value cannot be one, so a string or number argument stays a
-    non-catcher and `mock.patch("f")` remains a control. Each fail-closed choice
-    costs only a false rejection when the computed value is a non-catcher.
+    their `builtins.` spellings) do. A name bound to one of those classes by a
+    module or function alias, including a `from builtins import ... as ...`
+    import, is a catcher too, while an alias of `ValueError` stays a
+    non-catcher. An unresolved name passed to a `suppress` or `raises` call is
+    also assumed to catch it, because it may be an alias bound outside this
+    guard's view. A starred argument such as `suppress(*ERRORS)` is assumed to
+    catch it because the sequence's elements cannot be read statically. A
+    subscript such as `suppress(ERRORS[0])`, a call, a conditional and every
+    other computed expression are assumed to catch it too: the value may be a
+    catching class. A literal value cannot be one, so a string or number
+    argument stays a non-catcher and `mock.patch("f")` remains a control. Each
+    fail-closed choice costs only a false rejection when the computed value is a
+    non-catcher.
     """
     if node is None:
         return True
     if isinstance(node, ast.Tuple):
-        return any(_context_catches_assertion_error(element) for element in node.elts)
+        return any(
+            _context_catches_assertion_error(
+                element, aliases, unknown_is_catcher
+            )
+            for element in node.elts
+        )
     if isinstance(node, ast.Starred):
         return True
     if isinstance(node, ast.Name):
-        return node.id in ASSERTION_ERROR_NAMES
+        if aliases is not None and node.id in aliases:
+            return aliases[node.id]
+        if node.id in ASSERTION_ERROR_NAMES:
+            return True
+        if node.id in NON_ASSERTION_EXCEPTIONS:
+            return False
+        return unknown_is_catcher
     if isinstance(node, ast.Attribute):
         return node.attr in ASSERTION_ERROR_NAMES
     if isinstance(node, (ast.Constant, ast.JoinedStr)):
@@ -7360,30 +7679,41 @@ def _context_catches_assertion_error(node: ast.AST | None) -> bool:
     return True
 
 
-def _suppresses_assertion_error(node: ast.AST) -> bool:
+def _suppresses_assertion_error(
+    node: ast.AST, aliases: dict[str, bool] | None = None
+) -> bool:
     """True for a context call whose argument can swallow an assert failure.
 
     This reads `contextlib.suppress`, a renamed suppress import and
     `pytest.raises` alike, including the `expected_exception=` keyword. Any
     context manager given `AssertionError`, `Exception` or `BaseException`
     catches the failure; a non-catcher such as `ValueError`, a string or an
-    object does not.
+    object does not. A module or function alias of a catcher is read through
+    `_context_catches_assertion_error`, and an unresolved alias of a
+    suppress or raises call fails closed.
     """
     if not isinstance(node, ast.Call):
         return False
     values = list(node.args) + [keyword.value for keyword in node.keywords]
-    return any(_context_catches_assertion_error(value) for value in values)
+    unknown_is_catcher = _suppressor_call(node)
+    return any(
+        _context_catches_assertion_error(value, aliases, unknown_is_catcher)
+        for value in values
+    )
 
 
-def _swallowed_asserts(function: ast.AST) -> set[int]:
+def _swallowed_asserts(
+    function: ast.AST, aliases: dict[str, bool] | None = None
+) -> set[int]:
     """The ids of asserts whose failure a handler or `suppress` context catches.
 
     An assert in a `try` body with a handler that can catch `AssertionError`
     never fails the test, and neither does one inside a context manager given a
-    catching type. Neither is a pin. The `else` and `finally` blocks of a `try`
-    are not covered, because their exceptions do not reach the handlers. A
-    `TryStar` (`except*`) handler is a catcher too: a bare assert raises a plain
-    `AssertionError`, and `except* AssertionError` catches it.
+    catching type, including an alias of one. Neither is a pin. The `else` and
+    `finally` blocks of a `try` are not covered, because their exceptions do
+    not reach the handlers. A `TryStar` (`except*`) handler is a catcher too: a
+    bare assert raises a plain `AssertionError`, and `except* AssertionError`
+    catches it.
     """
     swallowed: set[int] = set()
     try_types: tuple[type[ast.AST], ...] = (ast.Try,)
@@ -7402,7 +7732,8 @@ def _swallowed_asserts(function: ast.AST) -> set[int]:
                     if isinstance(inner, ast.Assert)
                 )
         elif isinstance(node, ast.With) and any(
-            _suppresses_assertion_error(item.context_expr) for item in node.items
+            _suppresses_assertion_error(item.context_expr, aliases)
+            for item in node.items
         ):
             for statement in node.body:
                 swallowed.update(
@@ -7862,6 +8193,7 @@ def _own_body_asserts(
     function: ast.FunctionDef | ast.AsyncFunctionDef,
     aliases: frozenset[str] = frozenset(),
     dynamic_guard_fields: frozenset[str] | None = None,
+    catcher_aliases: dict[str, bool] | None = None,
 ) -> list[ast.Assert]:
     """Asserts on the function's own reachable path, not a nested scope.
 
@@ -7874,16 +8206,17 @@ def _own_body_asserts(
     `while False` or a statically empty `for` is not walked either.
 
     An assert whose failure is caught by a handler that can catch
-    `AssertionError` or by a `contextlib.suppress(...)` for a catching type is
-    not a pin, because its failure never fails the test. When
-    `dynamic_guard_fields` is given, an assert under a dynamic `if` is not a
-    pin either, because the branch may not run, unless the guard is the control
-    row's own presence check for one of those fields: the four-object control
-    row sets such a field, so the guarded assert does run for that row. The
-    scale side passes nothing here, so its read-total reader keeps counting an
-    assert under a dynamic `if` as a named limit.
+    `AssertionError` or by a `contextlib.suppress(...)` for a catching type,
+    including an alias of one, is not a pin, because its failure never fails
+    the test. When `dynamic_guard_fields` is given, an assert under a dynamic
+    `if` is not a pin either, because the branch may not run, unless the guard
+    is the control row's own presence check for one of those fields: the
+    four-object control row sets such a field, so the guarded assert does run
+    for that row. The scale side passes an empty set here, so the dynamic
+    filter runs with no accepted presence guard and a total under a dynamic
+    `if` or in a may-not-run loop body is not a pin.
     """
-    swallowed = _swallowed_asserts(function)
+    swallowed = _swallowed_asserts(function, catcher_aliases)
     guarded: set[int] = set()
     if dynamic_guard_fields is not None:
         guarded = {
@@ -7909,7 +8242,9 @@ def _keys_in_assert(node: ast.Assert) -> set[str]:
     return keys
 
 
-def _pins_projection_rows(assert_node: ast.Assert) -> bool:
+def _pins_projection_rows(
+    assert_node: ast.Assert, bound_names: frozenset[str] = frozenset()
+) -> bool:
     """True when the assert's whole test compares `projection_rows` for equality.
 
     The read must be one side of an `==` at the top level of the assert test,
@@ -7919,8 +8254,9 @@ def _pins_projection_rows(assert_node: ast.Assert) -> bool:
     `BoolOp` wrapper such as `... == 8 or True` can never fail, a comparison of
     another key pins the wrong counter, and `!=`, `in` or a chained comparison
     does not tie the count to one expected value. The read must be a subscript
-    or `.get` on an attribute named `counts`, so a dict literal tautology or a
-    read from another receiver does not count.
+    or `.get` on `head.counts`, where `head` is bound in the owning test, so a
+    dict literal tautology, a read from an unbound name and a module-level
+    object do not count.
     """
     compare = assert_node.test
     if not isinstance(compare, ast.Compare):
@@ -7931,7 +8267,7 @@ def _pins_projection_rows(assert_node: ast.Assert) -> bool:
         (compare.left, compare.comparators[0]),
         (compare.comparators[0], compare.left),
     ):
-        if _counts_read_key(read) != "projection_rows":
+        if _counts_read_key(read, bound_names) != "projection_rows":
             continue
         if (
             isinstance(expected, ast.Constant)
@@ -9315,7 +9651,11 @@ def _module_mark_problem(
     )
 
 
-def _pins_projection_calls(assert_node: ast.Assert, allow_literal: bool) -> bool:
+def _pins_projection_calls(
+    assert_node: ast.Assert,
+    allow_literal: bool,
+    bound_names: frozenset[str] = frozenset(),
+) -> bool:
     """True when the assert's whole test ties `projection_calls` for equality.
 
     The row-side pin already requires a top-level `==`; the calls side is the
@@ -9324,7 +9664,9 @@ def _pins_projection_calls(assert_node: ast.Assert, allow_literal: bool) -> bool
     The literal is allowed only there, so an unrelated failure fixture that
     counts its own projections cannot become an owner. A bare read, `!=`, a
     boolean wrapper or a comparison to another field does not own the scenario
-    row, even though it mentions `projection_calls`.
+    row, even though it mentions `projection_calls`. The counts receiver must
+    be a name the owning test binds, so an unbound or module-level receiver is
+    not this tie.
     """
     compare = assert_node.test
     if not isinstance(compare, ast.Compare):
@@ -9335,7 +9677,7 @@ def _pins_projection_calls(assert_node: ast.Assert, allow_literal: bool) -> bool
         (compare.left, compare.comparators[0]),
         (compare.comparators[0], compare.left),
     ):
-        if _counts_read_key(read) != "projection_calls":
+        if _counts_read_key(read, bound_names) != "projection_calls":
             continue
         if isinstance(expected, ast.Attribute) and expected.attr == "head_projections":
             return True
@@ -9348,12 +9690,15 @@ def _pins_projection_calls(assert_node: ast.Assert, allow_literal: bool) -> bool
     return False
 
 
-def _projection_calls_receiver(assert_node: ast.Assert) -> str | None:
+def _projection_calls_receiver(
+    assert_node: ast.Assert, bound_names: frozenset[str] = frozenset()
+) -> str | None:
     """The scenario name whose `head_projections` the calls assert reads.
 
     The receiver is only returned for the attribute form, because a literal
     expected value cannot name a parameter to rebind. A calls assert on another
-    attribute is not this tie and does not own the row.
+    attribute is not this tie and does not own the row. The counts receiver must
+    be a name the owning test binds, so an unbound receiver is not this tie.
     """
     compare = assert_node.test
     if not isinstance(compare, ast.Compare) or len(compare.ops) != 1:
@@ -9362,7 +9707,7 @@ def _projection_calls_receiver(assert_node: ast.Assert) -> str | None:
         (compare.left, compare.comparators[0]),
         (compare.comparators[0], compare.left),
     ):
-        if _counts_read_key(read) != "projection_calls":
+        if _counts_read_key(read, bound_names) != "projection_calls":
             continue
         if (
             isinstance(expected, ast.Attribute)
@@ -9396,12 +9741,16 @@ def _projection_owners(tree: ast.AST) -> list[ast.FunctionDef | ast.AsyncFunctio
     aliases = _exit_aliases(tree.body) if isinstance(tree, ast.Module) else frozenset()
     guard_fields = _control_row_fields(tree)
     for node in _module_level_tests(tree):
-        bound = _parametrized_over_scenarios(node)
+        over_scenarios = _parametrized_over_scenarios(node)
         scenario_names = _scenario_argument_names(node)
-        for assert_node in _own_body_asserts(node, aliases, guard_fields):
-            if not _pins_projection_calls(assert_node, bound):
+        bound_names = _own_bound_names(node)
+        catcher_aliases = _catcher_aliases(tree, node)
+        for assert_node in _own_body_asserts(
+            node, aliases, guard_fields, catcher_aliases
+        ):
+            if not _pins_projection_calls(assert_node, over_scenarios, bound_names):
                 continue
-            receiver = _projection_calls_receiver(assert_node)
+            receiver = _projection_calls_receiver(assert_node, bound_names)
             if (
                 receiver is not None
                 and receiver in scenario_names
@@ -9479,12 +9828,15 @@ def pin_problems(
     parametrize table is readable, and a collected module-level `test_`
     function that asserts the scenario's `projection_calls` must compare
     `projection_rows` to a literal non-bool int or the `head_projection_rows`
-    attribute. That read must be a subscript or `.get` on an attribute named
-    `counts`. The owner's rows assert must execute: one behind a condition the
-    reader cannot fold is refused, except for the control row's own
-    `scenario.<field> is not None` presence guard on a field that row sets. An
-    assert whose failure a handler or `suppress` context can catch is not a pin,
-    so a swallowed total, split literal or digest is not read.
+    attribute. That read must be a subscript or `.get` on `head.counts`, where
+    `head` is bound in the owning test's own scope. The owner's rows assert must
+    execute: one behind a condition the reader cannot fold is refused, except
+    for the control row's own `scenario.<field> is not None` presence guard on
+    a field that row sets. An assert whose failure a handler or `suppress`
+    context can catch is not a pin, including when the context argument is an
+    alias of `AssertionError`, so a swallowed total, split literal or digest is
+    not read. A scale total under a dynamic `if` or in a may-not-run loop body
+    is not a pin either, because the scale reader accepts no presence guard.
     """
     problems: list[str] = []
     scale_tree = ast.parse(scale_source, filename=scale_path)
@@ -9516,6 +9868,7 @@ def pin_problems(
             f"without an async plugin and its pins cannot be verified"
         ]
     scale_mark, scale_kind = _skip_mark(function, scale_tree)
+    scale_catcher_aliases = _catcher_aliases(scale_tree, function)
     if scale_kind == "unreadable":
         return [
             f"{scale_path}: {BASELINE_ROWS} has a mark that cannot be read "
@@ -9564,7 +9917,9 @@ def pin_problems(
         if "output_bytes" in argnames:
             bytes_index = argnames.index("output_bytes")
             variant_index = argnames.index("variant") if "variant" in argnames else 0
-            tables_keys = _asserted_keys(function, scale_aliases)
+            tables_keys = _asserted_keys(
+                function, scale_aliases, scale_catcher_aliases
+            )
             by_bytes: dict[int, list[tuple[str, tuple]]] = {}
             for row in rows:
                 if len(row) <= bytes_index:
@@ -9611,8 +9966,10 @@ def pin_problems(
                             f"so the digests are never compared"
                         )
 
-    keys = _asserted_keys(function, scale_aliases)
-    values = _asserted_int_values(function, scale_aliases)
+    keys = _asserted_keys(function, scale_aliases, scale_catcher_aliases)
+    values = _asserted_int_values(
+        function, scale_aliases, scale_catcher_aliases
+    )
     read_split = {"target_reads", "baseline_reads"}
     if "read_member_manifest" not in keys:
         problems.append(
@@ -9746,12 +10103,14 @@ def pin_problems(
                 f"{skip_mark}, so {consequence}"
             )
             continue
+        owner_bound_names = _own_bound_names(owner)
+        owner_catcher_aliases = _catcher_aliases(decomposition_tree, owner)
         swallowed_rows = [
             node
             for node in ast.walk(owner)
             if isinstance(node, ast.Assert)
-            and id(node) in _swallowed_asserts(owner)
-            and _pins_projection_rows(node)
+            and id(node) in _swallowed_asserts(owner, owner_catcher_aliases)
+            and _pins_projection_rows(node, owner_bound_names)
         ]
         # Only an assert still on the reachable path can be a guarded pin. An
         # assert after a definite exit is dead, not dynamic, and gets the
@@ -9764,7 +10123,8 @@ def pin_problems(
         dynamic_rows = [
             node
             for node in _dynamic_guarded_asserts(owner, decomposition_guard_fields)
-            if id(node) in reachable_rows and _pins_projection_rows(node)
+            if id(node) in reachable_rows
+            and _pins_projection_rows(node, owner_bound_names)
         ]
         if swallowed_rows:
             problems.append(
@@ -9779,9 +10139,12 @@ def pin_problems(
                 f"run and cannot pin the row"
             )
         elif not any(
-            _pins_projection_rows(node)
+            _pins_projection_rows(node, owner_bound_names)
             for node in _own_body_asserts(
-                owner, decomposition_aliases, decomposition_guard_fields
+                owner,
+                decomposition_aliases,
+                decomposition_guard_fields,
+                owner_catcher_aliases,
             )
         ):
             problems.append(
@@ -10207,6 +10570,33 @@ def test_pin_tables_distinguish_their_cases():
         )
         assert weak_rows == [owner_rows_message]
 
+    # A counts read owns nothing when its receiver is a name the owning test
+    # never bound, so an unbound name and a module-level object both fail.
+    for source in (
+        OWNER_OTHER_COUNTS_ROWS_SOURCE,
+        OWNER_MODULE_COUNTS_ROWS_SOURCE,
+    ):
+        foreign_counts = pin_problems(
+            VALID_SCALE_SOURCE,
+            "scale_fixture.py",
+            source,
+            "decomposition_fixture.py",
+        )
+        assert foreign_counts == [owner_rows_message]
+
+    # A parameter and the `.get` spelling on it are the same bound read.
+    for source in (
+        VALID_DECOMPOSITION_SOURCE,
+        OWNER_GET_ROWS_SOURCE,
+    ):
+        bound_counts = pin_problems(
+            VALID_SCALE_SOURCE,
+            "scale_fixture.py",
+            source,
+            "decomposition_fixture.py",
+        )
+        assert bound_counts == []
+
     # A module-level helper and a nested def are never collected, so neither
     # can be the owner; with no collected test asserting the tie, the owner
     # list is empty and the guard must say so.
@@ -10493,13 +10883,27 @@ def test_pin_tables_distinguish_their_cases():
         "scale_fixture.py: the module-level __test__ flag cannot be read "
         "statically, so pytest may collect nothing and no pins can be verified"
     ]
-    scale_break_accept = pin_problems(
-        SCALE_TRY_BREAK_ACCEPT_SOURCE,
+    # A return after a breaking loop may end the test before the digest assert,
+    # so the scale total is refused, matching the owner reader. A continue in a
+    # handler leaves the break reachable, so that shape stays accepted.
+    scale_break_reject = pin_problems(
+        SCALE_TRY_RETURN_BREAK_REJECTS_SOURCE,
         "scale_fixture.py",
         VALID_DECOMPOSITION_SOURCE,
         "decomposition_fixture.py",
     )
-    assert scale_break_accept == []
+    assert scale_break_reject == [
+        "scale_fixture.py: variants ['identical', 're-pathed'] all pin "
+        "output_bytes=161424 and no digest column is asserted, so the digests "
+        "are never compared"
+    ]
+    scale_continue_accept = pin_problems(
+        SCALE_TRY_CONTINUE_ACCEPT_SOURCE,
+        "scale_fixture.py",
+        VALID_DECOMPOSITION_SOURCE,
+        "decomposition_fixture.py",
+    )
+    assert scale_continue_accept == []
     scale_setdefault = pin_problems(
         SCALE_PYTESTMARK_SETDEFAULT_SOURCE,
         "scale_fixture.py",
@@ -11385,6 +11789,9 @@ def test_pin_tables_distinguish_their_cases():
         OWNER_TRY_GETATTR_ERRORS_ROWS_SOURCE,
         OWNER_TRY_IFEXP_ERRORS_ROWS_SOURCE,
         OWNER_SUPPRESS_SUBSCRIPT_ROWS_SOURCE,
+        OWNER_MODULE_ALIAS_SUPPRESS_ROWS_SOURCE,
+        OWNER_LOCAL_ALIAS_SUPPRESS_ROWS_SOURCE,
+        OWNER_IMPORT_ALIAS_SUPPRESS_ROWS_SOURCE,
     ):
         swallowed_rows = pin_problems(
             VALID_SCALE_SOURCE,
@@ -11404,6 +11811,7 @@ def test_pin_tables_distinguish_their_cases():
     for source in (
         OWNER_TRY_VALUE_ERROR_ROWS_CONTROL_SOURCE,
         OWNER_PYTEST_RAISES_VALUE_ERROR_CONTROL_SOURCE,
+        OWNER_VALUE_ERROR_ALIAS_SUPPRESS_ROWS_SOURCE,
         OWNER_OPEN_CONTROL_SOURCE,
         OWNER_PATCH_CONTROL_SOURCE,
         OWNER_MARK_STATEMENT_ACCEPT_SOURCE,
@@ -11430,6 +11838,7 @@ def test_pin_tables_distinguish_their_cases():
     for source in (
         SWALLOWED_READ_TOTAL_SOURCE,
         SWALLOWED_READ_TOTAL_SUPPRESS_SOURCE,
+        SCALE_MODULE_ALIAS_SUPPRESS_TOTAL_SOURCE,
     ):
         swallowed_read_total = pin_problems(
             source,
@@ -11485,6 +11894,39 @@ def test_pin_tables_distinguish_their_cases():
         "decomposition_fixture.py",
     )
     assert live_value_error_total == []
+    live_value_error_alias_total = pin_problems(
+        SCALE_VALUE_ERROR_ALIAS_SUPPRESS_TOTAL_SOURCE,
+        "scale_fixture.py",
+        VALID_DECOMPOSITION_SOURCE,
+        "decomposition_fixture.py",
+    )
+    assert live_value_error_alias_total == []
+
+    # A scale total under a dynamic `if` or in a may-not-run loop body is not a
+    # pin, because the scale reader accepts no presence guard. A statically
+    # folded branch and a plain total are still pins.
+    for source in (
+        SCALE_DYNAMIC_IF_TOTAL_SOURCE,
+        SCALE_FOR_BODY_TOTAL_SOURCE,
+    ):
+        dynamic_total = pin_problems(
+            source,
+            "scale_fixture.py",
+            VALID_DECOMPOSITION_SOURCE,
+            "decomposition_fixture.py",
+        )
+        assert dynamic_total == [swallowed_read_total_message]
+    for source in (
+        VALID_SCALE_SOURCE,
+        SCALE_STATIC_BRANCH_TOTAL_SOURCE,
+    ):
+        static_total = pin_problems(
+            source,
+            "scale_fixture.py",
+            VALID_DECOMPOSITION_SOURCE,
+            "decomposition_fixture.py",
+        )
+        assert static_total == []
     assert pin_problems(
         VALID_SCALE_SOURCE,
         "scale_fixture.py",
