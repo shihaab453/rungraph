@@ -1360,11 +1360,13 @@ OWNER_ASYNC_WITH_ROWS_SOURCE = (
     )
 )
 
-# A sync context with no argument has no value to classify, and its `__exit__`
-# may return true, so both the zero-argument call and the bare instance name
-# refuse the rows assert. An unresolved zero-argument factory is the same
-# unreadable manager. `open(path)` and `contextlib.suppress(ValueError)` keep
-# their argument, so the current reading accepts them.
+# A sync context is safe only as a call to an unshadowed builtin `open` or as
+# a known `suppress` or `raises` call whose arguments are known non-catchers.
+# A bare name, a zero-argument call, an attribute, a subscript, a conditional,
+# a possible suppressor call and any other expression may return true from
+# `__exit__`, so each refuses the rows assert. The cost is a false rejection of
+# a benign manager such as `mock.patch("f")`; the accepted rewrite is to open
+# the manager outside the rows assert.
 OWNER_SYNC_QUIET_CALL_ROWS_SOURCE = (
     "class Quiet:\n"
     "    def __enter__(self):\n"
@@ -1395,6 +1397,60 @@ OWNER_SYNC_QUIET_NAME_ROWS_SOURCE = (
 OWNER_SYNC_MANAGER_CALL_ROWS_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
     '    assert head.counts["projection_rows"] == 8',
     '    with manager():\n'
+    '        assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_SYNC_ATTRIBUTE_ROWS_SOURCE = (
+    "class Quiet:\n"
+    "    def __enter__(self):\n"
+    "        return self\n"
+    "    def __exit__(self, *exc):\n"
+    "        return True\n"
+    "class Holder:\n"
+    "    manager = Quiet()\n"
+    "obj = Holder()\n"
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        '    assert head.counts["projection_rows"] == 8',
+        '    with obj.manager:\n'
+        '        assert head.counts["projection_rows"] == 8',
+        1,
+    )
+)
+OWNER_SYNC_SUBSCRIPT_ROWS_SOURCE = (
+    "class Quiet:\n"
+    "    def __enter__(self):\n"
+    "        return self\n"
+    "    def __exit__(self, *exc):\n"
+    "        return True\n"
+    "managers = [Quiet()]\n"
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        '    assert head.counts["projection_rows"] == 8',
+        '    with managers[0]:\n'
+        '        assert head.counts["projection_rows"] == 8',
+        1,
+    )
+)
+OWNER_SYNC_CONDITIONAL_ROWS_SOURCE = (
+    "class Quiet:\n"
+    "    def __enter__(self):\n"
+    "        return self\n"
+    "    def __exit__(self, *exc):\n"
+    "        return True\n"
+    "a = Quiet()\n"
+    "b = Quiet()\n"
+    "flag = True\n"
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        '    assert head.counts["projection_rows"] == 8',
+        '    with a if flag else b:\n'
+        '        assert head.counts["projection_rows"] == 8',
+        1,
+    )
+)
+# A possible suppressor whose keyword argument is a non-catcher still leaves
+# the callee's exit behavior undecided, so it is refused.
+OWNER_SYNC_KEYWORD_CALL_ROWS_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    "    with manager(kind='x'):\n"
     '        assert head.counts["projection_rows"] == 8',
     1,
 )
@@ -2932,6 +2988,11 @@ OWNER_OPEN_CONTROL_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
     '        assert head.counts["projection_rows"] == 8',
     1,
 )
+# `with mock.patch("__name__"):` around a real rows assert is now refused: the
+# call target is not a known suppress or raises call, so its exit behavior is
+# undecided even though its argument is a string. Recognizing the patch
+# factories is not attempted, so the false rejection is a named cost, pinned
+# here so a change to it is deliberate.
 OWNER_PATCH_CONTROL_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
     '    assert head.counts["projection_rows"] == 8',
     '    with mock.patch("__name__"):\n'
@@ -9062,6 +9123,19 @@ class _CatcherAliases:
             return True
         return not hasattr(builtins, name)
 
+    def known_suppressor(self, name: str) -> bool:
+        """True when a name is a known `suppress` or `raises` call target.
+
+        The bare names and the module or local suppressor alias sets are
+        known. A name this reader cannot resolve is not, because it may be any
+        callable, so a call through it stays a possible catcher.
+        """
+        return (
+            name in {"suppress", "raises"}
+            or name in self._module_suppressors
+            or name in self._local_suppressors
+        )
+
     def resolve(self, name: str, line: int) -> bool | None:
         """The alias value this use sees, or None when it is unknown.
 
@@ -9671,6 +9745,28 @@ def _suppressor_call(
     return isinstance(node.func, ast.Name) and node.func.id in {"suppress", "raises"}
 
 
+def _known_suppressor_call(
+    node: ast.AST, aliases: _CatcherAliases | None = None
+) -> bool:
+    """True when the call target is a known `suppress` or `raises` call target.
+
+    Only an attribute spelled `suppress` or `raises`, the bare name, and a name
+    in the module or local suppressor alias set are known. Unlike
+    `_suppressor_call`, an unresolved name, a parameter, a star import binding
+    and another attribute are not known, because they may be any callable.
+    """
+    if not isinstance(node, ast.Call):
+        return False
+    func = node.func
+    if isinstance(func, ast.Attribute):
+        return func.attr in {"suppress", "raises"}
+    if isinstance(func, ast.Name):
+        if aliases is not None:
+            return aliases.known_suppressor(func.id)
+        return func.id in {"suppress", "raises"}
+    return False
+
+
 def _context_catches_assertion_error(
     node: ast.AST | None,
     aliases: _CatcherAliases | None = None,
@@ -9763,17 +9859,28 @@ def _sync_context_may_swallow(
 ) -> bool:
     """True for a sync `with` item whose manager may swallow an assert failure.
 
-    A bare name or a call with no positional and no keyword argument has no
-    value to classify, and the manager it names may return true from
-    `__exit__`, so both fail closed. A suppress or raises call is read through
-    `_suppresses_assertion_error`, and a call with an argument keeps that
-    answer, so a benign `open(path)` stays a pin.
+    A sync context is safe only in two cases: a call to an unshadowed builtin
+    `open`, or a known `suppress` or `raises` call whose arguments are known
+    non-catchers. A shadowed `open` fails closed because a module or local
+    binding can replace it with a suppressor.
+
+    Every other item is a possible catcher: a bare name, a zero-argument call,
+    an attribute, a subscript, a conditional, a call to a possible suppressor
+    whose argument does not decide the exit behavior, and any other
+    expression. That refuses a benign `with tempfile.TemporaryDirectory():`,
+    `with warnings.catch_warnings():`, `with nullcontext():`, `with obj.lock:`
+    and `with mock.patch("f"):` around a real rows assert; the accepted rewrite
+    is to open the manager outside the rows assert.
     """
-    if isinstance(node, ast.Name):
-        return True
-    if isinstance(node, ast.Call) and not node.args and not node.keywords:
-        return True
-    return _suppresses_assertion_error(node, aliases)
+    if isinstance(node, ast.Call):
+        func = node.func
+        if isinstance(func, ast.Name) and func.id == "open":
+            return aliases is None or aliases.suppresses(func)
+        if not node.args and not node.keywords:
+            return True
+        if _known_suppressor_call(node, aliases):
+            return _suppresses_assertion_error(node, aliases)
+    return True
 
 
 def _swallowed_asserts(
@@ -9792,15 +9899,16 @@ def _swallowed_asserts(
     exit; that refuses a benign async context around a real pin, which is a
     named limit.
 
-    A sync `with` is a possible catcher when its context expression is a bare
-    name, a call with no positional and no keyword argument, or a suppress or
-    raises call whose argument may catch `AssertionError`. A bare name and a
-    no-argument call have no value to resolve, so both fail closed. That
-    refuses a benign zero-argument context such as
-    `tempfile.TemporaryDirectory()` around a real rows assert, and the accepted
-    rewrite is to open the manager outside the rows assert. The async rule is
-    not generalised to every sync context: a call with an argument keeps its
-    current reading, so `with contextlib.suppress(ValueError):` and
+    A sync `with` is safe only in two cases: a call to an unshadowed builtin
+    `open`, or a known `suppress` or `raises` call whose arguments are known
+    non-catchers. Every other item is a possible catcher: a bare name, a
+    zero-argument call, an attribute, a subscript, a conditional, a call to a
+    possible suppressor whose argument does not decide the exit behavior, and
+    any other expression. That refuses a benign
+    `with tempfile.TemporaryDirectory():`, `with warnings.catch_warnings():`,
+    `with nullcontext():`, `with obj.lock:` and `with mock.patch("f"):` around
+    a real rows assert; the accepted rewrite is to open the manager outside the
+    rows assert. `with contextlib.suppress(ValueError):` and
     `with open(path):` stay pins.
     """
     swallowed: set[int] = set()
@@ -14212,9 +14320,14 @@ def test_pin_tables_distinguish_their_cases():
         OWNER_SYNC_QUIET_CALL_ROWS_SOURCE,
         OWNER_SYNC_QUIET_NAME_ROWS_SOURCE,
         OWNER_SYNC_MANAGER_CALL_ROWS_SOURCE,
+        OWNER_SYNC_ATTRIBUTE_ROWS_SOURCE,
+        OWNER_SYNC_SUBSCRIPT_ROWS_SOURCE,
+        OWNER_SYNC_CONDITIONAL_ROWS_SOURCE,
+        OWNER_SYNC_KEYWORD_CALL_ROWS_SOURCE,
         OWNER_TRY_ATTRIBUTE_CATCHER_ROWS_SOURCE,
         OWNER_SUPPRESS_ATTRIBUTE_CATCHER_ROWS_SOURCE,
         OWNER_PATCH_OBJECT_CONTROL_SOURCE,
+        OWNER_PATCH_CONTROL_SOURCE,
         OWNER_MODULE_FOR_TARGET_ROWS_SOURCE,
         OWNER_MODULE_WITH_TARGET_ROWS_SOURCE,
         OWNER_IMPORT_REBIND_ROWS_SOURCE,
@@ -14287,7 +14400,6 @@ def test_pin_tables_distinguish_their_cases():
         OWNER_SUPPRESS_ATTRIBUTE_VALUE_ERROR_CONTROL_SOURCE,
         OWNER_OPEN_CONTROL_SOURCE,
         OWNER_OPEN_PATH_CONTROL_SOURCE,
-        OWNER_PATCH_CONTROL_SOURCE,
         OWNER_MARK_STATEMENT_ACCEPT_SOURCE,
         OWNER_CONTROL_ROW_PRESENCE_ROWS_SOURCE,
         OWNER_TUPLE_SCENARIOS_PRESENCE_ROWS_SOURCE,
