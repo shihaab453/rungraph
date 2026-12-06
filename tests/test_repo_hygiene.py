@@ -1812,6 +1812,79 @@ SCALE_PARAMETER_SUPPRESSOR_TOTAL_SOURCE = (
     )
 )
 
+# A builtin name is safe only when nothing binds it and there is no star import.
+# A parameter, a match capture or a star import can make a builtin a suppressor.
+OWNER_BUILTIN_PARAMETER_SUPPRESSOR_ROWS_SOURCE = (
+    "from errs import ERR\n"
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        'def test_rows(head, base, scenario):',
+        'def test_rows(head, base, scenario, input):',
+        1,
+    ).replace(
+        '    assert head.counts["projection_rows"] == 8',
+        '    with input(ERR):\n'
+        '        assert head.counts["projection_rows"] == 8',
+        1,
+    )
+)
+OWNER_BUILTIN_PARAMETER_DEFAULT_SUPPRESSOR_ROWS_SOURCE = (
+    "from errs import ERR\n"
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        'def test_rows(head, base, scenario):',
+        'def test_rows(head, base, scenario, vars=contextlib.suppress):',
+        1,
+    ).replace(
+        '    assert head.counts["projection_rows"] == 8',
+        '    with vars(ERR):\n'
+        '        assert head.counts["projection_rows"] == 8',
+        1,
+    )
+)
+OWNER_STAR_IMPORT_BUILTIN_SUPPRESSOR_ROWS_SOURCE = (
+    "from errs import ERR\n"
+    "from helpers import *\n"
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        '    assert head.counts["projection_rows"] == 8',
+        '    with print(ERR):\n'
+        '        assert head.counts["projection_rows"] == 8',
+        1,
+    )
+)
+OWNER_MODULE_MATCH_BUILTIN_SUPPRESSOR_ROWS_SOURCE = (
+    "from errs import ERR\n"
+    "match contextlib.suppress:\n"
+    "    case print:\n"
+    "        pass\n"
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        '    assert head.counts["projection_rows"] == 8',
+        '    with print(ERR):\n'
+        '        assert head.counts["projection_rows"] == 8',
+        1,
+    )
+)
+OWNER_LOCAL_MATCH_BUILTIN_SUPPRESSOR_ROWS_SOURCE = (
+    "from errs import ERR\n"
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        '    assert head.counts["projection_rows"] == 8',
+        '    match contextlib.suppress:\n'
+        '        case print:\n'
+        '            pass\n'
+        '    with print(ERR):\n'
+        '        assert head.counts["projection_rows"] == 8',
+        1,
+    )
+)
+SCALE_STAR_IMPORT_BUILTIN_SUPPRESSOR_TOTAL_SOURCE = (
+    "from errs import ERR\n"
+    "from helpers import *\n"
+    + VALID_SCALE_SOURCE.replace(
+        '    assert facts["read_member_manifest"] == 750',
+        '    with print(ERR):\n'
+        '        assert facts["read_member_manifest"] == 750',
+        1,
+    )
+)
+
 # The scale reader shares the catcher classifier and now runs the dynamic
 # filter with no accepted presence guard, so an aliased suppress and a total
 # under a dynamic `if` or a may-not-run loop body do not pin the total.
@@ -7971,6 +8044,8 @@ def _own_bound_names(
             names.add(node.name)
         elif isinstance(node, (ast.MatchAs, ast.MatchStar)) and node.name:
             names.add(node.name)
+        elif isinstance(node, ast.MatchMapping) and node.rest:
+            names.add(node.rest)
         elif isinstance(node, (ast.Import, ast.ImportFrom)):
             for alias in node.names:
                 names.add(alias.asname or alias.name.split(".")[0])
@@ -8354,6 +8429,9 @@ class _CatcherAliases:
         local_suppressors: set[str] | None = None,
         module_unknown: set[str] | None = None,
         local_unknown: set[str] | None = None,
+        module_shadowed: frozenset[str] | None = None,
+        local_shadowed: frozenset[str] | None = None,
+        star_import: bool = False,
     ) -> None:
         self._module = module
         self._local = local if local is not None else {}
@@ -8370,6 +8448,13 @@ class _CatcherAliases:
         self._local_unknown = (
             local_unknown if local_unknown is not None else set()
         )
+        self._module_shadowed = (
+            module_shadowed if module_shadowed is not None else frozenset()
+        )
+        self._local_shadowed = (
+            local_shadowed if local_shadowed is not None else frozenset()
+        )
+        self._star_import = star_import
 
     def bound(self, name: str) -> bool:
         """True when the name has any local or module binding."""
@@ -8385,8 +8470,10 @@ class _CatcherAliases:
         A known alias is a suppressor. A name bound in this scope, including a
         parameter, an import or a local store, may be a suppressor, and so may
         a name this reader cannot resolve, because a star import can bind it.
-        An unresolved argument in such a call fails closed. A builtin name that
-        is not bound here is not a suppressor, which keeps `open(...)` and
+        An unresolved argument in such a call fails closed. A builtin name is
+        safe only when no module or local form binds it and the module has no
+        star import; otherwise a builtin can be shadowed by a suppressor, so it
+        is a possible one. An unshadowed builtin keeps `open(...)` and
         `mock.patch(...)` as controls. An attribute or computed call target may
         be a suppressor too; a known non-catcher argument still accepts.
         """
@@ -8399,9 +8486,13 @@ class _CatcherAliases:
             return True
         if name in self._local_suppressors or name in self._local_unknown:
             return True
-        if name in self._local_names:
+        if name in self._local_names or name in self._local_shadowed:
             return True
         if name in self._module_suppressors or name in self._module_unknown:
+            return True
+        if name in self._module_shadowed:
+            return True
+        if self._star_import:
             return True
         return not hasattr(builtins, name)
 
@@ -8432,6 +8523,51 @@ def _assignment_targets_and_value(
     if isinstance(node.target, ast.Name) and node.value is not None:
         return [node.target.id], node.value
     return [], None
+
+
+def _module_scope_names(tree: ast.Module) -> tuple[frozenset[str], bool]:
+    """Every name bound at module scope and whether a star import is present.
+
+    A module-level def, class, import, store, `except ... as` or match capture
+    binds the name; a nested scope body does not. A star import can bind any
+    name, so a builtin is not safe when one is present.
+    """
+    names: set[str] = set()
+    star = False
+    for node in tree.body:
+        stack = [node]
+        while stack:
+            current = stack.pop()
+            if isinstance(current, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                names.add(current.name)
+                continue
+            if isinstance(current, ast.Lambda):
+                continue
+            if isinstance(
+                current, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
+            ):
+                continue
+            if isinstance(current, ast.Import):
+                for alias in current.names:
+                    names.add(alias.asname or alias.name.split(".")[0])
+            elif isinstance(current, ast.ImportFrom):
+                for alias in current.names:
+                    if alias.name == "*":
+                        star = True
+                    else:
+                        names.add(alias.asname or alias.name)
+            elif isinstance(current, ast.Name) and isinstance(
+                current.ctx, (ast.Store, ast.Del)
+            ):
+                names.add(current.id)
+            elif isinstance(current, ast.ExceptHandler) and current.name:
+                names.add(current.name)
+            elif isinstance(current, (ast.MatchAs, ast.MatchStar)) and current.name:
+                names.add(current.name)
+            elif isinstance(current, ast.MatchMapping) and current.rest:
+                names.add(current.rest)
+            stack.extend(ast.iter_child_nodes(current))
+    return frozenset(names), star
 
 
 def _suppressor_alias_nodes(roots: list[ast.AST]) -> list[ast.AST]:
@@ -8835,12 +8971,17 @@ def _catcher_aliases(
         _suppressor_alias_nodes([tree])
     )
     module_unknown = _unknown_suppressor_names([tree])
+    module_shadowed, star_import = (
+        _module_scope_names(tree) if isinstance(tree, ast.Module) else (frozenset(), False)
+    )
     module_bindings: dict[str, list[tuple[int, bool | None]]] = {}
     builtins_names: set[str] = {"builtins"}
     module_scope = _CatcherAliases(
         module_bindings,
         module_suppressors=module_suppressors,
         module_unknown=module_unknown,
+        module_shadowed=module_shadowed,
+        star_import=star_import,
     )
     for statement in sorted(
         statements, key=lambda node: (node.lineno, node.col_offset)
@@ -8876,6 +9017,7 @@ def _catcher_aliases(
         _suppressor_alias_nodes(function.body)
     )
     local_unknown = _unknown_suppressor_names(function.body)
+    local_shadowed = _own_bound_names(function)
     local_scope = _CatcherAliases(
         module_bindings,
         local_bindings,
@@ -8884,6 +9026,9 @@ def _catcher_aliases(
         local_suppressors,
         module_unknown,
         local_unknown,
+        module_shadowed,
+        local_shadowed,
+        star_import,
     )
     for node in local_nodes:
         if isinstance(node, (ast.Import, ast.ImportFrom)):
@@ -13321,6 +13466,11 @@ def test_pin_tables_distinguish_their_cases():
         OWNER_MATCH_BIND_SUPPRESSOR_ROWS_SOURCE,
         OWNER_ATTRIBUTE_CALL_SUPPRESSOR_ROWS_SOURCE,
         OWNER_SUBSCRIPT_CALL_SUPPRESSOR_ROWS_SOURCE,
+        OWNER_BUILTIN_PARAMETER_SUPPRESSOR_ROWS_SOURCE,
+        OWNER_BUILTIN_PARAMETER_DEFAULT_SUPPRESSOR_ROWS_SOURCE,
+        OWNER_STAR_IMPORT_BUILTIN_SUPPRESSOR_ROWS_SOURCE,
+        OWNER_MODULE_MATCH_BUILTIN_SUPPRESSOR_ROWS_SOURCE,
+        OWNER_LOCAL_MATCH_BUILTIN_SUPPRESSOR_ROWS_SOURCE,
     ):
         swallowed_rows = pin_problems(
             VALID_SCALE_SOURCE,
@@ -13375,6 +13525,7 @@ def test_pin_tables_distinguish_their_cases():
         SCALE_MODULE_ALIAS_LATE_CATCHER_TOTAL_SOURCE,
         SCALE_RENAMED_SUPPRESSOR_IMPORTED_CATCHER_TOTAL_SOURCE,
         SCALE_PARAMETER_SUPPRESSOR_TOTAL_SOURCE,
+        SCALE_STAR_IMPORT_BUILTIN_SUPPRESSOR_TOTAL_SOURCE,
     ):
         swallowed_read_total = pin_problems(
             source,
