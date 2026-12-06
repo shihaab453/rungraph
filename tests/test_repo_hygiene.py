@@ -3626,6 +3626,26 @@ Scenario(
 )
 '''
 
+# An empty slice binds no row at all, so its reason names the empty table
+# rather than the dropped control row.
+OWNER_EMPTY_SLICE_SCENARIOS_SOURCE = '''
+@pytest.mark.parametrize("scenario", SCENARIOS[:0])
+def test_rows(head, base, scenario):
+    assert head.counts["projection_calls"] == scenario.head_projections
+    assert head.counts["projection_rows"] == 8
+
+
+Scenario(
+    "report-baseline-edge-four-object",
+    fixture,
+    command,
+    1,
+    "report-baseline",
+    head_projections=2,
+    head_projection_rows=8,
+)
+'''
+
 # An indirect table passes request names, not the rows, so it is not the
 # SCENARIOS binding either. The list and string forms are indirect too, and a
 # keyword that is not the literal `False` must not be read as direct.
@@ -7529,6 +7549,73 @@ def _parametrized_over_scenarios(
     return False
 
 
+def _scenarios_slice_reason(
+    function: ast.FunctionDef | ast.AsyncFunctionDef,
+) -> str | None:
+    """Name a literal `SCENARIOS[:N]` table, or None for any other shape.
+
+    The guard refuses every slice by reading the shape, so the bound has to be
+    read for the reason to say anything. A bound of 36 drops the four-object
+    control row, while a bound of 0 runs no row at all. A computed bound, a
+    start or a step, and an indirect keyword keep the generic message.
+    """
+    for decorator in _parametrize_calls(function):
+        if any(keyword.arg is None for keyword in decorator.keywords):
+            continue
+        if any(
+            keyword.arg == "indirect"
+            and not (
+                isinstance(keyword.value, ast.Constant)
+                and keyword.value.value is False
+            )
+            for keyword in decorator.keywords
+        ):
+            continue
+        if len(decorator.args) >= 3 and not (
+            isinstance(decorator.args[2], ast.Constant)
+            and decorator.args[2].value is False
+        ):
+            continue
+        if len(decorator.args) >= 2:
+            argvalues = decorator.args[1]
+        else:
+            argvalues = next(
+                (
+                    keyword.value
+                    for keyword in decorator.keywords
+                    if keyword.arg == "argvalues"
+                ),
+                None,
+            )
+        if not (
+            isinstance(argvalues, ast.Subscript)
+            and isinstance(argvalues.value, ast.Name)
+            and argvalues.value.id == "SCENARIOS"
+        ):
+            continue
+        index = argvalues.slice
+        if not (
+            isinstance(index, ast.Slice)
+            and index.lower is None
+            and index.step is None
+        ):
+            continue
+        bound = index.upper
+        if not (
+            isinstance(bound, ast.Constant)
+            and isinstance(bound.value, int)
+            and not isinstance(bound.value, bool)
+        ):
+            continue
+        if bound.value == 0:
+            return "is an empty slice SCENARIOS[:0], so no row runs in the owner"
+        return (
+            f"uses the slice SCENARIOS[:{bound.value}], which drops the control "
+            f"row, so the control row never runs in the owner"
+        )
+    return None
+
+
 ASSERTION_ERROR_NAMES = frozenset({"AssertionError", "Exception", "BaseException"})
 NON_ASSERTION_EXCEPTIONS = frozenset(
     {
@@ -10344,11 +10431,18 @@ def pin_problems(
                 f"projection_rows; a second test cannot lend its key"
             )
         if not _parametrized_over_scenarios(owner):
-            problems.append(
-                f"{decomposition_path}: {owner.name} asserts the scenario "
-                f"projection_calls but its parametrize table does not reference "
-                f"SCENARIOS, so the control row never runs in the owner"
-            )
+            reason = _scenarios_slice_reason(owner)
+            if reason is not None:
+                problems.append(
+                    f"{decomposition_path}: {owner.name} asserts the scenario "
+                    f"projection_calls but its parametrize table {reason}"
+                )
+            else:
+                problems.append(
+                    f"{decomposition_path}: {owner.name} asserts the scenario "
+                    f"projection_calls but its parametrize table does not reference "
+                    f"SCENARIOS, so the control row never runs in the owner"
+                )
 
     controls = _scenario_calls(decomposition_tree, "report-baseline-edge-four-object")
     if len(controls) > 1:
@@ -12389,11 +12483,38 @@ def test_pin_tables_distinguish_their_cases():
     )
     assert literal_calls == []
 
-    # A slice, an indirect table and any other token shape is not the binding.
+    # A literal slice bound is named in the reason: the bound drops the control
+    # row, and an empty slice runs no row at all. Both stay refused, and the
+    # two messages differ, so the bound cannot be changed unnoticed.
+    sliced = pin_problems(
+        VALID_SCALE_SOURCE,
+        "scale_fixture.py",
+        OWNER_SLICED_SCENARIOS_SOURCE,
+        "decomposition_fixture.py",
+    )
+    assert sliced == [
+        f"decomposition_fixture.py: test_rows asserts the scenario projection_calls "
+        f"but its parametrize table uses the slice SCENARIOS[:{36}], which drops the "
+        f"control row, so the control row never runs in the owner"
+    ]
+
+    empty_slice = pin_problems(
+        VALID_SCALE_SOURCE,
+        "scale_fixture.py",
+        OWNER_EMPTY_SLICE_SCENARIOS_SOURCE,
+        "decomposition_fixture.py",
+    )
+    assert empty_slice == [
+        "decomposition_fixture.py: test_rows asserts the scenario projection_calls "
+        "but its parametrize table is an empty slice SCENARIOS[:0], so no row runs "
+        "in the owner"
+    ]
+    assert sliced != empty_slice
+
+    # An indirect table and any other token shape is not the binding.
     # Every indirect form must be rejected like `indirect=True`, including the
     # positional third argument and a `**mapping` that can hide the keyword.
     for source in (
-        OWNER_SLICED_SCENARIOS_SOURCE,
         OWNER_INDIRECT_SOURCE,
         OWNER_INDIRECT_LIST_SOURCE,
         OWNER_INDIRECT_STRING_SOURCE,
