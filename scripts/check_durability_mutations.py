@@ -3,8 +3,18 @@
 
 The class 10 fix made the refresh fixture load-bearing, but its proof used to be
 mutations run by hand. This harness runs the focused test unmutated, then each
-of nine single textual mutations, requires every one to fail, and restores the
-file byte for byte. A surviving mutation or a missing anchor turns the job red.
+of nine single textual mutations, and requires every one to fail for the reason
+the fixture pins: exit code 1, an ``AssertionError`` in the output, and a
+failure line in ``tests/test_docs_contract.py``. Anything else is a harness
+failure, reported as ``bites for the wrong reason`` with exit 2, so a syntax
+error or a ``NameError`` cannot pass as a bite. A surviving mutation prints
+``PASSES`` and turns the job red.
+
+Bytecode writing is disabled for every run, so a same-size source mutation
+cannot be masked by a stale timestamp ``.pyc``. Each file is restored byte for
+byte after its run, a ``SIGTERM`` handler restores the active file and exits 2
+if the harness is interrupted mid-mutation, and a missing anchor also fails the
+job.
 """
 
 from __future__ import annotations
@@ -12,6 +22,7 @@ from __future__ import annotations
 import argparse
 import os
 import re
+import signal
 import subprocess
 import sys
 import textwrap
@@ -61,11 +72,11 @@ MUTATIONS = (
     ),
     ("test: expected_before is zero", TEST, 12, BEFORE, "expected_before = 0"),
     (
-        "test: expected_before is the page count so far",
+        "test: expected_before is one",
         TEST,
         12,
         BEFORE,
-        "expected_before = len(module.COUNT_PAGES[:index])",
+        "expected_before = 1",
     ),
     (
         "source: directory fsyncs run after the last replace", SOURCE, 8,
@@ -91,7 +102,7 @@ MUTATIONS = (
         """,
     ),
     (
-        "source: each parent directory is fsynced at most once", SOURCE, 12,
+        "source: a repeated directory fsync is skipped", SOURCE, 12,
         FSYNC,
         """\
         seen = {entry[0].parent for entry in replaced[:-1]}
@@ -110,8 +121,36 @@ MUTATIONS = (
 )
 
 
+_ACTIVE_PATH: Path | None = None
+_ACTIVE_ORIGINAL: bytes | None = None
+
+
 class HarnessError(RuntimeError):
     """A mutation anchor is missing, or the file could not be restored."""
+
+
+def _clear_active() -> None:
+    global _ACTIVE_PATH, _ACTIVE_ORIGINAL
+    _ACTIVE_PATH = None
+    _ACTIVE_ORIGINAL = None
+
+
+def _restore_active() -> Path | None:
+    path, original = _ACTIVE_PATH, _ACTIVE_ORIGINAL
+    if path is None or original is None:
+        return None
+    path.write_bytes(original)
+    _clear_active()
+    return path
+
+
+def _on_sigterm(signum: int, frame: object) -> None:
+    path = _restore_active()
+    if path is None:
+        print("FAIL: terminated with no active mutation")
+    else:
+        print(f"FAIL: terminated during a mutation; restored {path} byte for byte")
+    raise SystemExit(2)
 
 
 def _block(text: str, indent: int) -> str:
@@ -127,7 +166,10 @@ def _run(interpreter: str) -> subprocess.CompletedProcess[str]:
     source = str(REPO_ROOT / "src")
     existing = os.environ.get("PYTHONPATH")
     environment = os.environ | {
-        "PYTHONPATH": os.pathsep.join(filter(None, (source, existing)))
+        "PYTHONPATH": os.pathsep.join(filter(None, (source, existing))),
+        # A timestamp ``.pyc`` from an earlier run must not stand in for the
+        # mutated source, or a same-size mutation can survive or false-bite.
+        "PYTHONDONTWRITEBYTECODE": "1",
     }
     return subprocess.run(
         [interpreter, "-m", "pytest", FOCUSED_TEST, "-q", "-p", "no:cacheprovider"],
@@ -154,14 +196,17 @@ def _mutate(mutation, interpreter: str) -> subprocess.CompletedProcess[str]:
     updated = text.replace(old, new, 1)
     if updated == text:
         raise HarnessError(f"{label}: replacement did not change {relative}")
+    global _ACTIVE_PATH, _ACTIVE_ORIGINAL
     try:
         written = updated.encode("utf-8")
+        _ACTIVE_PATH, _ACTIVE_ORIGINAL = path, original
         path.write_bytes(written)
         if path.read_bytes() != written:
             raise HarnessError(f"{label}: {relative} did not take the mutation")
         return _run(interpreter)
     finally:
         path.write_bytes(original)
+        _clear_active()
         if path.read_bytes() != original:
             raise HarnessError(f"{label}: could not restore {relative} byte for byte")
 
@@ -173,6 +218,7 @@ def main(argv: list[str] | None = None) -> int:
     if os.name != "posix":
         print("FAIL: the durability mutation harness is POSIX-only")
         return 2
+    signal.signal(signal.SIGTERM, _on_sigterm)
     baseline = _run(arguments.pytest)
     if baseline.returncode != 0:
         print("FAIL: the unmutated durability test is not green")
@@ -186,9 +232,14 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"{mutation[0]}: PASSES")
                 print(_tail(result))
                 return 1
-            lines = ASSERTION.findall(result.stdout + result.stderr)
-            where = f"tests/test_docs_contract.py:{lines[-1]}" if lines else "missing"
-            print(f"{mutation[0]}: bites ({where})")
+            output = result.stdout + result.stderr
+            lines = ASSERTION.findall(output)
+            line = lines[-1] if lines else None
+            if result.returncode != 1 or line is None or "AssertionError" not in output:
+                print(f"{mutation[0]}: bites for the wrong reason")
+                print(_tail(result))
+                return 2
+            print(f"{mutation[0]}: bites (tests/test_docs_contract.py:{line})")
     except (HarnessError, OSError, subprocess.SubprocessError) as error:
         print(f"FAIL: {error}")
         return 2
