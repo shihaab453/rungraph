@@ -1225,6 +1225,105 @@ SCALE_MODULE_ALIAS_LATE_CATCHER_TOTAL_SOURCE = (
     + "\nERR = AssertionError\n"
 )
 
+# A renamed suppressor is still a suppressor: an import alias of `suppress`
+# makes `quiet(ERR)` a suppressor call, so an unresolved `ERR` fails closed on
+# the owner and scale sides.
+OWNER_RENAMED_SUPPRESSOR_IMPORTED_CATCHER_SOURCE = (
+    "from helpers import ERR\n"
+    "from contextlib import suppress as quiet\n"
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        '    assert head.counts["projection_rows"] == 8',
+        '    with quiet(ERR):\n'
+        '        assert head.counts["projection_rows"] == 8',
+        1,
+    )
+)
+SCALE_RENAMED_SUPPRESSOR_IMPORTED_CATCHER_TOTAL_SOURCE = (
+    "from helpers import ERR\n"
+    "from contextlib import suppress as quiet\n"
+    + VALID_SCALE_SOURCE.replace(
+        '    assert facts["read_member_manifest"] == 750',
+        '    with quiet(ERR):\n'
+        '        assert facts["read_member_manifest"] == 750',
+        1,
+    )
+)
+
+# A conditional, loop or with target rebind makes the name unknown, so an
+# earlier non-catcher classification does not survive.
+OWNER_MODULE_CONDITIONAL_CATCHER_ROWS_SOURCE = (
+    "ERR = ValueError\n"
+    "if FLAG:\n"
+    "    ERR = AssertionError\n"
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        '    assert head.counts["projection_rows"] == 8',
+        '    with contextlib.suppress(ERR):\n'
+        '        assert head.counts["projection_rows"] == 8',
+        1,
+    )
+)
+OWNER_MODULE_CONDITIONAL_NON_CATCHER_ROWS_SOURCE = (
+    "ERR = AssertionError\n"
+    "if FLAG:\n"
+    "    ERR = ValueError\n"
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        '    assert head.counts["projection_rows"] == 8',
+        '    with contextlib.suppress(ERR):\n'
+        '        assert head.counts["projection_rows"] == 8',
+        1,
+    )
+)
+OWNER_MODULE_FOR_TARGET_ROWS_SOURCE = (
+    "ERR = ValueError\n"
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        '    assert head.counts["projection_rows"] == 8',
+        '    for ERR in (AssertionError,):\n'
+        '        pass\n'
+        '    with contextlib.suppress(ERR):\n'
+        '        assert head.counts["projection_rows"] == 8',
+        1,
+    )
+)
+OWNER_MODULE_WITH_TARGET_ROWS_SOURCE = (
+    "ERR = ValueError\n"
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        '    assert head.counts["projection_rows"] == 8',
+        '    with manager() as ERR:\n'
+        '        pass\n'
+        '    with contextlib.suppress(ERR):\n'
+        '        assert head.counts["projection_rows"] == 8',
+        1,
+    )
+)
+
+# A non-builtins import that rebinds an earlier alias is unknown, so the older
+# classification does not survive.
+OWNER_IMPORT_REBIND_ROWS_SOURCE = (
+    "ERR = ValueError\n"
+    "from errs import ERR\n"
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        '    assert head.counts["projection_rows"] == 8',
+        '    with contextlib.suppress(ERR):\n'
+        '        assert head.counts["projection_rows"] == 8',
+        1,
+    )
+)
+
+# The rows receiver must be the same name the calls tie reads, and must not be
+# rebound between the two asserts.
+OWNER_ROWS_OTHER_RECEIVER_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    other = object()\n'
+    '    assert other.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_ROWS_HEAD_REBOUND_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    head = build_decoy()\n'
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+
 # The scale reader shares the catcher classifier and now runs the dynamic
 # filter with no accepted presence guard, so an aliased suppress and a total
 # under a dynamic `if` or a may-not-run loop body do not pin the total.
@@ -7390,20 +7489,19 @@ def _own_bound_names(
     return frozenset(names)
 
 
-def _counts_read_key(
+def _counts_read_receiver(
     node: ast.AST, bound_names: frozenset[str] = frozenset()
 ) -> str | None:
-    """The key of a read from `counts` on a name the owning test binds.
+    """The receiver name of a read from `counts` on a name the test binds.
 
     `_pin_key` names a mapping access by key alone, which also accepts a dict
     literal such as `{"projection_rows": 8}["projection_rows"]` and any other
     receiver. The owner's row pin must read the scenario counts mapping, so the
-    value must be a subscript or `.get` on `head.counts`, where `head` is bound
+    value must be a subscript or `.get` on `name.counts`, where `name` is bound
     in the owning test's own scope. An unbound name such as `other` and a
     module-level object are not bound there, so neither owns the row. A
     receiver reached through another attribute, such as `state.head.counts`, is
-    refused; only the direct `name.counts` form is read. The scale pins keep
-    reading `facts[...]` through `_pin_key`.
+    refused; only the direct `name.counts` form is read.
     """
     key = _pin_key(node)
     if key is None:
@@ -7415,8 +7513,24 @@ def _counts_read_key(
         and isinstance(receiver.value, ast.Name)
         and receiver.value.id in bound_names
     ):
-        return key
+        return receiver.value.id
     return None
+
+
+def _counts_read_key(
+    node: ast.AST, bound_names: frozenset[str] = frozenset()
+) -> str | None:
+    """The key of a read from `counts` on a name the owning test binds.
+
+    The row pin must read the scenario counts mapping through the same
+    receiver name the calls tie reads, and the reader proves only that the
+    name is bound there and not rebound between the two asserts. It does not
+    prove the name is the scenario head at runtime, which is a named limit.
+    The scale pins keep reading `facts[...]` through `_pin_key`.
+    """
+    if _counts_read_receiver(node, bound_names) is None:
+        return None
+    return _pin_key(node)
 
 
 def _asserted_keys(
@@ -7736,6 +7850,11 @@ class _CatcherAliases:
     name hides the module's binding for the whole function, so a use before the
     first local binding is unknown. An unknown value is a catcher only in a
     suppressor call.
+
+    A suppressor alias is a name imported from `suppress` or `raises` or
+    assigned one of those call targets, in the module or the function scope.
+    A call through such a name is read as a suppressor call, so an unresolved
+    argument in it fails closed.
     """
 
     def __init__(
@@ -7743,10 +7862,18 @@ class _CatcherAliases:
         module: dict[str, list[tuple[int, bool | None]]],
         local: dict[str, list[tuple[int, bool | None]]] | None = None,
         local_names: set[str] | None = None,
+        module_suppressors: set[str] | None = None,
+        local_suppressors: set[str] | None = None,
     ) -> None:
         self._module = module
         self._local = local if local is not None else {}
         self._local_names = local_names if local_names is not None else set()
+        self._module_suppressors = (
+            module_suppressors if module_suppressors is not None else set()
+        )
+        self._local_suppressors = (
+            local_suppressors if local_suppressors is not None else set()
+        )
 
     def bound(self, name: str) -> bool:
         """True when the name has any local or module binding."""
@@ -7754,6 +7881,16 @@ class _CatcherAliases:
             name in self._local_names
             or name in self._local
             or name in self._module
+        )
+
+    def suppresses(self, func: ast.AST) -> bool:
+        """True when a call target names a suppressor, directly or by alias."""
+        if isinstance(func, ast.Attribute):
+            return func.attr in {"suppress", "raises"}
+        return isinstance(func, ast.Name) and (
+            func.id in {"suppress", "raises"}
+            or func.id in self._module_suppressors
+            or func.id in self._local_suppressors
         )
 
     def resolve(self, name: str, line: int) -> bool | None:
@@ -7771,19 +7908,149 @@ class _CatcherAliases:
         return _alias_at(self._module.get(name, []), 1 << 60)
 
 
+def _assignment_targets_and_value(
+    node: ast.Assign | ast.AnnAssign,
+) -> tuple[list[str], ast.AST | None]:
+    """The plain-name targets and the value node of one assignment."""
+    if isinstance(node, ast.Assign):
+        return (
+            [target.id for target in node.targets if isinstance(target, ast.Name)],
+            node.value,
+        )
+    if isinstance(node.target, ast.Name) and node.value is not None:
+        return [node.target.id], node.value
+    return [], None
+
+
+def _suppressor_alias_names(nodes: list[ast.AST]) -> set[str]:
+    """Names bound to a `suppress` or `raises` call target in one scope.
+
+    A `from contextlib import suppress as quiet` or `from pytest import raises
+    as expect` import binds the alias directly. An assignment such as `quiet =
+    contextlib.suppress` binds it through an attribute, through the bare name,
+    or through another alias already read. An `import contextlib as c` needs no
+    entry: a call through `c.suppress` is an attribute call and already reads as
+    a suppressor.
+    """
+    names: set[str] = set()
+    ordered = sorted(
+        nodes,
+        key=lambda item: (
+            getattr(item, "lineno", 0),
+            getattr(item, "col_offset", 0),
+        ),
+    )
+    for node in ordered:
+        if isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                if alias.name in {"suppress", "raises"}:
+                    names.add(alias.asname or alias.name)
+            continue
+        if not isinstance(node, (ast.Assign, ast.AnnAssign)):
+            continue
+        targets, value = _assignment_targets_and_value(node)
+        if value is None:
+            continue
+        if isinstance(value, ast.Attribute):
+            is_suppressor = value.attr in {"suppress", "raises"}
+        elif isinstance(value, ast.Name):
+            is_suppressor = value.id in {"suppress", "raises"} or value.id in names
+        else:
+            is_suppressor = False
+        if is_suppressor:
+            names.update(targets)
+    return names
+
+
+def _guarded_binding_names(block: list[ast.stmt]) -> list[tuple[str, int]]:
+    """Name bindings an `if`, loop, `with`, `try`, handler or match can skip.
+
+    A binding inside one of those constructs may not run, or may run in only
+    one branch, so its value is not readable statically. Each binding is
+    reported with its line so it can be recorded as unknown there. A store in a
+    nested def, class, lambda or comprehension is a different scope and is
+    skipped.
+    """
+    guarded_nodes: tuple[type[ast.AST], ...] = (
+        ast.If,
+        ast.For,
+        ast.AsyncFor,
+        ast.While,
+        ast.With,
+        ast.AsyncWith,
+        ast.Try,
+    )
+    if hasattr(ast, "TryStar"):
+        guarded_nodes += (ast.TryStar,)
+    skip = NESTED_SCOPES + (
+        ast.ListComp,
+        ast.SetComp,
+        ast.DictComp,
+        ast.GeneratorExp,
+    )
+    found: list[tuple[str, int]] = []
+    stack: list[tuple[ast.AST, bool]] = [(node, False) for node in block]
+    while stack:
+        node, guarded = stack.pop()
+        if isinstance(node, skip):
+            continue
+        line = getattr(node, "lineno", 0)
+        if guarded:
+            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+                found.append((node.id, line))
+            elif isinstance(node, ast.ExceptHandler) and node.name:
+                found.append((node.name, line))
+            elif isinstance(node, (ast.MatchAs, ast.MatchStar)) and node.name:
+                found.append((node.name, line))
+        child_guarded = guarded or isinstance(node, guarded_nodes)
+        for child in ast.iter_child_nodes(node):
+            stack.append((child, child_guarded))
+    return found
+
+
+def _record_guarded_bindings(
+    block: list[ast.stmt],
+    bindings: dict[str, list[tuple[int, bool | None]]],
+) -> None:
+    """Record every conditional binding as unknown at its own line."""
+    for name, line in _guarded_binding_names(block):
+        _append_catcher_binding(bindings, name, line, None)
+
+
+def _sort_bindings(
+    bindings: dict[str, list[tuple[int, bool | None]]],
+) -> None:
+    """Order each name's bindings by line so the last one in effect wins."""
+    for entries in bindings.values():
+        entries.sort(key=lambda entry: entry[0])
+
+
 def _record_catcher_import(
     node: ast.Import | ast.ImportFrom,
     aliases: dict[str, list[tuple[int, bool | None]]],
     builtins_names: set[str],
     line: int,
 ) -> None:
-    """Record the catcher aliases and builtins module aliases one import binds."""
+    """Record the catcher aliases and builtins module aliases one import binds.
+
+    A non-builtins import that rebinds a name already carrying a catcher
+    classification is recorded as unknown, because the imported value cannot be
+    read here and the earlier classification must not survive.
+    """
     if isinstance(node, ast.Import):
         for alias in node.names:
             if alias.name == "builtins":
                 builtins_names.add(alias.asname or alias.name)
+                continue
+            name = alias.asname or alias.name.split(".")[0]
+            if name in aliases:
+                _append_catcher_binding(aliases, name, line, None)
         return
     if node.module != "builtins":
+        for alias in node.names:
+            name = alias.asname or alias.name
+            if name in aliases:
+                _append_catcher_binding(aliases, name, line, None)
         return
     for alias in node.names:
         name = alias.asname or alias.name
@@ -7879,14 +8146,29 @@ def _catcher_aliases(
     classification. A function-local binding hides the module's binding for the
     whole function, so a use before the first local binding is unknown. An
     assignment whose value cannot be classified is recorded as unknown when it
-    rebinds a name, so the earlier classification does not survive. A binding
-    through a tuple target, a conditional or a dynamic namespace write is still
-    not read, which is a named limit.
+    rebinds a name, so the earlier classification does not survive. An
+    assignment or target binding inside a conditional, loop, `with`, `try`,
+    `except ... as` or match capture is recorded as unknown at its line, because
+    the branch may not run. A non-builtins import that rebinds a name already
+    carrying a classification is unknown too. A binding through a tuple target
+    or a dynamic namespace write is still not read, which is a named limit.
     """
+    statements = tree.body if isinstance(tree, ast.Module) else []
+    module_scope_nodes = _own_scope_nodes(tree) if statements else []
+    module_suppressors = _suppressor_alias_names(
+        [
+            node
+            for node in module_scope_nodes
+            if isinstance(
+                node, (ast.Import, ast.ImportFrom, ast.Assign, ast.AnnAssign)
+            )
+        ]
+    )
     module_bindings: dict[str, list[tuple[int, bool | None]]] = {}
     builtins_names: set[str] = {"builtins"}
-    module_scope = _CatcherAliases(module_bindings)
-    statements = tree.body if isinstance(tree, ast.Module) else []
+    module_scope = _CatcherAliases(
+        module_bindings, module_suppressors=module_suppressors
+    )
     for statement in sorted(
         statements, key=lambda node: (node.lineno, node.col_offset)
     ):
@@ -7898,12 +8180,13 @@ def _catcher_aliases(
             _record_catcher_assignment(
                 statement, module_bindings, builtins_names, module_scope
             )
+    _record_guarded_bindings(statements, module_bindings)
+    _sort_bindings(module_bindings)
     if function is None:
         return module_scope
     local_bindings: dict[str, list[tuple[int, bool | None]]] = {}
     local_builtins = set(builtins_names)
     local_names = _local_catcher_names(function)
-    local_scope = _CatcherAliases(module_bindings, local_bindings, local_names)
     local_nodes = sorted(
         (
             node
@@ -7914,6 +8197,14 @@ def _catcher_aliases(
         ),
         key=lambda node: (node.lineno, node.col_offset),
     )
+    local_suppressors = _suppressor_alias_names(list(local_nodes))
+    local_scope = _CatcherAliases(
+        module_bindings,
+        local_bindings,
+        local_names,
+        module_suppressors,
+        local_suppressors,
+    )
     for node in local_nodes:
         if isinstance(node, (ast.Import, ast.ImportFrom)):
             _record_catcher_import(
@@ -7923,17 +8214,26 @@ def _catcher_aliases(
             _record_catcher_assignment(
                 node, local_bindings, local_builtins, local_scope
             )
+    _record_guarded_bindings(function.body, local_bindings)
+    _sort_bindings(local_bindings)
     return local_scope
 
 
-def _suppressor_call(node: ast.Call) -> bool:
-    """True when the call target is named `suppress` or `raises`.
+def _suppressor_call(
+    node: ast.Call, aliases: _CatcherAliases | None = None
+) -> bool:
+    """True when the call target is a suppress or raises call, direct or renamed.
 
     A bare name this guard cannot resolve is a possible exception alias only in
-    a call that is meant to suppress or expect an exception. That keeps
-    `open(__file__)` and `mock.patch("f")` as controls while failing closed for
-    `contextlib.suppress(ERR)` when `ERR` is bound elsewhere.
+    a call that is meant to suppress or expect an exception. A `from contextlib
+    import suppress as quiet` or `from pytest import raises as expect` import,
+    and an assignment such as `quiet = contextlib.suppress`, bind an alias whose
+    call is the same suppressor. That keeps `open(__file__)` and
+    `mock.patch("f")` as controls while failing closed for `quiet(ERR)` when
+    `ERR` is bound elsewhere.
     """
+    if aliases is not None:
+        return aliases.suppresses(node.func)
     if isinstance(node.func, ast.Attribute):
         return node.func.attr in {"suppress", "raises"}
     return isinstance(node.func, ast.Name) and node.func.id in {"suppress", "raises"}
@@ -8013,7 +8313,7 @@ def _suppresses_assertion_error(
     if not isinstance(node, ast.Call):
         return False
     values = list(node.args) + [keyword.value for keyword in node.keywords]
-    unknown_is_catcher = _suppressor_call(node)
+    unknown_is_catcher = _suppressor_call(node, aliases)
     use_line = node.lineno or 0
     return any(
         _context_catches_assertion_error(
@@ -8140,6 +8440,46 @@ def _scenario_rebound_before(
     """
     for node in _own_scope_nodes(function):
         if getattr(node, "lineno", line) > line:
+            continue
+        if (
+            isinstance(node, ast.Name)
+            and node.id == name
+            and isinstance(node.ctx, (ast.Store, ast.Del))
+        ):
+            return True
+        if (
+            isinstance(node, ast.NamedExpr)
+            and isinstance(node.target, ast.Name)
+            and node.target.id == name
+        ):
+            return True
+        if isinstance(node, ast.ExceptHandler) and node.name == name:
+            return True
+        if (
+            isinstance(node, (ast.MatchAs, ast.MatchStar))
+            and node.name == name
+        ):
+            return True
+    return False
+
+
+def _rebound_between(
+    function: ast.FunctionDef | ast.AsyncFunctionDef,
+    name: str,
+    start: tuple[int, int],
+    end: tuple[int, int],
+) -> bool:
+    """True when the owner's own scope rebinds `name` between two positions.
+
+    The positions are the calls assert and the rows assert. A rebind on either
+    assert's own line counts only when it sits strictly between them in source
+    order, so `head = decoy(); assert head.counts[...]` before the rows assert
+    is caught while the calls assert's own read is not. A store in a nested
+    def, class, lambda or comprehension is a different scope and is skipped.
+    """
+    for node in _own_scope_nodes(function):
+        position = (getattr(node, "lineno", 0), getattr(node, "col_offset", 0))
+        if not start < position < end:
             continue
         if (
             isinstance(node, ast.Name)
@@ -8538,7 +8878,9 @@ def _keys_in_assert(node: ast.Assert) -> set[str]:
 
 
 def _pins_projection_rows(
-    assert_node: ast.Assert, bound_names: frozenset[str] = frozenset()
+    assert_node: ast.Assert,
+    bound_names: frozenset[str] = frozenset(),
+    receiver: str | None = None,
 ) -> bool:
     """True when the assert's whole test compares `projection_rows` for equality.
 
@@ -8549,20 +8891,26 @@ def _pins_projection_rows(
     `BoolOp` wrapper such as `... == 8 or True` can never fail, a comparison of
     another key pins the wrong counter, and `!=`, `in` or a chained comparison
     does not tie the count to one expected value. The read must be a subscript
-    or `.get` on `head.counts`, where `head` is bound in the owning test, so a
-    dict literal tautology, a read from an unbound name and a module-level
-    object do not count.
+    or `.get` on `name.counts`, where `name` is bound in the owning test and is
+    the same receiver the calls tie reads, so a dict literal tautology, a read
+    from an unbound name, a module-level object and a different local object do
+    not count. The reader proves the same name and no rebind between the two
+    asserts, not that the name is the scenario head at runtime.
     """
     compare = assert_node.test
     if not isinstance(compare, ast.Compare):
         return False
     if len(compare.ops) != 1 or not isinstance(compare.ops[0], ast.Eq):
         return False
+    if receiver is None:
+        return False
     for read, expected in (
         (compare.left, compare.comparators[0]),
         (compare.comparators[0], compare.left),
     ):
         if _counts_read_key(read, bound_names) != "projection_rows":
+            continue
+        if _counts_read_receiver(read, bound_names) != receiver:
             continue
         if (
             isinstance(expected, ast.Constant)
@@ -10013,6 +10361,59 @@ def _projection_calls_receiver(
     return None
 
 
+def _counts_pin_receiver(
+    assert_node: ast.Assert,
+    key: str,
+    bound_names: frozenset[str] = frozenset(),
+) -> str | None:
+    """The counts receiver of the side that reads `key`, if either side does."""
+    compare = assert_node.test
+    if not isinstance(compare, ast.Compare) or len(compare.ops) != 1:
+        return None
+    for read in (compare.left, compare.comparators[0]):
+        if _counts_read_key(read, bound_names) == key:
+            return _counts_read_receiver(read, bound_names)
+    return None
+
+
+def _owner_calls_pin(
+    tree: ast.AST, node: ast.FunctionDef | ast.AsyncFunctionDef
+) -> tuple[ast.Assert, str] | None:
+    """The calls assert that owns the scenario row and its counts receiver.
+
+    The assert is the first own-scope tie on `projection_calls` that is not
+    disqualified by a rebind of the scenario parameter before it. The receiver
+    is the name the tie reads `counts` through, which the rows pin must match.
+    """
+    aliases = _exit_aliases(tree.body) if isinstance(tree, ast.Module) else frozenset()
+    guard_fields = _control_row_fields(tree)
+    over_scenarios = _parametrized_over_scenarios(node)
+    scenario_names = _scenario_argument_names(node)
+    bound_names = _own_bound_names(node)
+    catcher_aliases = _catcher_aliases(tree, node)
+    for assert_node in _own_body_asserts(
+        node, aliases, guard_fields, catcher_aliases
+    ):
+        if not _pins_projection_calls(assert_node, over_scenarios, bound_names):
+            continue
+        scenario_receiver = _projection_calls_receiver(assert_node, bound_names)
+        if (
+            scenario_receiver is not None
+            and scenario_receiver in scenario_names
+            and _scenario_rebound_before(
+                node, scenario_receiver, assert_node.lineno or 0
+            )
+        ):
+            continue
+        receiver = _counts_pin_receiver(
+            assert_node, "projection_calls", bound_names
+        )
+        if receiver is None:
+            continue
+        return assert_node, receiver
+    return None
+
+
 def _projection_owners(tree: ast.AST) -> list[ast.FunctionDef | ast.AsyncFunctionDef]:
     """Collected tests that own the scenario's `projection_calls` pin.
 
@@ -10032,31 +10433,11 @@ def _projection_owners(tree: ast.AST) -> list[ast.FunctionDef | ast.AsyncFunctio
     projection counts on their own failure fixtures do not own the scenario row,
     so they are not owners.
     """
-    owners: list[ast.FunctionDef | ast.AsyncFunctionDef] = []
-    aliases = _exit_aliases(tree.body) if isinstance(tree, ast.Module) else frozenset()
-    guard_fields = _control_row_fields(tree)
-    for node in _module_level_tests(tree):
-        over_scenarios = _parametrized_over_scenarios(node)
-        scenario_names = _scenario_argument_names(node)
-        bound_names = _own_bound_names(node)
-        catcher_aliases = _catcher_aliases(tree, node)
-        for assert_node in _own_body_asserts(
-            node, aliases, guard_fields, catcher_aliases
-        ):
-            if not _pins_projection_calls(assert_node, over_scenarios, bound_names):
-                continue
-            receiver = _projection_calls_receiver(assert_node, bound_names)
-            if (
-                receiver is not None
-                and receiver in scenario_names
-                and _scenario_rebound_before(
-                    node, receiver, assert_node.lineno or 0
-                )
-            ):
-                continue
-            owners.append(node)
-            break
-    return owners
+    return [
+        node
+        for node in _module_level_tests(tree)
+        if _owner_calls_pin(tree, node) is not None
+    ]
 
 
 def _constant_text(node: ast.AST) -> str | None:
@@ -10400,12 +10781,34 @@ def pin_problems(
             continue
         owner_bound_names = _own_bound_names(owner)
         owner_catcher_aliases = _catcher_aliases(decomposition_tree, owner)
+        owner_calls = _owner_calls_pin(decomposition_tree, owner)
+        if owner_calls is None:
+            rows_receiver: str | None = None
+            calls_position = (0, 0)
+        else:
+            calls_assert, rows_receiver = owner_calls
+            calls_position = (
+                calls_assert.lineno or 0,
+                calls_assert.col_offset,
+            )
+
+        def rows_pin(node: ast.Assert) -> bool:
+            """True when the rows assert reads the calls receiver and is not rebound."""
+            if not _pins_projection_rows(
+                node, owner_bound_names, rows_receiver
+            ):
+                return False
+            rows_position = (node.lineno or 0, node.col_offset)
+            return not _rebound_between(
+                owner, rows_receiver, calls_position, rows_position
+            )
+
         swallowed_rows = [
             node
             for node in ast.walk(owner)
             if isinstance(node, ast.Assert)
             and id(node) in _swallowed_asserts(owner, owner_catcher_aliases)
-            and _pins_projection_rows(node, owner_bound_names)
+            and rows_pin(node)
         ]
         # Only an assert still on the reachable path can be a guarded pin. An
         # assert after a definite exit is dead, not dynamic, and gets the
@@ -10419,7 +10822,7 @@ def pin_problems(
             node
             for node in _dynamic_guarded_asserts(owner, decomposition_guard_fields)
             if id(node) in reachable_rows
-            and _pins_projection_rows(node, owner_bound_names)
+            and rows_pin(node)
         ]
         if swallowed_rows:
             problems.append(
@@ -10434,7 +10837,7 @@ def pin_problems(
                 f"run and cannot pin the row"
             )
         elif not any(
-            _pins_projection_rows(node, owner_bound_names)
+            rows_pin(node)
             for node in _own_body_asserts(
                 owner,
                 decomposition_aliases,
@@ -10873,10 +11276,13 @@ def test_pin_tables_distinguish_their_cases():
         assert weak_rows == [owner_rows_message]
 
     # A counts read owns nothing when its receiver is a name the owning test
-    # never bound, so an unbound name and a module-level object both fail.
+    # never bound, nor when it is a different local object from the one the
+    # calls tie reads, nor when that name is rebound between the two asserts.
     for source in (
         OWNER_OTHER_COUNTS_ROWS_SOURCE,
         OWNER_MODULE_COUNTS_ROWS_SOURCE,
+        OWNER_ROWS_OTHER_RECEIVER_SOURCE,
+        OWNER_ROWS_HEAD_REBOUND_SOURCE,
     ):
         foreign_counts = pin_problems(
             VALID_SCALE_SOURCE,
@@ -12098,6 +12504,12 @@ def test_pin_tables_distinguish_their_cases():
         OWNER_UNKNOWN_REBIND_ROWS_SOURCE,
         OWNER_MODULE_ALIAS_LATE_CATCHER_ROWS_SOURCE,
         OWNER_LOCAL_ALIAS_SAME_LINE_REBIND_ROWS_SOURCE,
+        OWNER_RENAMED_SUPPRESSOR_IMPORTED_CATCHER_SOURCE,
+        OWNER_MODULE_CONDITIONAL_CATCHER_ROWS_SOURCE,
+        OWNER_MODULE_CONDITIONAL_NON_CATCHER_ROWS_SOURCE,
+        OWNER_MODULE_FOR_TARGET_ROWS_SOURCE,
+        OWNER_MODULE_WITH_TARGET_ROWS_SOURCE,
+        OWNER_IMPORT_REBIND_ROWS_SOURCE,
     ):
         swallowed_rows = pin_problems(
             VALID_SCALE_SOURCE,
@@ -12150,6 +12562,7 @@ def test_pin_tables_distinguish_their_cases():
         SWALLOWED_READ_TOTAL_SUPPRESS_SOURCE,
         SCALE_MODULE_ALIAS_SUPPRESS_TOTAL_SOURCE,
         SCALE_MODULE_ALIAS_LATE_CATCHER_TOTAL_SOURCE,
+        SCALE_RENAMED_SUPPRESSOR_IMPORTED_CATCHER_TOTAL_SOURCE,
     ):
         swallowed_read_total = pin_problems(
             source,
