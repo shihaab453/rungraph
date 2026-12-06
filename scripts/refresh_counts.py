@@ -29,7 +29,7 @@ A refresh stages every page beside its target and replaces the targets only
 after every write and fsync succeeds. A ``SIGKILL`` cannot be caught, so two
 residuals remain. A kill between page replacements leaves a mixed page set;
 the next refresh recomputes and rewrites every page, so it heals. A kill after
-a staged temporary is created leaves one temporary, which the next refresh's
+several staged pages leaves one temporary per staged page, which a later run's
 sweep removes.
 
 The sweep owns one exact name shape: ``.<page>.<pid>-<serial>.tmp``, that is the
@@ -653,6 +653,11 @@ def _remove_temporary(temporary: Path) -> None:
         print(f"FAIL: cannot remove {temporary}: {error}")
 
 
+def _register_staged(staged, target, real, temporary):
+    """Record the temporary before it is created, so cleanup owns it."""
+    staged.append((target, real, temporary))
+
+
 def _temporary_prefix(real: Path) -> str:
     """The name prefix shared by this tool's temporaries for one page."""
     return f".{real.name}."
@@ -668,29 +673,31 @@ def _temporary_pattern(real: Path) -> re.Pattern[str]:
 
     The literal prefix carries the page name, dots and all, so a dotted page
     name such as ``full-set-decomposition-rfc.md`` needs no special case. The
-    tail is the full ``<digits>-<digits>.tmp`` this tool writes, nothing looser.
+    tail is the full ``<ASCII digits>-<ASCII digits>.tmp`` this tool writes,
+    nothing looser.
     """
-    return re.compile(re.escape(_temporary_prefix(real)) + r"\d+-\d+\.tmp")
+    return re.compile(re.escape(_temporary_prefix(real)) + r"[0-9]+-[0-9]+\.tmp")
 
 
 def _sweep_stale_temporaries(target: Path, real: Path) -> bool:
     """Remove this tool's own temporaries for ``target`` from an earlier run.
 
     Only the resolved parent is scanned, and only names matching the exact
-    staged shape ``.<page>.<digits>-<digits>.tmp`` are touched. A user file with
-    any other name, and a name that only resembles the shape, survives. The
-    whole name is matched against the literal page-name prefix plus the
-    ``\\d+-\\d+\\.tmp`` tail, never by splitting the page name on dots, so a
-    dotted page name still works. A removal failure goes through the same write
-    error path as staging, and the caller exits 2 before replacing anything.
+    staged shape ``.<page>.<ASCII digits>-<ASCII digits>.tmp`` are touched. A
+    user file with any other name, and a name that only resembles the shape,
+    survives. The whole name is matched against the literal page-name prefix
+    plus the ``[0-9]+-[0-9]+\\.tmp`` tail, never by splitting the page name on
+    dots, so a dotted page name still works. A removal failure goes through the
+    same write error path as staging, and the caller exits 2 before replacing
+    anything.
 
     The narrowed shape still has limits. A user file whose name happens to have
-    the exact ``<digits>-<digits>.tmp`` tail is swept like a stale temporary. A
-    concurrent run of this tool for the same page stages the same shape, so
-    this sweep removes that run's temporary. A ``_restore_bytes`` leftover from
-    a killed run carries ``mkstemp``'s random suffix, does not match, and stays.
-    A resolved page parent must be readable: a directory listing failure exits 2
-    before any staging or replace.
+    the exact ``<ASCII digits>-<ASCII digits>.tmp`` tail is swept like a stale
+    temporary. A concurrent run of this tool for the same page stages the same
+    shape, so this sweep removes that run's temporary. A ``_restore_bytes``
+    leftover from a killed run carries ``mkstemp``'s random suffix, does not
+    match, and stays. A resolved page parent must be readable: a directory
+    listing failure exits 2 before any staging or replace.
     """
     pattern = _temporary_pattern(real)
     try:
@@ -743,15 +750,16 @@ def refresh(root: Path, counts: Counts, record: Record) -> int:
     """Rewrite every count page only after all of them are staged.
 
     Stale temporaries from an earlier run are swept from each resolved page
-    parent first. Each rendered page is then registered under a deterministic
-    temporary name and created exclusively, so the path is known to the cleanup
-    before it exists. The targets are replaced only once every temporary write
-    has succeeded. A failure before that point removes the temporary files and
-    leaves every target byte-identical. If a replace fails partway through, the
-    pages already replaced are restored from bytes kept before the first
-    replace. That rollback is best effort: a fault that stops a rename can also
-    stop the write that would undo it, so each restore is attempted on its own
-    and the original failure is still reported.
+    parent first. Each rendered page is registered under a deterministic
+    temporary name before its exclusive create, so a kill between the create
+    and the cleanup leaves only a name the next run's sweep knows how to remove.
+    The targets are replaced only once every temporary write has succeeded. A
+    failure before that point removes the temporary files and leaves every
+    target byte-identical. If a replace fails partway through, the pages already
+    replaced are restored from bytes kept before the first replace. That
+    rollback is best effort: a fault that stops a rename can also stop the write
+    that would undo it, so each restore is attempted on its own and the original
+    failure is still reported.
     """
     if record.passed + record.skipped != counts.selected:
         print(
@@ -833,7 +841,7 @@ def refresh(root: Path, counts: Counts, record: Record) -> int:
             # Register the deterministic path before creating it, so a kill
             # after the create but before the finally can only leave a name the
             # next run's sweep knows how to remove.
-            staged.append((target, real, temporary))
+            _register_staged(staged, target, real, temporary)
             try:
                 descriptor = os.open(
                     temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600
