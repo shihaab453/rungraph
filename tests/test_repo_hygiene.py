@@ -10491,7 +10491,9 @@ def _catcher_aliases(
     context factory called through an attribute, `with
     mock.patch.object(target, "field"):`, is read as a possible suppressor and
     refused even around a real rows pin; recognizing the patch factories is not
-    attempted, so the shape costs a rewrite. A call whose target is unresolved,
+    attempted, so the shape costs a rewrite, and the accepted form is the patch
+    as a test decorator or around the call rather than the rows assert. A call
+    whose target is unresolved,
     `with manager(target):`, is refused for the same reason, because the
     argument does not prove a non-catching exit, and opening the manager
     outside the rows assert is the rewrite. A one-line alias from an attribute,
@@ -10512,10 +10514,11 @@ def _catcher_aliases(
     pin, so the calls tie may select that decoy while the rows gate refuses it.
 
     A function-local `quiet = suppress`, where `suppress` is a module-imported
-    bare name, is refused because the bare name is not a module binding this
-    reader tracks. The accepted forms are the module attribute
-    `contextlib.suppress` and a module alias such as `c = contextlib` with
-    `c.suppress`.
+    bare name, is refused because a function-local alias right-hand side is
+    resolved only against function-local bindings. A module-level
+    `quiet = suppress` stays accepted. The accepted local forms are the module
+    attribute `contextlib.suppress` and a module alias such as
+    `c = contextlib` used directly.
     """
     statements = tree.body if isinstance(tree, ast.Module) else []
     module_scope_nodes = _own_scope_nodes(tree) if statements else []
