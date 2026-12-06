@@ -1309,6 +1309,57 @@ OWNER_IMPORT_REBIND_ROWS_SOURCE = (
     )
 )
 
+# A match body and a match capture are guarded like an if or a loop body: the
+# binding may not run, so an earlier classification does not survive.
+OWNER_MATCH_BODY_REBIND_ROWS_SOURCE = (
+    "ERR = ValueError\n"
+    "match FLAG:\n"
+    "    case 1:\n"
+    "        ERR = AssertionError\n"
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        '    assert head.counts["projection_rows"] == 8',
+        '    with contextlib.suppress(ERR):\n'
+        '        assert head.counts["projection_rows"] == 8',
+        1,
+    )
+)
+OWNER_MODULE_MATCH_CAPTURE_ROWS_SOURCE = (
+    "ERR = ValueError\n"
+    "match FLAG:\n"
+    "    case ERR:\n"
+    "        pass\n"
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        '    assert head.counts["projection_rows"] == 8',
+        '    with contextlib.suppress(ERR):\n'
+        '        assert head.counts["projection_rows"] == 8',
+        1,
+    )
+)
+OWNER_MATCH_CAPTURE_ROWS_SOURCE = (
+    "ERR = ValueError\n"
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        '    assert head.counts["projection_rows"] == 8',
+        '    match FLAG:\n'
+        '        case ERR:\n'
+        '            pass\n'
+        '    with contextlib.suppress(ERR):\n'
+        '        assert head.counts["projection_rows"] == 8',
+        1,
+    )
+)
+OWNER_MATCH_LIST_CAPTURE_ROWS_SOURCE = (
+    "ERR = ValueError\n"
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        '    assert head.counts["projection_rows"] == 8',
+        '    match FLAG:\n'
+        '        case [ERR]:\n'
+        '            pass\n'
+        '    with contextlib.suppress(ERR):\n'
+        '        assert head.counts["projection_rows"] == 8',
+        1,
+    )
+)
+
 # The rows receiver must be the same name the calls tie reads, and must not be
 # rebound between the two asserts.
 OWNER_ROWS_OTHER_RECEIVER_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
@@ -1321,6 +1372,16 @@ OWNER_ROWS_HEAD_REBOUND_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
     '    assert head.counts["projection_rows"] == 8',
     '    head = build_decoy()\n'
     '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+# The rows assert may come first. A rebind between the two asserts must be
+# caught in either order.
+OWNER_ROWS_BEFORE_CALLS_REBIND_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_calls"] == scenario.head_projections\n'
+    '    assert head.counts["projection_rows"] == 8',
+    '    assert head.counts["projection_rows"] == 8\n'
+    '    head = build_decoy()\n'
+    '    assert head.counts["projection_calls"] == scenario.head_projections',
     1,
 )
 
@@ -7979,6 +8040,7 @@ def _guarded_binding_names(block: list[ast.stmt]) -> list[tuple[str, int]]:
         ast.With,
         ast.AsyncWith,
         ast.Try,
+        ast.Match,
     )
     if hasattr(ast, "TryStar"):
         guarded_nodes += (ast.TryStar,)
@@ -8471,15 +8533,16 @@ def _rebound_between(
 ) -> bool:
     """True when the owner's own scope rebinds `name` between two positions.
 
-    The positions are the calls assert and the rows assert. A rebind on either
-    assert's own line counts only when it sits strictly between them in source
-    order, so `head = decoy(); assert head.counts[...]` before the rows assert
-    is caught while the calls assert's own read is not. A store in a nested
-    def, class, lambda or comprehension is a different scope and is skipped.
+    The two positions are the calls assert and the rows assert and may be
+    given in either order. A rebind on either assert's own line does not count,
+    so `head = decoy(); assert head.counts[...]` before an assert is caught
+    while that assert's own read is not. A store in a nested def, class,
+    lambda or comprehension is a different scope and is skipped.
     """
+    low, high = sorted((start, end))
     for node in _own_scope_nodes(function):
         position = (getattr(node, "lineno", 0), getattr(node, "col_offset", 0))
-        if not start < position < end:
+        if not low < position < high:
             continue
         if (
             isinstance(node, ast.Name)
@@ -11283,6 +11346,7 @@ def test_pin_tables_distinguish_their_cases():
         OWNER_MODULE_COUNTS_ROWS_SOURCE,
         OWNER_ROWS_OTHER_RECEIVER_SOURCE,
         OWNER_ROWS_HEAD_REBOUND_SOURCE,
+        OWNER_ROWS_BEFORE_CALLS_REBIND_SOURCE,
     ):
         foreign_counts = pin_problems(
             VALID_SCALE_SOURCE,
@@ -12510,6 +12574,10 @@ def test_pin_tables_distinguish_their_cases():
         OWNER_MODULE_FOR_TARGET_ROWS_SOURCE,
         OWNER_MODULE_WITH_TARGET_ROWS_SOURCE,
         OWNER_IMPORT_REBIND_ROWS_SOURCE,
+        OWNER_MATCH_BODY_REBIND_ROWS_SOURCE,
+        OWNER_MATCH_CAPTURE_ROWS_SOURCE,
+        OWNER_MATCH_LIST_CAPTURE_ROWS_SOURCE,
+        OWNER_MODULE_MATCH_CAPTURE_ROWS_SOURCE,
     ):
         swallowed_rows = pin_problems(
             VALID_SCALE_SOURCE,
