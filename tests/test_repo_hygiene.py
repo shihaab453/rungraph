@@ -1756,6 +1756,38 @@ OWNER_RESPONSE_PRESENCE_ROWS_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
     '        assert head.counts["projection_rows"] == 8',
     1,
 )
+
+OWNER_CONTROL_NONE_FIELD_ROWS_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    if scenario.head_reads is not None:\n'
+    '        assert head.counts["projection_rows"] == 8',
+    1,
+).replace(
+    "head_projection_rows=8,",
+    "head_projection_rows=8,\n    head_reads=None,",
+    1,
+)
+OWNER_CONTROL_NAME_FIELD_ROWS_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    if scenario.head_reads is not None:\n'
+    '        assert head.counts["projection_rows"] == 8',
+    1,
+).replace(
+    "head_projection_rows=8,",
+    "head_projection_rows=8,\n    head_reads=READS,",
+    1,
+)
+OWNER_STACKED_SCENARIO_PARAM_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '@pytest.mark.parametrize("scenario", SCENARIOS)',
+    '@pytest.mark.parametrize("other", [1])\n'
+    '@pytest.mark.parametrize("scenario", SCENARIOS)',
+    1,
+).replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    if other.head_projection_rows is not None:\n'
+    '        assert head.counts["projection_rows"] == 8',
+    1,
+)
 OWNER_FOR_BREAK_ELSE_SKIP_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
     '    assert head.counts["projection_rows"] == 8',
     '    for _ in [1]:\n        break\n    else:\n        pytest.skip("no rows")\n'
@@ -6687,6 +6719,50 @@ def _swallowed_asserts(function: ast.AST) -> set[int]:
     return swallowed
 
 
+def _decorator_over_scenarios(decorator: ast.Call) -> bool:
+    """True when this parametrize decorator's table is `SCENARIOS`."""
+    if any(keyword.arg is None for keyword in decorator.keywords):
+        return False
+    if any(
+        keyword.arg == "indirect"
+        and not (
+            isinstance(keyword.value, ast.Constant)
+            and keyword.value.value is False
+        )
+        for keyword in decorator.keywords
+    ):
+        return False
+    if len(decorator.args) >= 3 and not (
+        isinstance(decorator.args[2], ast.Constant)
+        and decorator.args[2].value is False
+    ):
+        return False
+    if len(decorator.args) >= 2:
+        argvalues = decorator.args[1]
+    else:
+        argvalues = next(
+            (
+                keyword.value
+                for keyword in decorator.keywords
+                if keyword.arg == "argvalues"
+            ),
+            None,
+        )
+    if argvalues is None:
+        return False
+    if isinstance(argvalues, ast.Name) and argvalues.id == "SCENARIOS":
+        return True
+    return (
+        isinstance(argvalues, ast.Call)
+        and isinstance(argvalues.func, ast.Name)
+        and argvalues.func.id == "list"
+        and len(argvalues.args) == 1
+        and not argvalues.keywords
+        and isinstance(argvalues.args[0], ast.Name)
+        and argvalues.args[0].id == "SCENARIOS"
+    )
+
+
 def _scenario_argument_names(
     function: ast.FunctionDef | ast.AsyncFunctionDef,
 ) -> frozenset[str]:
@@ -6700,6 +6776,8 @@ def _scenario_argument_names(
         return frozenset()
     names: set[str] = set()
     for decorator in _parametrize_calls(function):
+        if not _decorator_over_scenarios(decorator):
+            continue
         argnames = decorator.args[0] if decorator.args else None
         if argnames is None:
             argnames = next(
@@ -8362,7 +8440,11 @@ def _control_row_fields(tree: ast.AST) -> frozenset[str]:
     if len(controls) != 1:
         return frozenset()
     return frozenset(
-        keyword.arg for keyword in controls[0].keywords if keyword.arg is not None
+        keyword.arg
+        for keyword in controls[0].keywords
+        if keyword.arg is not None
+        and isinstance(keyword.value, ast.Constant)
+        and keyword.value.value is not None
     )
 
 
@@ -10316,6 +10398,9 @@ def test_pin_tables_distinguish_their_cases():
         OWNER_DYNAMIC_PLATFORM_ROWS_SOURCE,
         OWNER_PRESENCE_GUARD_ELSE_ROWS_SOURCE,
         OWNER_RESPONSE_PRESENCE_ROWS_SOURCE,
+        OWNER_CONTROL_NONE_FIELD_ROWS_SOURCE,
+        OWNER_CONTROL_NAME_FIELD_ROWS_SOURCE,
+        OWNER_STACKED_SCENARIO_PARAM_SOURCE,
     ):
         dynamic_rows = pin_problems(
             VALID_SCALE_SOURCE,
