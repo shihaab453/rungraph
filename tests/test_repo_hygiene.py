@@ -1360,6 +1360,54 @@ OWNER_ASYNC_WITH_ROWS_SOURCE = (
     )
 )
 
+# A sync context with no argument has no value to classify, and its `__exit__`
+# may return true, so both the zero-argument call and the bare instance name
+# refuse the rows assert. An unresolved zero-argument factory is the same
+# unreadable manager. `open(path)` and `contextlib.suppress(ValueError)` keep
+# their argument, so the current reading accepts them.
+OWNER_SYNC_QUIET_CALL_ROWS_SOURCE = (
+    "class Quiet:\n"
+    "    def __enter__(self):\n"
+    "        return self\n"
+    "    def __exit__(self, *exc):\n"
+    "        return True\n"
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        '    assert head.counts["projection_rows"] == 8',
+        '    with Quiet():\n'
+        '        assert head.counts["projection_rows"] == 8',
+        1,
+    )
+)
+OWNER_SYNC_QUIET_NAME_ROWS_SOURCE = (
+    "class Quiet:\n"
+    "    def __enter__(self):\n"
+    "        return self\n"
+    "    def __exit__(self, *exc):\n"
+    "        return True\n"
+    "QUIET = Quiet()\n"
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        '    assert head.counts["projection_rows"] == 8',
+        '    with QUIET:\n'
+        '        assert head.counts["projection_rows"] == 8',
+        1,
+    )
+)
+OWNER_SYNC_MANAGER_CALL_ROWS_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    with manager():\n'
+    '        assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_OPEN_PATH_CONTROL_SOURCE = (
+    "path = 'f'\n"
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        '    assert head.counts["projection_rows"] == 8',
+        '    with open(path):\n'
+        '        assert head.counts["projection_rows"] == 8',
+        1,
+    )
+)
+
 # A decoy assigned on the calls assert's own line, before it, is still a rebind.
 OWNER_DECOY_SAME_LINE_REBIND_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
     '    assert head.counts["projection_calls"] == scenario.head_projections\n'
@@ -9710,6 +9758,24 @@ def _suppresses_assertion_error(
     )
 
 
+def _sync_context_may_swallow(
+    node: ast.AST, aliases: _CatcherAliases | None = None
+) -> bool:
+    """True for a sync `with` item whose manager may swallow an assert failure.
+
+    A bare name or a call with no positional and no keyword argument has no
+    value to classify, and the manager it names may return true from
+    `__exit__`, so both fail closed. A suppress or raises call is read through
+    `_suppresses_assertion_error`, and a call with an argument keeps that
+    answer, so a benign `open(path)` stays a pin.
+    """
+    if isinstance(node, ast.Name):
+        return True
+    if isinstance(node, ast.Call) and not node.args and not node.keywords:
+        return True
+    return _suppresses_assertion_error(node, aliases)
+
+
 def _swallowed_asserts(
     function: ast.AST, aliases: _CatcherAliases | None = None
 ) -> set[int]:
@@ -9725,6 +9791,17 @@ def _swallowed_asserts(
     because `__aexit__` can return true and this reader does not resolve the
     exit; that refuses a benign async context around a real pin, which is a
     named limit.
+
+    A sync `with` is a possible catcher when its context expression is a bare
+    name, a call with no positional and no keyword argument, or a suppress or
+    raises call whose argument may catch `AssertionError`. A bare name and a
+    no-argument call have no value to resolve, so both fail closed. That
+    refuses a benign zero-argument context such as
+    `tempfile.TemporaryDirectory()` around a real rows assert, and the accepted
+    rewrite is to open the manager outside the rows assert. The async rule is
+    not generalised to every sync context: a call with an argument keeps its
+    current reading, so `with contextlib.suppress(ValueError):` and
+    `with open(path):` stay pins.
     """
     swallowed: set[int] = set()
     try_types: tuple[type[ast.AST], ...] = (ast.Try,)
@@ -9745,7 +9822,7 @@ def _swallowed_asserts(
         elif isinstance(node, (ast.With, ast.AsyncWith)) and (
             isinstance(node, ast.AsyncWith)
             or any(
-                _suppresses_assertion_error(item.context_expr, aliases)
+                _sync_context_may_swallow(item.context_expr, aliases)
                 for item in node.items
             )
         ):
@@ -14132,6 +14209,9 @@ def test_pin_tables_distinguish_their_cases():
         OWNER_STARRED_TARGET_CATCHER_ROWS_SOURCE,
         OWNER_MODULE_CONDITIONAL_IMPORT_ROWS_SOURCE,
         OWNER_ASYNC_WITH_ROWS_SOURCE,
+        OWNER_SYNC_QUIET_CALL_ROWS_SOURCE,
+        OWNER_SYNC_QUIET_NAME_ROWS_SOURCE,
+        OWNER_SYNC_MANAGER_CALL_ROWS_SOURCE,
         OWNER_TRY_ATTRIBUTE_CATCHER_ROWS_SOURCE,
         OWNER_SUPPRESS_ATTRIBUTE_CATCHER_ROWS_SOURCE,
         OWNER_PATCH_OBJECT_CONTROL_SOURCE,
@@ -14206,6 +14286,7 @@ def test_pin_tables_distinguish_their_cases():
         OWNER_TRY_ATTRIBUTE_VALUE_ERROR_CONTROL_SOURCE,
         OWNER_SUPPRESS_ATTRIBUTE_VALUE_ERROR_CONTROL_SOURCE,
         OWNER_OPEN_CONTROL_SOURCE,
+        OWNER_OPEN_PATH_CONTROL_SOURCE,
         OWNER_PATCH_CONTROL_SOURCE,
         OWNER_MARK_STATEMENT_ACCEPT_SOURCE,
         OWNER_CONTROL_ROW_PRESENCE_ROWS_SOURCE,
