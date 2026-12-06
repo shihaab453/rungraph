@@ -8480,7 +8480,7 @@ def _scenarios_table_reason(
             if not isinstance(index, ast.Slice):
                 return (
                     "indexes SCENARIOS instead of using the table, so the "
-                    "control row never runs in the owner"
+                    "control row may not run in the owner"
                 )
             if index.step is not None:
                 return (
@@ -14183,7 +14183,7 @@ def test_pin_tables_distinguish_their_cases():
     assert index_table == [
         "decomposition_fixture.py: test_rows asserts the scenario projection_calls "
         "but its parametrize table indexes SCENARIOS instead of using the table, "
-        "so the control row never runs in the owner"
+        "so the control row may not run in the owner"
     ]
 
     attribute_table = pin_problems(
