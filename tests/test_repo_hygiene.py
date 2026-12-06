@@ -2376,6 +2376,29 @@ OWNER_TRY_FINALLY_DYNAMIC_SKIP_ROWS_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
     '    assert head.counts["projection_rows"] == 8',
     1,
 )
+# A `finally` inside a loop or a static branch still runs on every path, so a
+# direct exit there carries out of the enclosing block.
+OWNER_FOR_TRY_FINALLY_SKIP_ROWS_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    for _ in ITEMS:\n'
+    '        try:\n'
+    '            f()\n'
+    '        finally:\n'
+    '            pytest.skip("no rows")\n'
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_STATIC_TRUE_TRY_FINALLY_SKIP_ROWS_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    if True:\n'
+    '        try:\n'
+    '            f()\n'
+    '        finally:\n'
+    '            if FLAG:\n'
+    '                pytest.skip("no rows")\n'
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
 OWNER_CONTROL_NONE_FIELD_ROWS_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
     '    assert head.counts["projection_rows"] == 8',
     '    if scenario.head_reads is not None:\n'
@@ -7541,8 +7564,10 @@ def _may_direct_exit(block: list[ast.stmt]) -> bool:
     there still ends the test. A `try` body, its handlers and its `else` are not
     searched: a handler may catch a skip raised in the body, and a sibling
     handler or the `else` runs on a path the reader cannot prove, so those forms
-    are named limits rather than read here. A `return` is handled by
-    `_may_return`, and `break` or `continue` only leave a loop.
+    are named limits rather than read here. A `try` `finally` is searched,
+    because it runs on every path and no handler of that `try` can catch it. A
+    `return` is handled by `_may_return`, and `break` or `continue` only leave a
+    loop.
     """
     try_nodes: tuple[type[ast.AST], ...] = (ast.Try,)
     if hasattr(ast, "TryStar"):
@@ -7553,6 +7578,9 @@ def _may_direct_exit(block: list[ast.stmt]) -> bool:
         if isinstance(node, NESTED_SCOPES):
             continue
         if isinstance(node, try_nodes):
+            # A `finally` runs on every path, so a direct exit there ends the
+            # test even when the try is nested in a loop or a static branch.
+            stack.extend(node.finalbody)
             continue
         if isinstance(node, (ast.Break, ast.Continue)):
             continue
@@ -11559,6 +11587,8 @@ def test_pin_tables_distinguish_their_cases():
         OWNER_FOR_CONTINUE_BREAK_ELSE_SKIP_SOURCE,
         OWNER_FOR_TRY_CONTINUE_BREAK_ELSE_RETURN_SOURCE,
         OWNER_TRY_FINALLY_DYNAMIC_SKIP_ROWS_SOURCE,
+        OWNER_FOR_TRY_FINALLY_SKIP_ROWS_SOURCE,
+        OWNER_STATIC_TRUE_TRY_FINALLY_SKIP_ROWS_SOURCE,
     ):
         control_flow_rows = pin_problems(
             VALID_SCALE_SOURCE,
