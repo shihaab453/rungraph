@@ -11,6 +11,7 @@ import signal
 import stat
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -844,6 +845,24 @@ def _temporaries(root: Path) -> list[Path]:
     return sorted(path for path in root.rglob("*") if path.name.endswith(".tmp"))
 
 
+# A pid above the Linux, macOS and BSD pid ceilings, so a planted temporary
+# named with it is stale to the signal 0 probe without a live process to find.
+_DEAD_PID = 987654321
+
+
+def _age_past_the_grace(temporary: Path, module) -> None:
+    """Age a planted temporary for the platform that decides stale by mtime.
+
+    The signal 0 probe ignores ``st_mtime`` and the age rule ignores the pid, so
+    a plant that must stay sweepable is aged only where the probe is missing.
+    Aging it there keeps each platform's reason for staleness visible.
+    """
+    if module.SIGNAL_ZERO_PROBE:
+        return
+    when = time.time() - module.STALE_TEMPORARY_GRACE_SECONDS - 60
+    os.utime(temporary, (when, when))
+
+
 class _OsProxy:
     """The real os module with a few names replaced for one refresh call."""
 
@@ -1105,6 +1124,14 @@ raise SystemExit(
     refresh.refresh(root, tests._fixture_counts(refresh), tests._fixture_record(refresh))
 )
 '''
+
+_WAITING_CHILD = """\
+import sys
+
+sys.stdout.write("ready\\n")
+sys.stdout.flush()
+sys.stdin.read()
+"""
 
 
 def test_a_successful_refresh_writes_three_pages_and_leaves_no_temporary(
@@ -1403,22 +1430,31 @@ def test_a_successful_refresh_fsyncs_each_staged_file_and_its_parent(
     near miss the ASCII digit class must not match. All four must survive
     untouched and stay out of the transcript, while the exact-shape stale
     temporary beside them is removed and reported.
+
+    Liveness decides which exact-shape plants are stale. On POSIX a temporary
+    whose pid is a live child survives the sweep and is removed and reported
+    once that child exits. Where signal 0 is not a safe probe, a fresh
+    temporary survives and one aged past the grace period is removed and
+    reported.
     """
     module = _load_refresh_module()
     pages = _write_split_parent_fixture(tmp_path)
     monkeypatch.setattr(module, "COUNT_PAGES", pages)
     # A stale temporary in each resolved page parent must be swept, while the
-    # same name outside those parents must survive.
-    stale_here = tmp_path / "docs" / ".qualification.md.987654321-0.tmp"
+    # same name outside those parents must survive. The planted pid is dead on
+    # POSIX, and the age rule platform gets the aged mtime it reads instead.
+    stale_here = tmp_path / "docs" / f".qualification.md.{_DEAD_PID}-0.tmp"
     stale_here.write_text("stale", encoding="utf-8")
+    _age_past_the_grace(stale_here, module)
     # The scale page resolves to extra/ behind a symlink on POSIX and stays in
     # notes/ on Windows, so plant the stale in whichever parent it resolves to.
     stale_parent = (tmp_path / pages[1]).resolve().parent
-    stale_extra = stale_parent / ".scale-measurement.md.987654321-1.tmp"
+    stale_extra = stale_parent / f".scale-measurement.md.{_DEAD_PID}-1.tmp"
     stale_extra.write_text("stale", encoding="utf-8")
+    _age_past_the_grace(stale_extra, module)
     outside = tmp_path / "outside"
     outside.mkdir()
-    untouched = outside / ".qualification.md.987654321-2.tmp"
+    untouched = outside / f".qualification.md.{_DEAD_PID}-2.tmp"
     untouched.write_text("keep", encoding="utf-8")
     # The same swept parent also holds names the tool never stages. Only the
     # exact `.<page>.<ASCII digits>-<ASCII digits>.tmp` shape is owned, so these
@@ -1635,14 +1671,18 @@ def test_a_successful_refresh_fsyncs_each_staged_file_and_its_parent(
     assert _temporaries(exclusive_root) == [planted]
 
     # A directory under a page's temporary name makes the sweep's unlink fail,
-    # which must stop the run before any page is replaced.
+    # which must stop the run before any page is replaced. The name carries a
+    # dead pid on POSIX and this process's own pid with an aged mtime where the
+    # age rule decides, so the sweep still reaches the failing unlink.
     sweep_root = tmp_path / "sweep"
     sweep_root.mkdir()
     _write_split_parent_fixture(sweep_root)
     sweep_before = _page_snapshot(sweep_root, module)
     sweep_page = (sweep_root / pages[0]).resolve()
-    blocked = sweep_page.parent / f".{sweep_page.name}.{os.getpid()}-99.tmp"
+    blocked_pid = _DEAD_PID if module.SIGNAL_ZERO_PROBE else os.getpid()
+    blocked = sweep_page.parent / f".{sweep_page.name}.{blocked_pid}-99.tmp"
     blocked.mkdir()
+    _age_past_the_grace(blocked, module)
     replaces_before = len([event for event in events if event[0] == "replace"])
     refused_sweep = module.refresh(
         sweep_root, _fixture_counts(module), _fixture_record(module)
@@ -1654,6 +1694,75 @@ def test_a_successful_refresh_fsyncs_each_staged_file_and_its_parent(
     assert blocked.is_dir()
     assert len([event for event in events if event[0] == "replace"]) == replaces_before
     assert _temporaries(sweep_root) == [blocked]
+
+    # A live run's temporary must survive the sweep, and the same name must be
+    # reclaimed once that run exits. The child writes a readiness line and then
+    # blocks on its stdin, so the live window is a handshake, not a sleep race.
+    if os.name == "posix":
+        liveness_root = tmp_path / "liveness"
+        liveness_root.mkdir()
+        _write_fixture_tree(liveness_root)
+        live_target = liveness_root / module.DOC
+        live_real = live_target.resolve()
+        child = subprocess.Popen(
+            [sys.executable, "-c", _WAITING_CHILD],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            assert child.stdout is not None
+            assert child.stdout.readline().strip() == "ready"
+            live = live_real.parent / f".{live_real.name}.{child.pid}-0.tmp"
+            live.write_text("live", encoding="utf-8")
+            capsys.readouterr()
+            assert module._sweep_stale_temporaries(live_target, live_real)
+            alive_output = capsys.readouterr().out
+            assert live.exists(), "a live run's temporary must survive the sweep"
+            assert f"removed stale temporary {live}" not in alive_output
+        finally:
+            assert child.stdin is not None
+            child.stdin.close()
+            child.wait(timeout=60)
+            assert child.stdout is not None
+            child.stdout.close()
+        capsys.readouterr()
+        assert module._sweep_stale_temporaries(live_target, live_real)
+        exited_output = capsys.readouterr().out
+        assert not live.exists(), "a dead run's temporary must be reclaimed"
+        assert f"removed stale temporary {live}" in exited_output
+        # This process's own pid is alive by definition and must never be swept
+        # on the POSIX probe path, so the guard cannot be deleted silently.
+        own = live_real.parent / f".{live_real.name}.{os.getpid()}-7.tmp"
+        own.write_text("own", encoding="utf-8")
+        capsys.readouterr()
+        assert module._sweep_stale_temporaries(live_target, live_real)
+        own_output = capsys.readouterr().out
+        assert own.exists(), "this process's own temporary must survive the sweep"
+        assert f"removed stale temporary {own}" not in own_output
+        own.unlink()
+
+    # Where signal 0 is not a safe probe the age rule decides: a fresh
+    # temporary survives and one aged past the grace period is reclaimed.
+    if os.name != "posix":
+        age_root = tmp_path / "age"
+        age_root.mkdir()
+        _write_fixture_tree(age_root)
+        age_target = age_root / module.DOC
+        age_real = age_target.resolve()
+        fresh = age_real.parent / ".qualification.md.424242-0.tmp"
+        fresh.write_text("fresh", encoding="utf-8")
+        old = age_real.parent / ".qualification.md.424242-1.tmp"
+        old.write_text("old", encoding="utf-8")
+        when = time.time() - module.STALE_TEMPORARY_GRACE_SECONDS - 60
+        os.utime(old, (when, when))
+        capsys.readouterr()
+        assert module._sweep_stale_temporaries(age_target, age_real)
+        age_output = capsys.readouterr().out
+        assert fresh.exists(), "a fresh temporary must survive the age rule"
+        assert f"removed stale temporary {fresh}" not in age_output
+        assert not old.exists(), "an aged temporary must be reclaimed"
+        assert f"removed stale temporary {old}" in age_output
 
 
 def test_a_total_restore_failure_reports_restored_zero(tmp_path, monkeypatch, capsys):

@@ -30,17 +30,25 @@ after every write and fsync succeeds. A ``SIGKILL`` cannot be caught, so two
 residuals remain. A kill between page replacements leaves a mixed page set;
 the next refresh recomputes and rewrites every page, so it heals. A kill after
 several staged pages leaves one temporary per staged page, which a later run's
-sweep removes.
+sweep removes once that run is gone.
 
 The sweep owns one exact name shape: ``.<page>.<pid>-<serial>.tmp``, that is the
 dot and the page name, a dot, one or more digits, a hyphen, one or more digits
-and ``.tmp``. Three limits follow from that. A user file that happens to have the
-exact ``digits-digits.tmp`` name is still swept. A concurrent run of this tool
-for the same page stages the same shape, so its temporary is removed. A killed
-``_restore_bytes`` leaves a ``mkstemp`` name whose random suffix this shape does
-not match, so that leftover is no longer swept and needs a manual cleanup. A
-resolved page parent must be readable: a directory listing failure exits 2
-before any staging or replace.
+and ``.tmp``. It parses the pid from that name and removes a temporary only when
+it cannot belong to a live run. On POSIX a temporary is stale when its pid is
+not alive, probed with signal 0, and this process's own pid is never swept, so a
+concurrent run's temporary survives. A platform without that safe probe uses an
+age rule instead: a temporary is stale only when its ``st_mtime`` is older than
+``STALE_TEMPORARY_GRACE_SECONDS`` (one hour), so a live run's seconds-old
+temporary survives. Three costs follow. A reused pid can retain a dead run's
+temporary until that pid dies, and a pid outside the platform's range is
+treated as alive. On the age rule a killed run's temporary waits
+out the grace period, so the sweep no longer reclaims it immediately. And a
+killed ``_restore_bytes`` leaves a ``mkstemp`` name whose random suffix this
+shape does not match, so that leftover is never swept and needs a manual
+cleanup. A user file that happens to have the exact ``digits-digits.tmp`` name
+is still swept once the rule calls it stale. A resolved page parent must be
+readable: a directory listing failure exits 2 before any staging or replace.
 
 Usage::
 
@@ -60,6 +68,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import time
 import xml.etree.ElementTree as ElementTree
 from pathlib import Path
 
@@ -83,6 +92,13 @@ CHECK_FAILURE = (
 
 WRAP_WIDTH = 88
 COLLECT_TIMEOUT_SECONDS = 120
+
+# POSIX signal 0 only asks whether a pid exists. Elsewhere ``os.kill`` may
+# terminate the target, so the sweep falls back to an age rule with this grace
+# period: longer than any live run holds a staged page, short enough that a
+# killed run's temporary is reclaimed within the hour.
+SIGNAL_ZERO_PROBE = os.name == "posix" and hasattr(os, "kill")
+STALE_TEMPORARY_GRACE_SECONDS = 60 * 60
 
 # Families counted from node ids. The order is the order the page lists them.
 FAMILY_ORDER = (
@@ -674,40 +690,88 @@ def _temporary_pattern(real: Path) -> re.Pattern[str]:
     The literal prefix carries the page name, dots and all, so a dotted page
     name such as ``full-set-decomposition-rfc.md`` needs no special case. The
     tail is the full ``<ASCII digits>-<ASCII digits>.tmp`` this tool writes,
-    nothing looser.
+    nothing looser. The pid and the serial are captured, so the sweep can ask
+    whether the creating run is still alive without parsing the name again.
     """
-    return re.compile(re.escape(_temporary_prefix(real)) + r"[0-9]+-[0-9]+\.tmp")
+    return re.compile(
+        re.escape(_temporary_prefix(real)) + r"([0-9]+)-([0-9]+)\.tmp"
+    )
+
+
+def _process_is_alive(pid: int) -> bool:
+    """Whether ``pid`` names a live process, probed with POSIX signal 0.
+
+    ``ProcessLookupError`` is the only answer that proves the process is gone.
+    ``PermissionError`` means the process exists but belongs to another user.
+    Any other error, including an out-of-range pid that cannot name a live
+    process, is treated as alive, because guessing dead would remove a
+    concurrent run's temporary or a hand-made file.
+    """
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except (OSError, OverflowError):
+        return True
+    return True
+
+
+def _temporary_is_stale(temporary: Path, match: re.Match[str]) -> bool:
+    """Whether a temporary with the exact staged shape cannot belong to a live run."""
+    if SIGNAL_ZERO_PROBE:
+        pid = int(match.group(1))
+        if pid == os.getpid():
+            return False
+        return not _process_is_alive(pid)
+    try:
+        age = time.time() - temporary.stat().st_mtime
+    except OSError:
+        # An unreadable age cannot be proven stale, so leave the file alone.
+        return False
+    return age > STALE_TEMPORARY_GRACE_SECONDS
 
 
 def _sweep_stale_temporaries(target: Path, real: Path) -> bool:
-    """Remove this tool's own temporaries for ``target`` from an earlier run.
+    """Remove this tool's own temporaries for ``target`` whose run is gone.
 
     Only the resolved parent is scanned, and only names matching the exact
-    staged shape ``.<page>.<ASCII digits>-<ASCII digits>.tmp`` are touched. A
-    user file with any other name, and a name that only resembles the shape,
+    staged shape ``.<page>.<ASCII digits>-<ASCII digits>.tmp`` are considered.
+    A user file with any other name, and a name that only resembles the shape,
     survives. The whole name is matched against the literal page-name prefix
     plus the ``[0-9]+-[0-9]+\\.tmp`` tail, never by splitting the page name on
-    dots, so a dotted page name still works. A removal failure goes through the
-    same write error path as staging, and the caller exits 2 before replacing
-    anything.
+    dots, so a dotted page name still works. The pid parsed from the name
+    decides on POSIX: ``os.kill(pid, 0)`` raising ``ProcessLookupError`` means
+    dead, ``PermissionError`` or no exception means alive, and this process's
+    own pid is never swept, so a concurrent run keeps its temporary. Where
+    signal 0 is not a safe probe, only a ``st_mtime`` older than
+    ``STALE_TEMPORARY_GRACE_SECONDS`` is stale, so a live run's seconds-old
+    temporary survives. A removal failure goes through the same write error
+    path as staging, and the caller exits 2 before replacing anything.
 
     The narrowed shape still has limits. A user file whose name happens to have
-    the exact ``<ASCII digits>-<ASCII digits>.tmp`` tail is swept like a stale
-    temporary. A concurrent run of this tool for the same page stages the same
-    shape, so this sweep removes that run's temporary. A ``_restore_bytes``
-    leftover from a killed run carries ``mkstemp``'s random suffix, does not
-    match, and stays. A resolved page parent must be readable: a directory
-    listing failure exits 2 before any staging or replace.
+    the exact ``<ASCII digits>-<ASCII digits>.tmp`` tail is swept once the rule
+    calls it stale. A reused pid can retain a dead run's temporary until that
+    pid dies. On the age rule a killed run's temporary waits out the grace
+    period before the sweep can reclaim it, so it is no longer removed
+    immediately. A ``_restore_bytes`` leftover from a killed run carries
+    ``mkstemp``'s random suffix, does not match, and stays. A resolved page
+    parent must be readable: a directory listing failure exits 2 before any
+    staging or replace.
     """
     pattern = _temporary_pattern(real)
     try:
-        candidates = sorted(
-            child for child in real.parent.iterdir() if pattern.fullmatch(child.name)
-        )
+        candidates = [
+            (child, match)
+            for child in real.parent.iterdir()
+            if (match := pattern.fullmatch(child.name)) is not None
+        ]
     except OSError as error:
         print(f"FAIL: cannot write {target}: {error}")
         return False
-    for temporary in candidates:
+    candidates.sort(key=lambda candidate: candidate[0])
+    for temporary, match in candidates:
+        if not _temporary_is_stale(temporary, match):
+            continue
         try:
             temporary.unlink()
         except OSError as error:
@@ -749,10 +813,11 @@ def _restore_bytes(real: Path, original: bytes) -> None:
 def refresh(root: Path, counts: Counts, record: Record) -> int:
     """Rewrite every count page only after all of them are staged.
 
-    Stale temporaries from an earlier run are swept from each resolved page
-    parent first. Each rendered page is registered under a deterministic
-    temporary name before its exclusive create, so a kill between the create
-    and the cleanup leaves only a name the next run's sweep knows how to remove.
+    Stale temporaries from an earlier run whose process is gone are swept from
+    each resolved page parent first. Each rendered page is registered under a
+    deterministic temporary name before its exclusive create, so a kill between
+    the create and the cleanup leaves only a name the next run's sweep knows how
+    to remove.
     The targets are replaced only once every temporary write has succeeded. A
     failure before that point removes the temporary files and leaves every
     target byte-identical. If a replace fails partway through, the pages already
