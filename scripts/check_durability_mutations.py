@@ -23,7 +23,7 @@ interrupted mid-mutation, and a missing anchor also fails the job.
 
 A ``SIGKILL`` cannot be caught, so it cannot run that restore. Before each
 mutation the harness writes a recovery record to the system temp directory,
-named ``durability-recovery-<sha256 of the repository root>.json``, holding the
+named ``durability-recovery-<first 16 hex of the root sha256>.json``, holding the
 root, the relative path, and the original and mutated bytes, base64-encoded.
 The record is written atomically: a temporary sibling, fsync, ``os.replace``,
 then fsync the parent directory. It is removed on every path that can remove
@@ -55,6 +55,7 @@ import os
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -251,9 +252,18 @@ def _recover(record_path: Path) -> bool:
     warning names it, and the record stays in place for a person to inspect.
     """
     try:
-        raw = record_path.read_bytes()
+        status = record_path.lstat()
     except FileNotFoundError:
         return True
+    except OSError as error:
+        raise HarnessError(f"cannot inspect the recovery record {record_path}: {error}")
+    if not stat.S_ISREG(status.st_mode) or status.st_uid != os.getuid():
+        raise HarnessError(
+            f"the recovery record {record_path} is not a regular file owned by "
+            "this user; inspect it by hand"
+        )
+    try:
+        raw = record_path.read_bytes()
     except OSError as error:
         raise HarnessError(f"cannot read the recovery record {record_path}: {error}")
     try:
@@ -277,9 +287,24 @@ def _recover(record_path: Path) -> bool:
             f"the recovery record {record_path} names {root}, not {REPO_ROOT}; "
             "inspect it by hand"
         )
+    root_resolved = REPO_ROOT.resolve()
     pending = []
     for relative, original, mutated in entries:
+        if relative.is_absolute() or relative.is_symlink():
+            raise HarnessError(
+                f"the recovery record {record_path} names {relative}, which is "
+                "not a relative regular path under the repository; inspect it by hand"
+            )
         path = REPO_ROOT / relative
+        try:
+            resolved = path.resolve()
+        except OSError as error:
+            raise HarnessError(f"cannot resolve {relative} for recovery: {error}")
+        if not resolved.is_relative_to(root_resolved):
+            raise HarnessError(
+                f"the recovery record {record_path} names {relative}, which "
+                "resolves outside the repository; inspect it by hand"
+            )
         try:
             current = path.read_bytes()
         except OSError as error:
