@@ -3626,6 +3626,26 @@ Scenario(
 )
 '''
 
+# A keyword `argvalues` table is the same direct table, so a slice passed that
+# way must get the slice reason too.
+OWNER_KEYWORD_SLICED_SCENARIOS_SOURCE = '''
+@pytest.mark.parametrize("scenario", argvalues=SCENARIOS[:2])
+def test_rows(head, base, scenario):
+    assert head.counts["projection_calls"] == scenario.head_projections
+    assert head.counts["projection_rows"] == 8
+
+
+Scenario(
+    "report-baseline-edge-four-object",
+    fixture,
+    command,
+    1,
+    "report-baseline",
+    head_projections=2,
+    head_projection_rows=8,
+)
+'''
+
 # An empty slice binds no row at all, so its reason names the empty table
 # rather than the dropped control row.
 OWNER_EMPTY_SLICE_SCENARIOS_SOURCE = '''
@@ -5310,8 +5330,9 @@ Scenario(
 )
 '''
 
-# A conditional return and a skip inside an `if` may not run, so the rows
-# assert after them is still reachable and the owner is accepted.
+# A conditional return and a skip inside an `if` are dynamic: either may run,
+# so the rows assert after them may not run. The owner is refused; only a rows
+# pin that always runs can tie the control row.
 OWNER_CONDITIONAL_RETURN_SOURCE = '''
 @pytest.mark.parametrize("scenario", SCENARIOS)
 def test_rows(head, base, scenario):
@@ -7492,6 +7513,52 @@ def _parametrize_calls(
     return calls
 
 
+def _indirect_parametrize(decorator: ast.Call) -> bool:
+    """True when a parametrize decorator passes request names, not the rows.
+
+    A `**mapping` can hide `indirect`; an `indirect` keyword that is not the
+    literal `False`; and a third positional argument that is not `False`
+    (pytest 8 read it as `indirect`) all make the table indirect. Its keys or
+    request names cannot be read as the scenario rows.
+    """
+    if any(keyword.arg is None for keyword in decorator.keywords):
+        return True
+    if any(
+        keyword.arg == "indirect"
+        and not (
+            isinstance(keyword.value, ast.Constant)
+            and keyword.value.value is False
+        )
+        for keyword in decorator.keywords
+    ):
+        return True
+    return len(decorator.args) >= 3 and not (
+        isinstance(decorator.args[2], ast.Constant)
+        and decorator.args[2].value is False
+    )
+
+
+def _direct_parametrize_cases(decorator: ast.Call) -> ast.expr | None:
+    """The cases expression of a direct parametrize table, or None.
+
+    The binding check and the diagnostic both read the table through this
+    helper, so a direct shape cannot be recognized by one and misread by the
+    other. An indirect table and a decorator without `argvalues` return None.
+    """
+    if _indirect_parametrize(decorator):
+        return None
+    if len(decorator.args) >= 2:
+        return decorator.args[1]
+    return next(
+        (
+            keyword.value
+            for keyword in decorator.keywords
+            if keyword.arg == "argvalues"
+        ),
+        None,
+    )
+
+
 def _parametrized_over_scenarios(
     function: ast.FunctionDef | ast.AsyncFunctionDef,
 ) -> bool:
@@ -7505,33 +7572,7 @@ def _parametrized_over_scenarios(
     bind; a `**mapping` is refused because its keys cannot be read statically.
     """
     for decorator in _parametrize_calls(function):
-        if any(keyword.arg is None for keyword in decorator.keywords):
-            continue
-        if any(
-            keyword.arg == "indirect"
-            and not (
-                isinstance(keyword.value, ast.Constant)
-                and keyword.value.value is False
-            )
-            for keyword in decorator.keywords
-        ):
-            continue
-        if len(decorator.args) >= 3 and not (
-            isinstance(decorator.args[2], ast.Constant)
-            and decorator.args[2].value is False
-        ):
-            continue
-        if len(decorator.args) >= 2:
-            argvalues = decorator.args[1]
-        else:
-            argvalues = next(
-                (
-                    keyword.value
-                    for keyword in decorator.keywords
-                    if keyword.arg == "argvalues"
-                ),
-                None,
-            )
+        argvalues = _direct_parametrize_cases(decorator)
         if argvalues is None:
             continue
         if isinstance(argvalues, ast.Name) and argvalues.id == "SCENARIOS":
@@ -7549,69 +7590,70 @@ def _parametrized_over_scenarios(
     return False
 
 
-def _scenarios_slice_reason(
+def _scenarios_table_reason(
     function: ast.FunctionDef | ast.AsyncFunctionDef,
 ) -> str | None:
-    """Name a literal `SCENARIOS[:N]` table, or None for any other shape.
+    """Name why a table is not the scenario rows, or None when unreadable.
 
-    The guard refuses every slice by reading the shape, so the bound has to be
-    read for the reason to say anything. A bound of 36 drops the four-object
-    control row, while a bound of 0 runs no row at all. A computed bound, a
-    start or a step, and an indirect keyword keep the generic message.
+    A direct table is read through `_direct_parametrize_cases`, the same helper
+    the binding check uses. A direct `SCENARIOS[:N]` slice may drop the control
+    row, because a bound above the control includes it; `SCENARIOS[:0]` runs no
+    row at all. An indirect table passes request names instead of the rows, a
+    literal list, tuple or string is its own table, and a different simple
+    constant is named. A computed bound, a start or a step, a non-simple
+    expression and a missing `argvalues` keep the generic message. Every
+    reason but the empty slice ends with the shared consequence.
     """
+    indirect = False
     for decorator in _parametrize_calls(function):
-        if any(keyword.arg is None for keyword in decorator.keywords):
+        if _indirect_parametrize(decorator):
+            indirect = True
             continue
-        if any(
-            keyword.arg == "indirect"
-            and not (
-                isinstance(keyword.value, ast.Constant)
-                and keyword.value.value is False
+        cases = _direct_parametrize_cases(decorator)
+        if isinstance(cases, ast.Subscript):
+            if not (
+                isinstance(cases.value, ast.Name)
+                and cases.value.id == "SCENARIOS"
+            ):
+                continue
+            index = cases.slice
+            if not (
+                isinstance(index, ast.Slice)
+                and index.lower is None
+                and index.step is None
+            ):
+                continue
+            bound = index.upper
+            if not (
+                isinstance(bound, ast.Constant)
+                and isinstance(bound.value, int)
+                and not isinstance(bound.value, bool)
+            ):
+                continue
+            if bound.value == 0:
+                return "is an empty slice SCENARIOS[:0], so no row runs in the owner"
+            return (
+                f"uses the slice SCENARIOS[:{bound.value}], which may drop the "
+                f"control row, so the control row never runs in the owner"
             )
-            for keyword in decorator.keywords
-        ):
-            continue
-        if len(decorator.args) >= 3 and not (
-            isinstance(decorator.args[2], ast.Constant)
-            and decorator.args[2].value is False
-        ):
-            continue
-        if len(decorator.args) >= 2:
-            argvalues = decorator.args[1]
-        else:
-            argvalues = next(
-                (
-                    keyword.value
-                    for keyword in decorator.keywords
-                    if keyword.arg == "argvalues"
-                ),
-                None,
+        if isinstance(cases, ast.Name):
+            if cases.id == "SCENARIOS":
+                continue
+            return (
+                f"uses the {cases.id} table, not SCENARIOS, so the control row "
+                f"never runs in the owner"
             )
-        if not (
-            isinstance(argvalues, ast.Subscript)
-            and isinstance(argvalues.value, ast.Name)
-            and argvalues.value.id == "SCENARIOS"
+        if isinstance(cases, (ast.List, ast.Tuple)) or (
+            isinstance(cases, ast.Constant) and isinstance(cases.value, str)
         ):
-            continue
-        index = argvalues.slice
-        if not (
-            isinstance(index, ast.Slice)
-            and index.lower is None
-            and index.step is None
-        ):
-            continue
-        bound = index.upper
-        if not (
-            isinstance(bound, ast.Constant)
-            and isinstance(bound.value, int)
-            and not isinstance(bound.value, bool)
-        ):
-            continue
-        if bound.value == 0:
-            return "is an empty slice SCENARIOS[:0], so no row runs in the owner"
+            return (
+                "is a literal table, not the scenario rows, so the control row "
+                "never runs in the owner"
+            )
+    if indirect:
         return (
-            f"uses the slice SCENARIOS[:{bound.value}], which drops the control "
-            f"row, so the control row never runs in the owner"
+            "is an indirect table, not the scenario rows, so the control row "
+            "never runs in the owner"
         )
     return None
 
@@ -8025,33 +8067,7 @@ def _swallowed_asserts(
 
 def _decorator_over_scenarios(decorator: ast.Call) -> bool:
     """True when this parametrize decorator's table is `SCENARIOS`."""
-    if any(keyword.arg is None for keyword in decorator.keywords):
-        return False
-    if any(
-        keyword.arg == "indirect"
-        and not (
-            isinstance(keyword.value, ast.Constant)
-            and keyword.value.value is False
-        )
-        for keyword in decorator.keywords
-    ):
-        return False
-    if len(decorator.args) >= 3 and not (
-        isinstance(decorator.args[2], ast.Constant)
-        and decorator.args[2].value is False
-    ):
-        return False
-    if len(decorator.args) >= 2:
-        argvalues = decorator.args[1]
-    else:
-        argvalues = next(
-            (
-                keyword.value
-                for keyword in decorator.keywords
-                if keyword.arg == "argvalues"
-            ),
-            None,
-        )
+    argvalues = _direct_parametrize_cases(decorator)
     if argvalues is None:
         return False
     if isinstance(argvalues, ast.Name) and argvalues.id == "SCENARIOS":
@@ -10431,7 +10447,7 @@ def pin_problems(
                 f"projection_rows; a second test cannot lend its key"
             )
         if not _parametrized_over_scenarios(owner):
-            reason = _scenarios_slice_reason(owner)
+            reason = _scenarios_table_reason(owner)
             if reason is not None:
                 problems.append(
                     f"{decomposition_path}: {owner.name} asserts the scenario "
@@ -10816,8 +10832,8 @@ def test_pin_tables_distinguish_their_cases():
     )
     assert wrong_table == [
         "decomposition_fixture.py: test_rows asserts the scenario projection_calls "
-        "but its parametrize table does not reference SCENARIOS, so the control "
-        "row never runs in the owner"
+        "but its parametrize table uses the OTHER_SCENARIOS table, not SCENARIOS, "
+        "so the control row never runs in the owner"
     ]
 
     # A dead `projection_rows` assert is not an owner pin.
@@ -12483,9 +12499,9 @@ def test_pin_tables_distinguish_their_cases():
     )
     assert literal_calls == []
 
-    # A literal slice bound is named in the reason: the bound drops the control
-    # row, and an empty slice runs no row at all. Both stay refused, and the
-    # two messages differ, so the bound cannot be changed unnoticed.
+    # A literal slice bound is named in the reason: the bound may drop the
+    # control row, and an empty slice runs no row at all. Both stay refused,
+    # and the two messages differ, so the bound cannot be changed unnoticed.
     sliced = pin_problems(
         VALID_SCALE_SOURCE,
         "scale_fixture.py",
@@ -12494,8 +12510,20 @@ def test_pin_tables_distinguish_their_cases():
     )
     assert sliced == [
         f"decomposition_fixture.py: test_rows asserts the scenario projection_calls "
-        f"but its parametrize table uses the slice SCENARIOS[:{36}], which drops the "
-        f"control row, so the control row never runs in the owner"
+        f"but its parametrize table uses the slice SCENARIOS[:{36}], which may drop "
+        f"the control row, so the control row never runs in the owner"
+    ]
+
+    keyword_sliced = pin_problems(
+        VALID_SCALE_SOURCE,
+        "scale_fixture.py",
+        OWNER_KEYWORD_SLICED_SCENARIOS_SOURCE,
+        "decomposition_fixture.py",
+    )
+    assert keyword_sliced == [
+        f"decomposition_fixture.py: test_rows asserts the scenario projection_calls "
+        f"but its parametrize table uses the slice SCENARIOS[:{2}], which may drop "
+        f"the control row, so the control row never runs in the owner"
     ]
 
     empty_slice = pin_problems(
@@ -12510,10 +12538,11 @@ def test_pin_tables_distinguish_their_cases():
         "in the owner"
     ]
     assert sliced != empty_slice
+    assert keyword_sliced != empty_slice
 
-    # An indirect table and any other token shape is not the binding.
-    # Every indirect form must be rejected like `indirect=True`, including the
-    # positional third argument and a `**mapping` that can hide the keyword.
+    # An indirect table is not the binding. Every indirect form is rejected
+    # like `indirect=True`, including the positional third argument and a
+    # `**mapping` that can hide the keyword, and each names the shape.
     for source in (
         OWNER_INDIRECT_SOURCE,
         OWNER_INDIRECT_LIST_SOURCE,
@@ -12529,8 +12558,8 @@ def test_pin_tables_distinguish_their_cases():
         )
         assert not_bound == [
             "decomposition_fixture.py: test_rows asserts the scenario "
-            "projection_calls but its parametrize table does not reference "
-            "SCENARIOS, so the control row never runs in the owner"
+            "projection_calls but its parametrize table is an indirect table, "
+            "not the scenario rows, so the control row never runs in the owner"
         ]
 
     # `list(SCENARIOS)` is the same table and binds the owner.
