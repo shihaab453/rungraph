@@ -55,6 +55,20 @@ platform bounds, F3 and B6, listed under Limitations.
   above. Refresh it after a new run with
   `python scripts/refresh_counts.py --record REPORT.xml`.
 <!-- counts:end -->
+
+**What the counts refresh tests do not verify.** The tests that run here and in CI leave
+these gaps.
+
+- **Windows execution of the counts refresh.** The Windows matrix runs the durability test and
+  the rollback tests, so the sweep, the exclusive create and the file fsync execute there. The
+  POSIX-only `SIGKILL` child section does not run, and the split-parent fixture uses a regular
+  file on Windows instead of a symlink, so the real symlink-resolve branch is not exercised.
+  Directory fsync is skipped on Windows, so directory durability is not tested there.
+- **A real kill between two replaces.** The rollback is fixtured through injected replace
+  failures; no test delivers a real process kill at that seam on any platform.
+- **Python 3.11 and 3.13.** They are not directly verified. macOS is verified on Python 3.12
+  only, which the platform page records. Neither version is declared unsupported.
+
 <!-- counts:historical:begin -->
 - **Historical runs**: the last Python 3.10 minimum-deps run with pydantic 2.6.4 recorded
   7,844 passed, 170 skipped, 236 deselected and 7 subtests, and the CI ubuntu 3.14 latest
