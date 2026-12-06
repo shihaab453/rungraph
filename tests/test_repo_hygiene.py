@@ -1185,6 +1185,18 @@ OWNER_UNKNOWN_REBIND_ROWS_SOURCE = (
         1,
     )
 )
+
+# A one-line alias from an attribute is unknown, so the suppressed rows assert
+# is refused: `other.ERR` may be a catcher even when the runtime value is not.
+OWNER_ATTRIBUTE_ALIAS_SUPPRESS_ROWS_SOURCE = (
+    "ERR = other.ERR\n"
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        '    assert head.counts["projection_rows"] == 8',
+        '    with contextlib.suppress(ERR):\n'
+        '        assert head.counts["projection_rows"] == 8',
+        1,
+    )
+)
 OWNER_MODULE_ALIAS_LATE_REBIND_ROWS_SOURCE = (
     "ERR = AssertionError\n"
     + VALID_DECOMPOSITION_SOURCE.replace(
@@ -1340,6 +1352,16 @@ OWNER_MODULE_CONDITIONAL_IMPORT_ROWS_SOURCE = (
         1,
     )
 )
+OWNER_MODULE_CONDITIONAL_IMPORT_UNBOUND_ROWS_SOURCE = (
+    "if FLAG:\n"
+    "    from builtins import AssertionError as ERR\n"
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        '    assert head.counts["projection_rows"] == 8',
+        '    with contextlib.suppress(ERR):\n'
+        '        assert head.counts["projection_rows"] == 8',
+        1,
+    )
+)
 
 # An `async with` exit can suppress the failure, and this reader does not
 # resolve the exit, so the rows assert is not a pin.
@@ -1400,6 +1422,15 @@ OWNER_SYNC_MANAGER_CALL_ROWS_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
     '    with manager():\n'
     '        assert head.counts["projection_rows"] == 8',
     1,
+)
+OWNER_SYNC_MANAGER_ARGUMENT_ROWS_SOURCE = (
+    "target = object()\n"
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        '    assert head.counts["projection_rows"] == 8',
+        '    with manager(target):\n'
+        '        assert head.counts["projection_rows"] == 8',
+        1,
+    )
 )
 OWNER_SYNC_ATTRIBUTE_ROWS_SOURCE = (
     "class Quiet:\n"
@@ -1835,6 +1866,52 @@ OWNER_DECOY_HEAD_BEFORE_TIE_ROWS_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
     1,
 )
 
+# A helper that receives the scenario is trusted provenance, so a local
+# `build_decoy(scenario)` that forwards it stays accepted even though its body
+# is not read. `head` is not a parameter here, so tightening the rule to a bare
+# parameter refuses this fixture.
+OWNER_DECOY_SCENARIO_PROVENANCE_SOURCE = (
+    VALID_DECOMPOSITION_SOURCE.replace(
+        "def test_rows(head, base, scenario):",
+        "def test_rows(base, scenario):",
+        1,
+    )
+    .replace(
+        '    assert head.counts["projection_calls"] == scenario.head_projections',
+        "    def build_decoy(scenario):\n"
+        "        return scenario\n"
+        "\n"
+        "    head = build_decoy(scenario)\n"
+        '    assert head.counts["projection_calls"] == scenario.head_projections',
+        1,
+    )
+)
+
+# A helper that takes no scenario argument is not provenance. The calls assert
+# still ties `scenario.head_projections` through `other`, and the rows assert
+# reads `other`, so the calls tie selects the decoy while the rows gate refuses.
+OWNER_DECOY_NO_ARGUMENT_TIE_SOURCE = (
+    VALID_DECOMPOSITION_SOURCE.replace(
+        "def test_rows(head, base, scenario):",
+        "def test_rows(base, scenario):",
+        1,
+    )
+    .replace(
+        '    assert head.counts["projection_calls"] == scenario.head_projections',
+        "    def build_decoy():\n"
+        "        return object()\n"
+        "\n"
+        "    other = build_decoy()\n"
+        '    assert other.counts["projection_calls"] == scenario.head_projections',
+        1,
+    )
+    .replace(
+        '    assert head.counts["projection_rows"] == 8',
+        '    assert other.counts["projection_rows"] == 8',
+        1,
+    )
+)
+
 # The handler and context classifiers use one rule for an attribute: a name
 # that is not a known non-catcher is a possible catcher. `errors.ASSERTION`
 # swallows on both paths and `errors.ValueError` is accepted on both.
@@ -1916,6 +1993,19 @@ OWNER_MODULE_WITH_TARGET_ROWS_SOURCE = (
 # classification does not survive.
 OWNER_IMPORT_REBIND_ROWS_SOURCE = (
     "ERR = ValueError\n"
+    "from errs import ERR\n"
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        '    assert head.counts["projection_rows"] == 8',
+        '    with contextlib.suppress(ERR):\n'
+        '        assert head.counts["projection_rows"] == 8',
+        1,
+    )
+)
+
+# A non-builtins import with no earlier binding is not classified either, so
+# the imported name is unresolved and the suppressed rows assert is refused
+# even when the imported value is a non-catcher.
+OWNER_NON_BUILTINS_IMPORT_ROWS_SOURCE = (
     "from errs import ERR\n"
     + VALID_DECOMPOSITION_SOURCE.replace(
         '    assert head.counts["projection_rows"] == 8',
@@ -10392,14 +10482,44 @@ def _catcher_aliases(
     module is not a suppressor module. A star import does not invalidate a
     later explicit binding.
 
-    Two limits remain. An attribute store such as `builtins.open =
-    contextlib.suppress` is not read, so an unshadowed builtin call target is
-    not treated as a suppressor; the probe pairs it with a missed tuple target,
-    and closing the tuple target is the substantive fix. A context factory
-    called through an attribute, such as `with mock.patch.object(target,
-    "field"):`, is read as a possible suppressor and refused even around a real
-    rows pin; recognizing the patch factories is not attempted, so that shape
-    costs a rewrite.
+    Two limits remain in the classification itself. An attribute store such as
+    `builtins.open = contextlib.suppress` is not read, so an unshadowed builtin
+    call target is not treated as a suppressor; the probe pairs it with a
+    missed tuple target, and closing the tuple target is the substantive fix.
+
+    The fail-closed costs and accepted residuals are named one per shape. A
+    context factory called through an attribute, `with
+    mock.patch.object(target, "field"):`, is read as a possible suppressor and
+    refused even around a real rows pin; recognizing the patch factories is not
+    attempted, so the shape costs a rewrite. The accepted form is the patch
+    around the call with the rows assert outside; a patch used as a test
+    decorator is refused because the decorator cannot be read statically. A
+    call whose target is unresolved,
+    `with manager(target):`, is refused for the same reason, because the
+    argument does not prove a non-catching exit, and opening the manager
+    outside the rows assert is the rewrite. A one-line alias from an attribute,
+    `ERR = other.ERR`, is unknown, so `suppress(ERR)` is refused because the
+    value may be a catcher; a direct class name is the accepted form. A
+    branch-local rebind, `if FLAG: ERR = AssertionError`, is recorded unknown,
+    so `suppress(ERR)` is refused even when the branch cannot run; an
+    unconditional binding is the accepted form. A non-builtins import,
+    `from errs import ERR`, leaves the name unresolved, so `suppress(ERR)` is
+    refused even when the imported value is a non-catcher; a builtins import or
+    a direct class name is the accepted form. A conditional import,
+    `if FLAG: from builtins import AssertionError as ERR`, is recorded unknown,
+    so the same refusal applies with no earlier binding. A helper call that
+    receives the scenario, `head = build_decoy(scenario)`, is accepted
+    provenance, which trusts a helper that forwards the scenario and also a
+    helper that receives it and returns a decoy, the accepted residual. A call
+    with no scenario argument, `other = build_decoy()`, cannot own the rows
+    pin, so the calls tie may select that decoy while the rows gate refuses it.
+
+    A function-local `quiet = suppress`, where `suppress` is a module-imported
+    bare name, is refused because a function-local alias right-hand side is
+    resolved only against function-local bindings. A module-level
+    `quiet = suppress` stays accepted. The accepted local forms are the module
+    attribute `contextlib.suppress` and a module alias such as
+    `c = contextlib` used directly.
     """
     statements = tree.body if isinstance(tree, ast.Module) else []
     module_scope_nodes = _own_scope_nodes(tree) if statements else []
@@ -11060,10 +11180,15 @@ def _receiver_derived_from_scenario(
     parameter, which is the row pytest fed it. A local receiver qualifies only
     when its last binding before the calls assert is an assignment whose value
     is a call that receives a `SCENARIOS` parameter, including a tuple unpack
-    such as `head, _dir = head_for(scenario)`. A binding from a call with no
-    scenario argument, from an import, a loop or any other form is refused, so
-    a decoy object cannot own the calls tie. A receiver reached through another
-    attribute is still not read, which is a named limit.
+    such as `head, _dir = head_for(scenario)`. A call that receives the
+    scenario is trusted provenance, so a helper that forwards the scenario is
+    accepted even though its body is not read, and that also accepts a helper
+    that receives the scenario and returns a decoy, the accepted residual. A
+    binding from a call with no scenario argument, from an import, a loop or
+    any other form is refused, so `other = build_decoy()` cannot own the rows
+    pin; the calls tie may still select that decoy while the rows gate refuses
+    it. A receiver reached through another attribute is still not read, which
+    is a named limit.
     """
     positions = [
         (bound_line, bound_column)
@@ -13929,6 +14054,16 @@ def test_pin_tables_distinguish_their_cases():
         )
         assert foreign_counts == [owner_rows_message]
 
+    # A helper that takes no scenario argument is not provenance. The calls tie
+    # still selects the decoy receiver, and the rows gate refuses it.
+    decoy_no_argument = pin_problems(
+        VALID_SCALE_SOURCE,
+        "scale_fixture.py",
+        OWNER_DECOY_NO_ARGUMENT_TIE_SOURCE,
+        "decomposition_fixture.py",
+    )
+    assert decoy_no_argument == [owner_rows_message]
+
     # A parameter and the `.get` spelling on it are the same bound read.
     for source in (
         VALID_DECOMPOSITION_SOURCE,
@@ -14002,8 +14137,14 @@ def test_pin_tables_distinguish_their_cases():
         assert same_pin == []
 
     # The live scenario-field shape and a direct literal are the accepted
-    # forms: an equality at the top level of the owner's own assert.
-    for source in (OWNER_SCENARIO_FIELD_ROWS_SOURCE, VALID_DECOMPOSITION_SOURCE):
+    # forms: an equality at the top level of the owner's own assert. A local
+    # helper that receives the scenario is trusted provenance, so a forwarded
+    # scenario stays accepted even though `head` is not a parameter.
+    for source in (
+        OWNER_SCENARIO_FIELD_ROWS_SOURCE,
+        VALID_DECOMPOSITION_SOURCE,
+        OWNER_DECOY_SCENARIO_PROVENANCE_SOURCE,
+    ):
         strong_rows = pin_problems(
             VALID_SCALE_SOURCE,
             "scale_fixture.py",
@@ -15139,6 +15280,7 @@ def test_pin_tables_distinguish_their_cases():
         OWNER_IMPORT_ALIAS_SUPPRESS_ROWS_SOURCE,
         OWNER_LOCAL_ALIAS_LATE_REBIND_ROWS_SOURCE,
         OWNER_UNKNOWN_REBIND_ROWS_SOURCE,
+        OWNER_ATTRIBUTE_ALIAS_SUPPRESS_ROWS_SOURCE,
         OWNER_MODULE_ALIAS_LATE_CATCHER_ROWS_SOURCE,
         OWNER_LOCAL_ALIAS_SAME_LINE_REBIND_ROWS_SOURCE,
         OWNER_RENAMED_SUPPRESSOR_IMPORTED_CATCHER_SOURCE,
@@ -15148,10 +15290,12 @@ def test_pin_tables_distinguish_their_cases():
         OWNER_LIST_TARGET_CATCHER_ROWS_SOURCE,
         OWNER_STARRED_TARGET_CATCHER_ROWS_SOURCE,
         OWNER_MODULE_CONDITIONAL_IMPORT_ROWS_SOURCE,
+        OWNER_MODULE_CONDITIONAL_IMPORT_UNBOUND_ROWS_SOURCE,
         OWNER_ASYNC_WITH_ROWS_SOURCE,
         OWNER_SYNC_QUIET_CALL_ROWS_SOURCE,
         OWNER_SYNC_QUIET_NAME_ROWS_SOURCE,
         OWNER_SYNC_MANAGER_CALL_ROWS_SOURCE,
+        OWNER_SYNC_MANAGER_ARGUMENT_ROWS_SOURCE,
         OWNER_SYNC_ATTRIBUTE_ROWS_SOURCE,
         OWNER_SYNC_SUBSCRIPT_ROWS_SOURCE,
         OWNER_SYNC_CONDITIONAL_ROWS_SOURCE,
@@ -15163,6 +15307,7 @@ def test_pin_tables_distinguish_their_cases():
         OWNER_MODULE_FOR_TARGET_ROWS_SOURCE,
         OWNER_MODULE_WITH_TARGET_ROWS_SOURCE,
         OWNER_IMPORT_REBIND_ROWS_SOURCE,
+        OWNER_NON_BUILTINS_IMPORT_ROWS_SOURCE,
         OWNER_MATCH_BODY_REBIND_ROWS_SOURCE,
         OWNER_MATCH_CAPTURE_ROWS_SOURCE,
         OWNER_MATCH_LIST_CAPTURE_ROWS_SOURCE,
