@@ -3016,6 +3016,23 @@ OWNER_SCENARIO_REBIND_CALLS_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
     '    assert head.counts["projection_calls"] == scenario.head_projections',
     1,
 )
+# A tuple table is read by both classifiers, so its presence guard is accepted
+# and a scenario rebind disqualifies it exactly as a list table does.
+OWNER_TUPLE_SCENARIOS_PRESENCE_ROWS_SOURCE = (
+    OWNER_CONTROL_ROW_PRESENCE_ROWS_SOURCE.replace(
+        '@pytest.mark.parametrize("scenario", SCENARIOS)',
+        '@pytest.mark.parametrize("scenario", tuple(SCENARIOS))',
+        1,
+    )
+)
+OWNER_TUPLE_SCENARIOS_REBIND_CALLS_SOURCE = (
+    OWNER_SCENARIO_REBIND_CALLS_SOURCE.replace(
+        '@pytest.mark.parametrize("scenario", SCENARIOS)',
+        '@pytest.mark.parametrize("scenario", tuple(SCENARIOS))',
+        1,
+    )
+)
+
 OWNER_SCENARIO_REPLACE_CALLS_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
     '    assert head.counts["projection_calls"] == scenario.head_projections',
     '    scenario = dataclasses.replace(scenario, head_projections=2)\n'
@@ -8717,20 +8734,7 @@ def _parametrized_over_scenarios(
     `enumerate(SCENARIOS)` does not produce the same rows and does not bind.
     """
     for decorator in _parametrize_calls(function):
-        argvalues = _direct_parametrize_cases(decorator)
-        if argvalues is None:
-            continue
-        if isinstance(argvalues, ast.Name) and argvalues.id == "SCENARIOS":
-            return True
-        if (
-            isinstance(argvalues, ast.Call)
-            and isinstance(argvalues.func, ast.Name)
-            and argvalues.func.id in ("list", "tuple")
-            and len(argvalues.args) == 1
-            and not argvalues.keywords
-            and isinstance(argvalues.args[0], ast.Name)
-            and argvalues.args[0].id == "SCENARIOS"
-        ):
+        if _direct_scenarios_table(_direct_parametrize_cases(decorator)):
             return True
     return False
 
@@ -9754,22 +9758,28 @@ def _swallowed_asserts(
     return swallowed
 
 
-def _decorator_over_scenarios(decorator: ast.Call) -> bool:
-    """True when this parametrize decorator's table is `SCENARIOS`."""
-    argvalues = _direct_parametrize_cases(decorator)
-    if argvalues is None:
-        return False
-    if isinstance(argvalues, ast.Name) and argvalues.id == "SCENARIOS":
+def _direct_scenarios_table(cases: ast.AST | None) -> bool:
+    """True when `cases` is `SCENARIOS`, `list(SCENARIOS)` or `tuple(SCENARIOS)`.
+
+    `list` and `tuple` return the same rows as the table, so both bind the
+    owner. Another call, such as `enumerate(SCENARIOS)`, does not.
+    """
+    if isinstance(cases, ast.Name) and cases.id == "SCENARIOS":
         return True
     return (
-        isinstance(argvalues, ast.Call)
-        and isinstance(argvalues.func, ast.Name)
-        and argvalues.func.id == "list"
-        and len(argvalues.args) == 1
-        and not argvalues.keywords
-        and isinstance(argvalues.args[0], ast.Name)
-        and argvalues.args[0].id == "SCENARIOS"
+        isinstance(cases, ast.Call)
+        and isinstance(cases.func, ast.Name)
+        and cases.func.id in ("list", "tuple")
+        and len(cases.args) == 1
+        and not cases.keywords
+        and isinstance(cases.args[0], ast.Name)
+        and cases.args[0].id == "SCENARIOS"
     )
+
+
+def _decorator_over_scenarios(decorator: ast.Call) -> bool:
+    """True when this parametrize decorator's table is `SCENARIOS`."""
+    return _direct_scenarios_table(_direct_parametrize_cases(decorator))
 
 
 def _scenario_argument_names(
@@ -14199,6 +14209,7 @@ def test_pin_tables_distinguish_their_cases():
         OWNER_PATCH_CONTROL_SOURCE,
         OWNER_MARK_STATEMENT_ACCEPT_SOURCE,
         OWNER_CONTROL_ROW_PRESENCE_ROWS_SOURCE,
+        OWNER_TUPLE_SCENARIOS_PRESENCE_ROWS_SOURCE,
         OWNER_RENAMED_PRESENCE_ROWS_SOURCE,
     ):
         live_rows = pin_problems(
@@ -14382,6 +14393,7 @@ def test_pin_tables_distinguish_their_cases():
     for source in (
         OWNER_SCENARIO_REBIND_CALLS_SOURCE,
         OWNER_SCENARIO_REPLACE_CALLS_SOURCE,
+        OWNER_TUPLE_SCENARIOS_REBIND_CALLS_SOURCE,
     ):
         rebound_calls = pin_problems(
             VALID_SCALE_SOURCE,
