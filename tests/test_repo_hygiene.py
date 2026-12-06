@@ -1100,11 +1100,6 @@ OWNER_MODULE_COUNTS_ROWS_SOURCE = (
         1,
     )
 )
-OWNER_GET_ROWS_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
-    '    assert head.counts["projection_rows"] == 8',
-    '    assert head.counts.get("projection_rows") == 8',
-    1,
-)
 
 # An exception alias is a catcher in a context. A module assignment, a local
 # assignment and a `from builtins import ... as ...` import all swallow the
@@ -1142,6 +1137,92 @@ OWNER_VALUE_ERROR_ALIAS_SUPPRESS_ROWS_SOURCE = (
         '        assert head.counts["projection_rows"] == 8',
         1,
     )
+)
+OWNER_SUPPRESS_VALUE_ERROR_CONTROL_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    with contextlib.suppress(ValueError):\n'
+    '        assert head.counts["projection_rows"] == 8',
+    1,
+)
+
+# An alias is read at the line of its `suppress` call, so a rebind after the
+# call does not change the classification. A rebind to an unclassifiable value
+# makes the name unknown, which still fails closed in a suppressor call.
+OWNER_LOCAL_ALIAS_LATE_REBIND_ROWS_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    ERR = AssertionError\n'
+    '    with contextlib.suppress(ERR):\n'
+    '        assert head.counts["projection_rows"] == 8\n'
+    '    ERR = ValueError',
+    1,
+)
+OWNER_VALUE_ERROR_ALIAS_LATE_REBIND_ROWS_SOURCE = (
+    VALID_DECOMPOSITION_SOURCE.replace(
+        '    assert head.counts["projection_rows"] == 8',
+        '    ERR = ValueError\n'
+        '    with contextlib.suppress(ERR):\n'
+        '        assert head.counts["projection_rows"] == 8\n'
+        '    ERR = AssertionError',
+        1,
+    )
+)
+OWNER_UNKNOWN_REBIND_ROWS_SOURCE = (
+    "ERR = ValueError\n"
+    "ERR = pick()\n"
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        '    assert head.counts["projection_rows"] == 8',
+        '    with contextlib.suppress(ERR):\n'
+        '        assert head.counts["projection_rows"] == 8',
+        1,
+    )
+)
+OWNER_MODULE_ALIAS_LATE_REBIND_ROWS_SOURCE = (
+    "ERR = AssertionError\n"
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        '    assert head.counts["projection_rows"] == 8',
+        '    with contextlib.suppress(ERR):\n'
+        '        assert head.counts["projection_rows"] == 8',
+        1,
+    )
+    + "\nERR = ValueError\n"
+)
+
+# A module alias resolves to the last module binding, because the module runs
+# fully before pytest calls a test. A same-line rebind after the suppress call
+# does not count, so the value in effect at the call is the earlier binding.
+OWNER_MODULE_ALIAS_LATE_CATCHER_ROWS_SOURCE = (
+    "ERR = ValueError\n"
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        '    assert head.counts["projection_rows"] == 8',
+        '    with contextlib.suppress(ERR):\n'
+        '        assert head.counts["projection_rows"] == 8',
+        1,
+    )
+    + "\nERR = AssertionError\n"
+)
+OWNER_LOCAL_ALIAS_SAME_LINE_REBIND_ROWS_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    ERR = AssertionError\n'
+    '    with contextlib.suppress(ERR): assert head.counts["projection_rows"] == 8; '
+    'ERR = ValueError',
+    1,
+)
+OWNER_LOCAL_ALIAS_SAME_LINE_VALUE_CONTROL_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    ERR = ValueError\n'
+    '    with contextlib.suppress(ERR): assert head.counts["projection_rows"] == 8; '
+    'ERR = AssertionError',
+    1,
+)
+SCALE_MODULE_ALIAS_LATE_CATCHER_TOTAL_SOURCE = (
+    "ERR = ValueError\n"
+    + VALID_SCALE_SOURCE.replace(
+        '    assert facts["read_member_manifest"] == 750',
+        '    with contextlib.suppress(ERR):\n'
+        '        assert facts["read_member_manifest"] == 750',
+        1,
+    )
+    + "\nERR = AssertionError\n"
 )
 
 # The scale reader shares the catcher classifier and now runs the dynamic
@@ -7300,7 +7381,7 @@ def _counts_read_key(
 def _asserted_keys(
     function: ast.FunctionDef | ast.AsyncFunctionDef,
     aliases: frozenset[str] = frozenset(),
-    catcher_aliases: dict[str, bool] | None = None,
+    catcher_aliases: _CatcherAliases | None = None,
 ) -> set[str]:
     """Every string key read in a reachable assert, not a comment or a dead branch.
 
@@ -7327,7 +7408,7 @@ def _asserted_keys(
 def _asserted_int_values(
     function: ast.FunctionDef | ast.AsyncFunctionDef,
     aliases: frozenset[str] = frozenset(),
-    catcher_aliases: dict[str, bool] | None = None,
+    catcher_aliases: _CatcherAliases | None = None,
 ) -> dict[str, set[int]]:
     """Every literal int a string key is compared to with `==` in a reachable assert.
 
@@ -7493,10 +7574,79 @@ def _catches_assertion_error(node: ast.AST | None) -> bool:
     return True
 
 
+def _append_catcher_binding(
+    bindings: dict[str, list[tuple[int, bool | None]]],
+    name: str,
+    line: int,
+    value: bool | None,
+) -> None:
+    """Append one binding with the line it takes effect, so a use can resolve it."""
+    bindings.setdefault(name, []).append((line, value))
+
+
+def _alias_at(
+    bindings: list[tuple[int, bool | None]], line: int
+) -> bool | None:
+    """The alias value in effect at `line`, or None when no value is bound yet."""
+    value: bool | None = None
+    for bound_line, bound_value in bindings:
+        if bound_line >= line:
+            break
+        value = bound_value
+    return value
+
+
+class _CatcherAliases:
+    """Catcher aliases resolved at the line each name is used.
+
+    Each binding records its line. A function-local alias resolves to the last
+    binding strictly before the `suppress` or `raises` call, so an assignment
+    after the call cannot change how that call is read, and a same-line binding
+    is not counted. A module alias resolves to the last binding in the file,
+    because the module finishes before pytest calls a test. A function-local
+    name hides the module's binding for the whole function, so a use before the
+    first local binding is unknown. An unknown value is a catcher only in a
+    suppressor call.
+    """
+
+    def __init__(
+        self,
+        module: dict[str, list[tuple[int, bool | None]]],
+        local: dict[str, list[tuple[int, bool | None]]] | None = None,
+        local_names: set[str] | None = None,
+    ) -> None:
+        self._module = module
+        self._local = local if local is not None else {}
+        self._local_names = local_names if local_names is not None else set()
+
+    def bound(self, name: str) -> bool:
+        """True when the name has any local or module binding."""
+        return (
+            name in self._local_names
+            or name in self._local
+            or name in self._module
+        )
+
+    def resolve(self, name: str, line: int) -> bool | None:
+        """The alias value this use sees, or None when it is unknown.
+
+        A module binding is looked up by the last assignment in the file,
+        because Python runs the whole module before pytest calls a test, so the
+        last module binding is the one the test sees. A function-local binding
+        is looked up strictly before the use line: a binding on the same line
+        as the call is after it in the bytecode this guard cannot see, so it is
+        not counted and the value is unknown.
+        """
+        if name in self._local_names or name in self._local:
+            return _alias_at(self._local.get(name, []), line)
+        return _alias_at(self._module.get(name, []), 1 << 60)
+
+
 def _record_catcher_import(
     node: ast.Import | ast.ImportFrom,
-    aliases: dict[str, bool],
+    aliases: dict[str, list[tuple[int, bool | None]]],
     builtins_names: set[str],
+    line: int,
 ) -> None:
     """Record the catcher aliases and builtins module aliases one import binds."""
     if isinstance(node, ast.Import):
@@ -7507,21 +7657,23 @@ def _record_catcher_import(
     if node.module != "builtins":
         return
     for alias in node.names:
+        name = alias.asname or alias.name
         if alias.name in ASSERTION_ERROR_NAMES:
-            aliases[alias.asname or alias.name] = True
+            _append_catcher_binding(aliases, name, line, True)
         elif alias.name in NON_ASSERTION_EXCEPTIONS:
-            aliases[alias.asname or alias.name] = False
+            _append_catcher_binding(aliases, name, line, False)
 
 
 def _catcher_alias_value(
     node: ast.AST,
-    aliases: dict[str, bool],
+    aliases: _CatcherAliases,
     builtins_names: set[str],
+    line: int,
 ) -> bool | None:
     """True or False when an expression names a class this guard can classify."""
     if isinstance(node, ast.Name):
-        if node.id in aliases:
-            return aliases[node.id]
+        if aliases.bound(node.id):
+            return aliases.resolve(node.id, line)
         if node.id in ASSERTION_ERROR_NAMES:
             return True
         if node.id in NON_ASSERTION_EXCEPTIONS:
@@ -7539,10 +7691,52 @@ def _catcher_alias_value(
     return None
 
 
+def _record_catcher_assignment(
+    node: ast.Assign | ast.AnnAssign,
+    bindings: dict[str, list[tuple[int, bool | None]]],
+    builtins_names: set[str],
+    aliases: _CatcherAliases,
+) -> None:
+    """Record the alias value one assignment binds at its own line.
+
+    A value that cannot be classified is recorded as unknown when the
+    assignment rebinds a name, so an earlier classification does not survive.
+    """
+    if isinstance(node, ast.Assign):
+        targets = [
+            target for target in node.targets if isinstance(target, ast.Name)
+        ]
+        value_node: ast.AST = node.value
+    elif isinstance(node.target, ast.Name) and node.value is not None:
+        targets = [node.target]
+        value_node = node.value
+    else:
+        return
+    line = node.lineno or 0
+    value = _catcher_alias_value(value_node, aliases, builtins_names, line)
+    for target in targets:
+        _append_catcher_binding(bindings, target.id, line, value)
+
+
+def _local_catcher_names(function: ast.AST) -> set[str]:
+    """Every name a local import or assignment binds, before values are read."""
+    names: set[str] = set()
+    for node in _own_scope_nodes(function):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            names.update(alias.asname or alias.name for alias in node.names)
+        elif isinstance(node, ast.Assign):
+            names.update(
+                target.id for target in node.targets if isinstance(target, ast.Name)
+            )
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            names.add(node.target.id)
+    return names
+
+
 def _catcher_aliases(
     tree: ast.AST,
     function: ast.FunctionDef | ast.AsyncFunctionDef | None = None,
-) -> dict[str, bool]:
+) -> _CatcherAliases:
     """Names bound to an exception class a context argument may catch.
 
     A context argument is a value, not a handler type, so an unknown name stays
@@ -7550,40 +7744,37 @@ def _catcher_aliases(
     `BaseException` is a catcher, whether it is a module or function
     assignment, a `builtins.` spelling such as `ERR = builtins.AssertionError`,
     or a `from builtins import AssertionError as ERR` import. An alias bound to
-    a known non-catcher such as `ValueError` stays a non-catcher. The
-    function's own bindings override the module's, so a local alias shadows a
-    module alias. A binding through a tuple target, a call, a conditional or a
-    dynamic namespace write is not read here, which is a named limit.
+    a known non-catcher such as `ValueError` stays a non-catcher. Each binding
+    records its line, and a use resolves the binding in effect at the
+    `suppress` or `raises` call, so a rebind after the use does not change the
+    classification. A function-local binding hides the module's binding for the
+    whole function, so a use before the first local binding is unknown. An
+    assignment whose value cannot be classified is recorded as unknown when it
+    rebinds a name, so the earlier classification does not survive. A binding
+    through a tuple target, a conditional or a dynamic namespace write is still
+    not read, which is a named limit.
     """
-    aliases: dict[str, bool] = {}
+    module_bindings: dict[str, list[tuple[int, bool | None]]] = {}
     builtins_names: set[str] = {"builtins"}
+    module_scope = _CatcherAliases(module_bindings)
     statements = tree.body if isinstance(tree, ast.Module) else []
-    for statement in statements:
+    for statement in sorted(
+        statements, key=lambda node: (node.lineno, node.col_offset)
+    ):
         if isinstance(statement, (ast.Import, ast.ImportFrom)):
-            _record_catcher_import(statement, aliases, builtins_names)
-        elif isinstance(statement, ast.Assign):
-            for target in statement.targets:
-                if not isinstance(target, ast.Name):
-                    continue
-                value = _catcher_alias_value(
-                    statement.value, aliases, builtins_names
-                )
-                if value is not None:
-                    aliases[target.id] = value
-        elif (
-            isinstance(statement, ast.AnnAssign)
-            and isinstance(statement.target, ast.Name)
-            and statement.value is not None
-        ):
-            value = _catcher_alias_value(
-                statement.value, aliases, builtins_names
+            _record_catcher_import(
+                statement, module_bindings, builtins_names, statement.lineno or 0
             )
-            if value is not None:
-                aliases[statement.target.id] = value
+        elif isinstance(statement, (ast.Assign, ast.AnnAssign)):
+            _record_catcher_assignment(
+                statement, module_bindings, builtins_names, module_scope
+            )
     if function is None:
-        return aliases
-    local_aliases: dict[str, bool] = {}
+        return module_scope
+    local_bindings: dict[str, list[tuple[int, bool | None]]] = {}
     local_builtins = set(builtins_names)
+    local_names = _local_catcher_names(function)
+    local_scope = _CatcherAliases(module_bindings, local_bindings, local_names)
     local_nodes = sorted(
         (
             node
@@ -7596,24 +7787,14 @@ def _catcher_aliases(
     )
     for node in local_nodes:
         if isinstance(node, (ast.Import, ast.ImportFrom)):
-            _record_catcher_import(node, local_aliases, local_builtins)
-        elif isinstance(node, ast.Assign):
-            for target in node.targets:
-                if not isinstance(target, ast.Name):
-                    continue
-                value = _catcher_alias_value(node.value, local_aliases, local_builtins)
-                if value is not None:
-                    local_aliases[target.id] = value
-        elif (
-            isinstance(node, ast.AnnAssign)
-            and isinstance(node.target, ast.Name)
-            and node.value is not None
-        ):
-            value = _catcher_alias_value(node.value, local_aliases, local_builtins)
-            if value is not None:
-                local_aliases[node.target.id] = value
-    aliases.update(local_aliases)
-    return aliases
+            _record_catcher_import(
+                node, local_bindings, local_builtins, node.lineno or 0
+            )
+        else:
+            _record_catcher_assignment(
+                node, local_bindings, local_builtins, local_scope
+            )
+    return local_scope
 
 
 def _suppressor_call(node: ast.Call) -> bool:
@@ -7631,42 +7812,49 @@ def _suppressor_call(node: ast.Call) -> bool:
 
 def _context_catches_assertion_error(
     node: ast.AST | None,
-    aliases: dict[str, bool] | None = None,
+    aliases: _CatcherAliases | None = None,
     unknown_is_catcher: bool = False,
+    use_line: int | None = None,
 ) -> bool:
     """True when a context-manager argument may be a catching exception type.
 
     A context argument is a value, not a handler type, so an unknown name is not
-    assumed to be an exception: `open(path)` and `mock.patch("f")` must not look
-    like suppressors. `AssertionError`, `Exception` and `BaseException` (and
+    assumed to be an exception outside a `suppress` or `raises` call:
+    `open(path)` and `mock.patch("f")` must not look like suppressors. `AssertionError`, `Exception` and `BaseException` (and
     their `builtins.` spellings) do. A name bound to one of those classes by a
     module or function alias, including a `from builtins import ... as ...`
     import, is a catcher too, while an alias of `ValueError` stays a
-    non-catcher. An unresolved name passed to a `suppress` or `raises` call is
-    also assumed to catch it, because it may be an alias bound outside this
-    guard's view. A starred argument such as `suppress(*ERRORS)` is assumed to
-    catch it because the sequence's elements cannot be read statically. A
-    subscript such as `suppress(ERRORS[0])`, a call, a conditional and every
-    other computed expression are assumed to catch it too: the value may be a
-    catching class. A literal value cannot be one, so a string or number
-    argument stays a non-catcher and `mock.patch("f")` remains a control. Each
-    fail-closed choice costs only a false rejection when the computed value is a
-    non-catcher.
+    non-catcher. An alias is resolved at the `suppress` or `raises` call's line,
+    so a rebind after the call does not change the answer; a rebind to an
+    unclassifiable value is unknown. An unresolved name passed to a `suppress`
+    or `raises` call is also assumed to catch it, because it may be an alias
+    bound outside this guard's view. A starred argument such as
+    `suppress(*ERRORS)` is assumed to catch it because the sequence's elements
+    cannot be read statically. A subscript such as `suppress(ERRORS[0])`, a
+    call, a conditional and every other computed expression are assumed to
+    catch it too: the value may be a catching class. A literal value cannot be
+    one, so a string or number argument stays a non-catcher and
+    `mock.patch("f")` remains a control. Each fail-closed choice costs only a
+    false rejection when the computed value is a non-catcher.
     """
     if node is None:
         return True
     if isinstance(node, ast.Tuple):
         return any(
             _context_catches_assertion_error(
-                element, aliases, unknown_is_catcher
+                element, aliases, unknown_is_catcher, use_line
             )
             for element in node.elts
         )
     if isinstance(node, ast.Starred):
         return True
     if isinstance(node, ast.Name):
-        if aliases is not None and node.id in aliases:
-            return aliases[node.id]
+        if aliases is not None and aliases.bound(node.id):
+            line = node.lineno if use_line is None else use_line
+            value = aliases.resolve(node.id, line)
+            if value is not None:
+                return value
+            return unknown_is_catcher
         if node.id in ASSERTION_ERROR_NAMES:
             return True
         if node.id in NON_ASSERTION_EXCEPTIONS:
@@ -7680,7 +7868,7 @@ def _context_catches_assertion_error(
 
 
 def _suppresses_assertion_error(
-    node: ast.AST, aliases: dict[str, bool] | None = None
+    node: ast.AST, aliases: _CatcherAliases | None = None
 ) -> bool:
     """True for a context call whose argument can swallow an assert failure.
 
@@ -7688,22 +7876,26 @@ def _suppresses_assertion_error(
     `pytest.raises` alike, including the `expected_exception=` keyword. Any
     context manager given `AssertionError`, `Exception` or `BaseException`
     catches the failure; a non-catcher such as `ValueError`, a string or an
-    object does not. A module or function alias of a catcher is read through
-    `_context_catches_assertion_error`, and an unresolved alias of a
-    suppress or raises call fails closed.
+    object does not. A module or function alias of a catcher is read at the
+    call's line through `_context_catches_assertion_error`, so a rebind after
+    the call does not change the answer, and an unresolved or unknown alias of
+    a suppress or raises call fails closed.
     """
     if not isinstance(node, ast.Call):
         return False
     values = list(node.args) + [keyword.value for keyword in node.keywords]
     unknown_is_catcher = _suppressor_call(node)
+    use_line = node.lineno or 0
     return any(
-        _context_catches_assertion_error(value, aliases, unknown_is_catcher)
+        _context_catches_assertion_error(
+            value, aliases, unknown_is_catcher, use_line
+        )
         for value in values
     )
 
 
 def _swallowed_asserts(
-    function: ast.AST, aliases: dict[str, bool] | None = None
+    function: ast.AST, aliases: _CatcherAliases | None = None
 ) -> set[int]:
     """The ids of asserts whose failure a handler or `suppress` context catches.
 
@@ -8193,7 +8385,7 @@ def _own_body_asserts(
     function: ast.FunctionDef | ast.AsyncFunctionDef,
     aliases: frozenset[str] = frozenset(),
     dynamic_guard_fields: frozenset[str] | None = None,
-    catcher_aliases: dict[str, bool] | None = None,
+    catcher_aliases: _CatcherAliases | None = None,
 ) -> list[ast.Assert]:
     """Asserts on the function's own reachable path, not a nested scope.
 
@@ -11792,6 +11984,10 @@ def test_pin_tables_distinguish_their_cases():
         OWNER_MODULE_ALIAS_SUPPRESS_ROWS_SOURCE,
         OWNER_LOCAL_ALIAS_SUPPRESS_ROWS_SOURCE,
         OWNER_IMPORT_ALIAS_SUPPRESS_ROWS_SOURCE,
+        OWNER_LOCAL_ALIAS_LATE_REBIND_ROWS_SOURCE,
+        OWNER_UNKNOWN_REBIND_ROWS_SOURCE,
+        OWNER_MODULE_ALIAS_LATE_CATCHER_ROWS_SOURCE,
+        OWNER_LOCAL_ALIAS_SAME_LINE_REBIND_ROWS_SOURCE,
     ):
         swallowed_rows = pin_problems(
             VALID_SCALE_SOURCE,
@@ -11812,6 +12008,10 @@ def test_pin_tables_distinguish_their_cases():
         OWNER_TRY_VALUE_ERROR_ROWS_CONTROL_SOURCE,
         OWNER_PYTEST_RAISES_VALUE_ERROR_CONTROL_SOURCE,
         OWNER_VALUE_ERROR_ALIAS_SUPPRESS_ROWS_SOURCE,
+        OWNER_VALUE_ERROR_ALIAS_LATE_REBIND_ROWS_SOURCE,
+        OWNER_MODULE_ALIAS_LATE_REBIND_ROWS_SOURCE,
+        OWNER_LOCAL_ALIAS_SAME_LINE_VALUE_CONTROL_SOURCE,
+        OWNER_SUPPRESS_VALUE_ERROR_CONTROL_SOURCE,
         OWNER_OPEN_CONTROL_SOURCE,
         OWNER_PATCH_CONTROL_SOURCE,
         OWNER_MARK_STATEMENT_ACCEPT_SOURCE,
@@ -11839,6 +12039,7 @@ def test_pin_tables_distinguish_their_cases():
         SWALLOWED_READ_TOTAL_SOURCE,
         SWALLOWED_READ_TOTAL_SUPPRESS_SOURCE,
         SCALE_MODULE_ALIAS_SUPPRESS_TOTAL_SOURCE,
+        SCALE_MODULE_ALIAS_LATE_CATCHER_TOTAL_SOURCE,
     ):
         swallowed_read_total = pin_problems(
             source,
