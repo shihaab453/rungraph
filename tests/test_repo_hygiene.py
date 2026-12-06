@@ -1323,6 +1323,18 @@ OWNER_MATCH_BODY_REBIND_ROWS_SOURCE = (
         1,
     )
 )
+OWNER_MATCH_MAPPING_CAPTURE_ROWS_SOURCE = (
+    "ERR = ValueError\n"
+    "match FLAG:\n"
+    "    case {**ERR}:\n"
+    "        pass\n"
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        '    assert head.counts["projection_rows"] == 8',
+        '    with contextlib.suppress(ERR):\n'
+        '        assert head.counts["projection_rows"] == 8',
+        1,
+    )
+)
 OWNER_MODULE_MATCH_CAPTURE_ROWS_SOURCE = (
     "ERR = ValueError\n"
     "match FLAG:\n"
@@ -1382,6 +1394,62 @@ OWNER_ROWS_BEFORE_CALLS_REBIND_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
     '    assert head.counts["projection_rows"] == 8\n'
     '    head = build_decoy()\n'
     '    assert head.counts["projection_calls"] == scenario.head_projections',
+    1,
+)
+
+# Every binding form rebinds the receiver name in the owner's own scope. The
+# scan reads imports, nested def and class names, a match mapping rest and a
+# walrus inside a comprehension, not only a plain store.
+OWNER_ROWS_IMPORT_REBIND_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_calls"] == scenario.head_projections\n'
+    '    assert head.counts["projection_rows"] == 8',
+    '    assert head.counts["projection_calls"] == scenario.head_projections\n'
+    '    import decoy as head\n'
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_ROWS_FROM_IMPORT_REBIND_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_calls"] == scenario.head_projections\n'
+    '    assert head.counts["projection_rows"] == 8',
+    '    assert head.counts["projection_calls"] == scenario.head_projections\n'
+    '    from decoys import decoy as head\n'
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_ROWS_DEF_REBIND_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_calls"] == scenario.head_projections\n'
+    '    assert head.counts["projection_rows"] == 8',
+    '    assert head.counts["projection_calls"] == scenario.head_projections\n'
+    '    def head():\n'
+    '        pass\n'
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_ROWS_CLASS_REBIND_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_calls"] == scenario.head_projections\n'
+    '    assert head.counts["projection_rows"] == 8',
+    '    assert head.counts["projection_calls"] == scenario.head_projections\n'
+    '    class head:\n'
+    '        pass\n'
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_ROWS_MATCH_MAPPING_REBIND_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_calls"] == scenario.head_projections\n'
+    '    assert head.counts["projection_rows"] == 8',
+    '    assert head.counts["projection_calls"] == scenario.head_projections\n'
+    '    match FLAG:\n'
+    '        case {**head}:\n'
+    '            pass\n'
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_ROWS_COMP_WALRUS_REBIND_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_calls"] == scenario.head_projections\n'
+    '    assert head.counts["projection_rows"] == 8',
+    '    assert head.counts["projection_calls"] == scenario.head_projections\n'
+    '    [head := build_decoy() for _ in (0,)]\n'
+    '    assert head.counts["projection_rows"] == 8',
     1,
 )
 
@@ -8064,6 +8132,8 @@ def _guarded_binding_names(block: list[ast.stmt]) -> list[tuple[str, int]]:
                 found.append((node.name, line))
             elif isinstance(node, (ast.MatchAs, ast.MatchStar)) and node.name:
                 found.append((node.name, line))
+            elif isinstance(node, ast.MatchMapping) and node.rest:
+                found.append((node.rest, line))
         child_guarded = guarded or isinstance(node, guarded_nodes)
         for child in ast.iter_child_nodes(node):
             stack.append((child, child_guarded))
@@ -8525,6 +8595,67 @@ def _scenario_rebound_before(
     return False
 
 
+def _own_scope_bindings(
+    function: ast.FunctionDef | ast.AsyncFunctionDef,
+) -> list[tuple[str, int, int]]:
+    """Every name this function's own scope binds, with its position.
+
+    A nested def or class binds its name here and its body is another scope, so
+    the name is recorded and the body is not entered. A lambda is skipped. A
+    comprehension target is local, but a walrus inside a comprehension binds
+    here, so the comprehension is walked for named expressions only. An import
+    binds its alias or the first component of the imported name. Stores,
+    deletes, `except ... as`, match captures and a match mapping rest are read
+    too.
+    """
+    found: list[tuple[str, int, int]] = []
+
+    def visit(node: ast.AST, in_comprehension: bool) -> None:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            found.append((node.name, node.lineno, node.col_offset))
+            return
+        if isinstance(node, ast.Lambda):
+            return
+        if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            for child in ast.iter_child_nodes(node):
+                visit(child, True)
+            return
+        if (
+            isinstance(node, ast.Name)
+            and isinstance(node.ctx, (ast.Store, ast.Del))
+            and not in_comprehension
+        ):
+            found.append((node.id, node.lineno, node.col_offset))
+        elif (
+            isinstance(node, ast.NamedExpr)
+            and isinstance(node.target, ast.Name)
+        ):
+            found.append(
+                (node.target.id, node.target.lineno, node.target.col_offset)
+            )
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                bound = alias.asname or alias.name.split(".")[0]
+                found.append((bound, node.lineno, node.col_offset))
+        elif isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                found.append(
+                    (alias.asname or alias.name, node.lineno, node.col_offset)
+                )
+        elif isinstance(node, ast.ExceptHandler) and node.name:
+            found.append((node.name, node.lineno, node.col_offset))
+        elif isinstance(node, (ast.MatchAs, ast.MatchStar)) and node.name:
+            found.append((node.name, node.lineno, node.col_offset))
+        elif isinstance(node, ast.MatchMapping) and node.rest:
+            found.append((node.rest, node.lineno, node.col_offset))
+        for child in ast.iter_child_nodes(node):
+            visit(child, in_comprehension)
+
+    for statement in function.body:
+        visit(statement, False)
+    return found
+
+
 def _rebound_between(
     function: ast.FunctionDef | ast.AsyncFunctionDef,
     name: str,
@@ -8540,30 +8671,10 @@ def _rebound_between(
     lambda or comprehension is a different scope and is skipped.
     """
     low, high = sorted((start, end))
-    for node in _own_scope_nodes(function):
-        position = (getattr(node, "lineno", 0), getattr(node, "col_offset", 0))
-        if not low < position < high:
-            continue
-        if (
-            isinstance(node, ast.Name)
-            and node.id == name
-            and isinstance(node.ctx, (ast.Store, ast.Del))
-        ):
-            return True
-        if (
-            isinstance(node, ast.NamedExpr)
-            and isinstance(node.target, ast.Name)
-            and node.target.id == name
-        ):
-            return True
-        if isinstance(node, ast.ExceptHandler) and node.name == name:
-            return True
-        if (
-            isinstance(node, (ast.MatchAs, ast.MatchStar))
-            and node.name == name
-        ):
-            return True
-    return False
+    return any(
+        bound == name and low < (line, column) < high
+        for bound, line, column in _own_scope_bindings(function)
+    )
 
 
 def _control_row_presence_guard(
@@ -11347,6 +11458,12 @@ def test_pin_tables_distinguish_their_cases():
         OWNER_ROWS_OTHER_RECEIVER_SOURCE,
         OWNER_ROWS_HEAD_REBOUND_SOURCE,
         OWNER_ROWS_BEFORE_CALLS_REBIND_SOURCE,
+        OWNER_ROWS_IMPORT_REBIND_SOURCE,
+        OWNER_ROWS_FROM_IMPORT_REBIND_SOURCE,
+        OWNER_ROWS_DEF_REBIND_SOURCE,
+        OWNER_ROWS_CLASS_REBIND_SOURCE,
+        OWNER_ROWS_MATCH_MAPPING_REBIND_SOURCE,
+        OWNER_ROWS_COMP_WALRUS_REBIND_SOURCE,
     ):
         foreign_counts = pin_problems(
             VALID_SCALE_SOURCE,
@@ -12578,6 +12695,7 @@ def test_pin_tables_distinguish_their_cases():
         OWNER_MATCH_CAPTURE_ROWS_SOURCE,
         OWNER_MATCH_LIST_CAPTURE_ROWS_SOURCE,
         OWNER_MODULE_MATCH_CAPTURE_ROWS_SOURCE,
+        OWNER_MATCH_MAPPING_CAPTURE_ROWS_SOURCE,
     ):
         swallowed_rows = pin_problems(
             VALID_SCALE_SOURCE,
