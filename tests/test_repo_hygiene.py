@@ -10491,9 +10491,10 @@ def _catcher_aliases(
     context factory called through an attribute, `with
     mock.patch.object(target, "field"):`, is read as a possible suppressor and
     refused even around a real rows pin; recognizing the patch factories is not
-    attempted, so the shape costs a rewrite, and the accepted form is the patch
-    as a test decorator or around the call rather than the rows assert. A call
-    whose target is unresolved,
+    attempted, so the shape costs a rewrite. The accepted form is the patch
+    around the call with the rows assert outside; a patch used as a test
+    decorator is refused because the decorator cannot be read statically. A
+    call whose target is unresolved,
     `with manager(target):`, is refused for the same reason, because the
     argument does not prove a non-catching exit, and opening the manager
     outside the rows assert is the rewrite. A one-line alias from an attribute,
