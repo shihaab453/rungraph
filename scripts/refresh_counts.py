@@ -33,18 +33,18 @@ several staged pages leaves one temporary per staged page, which a later run's
 sweep removes once that run is gone.
 
 The sweep owns one exact name shape: ``.<page>.<pid>-<serial>.tmp``, that is the
-dot and the page name, a dot, one or more digits, a hyphen, one or more digits
-and ``.tmp``. It parses the pid from that name and removes a temporary only when
-it cannot belong to a live run. On POSIX a temporary is stale when its pid is
-not alive, probed with signal 0, and this process's own pid is never swept, so a
-concurrent run's temporary survives. A platform without that safe probe uses an
-age rule instead: a temporary is stale only when its ``st_mtime`` is older than
-``STALE_TEMPORARY_GRACE_SECONDS`` (one hour), so a live run's seconds-old
-temporary survives. Three costs follow. A reused pid can retain a dead run's
-temporary until that pid dies, and a pid outside the platform's range is
-treated as alive. On the age rule a killed run's temporary waits
-out the grace period, so the sweep no longer reclaims it immediately. And a
-killed ``_restore_bytes`` leaves a ``mkstemp`` name whose random suffix this
+dot and the page name, a dot, one or more ASCII digits, a hyphen, one or more
+ASCII digits and ``.tmp``. It parses the pid from that name and removes a
+temporary only when it cannot belong to a live run. On POSIX a temporary is
+stale when its pid is not alive, probed with signal 0, and this process's own
+pid is never swept, so a concurrent run's temporary survives. A platform without
+that safe probe uses an age rule instead: a temporary is stale only when its
+``st_mtime`` is older than ``STALE_TEMPORARY_GRACE_SECONDS`` (one hour), so a
+live run's seconds-old temporary survives. Three costs follow. A reused pid can
+retain a dead run's temporary until that pid dies, and a pid outside the
+platform's range is treated as alive. On the age rule a killed run's temporary
+waits out the grace period, so the sweep no longer reclaims it immediately. And
+a killed ``_restore_bytes`` leaves a ``mkstemp`` name whose random suffix this
 shape does not match, so that leftover is never swept and needs a manual
 cleanup. A user file that happens to have the exact ``digits-digits.tmp`` name
 is still swept once the rule calls it stale. A resolved page parent must be

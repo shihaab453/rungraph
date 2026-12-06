@@ -1731,8 +1731,9 @@ def test_a_successful_refresh_fsyncs_each_staged_file_and_its_parent(
         exited_output = capsys.readouterr().out
         assert not live.exists(), "a dead run's temporary must be reclaimed"
         assert f"removed stale temporary {live}" in exited_output
-        # This process's own pid is alive by definition and must never be swept
-        # on the POSIX probe path, so the guard cannot be deleted silently.
+        # This process's own pid is alive by definition, so the signal 0 probe
+        # treats it as live even if the explicit own-pid guard is deleted. This
+        # pins own-pid survival, not the guard.
         own = live_real.parent / f".{live_real.name}.{os.getpid()}-7.tmp"
         own.write_text("own", encoding="utf-8")
         capsys.readouterr()

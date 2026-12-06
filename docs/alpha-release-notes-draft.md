@@ -78,9 +78,9 @@ These are on the development branch only; nothing here is released.
 - **Migrated 0.3+ MLflow manifests:** a locator-less metric result keeps its
   existing `result-unverified` warning and is not refreshed by `rehash`; use
   `init --force` or the metric's source file to re-record it.
-- **Unverified environments:** Python 3.14 with pinned minimum dependencies,
-  Python 3.11 to 3.13, and macOS have not been directly verified. They are not
-  declared unsupported.
+- **Unverified environments:** Python 3.14 with pinned minimum dependencies and
+  Python 3.11 and 3.13 have not been directly verified. macOS is verified on
+  Python 3.12 only. None is declared unsupported.
 - **Validation scope:** `validate` checks consistency subject to the configured
   digests, volatile flags, locators and links. `--strict` only makes warnings
   fail. Neither mode establishes truth, scientific validity, a fair comparison,
