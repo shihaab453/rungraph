@@ -568,3 +568,33 @@ jobs:
           v/bin/rungraph init multi --id multi --name multi
           v/bin/rungraph validate multi --strict
           v/bin/rungraph compare multi --metric 'loss @ 1' --json > /dev/null
+
+  # Proof, not a coverage claim, for the class 10 durability gap. The refresh
+  # fixture is load-bearing, but its proof used to be mutations run by hand.
+  # This job runs the focused test, then nine single mutations that must each
+  # turn it red, so a later edit cannot quietly restore the inert shape. It is
+  # POSIX-only, so it is not part of the Windows matrix.
+  durability-mutations:
+    name: durability mutations
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            pyproject.toml
+            .github/constraints-minimum.txt
+            packages/runevidence-*/pyproject.toml
+      - name: Install package and test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install ".[dev]"
+      - name: Run durability mutations
+        run: python scripts/check_durability_mutations.py
