@@ -576,10 +576,12 @@ jobs:
   # POSIX-only, so it is not part of the Windows matrix.
   #
   # This job is not in the recorded required checks, and a repository change
-  # cannot add it. The repository owner must add "durability mutations" to the
-  # required checks by hand; until then a failing harness does not block a
-  # merge. This workflow does not claim the job is required. `main` is not
-  # branch protected either, so the owner must change both settings together.
+  # cannot add it. `main` is protected by the `main-pr-ci-guardrails` ruleset,
+  # which requires the six pytest checks, so the owner must add
+  # "durability mutations" to that ruleset's required status checks by hand;
+  # until then a failing harness does not block a merge. Repository admins can
+  # bypass the ruleset when merging a pull request. This workflow does not
+  # claim the job is required.
   #
   # The harness restores every caught failure, including SIGTERM, but a SIGKILL
   # cannot run its restore, so a killed local run leaves the mutated file in
