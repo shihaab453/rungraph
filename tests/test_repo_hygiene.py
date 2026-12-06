@@ -2399,6 +2399,33 @@ OWNER_STATIC_TRUE_TRY_FINALLY_SKIP_ROWS_SOURCE = VALID_DECOMPOSITION_SOURCE.repl
     '    assert head.counts["projection_rows"] == 8',
     1,
 )
+# A match inside a loop or a finally runs its case body, and a skip there ends
+# the test before the rows assert.
+OWNER_FOR_MATCH_SKIP_ROWS_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    for _ in ITEMS:\n'
+    '        match FLAG:\n'
+    '            case 1:\n'
+    '                pytest.skip("no rows")\n'
+    '            case _:\n'
+    '                pass\n'
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_FOR_MATCH_TRY_FINALLY_SKIP_ROWS_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    for _ in ITEMS:\n'
+    '        match FLAG:\n'
+    '            case 1:\n'
+    '                try:\n'
+    '                    f()\n'
+    '                finally:\n'
+    '                    pytest.skip("no rows")\n'
+    '            case _:\n'
+    '                pass\n'
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
 OWNER_CONTROL_NONE_FIELD_ROWS_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
     '    assert head.counts["projection_rows"] == 8',
     '    if scenario.head_reads is not None:\n'
@@ -7584,6 +7611,13 @@ def _may_direct_exit(block: list[ast.stmt]) -> bool:
             continue
         if isinstance(node, (ast.Break, ast.Continue)):
             continue
+        if isinstance(node, ast.Match):
+            # `ast.iter_child_nodes` yields the `match_case` wrappers, which are
+            # not statements, so extend each case body directly.
+            stack.extend(
+                statement for case in node.cases for statement in case.body
+            )
+            continue
         if isinstance(
             node,
             (
@@ -7591,7 +7625,6 @@ def _may_direct_exit(block: list[ast.stmt]) -> bool:
                 ast.While,
                 ast.For,
                 ast.AsyncFor,
-                ast.Match,
                 ast.With,
                 ast.AsyncWith,
             ),
@@ -11589,6 +11622,8 @@ def test_pin_tables_distinguish_their_cases():
         OWNER_TRY_FINALLY_DYNAMIC_SKIP_ROWS_SOURCE,
         OWNER_FOR_TRY_FINALLY_SKIP_ROWS_SOURCE,
         OWNER_STATIC_TRUE_TRY_FINALLY_SKIP_ROWS_SOURCE,
+        OWNER_FOR_MATCH_SKIP_ROWS_SOURCE,
+        OWNER_FOR_MATCH_TRY_FINALLY_SKIP_ROWS_SOURCE,
     ):
         control_flow_rows = pin_problems(
             VALID_SCALE_SOURCE,
