@@ -1257,8 +1257,16 @@ def test_a_successful_refresh_fsyncs_each_staged_file_and_its_parent(
 
     Two further roots pin the staging error branches. A failed exclusive create
     must keep its planted temporary and leave every page untouched, and a
-    directory under a page's temporary name must stop the sweep before any
+    directory under a page's exact staged name must stop the sweep before any
     replace happens.
+
+    The sweep owns only the exact staged shape, so a swept parent also holds
+    files the tool never creates under the page's dotted prefix: a
+    ``.<page>.notes.tmp`` user file, a ``.<page>.<digits>.tmp`` near miss with
+    no hyphen, and a ``.<page>.<digits>-<digits>.tmp.bak`` near miss with a
+    foreign suffix. All three must survive untouched and stay out of the
+    transcript, while the exact-shape stale temporary beside them is removed and
+    reported.
     """
     module = _load_refresh_module()
     pages = _write_split_parent_fixture(tmp_path)
@@ -1276,6 +1284,14 @@ def test_a_successful_refresh_fsyncs_each_staged_file_and_its_parent(
     outside.mkdir()
     untouched = outside / ".qualification.md.987654321-2.tmp"
     untouched.write_text("keep", encoding="utf-8")
+    # The same swept parent also holds names the tool never stages. Only the
+    # exact `.<page>.<digits>-<digits>.tmp` shape is owned, so these survive.
+    user_notes = tmp_path / "docs" / ".qualification.md.notes.tmp"
+    user_notes.write_text("user notes", encoding="utf-8")
+    near_digits = tmp_path / "docs" / ".qualification.md.4242.tmp"
+    near_digits.write_text("near miss, no hyphen", encoding="utf-8")
+    near_suffix = tmp_path / "docs" / ".qualification.md.4242-7.tmp.bak"
+    near_suffix.write_text("near miss, foreign suffix", encoding="utf-8")
     real_open = os.open
     real_fsync = os.fsync
     real_close = os.close
@@ -1406,7 +1422,12 @@ def test_a_successful_refresh_fsyncs_each_staged_file_and_its_parent(
         assert link.is_symlink()
         assert os.readlink(link) == str(Path("..") / "extra" / "scale-measurement.md")
         assert link.resolve().parent == (tmp_path / "extra").resolve()
-    assert _temporaries(tmp_path) == [untouched]
+    # Only the planted survivors and the out-of-parent exact-shape file remain;
+    # no staged temporary leaked. The survivors are excluded here so a reverted
+    # matcher fails on the user-file assertion below, not on this list.
+    assert [
+        path for path in _temporaries(tmp_path) if path not in (user_notes, near_digits)
+    ] == [untouched]
 
     # A stale temporary in each resolved page parent is removed and reported,
     # while the same name outside those parents survives.
@@ -1416,6 +1437,19 @@ def test_a_successful_refresh_fsyncs_each_staged_file_and_its_parent(
     assert f"removed stale temporary {stale_here}" in printed
     assert f"removed stale temporary {stale_extra}" in printed
     assert f"removed stale temporary {untouched}" not in printed
+
+    # Inside a swept parent, only the exact staged shape is owned. The user
+    # file is asserted first, so a matcher reverted to the old prefix-plus-
+    # suffix form fails here on an explicit survival check, not a read error.
+    assert user_notes.exists(), "the sweep must not remove a user file"
+    assert near_digits.exists(), "the sweep must not remove a digits-only near miss"
+    assert near_suffix.exists(), "the sweep must not remove a foreign-suffix near miss"
+    assert user_notes.read_text(encoding="utf-8") == "user notes"
+    assert near_digits.read_text(encoding="utf-8") == "near miss, no hyphen"
+    assert near_suffix.read_text(encoding="utf-8") == "near miss, foreign suffix"
+    assert f"removed stale temporary {user_notes}" not in printed
+    assert f"removed stale temporary {near_digits}" not in printed
+    assert f"removed stale temporary {near_suffix}" not in printed
 
     # Every page is registered under the tool's deterministic name pattern and
     # created exclusively with the private mode before its write.

@@ -29,8 +29,16 @@ A refresh stages every page beside its target and replaces the targets only
 after every write and fsync succeeds. A ``SIGKILL`` cannot be caught, so two
 residuals remain. A kill between page replacements leaves a mixed page set;
 the next refresh recomputes and rewrites every page, so it heals. A kill after
-a temporary is created but before that run can sweep it leaves one temporary,
-which the next refresh's sweep removes.
+a staged temporary is created leaves one temporary, which the next refresh's
+sweep removes.
+
+The sweep owns one exact name shape: ``.<page>.<pid>-<serial>.tmp``, that is the
+dot and the page name, a dot, one or more digits, a hyphen, one or more digits
+and ``.tmp``. Three limits follow from that. A user file that happens to have the
+exact ``digits-digits.tmp`` name is still swept. A concurrent run of this tool
+for the same page stages the same shape, so its temporary is removed. A killed
+``_restore_bytes`` leaves a ``mkstemp`` name whose random suffix this shape does
+not match, so that leftover is no longer swept and needs a manual cleanup.
 
 Usage::
 
@@ -653,20 +661,37 @@ def _temporary_path(real: Path, serial: int) -> Path:
     return real.parent / f"{_temporary_prefix(real)}{os.getpid()}-{serial}.tmp"
 
 
+def _temporary_pattern(real: Path) -> re.Pattern[str]:
+    """The exact staged name for one page, matched against a whole name.
+
+    The literal prefix carries the page name, dots and all, so a dotted page
+    name such as ``full-set-decomposition-rfc.md`` needs no special case. The
+    tail is the full ``<digits>-<digits>.tmp`` this tool writes, nothing looser.
+    """
+    return re.compile(re.escape(_temporary_prefix(real)) + r"\d+-\d+\.tmp")
+
+
 def _sweep_stale_temporaries(target: Path, real: Path) -> bool:
     """Remove this tool's own temporaries for ``target`` from an earlier run.
 
-    Only the resolved parent is scanned, and only names built from the page
-    name, the dot prefix and the ``.tmp`` suffix are touched, so a user file
-    with another name survives. A removal failure goes through the same write
+    Only the resolved parent is scanned, and only names matching the exact
+    staged shape ``.<page>.<digits>-<digits>.tmp`` are touched. A user file with
+    any other name, and a name that only resembles the shape, survives. The
+    whole name is matched against the literal page-name prefix plus the
+    ``\\d+-\\d+\\.tmp`` tail, never by splitting the page name on dots, so a
+    dotted page name still works. A removal failure goes through the same write
     error path as staging, and the caller exits 2 before replacing anything.
+
+    The narrowed shape still has limits. A user file whose name happens to have
+    the exact ``<digits>-<digits>.tmp`` tail is swept like a stale temporary. A
+    concurrent run of this tool for the same page stages the same shape, so
+    this sweep removes that run's temporary. A ``_restore_bytes`` leftover from
+    a killed run carries ``mkstemp``'s random suffix, does not match, and stays.
     """
-    prefix = _temporary_prefix(real)
+    pattern = _temporary_pattern(real)
     try:
         candidates = sorted(
-            child
-            for child in real.parent.iterdir()
-            if child.name.startswith(prefix) and child.name.endswith(".tmp")
+            child for child in real.parent.iterdir() if pattern.fullmatch(child.name)
         )
     except OSError as error:
         print(f"FAIL: cannot write {target}: {error}")
