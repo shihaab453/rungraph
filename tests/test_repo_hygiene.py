@@ -1798,6 +1798,44 @@ OWNER_SUBSCRIPT_CALL_SUPPRESSOR_ROWS_SOURCE = (
         1,
     )
 )
+
+# An `except ... as` target, an import alias and an augmented assignment are
+# all call targets the reader cannot classify, so a call through them is a
+# possible suppressor and an unresolved imported catcher fails closed.
+OWNER_EXCEPT_TARGET_SUPPRESSOR_ROWS_SOURCE = (
+    "from errs import ERR\n"
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        '    assert head.counts["projection_rows"] == 8',
+        '    try:\n'
+        '        pass\n'
+        '    except ValueError as quiet:\n'
+        '        pass\n'
+        '    with quiet(ERR):\n'
+        '        assert head.counts["projection_rows"] == 8',
+        1,
+    )
+)
+OWNER_IMPORT_AS_SUPPRESSOR_ROWS_SOURCE = (
+    "from errs import ERR\n"
+    "import helpers as quiet\n"
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        '    assert head.counts["projection_rows"] == 8',
+        '    with quiet(ERR):\n'
+        '        assert head.counts["projection_rows"] == 8',
+        1,
+    )
+)
+OWNER_AUGMENTED_SUPPRESSOR_ROWS_SOURCE = (
+    "from errs import ERR\n"
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        '    assert head.counts["projection_rows"] == 8',
+        '    quiet = 0\n'
+        '    quiet += contextlib.suppress\n'
+        '    with quiet(ERR):\n'
+        '        assert head.counts["projection_rows"] == 8',
+        1,
+    )
+)
 SCALE_PARAMETER_SUPPRESSOR_TOTAL_SOURCE = (
     "from errs import ERR\n"
     + VALID_SCALE_SOURCE.replace(
@@ -4286,6 +4324,122 @@ Scenario(
 )
 '''
 
+# A bound at or above the control includes it, so the reason says the control
+# may not run. This fixture and the one above share the same wording.
+OWNER_SLICE_37_SCENARIOS_SOURCE = '''
+@pytest.mark.parametrize("scenario", SCENARIOS[:37])
+def test_rows(head, base, scenario):
+    assert head.counts["projection_calls"] == scenario.head_projections
+    assert head.counts["projection_rows"] == 8
+
+
+Scenario(
+    "report-baseline-edge-four-object",
+    fixture,
+    command,
+    1,
+    "report-baseline",
+    head_projections=2,
+    head_projection_rows=8,
+)
+'''
+
+# A computed bound may include the control, so its reason names the bound
+# instead of claiming the table has no SCENARIOS reference.
+OWNER_COMPUTED_SLICE_SCENARIOS_SOURCE = '''
+@pytest.mark.parametrize("scenario", SCENARIOS[:WINDOW])
+def test_rows(head, base, scenario):
+    assert head.counts["projection_calls"] == scenario.head_projections
+    assert head.counts["projection_rows"] == 8
+
+
+Scenario(
+    "report-baseline-edge-four-object",
+    fixture,
+    command,
+    1,
+    "report-baseline",
+    head_projections=2,
+    head_projection_rows=8,
+)
+'''
+
+# A start or a step may skip the control, so each reason names the shape.
+OWNER_START_SLICE_SCENARIOS_SOURCE = '''
+@pytest.mark.parametrize("scenario", SCENARIOS[1:])
+def test_rows(head, base, scenario):
+    assert head.counts["projection_calls"] == scenario.head_projections
+    assert head.counts["projection_rows"] == 8
+
+
+Scenario(
+    "report-baseline-edge-four-object",
+    fixture,
+    command,
+    1,
+    "report-baseline",
+    head_projections=2,
+    head_projection_rows=8,
+)
+'''
+OWNER_STEP_SLICE_SCENARIOS_SOURCE = '''
+@pytest.mark.parametrize("scenario", SCENARIOS[::2])
+def test_rows(head, base, scenario):
+    assert head.counts["projection_calls"] == scenario.head_projections
+    assert head.counts["projection_rows"] == 8
+
+
+Scenario(
+    "report-baseline-edge-four-object",
+    fixture,
+    command,
+    1,
+    "report-baseline",
+    head_projections=2,
+    head_projection_rows=8,
+)
+'''
+
+# A single index runs one row that is not the control, so the reason says it
+# indexes SCENARIOS instead of using the table.
+OWNER_INDEX_SCENARIOS_SOURCE = '''
+@pytest.mark.parametrize("scenario", SCENARIOS[0])
+def test_rows(head, base, scenario):
+    assert head.counts["projection_calls"] == scenario.head_projections
+    assert head.counts["projection_rows"] == 8
+
+
+Scenario(
+    "report-baseline-edge-four-object",
+    fixture,
+    command,
+    1,
+    "report-baseline",
+    head_projections=2,
+    head_projection_rows=8,
+)
+'''
+
+# A module-qualified table reads SCENARIOS through an attribute, so the reader
+# cannot confirm the row set.
+OWNER_ATTRIBUTE_SCENARIOS_SOURCE = '''
+@pytest.mark.parametrize("scenario", module.SCENARIOS)
+def test_rows(head, base, scenario):
+    assert head.counts["projection_calls"] == scenario.head_projections
+    assert head.counts["projection_rows"] == 8
+
+
+Scenario(
+    "report-baseline-edge-four-object",
+    fixture,
+    command,
+    1,
+    "report-baseline",
+    head_projections=2,
+    head_projection_rows=8,
+)
+'''
+
 # A keyword `argvalues` table is the same direct table, so a slice passed that
 # way must get the slice reason too.
 OWNER_KEYWORD_SLICED_SCENARIOS_SOURCE = '''
@@ -4483,6 +4637,34 @@ Scenario(
     head_projection_rows=8,
 )
 '''
+
+# A literal list, tuple, string, dict or set is its own table, not the scenario
+# rows, so each reason names the literal branch.
+OWNER_LITERAL_LIST_TABLE_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '@pytest.mark.parametrize("scenario", SCENARIOS)',
+    '@pytest.mark.parametrize("scenario", [scenario_a])',
+    1,
+)
+OWNER_LITERAL_TUPLE_TABLE_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '@pytest.mark.parametrize("scenario", SCENARIOS)',
+    '@pytest.mark.parametrize("scenario", (scenario_a,))',
+    1,
+)
+OWNER_LITERAL_STRING_TABLE_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '@pytest.mark.parametrize("scenario", SCENARIOS)',
+    '@pytest.mark.parametrize("scenario", "scenario_a")',
+    1,
+)
+OWNER_LITERAL_DICT_TABLE_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '@pytest.mark.parametrize("scenario", SCENARIOS)',
+    '@pytest.mark.parametrize("scenario", {"scenario": scenario_a})',
+    1,
+)
+OWNER_LITERAL_SET_TABLE_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '@pytest.mark.parametrize("scenario", SCENARIOS)',
+    '@pytest.mark.parametrize("scenario", {scenario_a})',
+    1,
+)
 
 # The `projection_rows` key is not the pin: a bare truthiness assert passes for
 # any non-zero count and never compares the row value.
@@ -8276,10 +8458,11 @@ def _scenarios_table_reason(
     the binding check uses. A direct `SCENARIOS[:N]` slice may drop the control
     row, because a bound above the control includes it; `SCENARIOS[:0]` runs no
     row at all. An indirect table passes request names instead of the rows, a
-    literal list, tuple or string is its own table, and a different simple
-    constant is named. A computed bound, a start or a step, a non-simple
-    expression and a missing `argvalues` keep the generic message. Every
-    reason but the empty slice ends with the shared consequence.
+    literal list, tuple, string, dict or set is its own table, and a different
+    simple constant is named. A computed bound, a start, a step, an index and
+    an attribute table are each named, and a non-simple expression or a
+    missing `argvalues` keeps the generic message. Every reason names what the
+    shape does to the control row.
     """
     indirect = False
     for decorator in _parametrize_calls(function):
@@ -8294,24 +8477,36 @@ def _scenarios_table_reason(
             ):
                 continue
             index = cases.slice
-            if not (
-                isinstance(index, ast.Slice)
-                and index.lower is None
-                and index.step is None
-            ):
-                continue
+            if not isinstance(index, ast.Slice):
+                return (
+                    "indexes SCENARIOS instead of using the table, so the "
+                    "control row may not run in the owner"
+                )
+            if index.step is not None:
+                return (
+                    "uses a slice with a step, so the control row may not run "
+                    "in the owner"
+                )
+            if index.lower is not None:
+                return (
+                    "uses a slice with a start, so the control row may not run "
+                    "in the owner"
+                )
             bound = index.upper
             if not (
                 isinstance(bound, ast.Constant)
                 and isinstance(bound.value, int)
                 and not isinstance(bound.value, bool)
             ):
-                continue
+                return (
+                    "uses a computed slice bound, so the control row may not "
+                    "run in the owner"
+                )
             if bound.value == 0:
                 return "is an empty slice SCENARIOS[:0], so no row runs in the owner"
             return (
                 f"uses the slice SCENARIOS[:{bound.value}], which may drop the "
-                f"control row, so the control row never runs in the owner"
+                f"control row, so the control row may not run in the owner"
             )
         if isinstance(cases, ast.Name):
             if cases.id == "SCENARIOS":
@@ -8320,7 +8515,12 @@ def _scenarios_table_reason(
                 f"uses the {cases.id} table, not SCENARIOS, so the control row "
                 f"never runs in the owner"
             )
-        if isinstance(cases, (ast.List, ast.Tuple)) or (
+        if isinstance(cases, ast.Attribute) and cases.attr == "SCENARIOS":
+            return (
+                "reads SCENARIOS through an attribute, so the control row may "
+                "not run in the owner"
+            )
+        if isinstance(cases, (ast.List, ast.Tuple, ast.Dict, ast.Set)) or (
             isinstance(cases, ast.Constant) and isinstance(cases.value, str)
         ):
             return (
@@ -13466,6 +13666,9 @@ def test_pin_tables_distinguish_their_cases():
         OWNER_MATCH_BIND_SUPPRESSOR_ROWS_SOURCE,
         OWNER_ATTRIBUTE_CALL_SUPPRESSOR_ROWS_SOURCE,
         OWNER_SUBSCRIPT_CALL_SUPPRESSOR_ROWS_SOURCE,
+        OWNER_EXCEPT_TARGET_SUPPRESSOR_ROWS_SOURCE,
+        OWNER_IMPORT_AS_SUPPRESSOR_ROWS_SOURCE,
+        OWNER_AUGMENTED_SUPPRESSOR_ROWS_SOURCE,
         OWNER_BUILTIN_PARAMETER_SUPPRESSOR_ROWS_SOURCE,
         OWNER_BUILTIN_PARAMETER_DEFAULT_SUPPRESSOR_ROWS_SOURCE,
         OWNER_STAR_IMPORT_BUILTIN_SUPPRESSOR_ROWS_SOURCE,
@@ -13887,8 +14090,25 @@ def test_pin_tables_distinguish_their_cases():
     assert sliced == [
         f"decomposition_fixture.py: test_rows asserts the scenario projection_calls "
         f"but its parametrize table uses the slice SCENARIOS[:{36}], which may drop "
-        f"the control row, so the control row never runs in the owner"
+        f"the control row, so the control row may not run in the owner"
     ]
+
+    # A bound at or above the control includes it, so its text must not claim
+    # the control never runs. Both fixtures share the "may not run" ending.
+    sliced_37 = pin_problems(
+        VALID_SCALE_SOURCE,
+        "scale_fixture.py",
+        OWNER_SLICE_37_SCENARIOS_SOURCE,
+        "decomposition_fixture.py",
+    )
+    assert sliced_37 == [
+        f"decomposition_fixture.py: test_rows asserts the scenario projection_calls "
+        f"but its parametrize table uses the slice SCENARIOS[:{37}], which may drop "
+        f"the control row, so the control row may not run in the owner"
+    ]
+    assert "may not run in the owner" in sliced[0]
+    assert "may not run in the owner" in sliced_37[0]
+    assert sliced != sliced_37
 
     keyword_sliced = pin_problems(
         VALID_SCALE_SOURCE,
@@ -13899,7 +14119,7 @@ def test_pin_tables_distinguish_their_cases():
     assert keyword_sliced == [
         f"decomposition_fixture.py: test_rows asserts the scenario projection_calls "
         f"but its parametrize table uses the slice SCENARIOS[:{2}], which may drop "
-        f"the control row, so the control row never runs in the owner"
+        f"the control row, so the control row may not run in the owner"
     ]
 
     empty_slice = pin_problems(
@@ -13915,6 +14135,89 @@ def test_pin_tables_distinguish_their_cases():
     ]
     assert sliced != empty_slice
     assert keyword_sliced != empty_slice
+
+    # A computed bound, a start, a step, an index and an attribute table are
+    # each named, so a reader can tell the shape from a typo.
+    computed_bound = pin_problems(
+        VALID_SCALE_SOURCE,
+        "scale_fixture.py",
+        OWNER_COMPUTED_SLICE_SCENARIOS_SOURCE,
+        "decomposition_fixture.py",
+    )
+    assert computed_bound == [
+        "decomposition_fixture.py: test_rows asserts the scenario projection_calls "
+        "but its parametrize table uses a computed slice bound, so the control row "
+        "may not run in the owner"
+    ]
+
+    slice_start = pin_problems(
+        VALID_SCALE_SOURCE,
+        "scale_fixture.py",
+        OWNER_START_SLICE_SCENARIOS_SOURCE,
+        "decomposition_fixture.py",
+    )
+    assert slice_start == [
+        "decomposition_fixture.py: test_rows asserts the scenario projection_calls "
+        "but its parametrize table uses a slice with a start, so the control row "
+        "may not run in the owner"
+    ]
+
+    slice_step = pin_problems(
+        VALID_SCALE_SOURCE,
+        "scale_fixture.py",
+        OWNER_STEP_SLICE_SCENARIOS_SOURCE,
+        "decomposition_fixture.py",
+    )
+    assert slice_step == [
+        "decomposition_fixture.py: test_rows asserts the scenario projection_calls "
+        "but its parametrize table uses a slice with a step, so the control row "
+        "may not run in the owner"
+    ]
+
+    index_table = pin_problems(
+        VALID_SCALE_SOURCE,
+        "scale_fixture.py",
+        OWNER_INDEX_SCENARIOS_SOURCE,
+        "decomposition_fixture.py",
+    )
+    assert index_table == [
+        "decomposition_fixture.py: test_rows asserts the scenario projection_calls "
+        "but its parametrize table indexes SCENARIOS instead of using the table, "
+        "so the control row may not run in the owner"
+    ]
+
+    attribute_table = pin_problems(
+        VALID_SCALE_SOURCE,
+        "scale_fixture.py",
+        OWNER_ATTRIBUTE_SCENARIOS_SOURCE,
+        "decomposition_fixture.py",
+    )
+    assert attribute_table == [
+        "decomposition_fixture.py: test_rows asserts the scenario projection_calls "
+        "but its parametrize table reads SCENARIOS through an attribute, so the "
+        "control row may not run in the owner"
+    ]
+
+    # A literal list, tuple, string, dict or set is its own table, so removing
+    # the literal branch or changing its reason fails this test.
+    for source in (
+        OWNER_LITERAL_LIST_TABLE_SOURCE,
+        OWNER_LITERAL_TUPLE_TABLE_SOURCE,
+        OWNER_LITERAL_STRING_TABLE_SOURCE,
+        OWNER_LITERAL_DICT_TABLE_SOURCE,
+        OWNER_LITERAL_SET_TABLE_SOURCE,
+    ):
+        literal_table = pin_problems(
+            VALID_SCALE_SOURCE,
+            "scale_fixture.py",
+            source,
+            "decomposition_fixture.py",
+        )
+        assert literal_table == [
+            "decomposition_fixture.py: test_rows asserts the scenario "
+            "projection_calls but its parametrize table is a literal table, not "
+            "the scenario rows, so the control row never runs in the owner"
+        ]
 
     # An indirect table is not the binding. Every indirect form is rejected
     # like `indirect=True`, including the positional third argument and a
