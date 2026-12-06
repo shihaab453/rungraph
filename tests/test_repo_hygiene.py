@@ -793,6 +793,153 @@ def test_full_set_baseline_250_rows(scale_fixtures, variant, output_bytes, proje
     assert facts["output_sha256"] == "a"
 '''
 
+# A total whose assert sits in a handler that can catch AssertionError never
+# fails the test, so it cannot pin the read total. The same exclusion must hold
+# for every other key the total reader collects, or a swallowed read total would
+# still stand in for the pin.
+SWALLOWED_READ_TOTAL_SOURCE = '''
+@pytest.mark.parametrize(
+    "variant,output_bytes,projections,output_sha256",
+    [("identical", 161_424, 500, "a")],
+)
+def test_full_set_baseline_250_rows(scale_fixtures, variant, output_bytes, projections, output_sha256):
+    facts = {}
+    try:
+        assert facts["read_member_manifest"] == 750
+    except AssertionError:
+        pass
+    assert facts["target_reads"] == 500
+    assert facts["baseline_reads"] == 250
+    assert facts["parse_manifest_source"] == 750
+    assert facts["target_parses"] == 500
+    assert facts["baseline_parses"] == 250
+    assert facts["output_sha256"] == "a"
+'''
+
+# The same read total in a `try/except* AssertionError`: a bare assert raises a
+# plain AssertionError, so the `except*` handler catches it and cancels the pin.
+SWALLOWED_READ_TOTAL_EXCEPT_STAR_SOURCE = '''
+@pytest.mark.parametrize(
+    "variant,output_bytes,projections,output_sha256",
+    [("identical", 161_424, 500, "a")],
+)
+def test_full_set_baseline_250_rows(scale_fixtures, variant, output_bytes, projections, output_sha256):
+    facts = {}
+    try:
+        assert facts["read_member_manifest"] == 750
+    except* AssertionError:
+        pass
+    assert facts["target_reads"] == 500
+    assert facts["baseline_reads"] == 250
+    assert facts["parse_manifest_source"] == 750
+    assert facts["target_parses"] == 500
+    assert facts["baseline_parses"] == 250
+    assert facts["output_sha256"] == "a"
+'''
+
+# `contextlib.suppress(AssertionError)` is the context form of the same catcher.
+SWALLOWED_READ_TOTAL_SUPPRESS_SOURCE = '''
+@pytest.mark.parametrize(
+    "variant,output_bytes,projections,output_sha256",
+    [("identical", 161_424, 500, "a")],
+)
+def test_full_set_baseline_250_rows(scale_fixtures, variant, output_bytes, projections, output_sha256):
+    facts = {}
+    with contextlib.suppress(AssertionError):
+        assert facts["read_member_manifest"] == 750
+    assert facts["target_reads"] == 500
+    assert facts["baseline_reads"] == 250
+    assert facts["parse_manifest_source"] == 750
+    assert facts["target_parses"] == 500
+    assert facts["baseline_parses"] == 250
+    assert facts["output_sha256"] == "a"
+'''
+
+# A swallowed parse total cannot pin the parse count either.
+SWALLOWED_PARSE_TOTAL_SOURCE = '''
+@pytest.mark.parametrize(
+    "variant,output_bytes,projections,output_sha256",
+    [("identical", 161_424, 500, "a")],
+)
+def test_full_set_baseline_250_rows(scale_fixtures, variant, output_bytes, projections, output_sha256):
+    facts = {}
+    assert facts["read_member_manifest"] == 750
+    assert facts["target_reads"] == 500
+    assert facts["baseline_reads"] == 250
+    try:
+        assert facts["parse_manifest_source"] == 750
+    except AssertionError:
+        pass
+    assert facts["target_parses"] == 500
+    assert facts["baseline_parses"] == 250
+    assert facts["output_sha256"] == "a"
+'''
+
+# The key is read by a live assert, but its only literal is inside the handler.
+# The swallowed literal must not lend the split a value it never pins.
+SWALLOWED_SPLIT_LITERAL_SOURCE = '''
+@pytest.mark.parametrize(
+    "variant,output_bytes,projections,output_sha256",
+    [("identical", 161_424, 500, "a")],
+)
+def test_full_set_baseline_250_rows(scale_fixtures, variant, output_bytes, projections, output_sha256):
+    facts = {}
+    assert facts["read_member_manifest"] == 750
+    assert facts["target_reads"] == expected_reads
+    assert facts["baseline_reads"] == 250
+    try:
+        assert facts["target_reads"] == 500
+    except AssertionError:
+        pass
+    assert facts["parse_manifest_source"] == 750
+    assert facts["target_parses"] == 500
+    assert facts["baseline_parses"] == 250
+    assert facts["output_sha256"] == "a"
+'''
+
+# A `ValueError` handler cannot catch an AssertionError, so the read total in
+# it is a live pin and the whole table stays accepted.
+SWALLOWED_READ_TOTAL_VALUE_ERROR_CONTROL_SOURCE = '''
+@pytest.mark.parametrize(
+    "variant,output_bytes,projections,output_sha256",
+    [("identical", 161_424, 500, "a")],
+)
+def test_full_set_baseline_250_rows(scale_fixtures, variant, output_bytes, projections, output_sha256):
+    facts = {}
+    try:
+        assert facts["read_member_manifest"] == 750
+    except ValueError:
+        pass
+    assert facts["target_reads"] == 500
+    assert facts["baseline_reads"] == 250
+    assert facts["parse_manifest_source"] == 750
+    assert facts["target_parses"] == 500
+    assert facts["baseline_parses"] == 250
+    assert facts["output_sha256"] == "a"
+'''
+
+# The digest key is read by `_asserted_keys` alone, not by the literal reader,
+# so a swallowed digest assert isolates the key filter: without it the two
+# shared-byte variants have no asserted digest column.
+SWALLOWED_DIGEST_SOURCE = '''
+@pytest.mark.parametrize(
+    "variant,output_bytes,projections,output_sha256",
+    [("identical", 161_424, 500, "a"), ("re-pathed", 161_424, 500, "b")],
+)
+def test_full_set_baseline_250_rows(scale_fixtures, variant, output_bytes, projections, output_sha256):
+    facts = {}
+    assert facts["read_member_manifest"] == 750
+    assert facts["target_reads"] == 500
+    assert facts["baseline_reads"] == 250
+    assert facts["parse_manifest_source"] == 750
+    assert facts["target_parses"] == 500
+    assert facts["baseline_parses"] == 250
+    try:
+        assert facts["output_sha256"] == "a"
+    except AssertionError:
+        pass
+'''
+
 # A split of 1 and 1 against 999 has the right keys but not the right total.
 BAD_READ_SPLIT_SOURCE = '''
 @pytest.mark.parametrize(
@@ -6463,12 +6610,12 @@ def _asserted_keys(
 
     Only the function's own reachable statements are read. A total under
     `if False:` or in an uncalled nested helper never runs, so it cannot pin
-    anything. Both `facts["key"]` and `facts.get("key")` name the counter.
+    anything. An assert whose failure a handler or `suppress` context catches is
+    not a pin either, so a swallowed total is not read. Both `facts["key"]` and
+    `facts.get("key")` name the counter.
     """
     keys: set[str] = set()
-    for node in _walk_own(function.body, aliases=aliases):
-        if not isinstance(node, ast.Assert):
-            continue
+    for node in _own_body_asserts(function, aliases):
         for child in ast.walk(node.test):
             key = _pin_key(child)
             if key is not None:
@@ -6487,12 +6634,11 @@ def _asserted_int_values(
     that is the whole assert test is a pin: `k == 750 or True` is one operand
     of a `BoolOp`, so the assert cannot fail and records no value. A key
     compared to a name or an expression has no literal value either, so the
-    split cannot be summed.
+    split cannot be summed. A swallowed assert is not a pin, so its literal is
+    not read.
     """
     values: dict[str, set[int]] = {}
-    for node in _walk_own(function.body, aliases=aliases):
-        if not isinstance(node, ast.Assert):
-            continue
+    for node in _own_body_asserts(function, aliases):
         compare = node.test
         if not isinstance(compare, ast.Compare) or len(compare.ops) != 1:
             continue
@@ -8467,7 +8613,9 @@ def pin_problems(
     attribute. That read must be a subscript or `.get` on an attribute named
     `counts`. The owner's rows assert must execute: one behind a condition the
     reader cannot fold is refused, except for the control row's own
-    `scenario.<field> is not None` presence guard on a field that row sets.
+    `scenario.<field> is not None` presence guard on a field that row sets. An
+    assert whose failure a handler or `suppress` context can catch is not a pin,
+    so a swallowed total, split literal or digest is not read.
     """
     problems: list[str] = []
     scale_tree = ast.parse(scale_source, filename=scale_path)
@@ -8823,7 +8971,10 @@ def test_pin_tables_distinguish_their_cases():
     `projection_rows` must be compared in the function that asserts the
     scenario's `projection_calls` (found by that assert, not a parameter name),
     and a second stacked parametrize table, bare or qualified, must be reported
-    rather than ignored.
+    rather than ignored. An assert whose failure a handler or `suppress` context
+    catches never fails the test, so the scale reader must not count it either:
+    a swallowed total, split literal or digest is not a pin, while a handler
+    that cannot catch `AssertionError` leaves the assert live.
     """
     problems = pin_problems(
         SCALE_MEMORY.read_text(encoding="utf-8"),
@@ -10385,6 +10536,91 @@ def test_pin_tables_distinguish_their_cases():
             "decomposition_fixture.py",
         )
         assert live_rows == []
+
+    # The owner-side filter is the rule the scale side must match. A swallowed
+    # scale assert cannot pin a total or a split: the key is not read, and the
+    # literal is not read either, so the whole table is refused. A handler that
+    # cannot catch an AssertionError leaves the pin live. The owner's swallowed
+    # rows assert and the live decomposition controls are unchanged.
+    swallowed_read_total_message = (
+        "scale_fixture.py: test_full_set_baseline_250_rows does not assert "
+        "read_member_manifest, so the read total is not pinned"
+    )
+    for source in (
+        SWALLOWED_READ_TOTAL_SOURCE,
+        SWALLOWED_READ_TOTAL_SUPPRESS_SOURCE,
+    ):
+        swallowed_read_total = pin_problems(
+            source,
+            "scale_fixture.py",
+            VALID_DECOMPOSITION_SOURCE,
+            "decomposition_fixture.py",
+        )
+        assert swallowed_read_total == [swallowed_read_total_message]
+    if hasattr(ast, "TryStar"):
+        swallowed_star_total = pin_problems(
+            SWALLOWED_READ_TOTAL_EXCEPT_STAR_SOURCE,
+            "scale_fixture.py",
+            VALID_DECOMPOSITION_SOURCE,
+            "decomposition_fixture.py",
+        )
+        assert swallowed_star_total == [swallowed_read_total_message]
+    swallowed_parse_total = pin_problems(
+        SWALLOWED_PARSE_TOTAL_SOURCE,
+        "scale_fixture.py",
+        VALID_DECOMPOSITION_SOURCE,
+        "decomposition_fixture.py",
+    )
+    assert swallowed_parse_total == [
+        "scale_fixture.py: test_full_set_baseline_250_rows does not assert "
+        "parse_manifest_source, so the parse total is not pinned"
+    ]
+    swallowed_literal = pin_problems(
+        SWALLOWED_SPLIT_LITERAL_SOURCE,
+        "scale_fixture.py",
+        VALID_DECOMPOSITION_SOURCE,
+        "decomposition_fixture.py",
+    )
+    assert swallowed_literal == [
+        "scale_fixture.py: test_full_set_baseline_250_rows reads "
+        "read_member_manifest, target_reads and baseline_reads but does not "
+        "compare each to one literal int, so the split cannot be summed"
+    ]
+    swallowed_digest = pin_problems(
+        SWALLOWED_DIGEST_SOURCE,
+        "scale_fixture.py",
+        VALID_DECOMPOSITION_SOURCE,
+        "decomposition_fixture.py",
+    )
+    assert swallowed_digest == [
+        "scale_fixture.py: variants ['identical', 're-pathed'] all pin "
+        "output_bytes=161424 and no digest column is asserted, so the digests "
+        "are never compared"
+    ]
+    live_value_error_total = pin_problems(
+        SWALLOWED_READ_TOTAL_VALUE_ERROR_CONTROL_SOURCE,
+        "scale_fixture.py",
+        VALID_DECOMPOSITION_SOURCE,
+        "decomposition_fixture.py",
+    )
+    assert live_value_error_total == []
+    assert pin_problems(
+        VALID_SCALE_SOURCE,
+        "scale_fixture.py",
+        OWNER_TRY_ASSERTION_ERROR_ROWS_SOURCE,
+        "decomposition_fixture.py",
+    ) == [swallowed_rows_message]
+    for source in (
+        VALID_DECOMPOSITION_SOURCE,
+        OWNER_CONTROL_ROW_PRESENCE_ROWS_SOURCE,
+    ):
+        live_control_rows = pin_problems(
+            VALID_SCALE_SOURCE,
+            "scale_fixture.py",
+            source,
+            "decomposition_fixture.py",
+        )
+        assert live_control_rows == []
 
     # A rows assert under any other dynamic `if` may not run, so it cannot pin
     # the row. Only the control row's own field-presence guard is accepted.
