@@ -1187,6 +1187,44 @@ OWNER_MODULE_ALIAS_LATE_REBIND_ROWS_SOURCE = (
     + "\nERR = ValueError\n"
 )
 
+# A module alias resolves to the last module binding, because the module runs
+# fully before pytest calls a test. A same-line rebind after the suppress call
+# does not count, so the value in effect at the call is the earlier binding.
+OWNER_MODULE_ALIAS_LATE_CATCHER_ROWS_SOURCE = (
+    "ERR = ValueError\n"
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        '    assert head.counts["projection_rows"] == 8',
+        '    with contextlib.suppress(ERR):\n'
+        '        assert head.counts["projection_rows"] == 8',
+        1,
+    )
+    + "\nERR = AssertionError\n"
+)
+OWNER_LOCAL_ALIAS_SAME_LINE_REBIND_ROWS_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    ERR = AssertionError\n'
+    '    with contextlib.suppress(ERR): assert head.counts["projection_rows"] == 8; '
+    'ERR = ValueError',
+    1,
+)
+OWNER_LOCAL_ALIAS_SAME_LINE_VALUE_CONTROL_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    ERR = ValueError\n'
+    '    with contextlib.suppress(ERR): assert head.counts["projection_rows"] == 8; '
+    'ERR = AssertionError',
+    1,
+)
+SCALE_MODULE_ALIAS_LATE_CATCHER_TOTAL_SOURCE = (
+    "ERR = ValueError\n"
+    + VALID_SCALE_SOURCE.replace(
+        '    assert facts["read_member_manifest"] == 750',
+        '    with contextlib.suppress(ERR):\n'
+        '        assert facts["read_member_manifest"] == 750',
+        1,
+    )
+    + "\nERR = AssertionError\n"
+)
+
 # The scale reader shares the catcher classifier and now runs the dynamic
 # filter with no accepted presence guard, so an aliased suppress and a total
 # under a dynamic `if` or a may-not-run loop body do not pin the total.
@@ -7552,7 +7590,7 @@ def _alias_at(
     """The alias value in effect at `line`, or None when no value is bound yet."""
     value: bool | None = None
     for bound_line, bound_value in bindings:
-        if bound_line > line:
+        if bound_line >= line:
             break
         value = bound_value
     return value
@@ -7561,9 +7599,12 @@ def _alias_at(
 class _CatcherAliases:
     """Catcher aliases resolved at the line each name is used.
 
-    Each binding records its line, so an assignment after a `suppress` or
-    `raises` call cannot change how that call is read. A function-local name
-    hides the module's binding for the whole function, so a use before the
+    Each binding records its line. A function-local alias resolves to the last
+    binding strictly before the `suppress` or `raises` call, so an assignment
+    after the call cannot change how that call is read, and a same-line binding
+    is not counted. A module alias resolves to the last binding in the file,
+    because the module finishes before pytest calls a test. A function-local
+    name hides the module's binding for the whole function, so a use before the
     first local binding is unknown. An unknown value is a catcher only in a
     suppressor call.
     """
@@ -7587,10 +7628,18 @@ class _CatcherAliases:
         )
 
     def resolve(self, name: str, line: int) -> bool | None:
-        """The alias value in effect at `line`, or None when it is unknown."""
+        """The alias value this use sees, or None when it is unknown.
+
+        A module binding is looked up by the last assignment in the file,
+        because Python runs the whole module before pytest calls a test, so the
+        last module binding is the one the test sees. A function-local binding
+        is looked up strictly before the use line: a binding on the same line
+        as the call is after it in the bytecode this guard cannot see, so it is
+        not counted and the value is unknown.
+        """
         if name in self._local_names or name in self._local:
             return _alias_at(self._local.get(name, []), line)
-        return _alias_at(self._module.get(name, []), line)
+        return _alias_at(self._module.get(name, []), 1 << 60)
 
 
 def _record_catcher_import(
@@ -7770,8 +7819,8 @@ def _context_catches_assertion_error(
     """True when a context-manager argument may be a catching exception type.
 
     A context argument is a value, not a handler type, so an unknown name is not
-    assumed to be an exception: `open(path)` and `mock.patch("f")` must not look
-    like suppressors. `AssertionError`, `Exception` and `BaseException` (and
+    assumed to be an exception outside a `suppress` or `raises` call:
+    `open(path)` and `mock.patch("f")` must not look like suppressors. `AssertionError`, `Exception` and `BaseException` (and
     their `builtins.` spellings) do. A name bound to one of those classes by a
     module or function alias, including a `from builtins import ... as ...`
     import, is a catcher too, while an alias of `ValueError` stays a
@@ -11937,7 +11986,8 @@ def test_pin_tables_distinguish_their_cases():
         OWNER_IMPORT_ALIAS_SUPPRESS_ROWS_SOURCE,
         OWNER_LOCAL_ALIAS_LATE_REBIND_ROWS_SOURCE,
         OWNER_UNKNOWN_REBIND_ROWS_SOURCE,
-        OWNER_MODULE_ALIAS_LATE_REBIND_ROWS_SOURCE,
+        OWNER_MODULE_ALIAS_LATE_CATCHER_ROWS_SOURCE,
+        OWNER_LOCAL_ALIAS_SAME_LINE_REBIND_ROWS_SOURCE,
     ):
         swallowed_rows = pin_problems(
             VALID_SCALE_SOURCE,
@@ -11959,6 +12009,8 @@ def test_pin_tables_distinguish_their_cases():
         OWNER_PYTEST_RAISES_VALUE_ERROR_CONTROL_SOURCE,
         OWNER_VALUE_ERROR_ALIAS_SUPPRESS_ROWS_SOURCE,
         OWNER_VALUE_ERROR_ALIAS_LATE_REBIND_ROWS_SOURCE,
+        OWNER_MODULE_ALIAS_LATE_REBIND_ROWS_SOURCE,
+        OWNER_LOCAL_ALIAS_SAME_LINE_VALUE_CONTROL_SOURCE,
         OWNER_SUPPRESS_VALUE_ERROR_CONTROL_SOURCE,
         OWNER_OPEN_CONTROL_SOURCE,
         OWNER_PATCH_CONTROL_SOURCE,
@@ -11987,6 +12039,7 @@ def test_pin_tables_distinguish_their_cases():
         SWALLOWED_READ_TOTAL_SOURCE,
         SWALLOWED_READ_TOTAL_SUPPRESS_SOURCE,
         SCALE_MODULE_ALIAS_SUPPRESS_TOTAL_SOURCE,
+        SCALE_MODULE_ALIAS_LATE_CATCHER_TOTAL_SOURCE,
     ):
         swallowed_read_total = pin_problems(
             source,
