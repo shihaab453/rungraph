@@ -1523,8 +1523,9 @@ Read these before relying on a green `validate` for anything important.
   Windows, each on Python 3.10 with the newest dependencies, Python 3.14 with
   the newest dependencies, and Python 3.10 with the lowest declared versions
   (`pydantic` 2.6.0, `PyYAML` 6.0), plus macOS on Python 3.12. Python 3.14 with the pinned minimum
-  dependencies is not directly verified. Python 3.11 to 3.13 and macOS are not
-  directly verified either; they are not declared unsupported. `runevidence
+  dependencies is not directly verified. Python 3.11 and 3.13 are not directly
+  verified either; they are not declared unsupported. macOS is verified on
+  Python 3.12 only. `runevidence
   schema` output is spelled slightly differently before Pydantic 2.11 (it
   omits `"additionalProperties": true` on free-form fields and `"type":
   "string"` beside the version constant). Both spellings accept exactly the
@@ -1545,7 +1546,13 @@ Read these before relying on a green `validate` for anything important.
   including Windows, refuse those adapters instead of using an unprotected fallback; the
   generic, Hydra, MLflow and TensorBoard adapters remain available.
 - Everything is offline. No command reads a network, launches a job or loads model weights.
-- macOS and Python 3.11-3.13 are not directly verified; they are not declared unsupported.
+- The counts refresh stages every page to a sibling temporary file, fsyncs it and replaces the
+  page atomically. CI's Windows matrix runs the sweep, exclusive create, file fsync and rollback
+  tests; the real `SIGKILL` reclaim child section is POSIX only, and a kill between two replaces
+  is not exercised on any platform. The [qualification page](docs/qualification.md) records what
+  these tests do not verify.
+- Python 3.11 and 3.13 are not directly verified, and macOS is verified on Python 3.12
+  only; neither is declared unsupported.
 - The [platform page](docs/platform.md) records which adapters need POSIX directory-descriptor
   reads and what to use on Windows instead.
 
