@@ -1789,6 +1789,33 @@ OWNER_SUPPRESS_STARRED_ROWS_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
     '        assert head.counts["projection_rows"] == 8',
     1,
 )
+# A handler type the reader cannot classify may be `AssertionError`, so a call,
+# an attribute lookup built by `getattr` and a conditional expression each fail
+# closed. A subscript context argument is the same kind of unreadable value.
+OWNER_TRY_CALL_ERRORS_ROWS_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    try:\n        assert head.counts["projection_rows"] == 8\n'
+    '    except pick(0):\n        pass',
+    1,
+)
+OWNER_TRY_GETATTR_ERRORS_ROWS_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    try:\n        assert head.counts["projection_rows"] == 8\n'
+    '    except getattr(builtins, "AssertionError"):\n        pass',
+    1,
+)
+OWNER_TRY_IFEXP_ERRORS_ROWS_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    try:\n        assert head.counts["projection_rows"] == 8\n'
+    '    except (A if X else B):\n        pass',
+    1,
+)
+OWNER_SUPPRESS_SUBSCRIPT_ROWS_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    with contextlib.suppress(ERRORS[0]):\n'
+    '        assert head.counts["projection_rows"] == 8',
+    1,
+)
 OWNER_OPEN_CONTROL_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
     '    assert head.counts["projection_rows"] == 8',
     '    with open(__file__):\n'
@@ -1901,6 +1928,99 @@ OWNER_RESPONSE_PRESENCE_ROWS_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
     '    assert head.counts["projection_rows"] == 8',
     '    if head.head_projection_rows is not None:\n'
     '        assert head.counts["projection_rows"] == 8',
+    1,
+)
+# Rebinding the SCENARIOS parameter replaces the row the guard or the calls tie
+# reads, so the guard is no longer the control row's presence check and the tie
+# no longer names that row. A direct assignment and a `dataclasses.replace`
+# call are both a rebind; assigning another name is the control.
+OWNER_SCENARIO_REBIND_GUARD_ROWS_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    scenario = OTHER\n'
+    '    if scenario.head_projection_rows is not None:\n'
+    '        assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_SCENARIO_REPLACE_GUARD_ROWS_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    scenario = dataclasses.replace(scenario, head_projection_rows=8)\n'
+    '    if scenario.head_projection_rows is not None:\n'
+    '        assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_SCENARIO_REBIND_CALLS_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_calls"] == scenario.head_projections',
+    '    scenario = OTHER\n'
+    '    assert head.counts["projection_calls"] == scenario.head_projections',
+    1,
+)
+OWNER_SCENARIO_REPLACE_CALLS_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_calls"] == scenario.head_projections',
+    '    scenario = dataclasses.replace(scenario, head_projections=2)\n'
+    '    assert head.counts["projection_calls"] == scenario.head_projections',
+    1,
+)
+OWNER_SCENARIO_NO_REBIND_ROWS_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    other = scenario\n'
+    '    if scenario.head_projection_rows is not None:\n'
+    '        assert head.counts["projection_rows"] == 8',
+    1,
+)
+# A rows or calls assert inside a loop that may run zero times, a handler that
+# runs only on an exception, a match arm that may not match, or after a dynamic
+# `if` that returns may not run, so none of them is a pin.
+OWNER_WHILE_DYNAMIC_ROWS_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    while FLAG:\n'
+    '        assert head.counts["projection_rows"] == 8\n'
+    '        break',
+    1,
+)
+OWNER_FOR_DYNAMIC_ROWS_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    for _ in ITEMS:\n'
+    '        assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_TRY_EXCEPT_DYNAMIC_ROWS_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    try:\n'
+    '        pass\n'
+    '    except ValueError:\n'
+    '        assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_MATCH_DYNAMIC_ROWS_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    match FLAG:\n'
+    '        case 1:\n'
+    '            assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_DYNAMIC_IF_RETURN_ROWS_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    if FLAG:\n'
+    '        return\n'
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_WHILE_DYNAMIC_CALLS_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_calls"] == scenario.head_projections\n'
+    '    assert head.counts["projection_rows"] == 8',
+    '    while FLAG:\n'
+    '        assert head.counts["projection_calls"] == scenario.head_projections\n'
+    '        assert head.counts["projection_rows"] == 8\n'
+    '        break',
+    1,
+)
+OWNER_DYNAMIC_IF_RETURN_CALLS_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_calls"] == scenario.head_projections\n'
+    '    assert head.counts["projection_rows"] == 8',
+    '    if FLAG:\n'
+    '        return\n'
+    '    assert head.counts["projection_calls"] == scenario.head_projections\n'
+    '    assert head.counts["projection_rows"] == 8',
     1,
 )
 
@@ -6770,34 +6890,37 @@ def _catches_assertion_error(node: ast.AST | None) -> bool:
     An alias or custom class this guard cannot resolve is assumed to catch it,
     because treating a swallowing handler as a live pin is the unsafe direction;
     the cost is a false rejection for an unknown class that cannot catch an
-    assert. A subscript such as `ERRORS[0]` is assumed to catch it too: the
-    selected element may be `AssertionError`, and refusing it costs only a false
-    rejection when the element is a known non-catcher.
+    assert. A subscript such as `ERRORS[0]`, a call such as `pick(0)`, a
+    conditional such as `(A if X else B)` and any other expression this guard
+    cannot classify are assumed to catch it too: the value may be
+    `AssertionError`, and refusing an unreadable handler costs only a false
+    rejection.
     """
     if node is None:
         return True
     if isinstance(node, ast.Tuple):
         return any(_catches_assertion_error(element) for element in node.elts)
-    if isinstance(node, ast.Subscript):
-        return True
     if isinstance(node, ast.Name):
         return node.id not in NON_ASSERTION_EXCEPTIONS
     if isinstance(node, ast.Attribute):
         return node.attr not in NON_ASSERTION_EXCEPTIONS
-    return False
+    return True
 
 
 def _context_catches_assertion_error(node: ast.AST | None) -> bool:
-    """True when a context-manager argument is a known catching exception type.
+    """True when a context-manager argument may be a catching exception type.
 
     A context argument is a value, not a handler type, so an unknown name is not
     assumed to be an exception: `open(path)` and `mock.patch("f")` must not look
     like suppressors. `AssertionError`, `Exception` and `BaseException` (and
     their `builtins.` spellings) do. An aliased exception in a context is a named
     limit. A starred argument such as `suppress(*ERRORS)` is assumed to catch it
-    because the sequence's elements cannot be read statically, and treating a
-    swallowing context as a live pin is the unsafe direction; the cost is a
-    false rejection when the sequence holds only non-catchers.
+    because the sequence's elements cannot be read statically. A subscript such
+    as `suppress(ERRORS[0])`, a call, a conditional and every other computed
+    expression are assumed to catch it too: the value may be a catching class.
+    A literal value cannot be one, so a string or number argument stays a
+    non-catcher and `mock.patch("f")` remains a control. Each fail-closed choice
+    costs only a false rejection when the computed value is a non-catcher.
     """
     if node is None:
         return True
@@ -6809,7 +6932,9 @@ def _context_catches_assertion_error(node: ast.AST | None) -> bool:
         return node.id in ASSERTION_ERROR_NAMES
     if isinstance(node, ast.Attribute):
         return node.attr in ASSERTION_ERROR_NAMES
-    return False
+    if isinstance(node, (ast.Constant, ast.JoinedStr)):
+        return False
+    return True
 
 
 def _suppresses_assertion_error(node: ast.AST) -> bool:
@@ -6949,6 +7074,46 @@ def _scenario_argument_names(
     return frozenset(names)
 
 
+def _scenario_rebound_before(
+    function: ast.FunctionDef | ast.AsyncFunctionDef,
+    name: str,
+    line: int,
+) -> bool:
+    """True when the owner's own scope rebinds a `SCENARIOS` parameter first.
+
+    pytest binds the parameter once per row. An assignment in the owner's body
+    replaces that row, so a later guard or calls tie reads the replacement and
+    no longer pins the control row. A store in a nested def, class, lambda or
+    comprehension is a different scope and is skipped. A store in a dead branch
+    still fails closed because reading every branch costs only a false
+    rejection. `del`, an `except ... as` name and a `match` capture also remove
+    or replace the parameter, so each is read too.
+    """
+    for node in _own_scope_nodes(function):
+        if getattr(node, "lineno", line) > line:
+            continue
+        if (
+            isinstance(node, ast.Name)
+            and node.id == name
+            and isinstance(node.ctx, (ast.Store, ast.Del))
+        ):
+            return True
+        if (
+            isinstance(node, ast.NamedExpr)
+            and isinstance(node.target, ast.Name)
+            and node.target.id == name
+        ):
+            return True
+        if isinstance(node, ast.ExceptHandler) and node.name == name:
+            return True
+        if (
+            isinstance(node, (ast.MatchAs, ast.MatchStar))
+            and node.name == name
+        ):
+            return True
+    return False
+
+
 def _control_row_presence_guard(
     test: ast.expr, scenario_names: frozenset[str], fields: frozenset[str]
 ) -> bool:
@@ -6980,24 +7145,33 @@ def _dynamic_guarded_asserts(
     function: ast.FunctionDef | ast.AsyncFunctionDef,
     accepted_fields: frozenset[str],
 ) -> list[ast.Assert]:
-    """Asserts behind an `if` whose condition the reader cannot fold.
+    """Asserts on a path the reader cannot prove runs.
 
-    Both branches of a dynamic condition are still walked by `_walk_own`, so an
-    assert there may not run but would otherwise count as a pin. The one
-    accepted shape is the owner's control-row presence guard: `if
-    scenario.<field> is not None:` for a field the four-object control row sets,
-    because that row makes the body run. The guard's `else` is not accepted,
-    because it runs only when the row leaves the field unset. A statically true
-    or false branch is folded as `_walk_own` folds it, and nested scopes are
-    skipped.
+    Both branches of a dynamic `if` are still walked by `_walk_own`, so an assert
+    there may not run but would otherwise count as a pin. The one accepted shape
+    is the owner's control-row presence guard: `if scenario.<field> is not
+    None:` for a field the four-object control row sets, because that row makes
+    the body run. The guard is not accepted after the owner rebinds the scenario
+    parameter, because the guard then reads another row. The guard's `else` is
+    not accepted either, because it runs only when the row leaves the field
+    unset.
+
+    The same rule covers the other dynamic control flow: a `while` or `for` body
+    that may run zero times, an `except` body that runs only on an exception, and
+    a `match` arm that may not match. An assert after a dynamic `if` whose body
+    or `else` exits may never run, so it is guarded too. A statically true or
+    false branch and a literal non-empty loop are folded as `_walk_own` folds
+    them, and nested scopes are skipped.
     """
     scenario_names = _scenario_argument_names(function)
     guarded: list[ast.Assert] = []
 
     def visit(nodes: list[ast.AST], active: bool) -> None:
+        may_exit = False
         for node in nodes:
+            current = active or may_exit
             if isinstance(node, ast.Assert):
-                if active:
+                if current:
                     guarded.append(node)
                 continue
             if isinstance(node, NESTED_SCOPES):
@@ -7005,22 +7179,63 @@ def _dynamic_guarded_asserts(
             if isinstance(node, ast.If):
                 truth = _branch_truth(node.test)
                 if truth is False:
-                    visit(node.orelse, active)
+                    visit(node.orelse, current)
                     continue
                 if truth is True:
-                    visit(node.body, active)
+                    visit(node.body, current)
                     continue
-                if _control_row_presence_guard(
-                    node.test, scenario_names, accepted_fields
+                guard = node.test
+                if (
+                    _control_row_presence_guard(guard, scenario_names, accepted_fields)
+                    and isinstance(guard, ast.Compare)
+                    and isinstance(guard.left, ast.Attribute)
+                    and isinstance(guard.left.value, ast.Name)
+                    and not _scenario_rebound_before(
+                        function, guard.left.value.id, guard.lineno or 0
+                    )
                 ):
-                    visit(node.body, active)
+                    visit(node.body, current)
                     visit(node.orelse, True)
                     continue
                 visit(node.body, True)
                 visit(node.orelse, True)
+                if _block_exits(node.body) or _block_exits(node.orelse):
+                    may_exit = True
+                continue
+            if isinstance(node, ast.While):
+                truth = _branch_truth(node.test)
+                if truth is False:
+                    visit(node.orelse, current)
+                    continue
+                visit(node.body, current if truth is True else True)
+                visit(node.orelse, True)
+                continue
+            if isinstance(node, (ast.For, ast.AsyncFor)):
+                if _statically_empty(node.iter):
+                    visit(node.orelse, current)
+                    continue
+                visit(
+                    node.body,
+                    current if _statically_nonempty(node.iter) else True,
+                )
+                visit(node.orelse, True)
+                continue
+            try_types: tuple[type[ast.AST], ...] = (ast.Try,)
+            if hasattr(ast, "TryStar"):
+                try_types = (ast.Try, ast.TryStar)
+            if isinstance(node, try_types):
+                visit(node.body, current)
+                for handler in node.handlers:
+                    visit(handler.body, True)
+                visit(node.orelse, True)
+                visit(node.finalbody, current)
+                continue
+            if isinstance(node, ast.Match):
+                for case in node.cases:
+                    visit(case.body, True)
                 continue
             for block in _child_blocks(node):
-                visit(block, active)
+                visit(block, current)
 
     visit(function.body, False)
     return guarded
@@ -8516,6 +8731,31 @@ def _pins_projection_calls(assert_node: ast.Assert, allow_literal: bool) -> bool
     return False
 
 
+def _projection_calls_receiver(assert_node: ast.Assert) -> str | None:
+    """The scenario name whose `head_projections` the calls assert reads.
+
+    The receiver is only returned for the attribute form, because a literal
+    expected value cannot name a parameter to rebind. A calls assert on another
+    attribute is not this tie and does not own the row.
+    """
+    compare = assert_node.test
+    if not isinstance(compare, ast.Compare) or len(compare.ops) != 1:
+        return None
+    for read, expected in (
+        (compare.left, compare.comparators[0]),
+        (compare.comparators[0], compare.left),
+    ):
+        if _counts_read_key(read) != "projection_calls":
+            continue
+        if (
+            isinstance(expected, ast.Attribute)
+            and expected.attr == "head_projections"
+            and isinstance(expected.value, ast.Name)
+        ):
+            return expected.value.id
+    return None
+
+
 def _projection_owners(tree: ast.AST) -> list[ast.FunctionDef | ast.AsyncFunctionDef]:
     """Collected tests that own the scenario's `projection_calls` pin.
 
@@ -8529,7 +8769,9 @@ def _projection_owners(tree: ast.AST) -> list[ast.FunctionDef | ast.AsyncFunctio
     the four-object control feeds. A literal expected value counts only when the
     test is parametrized over `SCENARIOS`, so an unrelated failure fixture that
     counts its own projections is not an owner. That keeps a renamed parameter,
-    a keyword `argnames` table and an `async def` visible. Other tests that pin
+    a keyword `argnames` table and an `async def` visible. An owner that rebinds
+    the scenario parameter before the calls assert reads another row, so that
+    assert is not a tie and the test does not own the row. Other tests that pin
     projection counts on their own failure fixtures do not own the scenario row,
     so they are not owners.
     """
@@ -8538,11 +8780,21 @@ def _projection_owners(tree: ast.AST) -> list[ast.FunctionDef | ast.AsyncFunctio
     guard_fields = _control_row_fields(tree)
     for node in _module_level_tests(tree):
         bound = _parametrized_over_scenarios(node)
-        if any(
-            _pins_projection_calls(assert_node, bound)
-            for assert_node in _own_body_asserts(node, aliases, guard_fields)
-        ):
+        scenario_names = _scenario_argument_names(node)
+        for assert_node in _own_body_asserts(node, aliases, guard_fields):
+            if not _pins_projection_calls(assert_node, bound):
+                continue
+            receiver = _projection_calls_receiver(assert_node)
+            if (
+                receiver is not None
+                and receiver in scenario_names
+                and _scenario_rebound_before(
+                    node, receiver, assert_node.lineno or 0
+                )
+            ):
+                continue
             owners.append(node)
+            break
     return owners
 
 
@@ -10504,6 +10756,10 @@ def test_pin_tables_distinguish_their_cases():
         OWNER_PYTEST_RAISES_KEYWORD_ROWS_SOURCE,
         OWNER_TRY_SUBSCRIPT_ERRORS_ROWS_SOURCE,
         OWNER_SUPPRESS_STARRED_ROWS_SOURCE,
+        OWNER_TRY_CALL_ERRORS_ROWS_SOURCE,
+        OWNER_TRY_GETATTR_ERRORS_ROWS_SOURCE,
+        OWNER_TRY_IFEXP_ERRORS_ROWS_SOURCE,
+        OWNER_SUPPRESS_SUBSCRIPT_ROWS_SOURCE,
     ):
         swallowed_rows = pin_problems(
             VALID_SCALE_SOURCE,
@@ -10659,6 +10915,74 @@ def test_pin_tables_distinguish_their_cases():
         "projection_calls against head_projections, so no test owns "
         "projection_rows"
     ]
+    no_owner_message = (
+        "decomposition_fixture.py: no collected test asserts the scenario "
+        "projection_calls against head_projections, so no test owns "
+        "projection_rows"
+    )
+
+    # Rebinding the SCENARIOS parameter replaces the row a later guard or calls
+    # tie reads. A rebind before the calls assert leaves no owner; a rebind only
+    # before the presence guard leaves the owner but refuses the guard. The
+    # control assigns another name and stays accepted.
+    for source in (
+        OWNER_SCENARIO_REBIND_CALLS_SOURCE,
+        OWNER_SCENARIO_REPLACE_CALLS_SOURCE,
+    ):
+        rebound_calls = pin_problems(
+            VALID_SCALE_SOURCE,
+            "scale_fixture.py",
+            source,
+            "decomposition_fixture.py",
+        )
+        assert rebound_calls == [no_owner_message]
+    for source in (
+        OWNER_SCENARIO_REBIND_GUARD_ROWS_SOURCE,
+        OWNER_SCENARIO_REPLACE_GUARD_ROWS_SOURCE,
+    ):
+        rebound_guard = pin_problems(
+            VALID_SCALE_SOURCE,
+            "scale_fixture.py",
+            source,
+            "decomposition_fixture.py",
+        )
+        assert rebound_guard == [dynamic_rows_message]
+    no_rebind = pin_problems(
+        VALID_SCALE_SOURCE,
+        "scale_fixture.py",
+        OWNER_SCENARIO_NO_REBIND_ROWS_SOURCE,
+        "decomposition_fixture.py",
+    )
+    assert no_rebind == []
+
+    # A rows assert inside a loop that may run zero times, a handler that runs
+    # only on an exception, a match arm that may not match, or after a dynamic
+    # `if` that returns may not run, so none of them pins the row.
+    for source in (
+        OWNER_WHILE_DYNAMIC_ROWS_SOURCE,
+        OWNER_FOR_DYNAMIC_ROWS_SOURCE,
+        OWNER_TRY_EXCEPT_DYNAMIC_ROWS_SOURCE,
+        OWNER_MATCH_DYNAMIC_ROWS_SOURCE,
+        OWNER_DYNAMIC_IF_RETURN_ROWS_SOURCE,
+    ):
+        control_flow_rows = pin_problems(
+            VALID_SCALE_SOURCE,
+            "scale_fixture.py",
+            source,
+            "decomposition_fixture.py",
+        )
+        assert control_flow_rows == [dynamic_rows_message]
+    for source in (
+        OWNER_WHILE_DYNAMIC_CALLS_SOURCE,
+        OWNER_DYNAMIC_IF_RETURN_CALLS_SOURCE,
+    ):
+        control_flow_calls = pin_problems(
+            VALID_SCALE_SOURCE,
+            "scale_fixture.py",
+            source,
+            "decomposition_fixture.py",
+        )
+        assert control_flow_calls == [no_owner_message]
 
     # A break leaves its own loop but not the block after it, and a caught skip
     # falls through, so the rows assert still runs. A raising try body with a
@@ -10701,8 +11025,9 @@ def test_pin_tables_distinguish_their_cases():
         )
         assert true_if_exit_owner == [owner_rows_message]
 
-    # A conditional return and a skip inside a non-static `if` may not run, so
-    # the rows assert after them stays reachable and the owner is accepted.
+    # A return or skip inside a non-static `if` may run, so the rows assert after
+    # it may not run either. These two are the dynamic-early-exit form and are
+    # refused like a dynamic branch.
     for source in (OWNER_CONDITIONAL_RETURN_SOURCE, OWNER_SKIP_IN_IF_SOURCE):
         conditional_exit_owner = pin_problems(
             VALID_SCALE_SOURCE,
@@ -10710,7 +11035,7 @@ def test_pin_tables_distinguish_their_cases():
             source,
             "decomposition_fixture.py",
         )
-        assert conditional_exit_owner == []
+        assert conditional_exit_owner == [dynamic_rows_message]
 
     # Asserts after a return or raise, and inside `while False` or a `for` over
     # a statically empty literal, never run, so none of them is the rows pin.
