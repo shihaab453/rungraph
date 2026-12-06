@@ -220,11 +220,11 @@ def _write_record(
         ],
     }
     data = json.dumps(payload, sort_keys=True).encode("utf-8") + b"\n"
-    temporary = record_path.with_name(f"{record_path.name}.{os.getpid()}.tmp")
+    descriptor, name = tempfile.mkstemp(
+        prefix=f"{record_path.name}.", dir=record_path.parent
+    )
+    temporary = Path(name)
     try:
-        descriptor = os.open(
-            temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600
-        )
         with os.fdopen(descriptor, "wb") as handle:
             handle.write(data)
             handle.flush()
@@ -290,12 +290,12 @@ def _recover(record_path: Path) -> bool:
     root_resolved = REPO_ROOT.resolve()
     pending = []
     for relative, original, mutated in entries:
-        if relative.is_absolute() or relative.is_symlink():
+        path = REPO_ROOT / relative
+        if relative.is_absolute() or path.is_symlink():
             raise HarnessError(
                 f"the recovery record {record_path} names {relative}, which is "
                 "not a relative regular path under the repository; inspect it by hand"
             )
-        path = REPO_ROOT / relative
         try:
             resolved = path.resolve()
         except OSError as error:
