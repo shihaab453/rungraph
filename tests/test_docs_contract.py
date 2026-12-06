@@ -1262,7 +1262,10 @@ def test_a_successful_refresh_fsyncs_each_staged_file_and_its_parent(
     # same name outside those parents must survive.
     stale_here = tmp_path / "docs" / ".qualification.md.987654321-0.tmp"
     stale_here.write_text("stale", encoding="utf-8")
-    stale_extra = tmp_path / "extra" / ".scale-measurement.md.987654321-1.tmp"
+    # The scale page resolves to extra/ behind a symlink on POSIX and stays in
+    # notes/ on Windows, so plant the stale in whichever parent it resolves to.
+    stale_parent = (tmp_path / pages[1]).resolve().parent
+    stale_extra = stale_parent / ".scale-measurement.md.987654321-1.tmp"
     stale_extra.write_text("stale", encoding="utf-8")
     outside = tmp_path / "outside"
     outside.mkdir()
