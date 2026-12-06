@@ -7,6 +7,7 @@ import importlib.util
 import json
 import os
 import re
+import signal
 import stat
 import subprocess
 import sys
@@ -1065,8 +1066,58 @@ def test_remove_temporary_reports_a_failure_without_raising(tmp_path, capsys):
         directory.chmod(0o755)
 
 
-def test_a_successful_refresh_writes_three_pages_and_leaves_no_temporary(tmp_path, capsys):
-    """The staging path still reports every page and cleans up its files."""
+_KILL_AT_CREATE_CHILD = '''\
+import importlib.util
+import os
+import signal
+import sys
+from pathlib import Path
+
+
+def load(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+refresh = load("refresh_counts_kill_child", sys.argv[1])
+tests = load("docs_contract_kill_child", sys.argv[2])
+root = Path(sys.argv[3])
+refresh.COUNT_PAGES = tuple(Path(page) for page in sys.argv[4:])
+real_open = os.open
+creates = 0
+
+
+def kill_after_second_create(path, flags, *args, **kwargs):
+    global creates
+    descriptor = real_open(path, flags, *args, **kwargs)
+    if flags & os.O_CREAT:
+        creates += 1
+        if creates == 2:
+            os.kill(os.getpid(), signal.SIGKILL)
+    return descriptor
+
+
+refresh.os.open = kill_after_second_create
+raise SystemExit(
+    refresh.refresh(root, tests._fixture_counts(refresh), tests._fixture_record(refresh))
+)
+'''
+
+
+def test_a_successful_refresh_writes_three_pages_and_leaves_no_temporary(
+    tmp_path, monkeypatch, capsys
+):
+    """The staging path still reports every page and cleans up its files.
+
+    A real SIGKILL after the second staged create leaves the two temporaries
+    created so far, with no page replaced, and the next refresh sweeps them.
+    Every staged path is also registered before its exclusive create: a
+    recorder sees each name absent at registration, so moving the call after
+    the create fails only that assertion.
+    """
     module = _load_refresh_module()
     _write_fixture_tree(tmp_path)
 
@@ -1082,6 +1133,90 @@ def test_a_successful_refresh_writes_three_pages_and_leaves_no_temporary(tmp_pat
     page = (tmp_path / module.DOC).read_text(encoding="utf-8")
     assert "2 collected and 1 selected" in page
     assert _temporaries(tmp_path) == []
+
+    # A kill after the second staged create leaves one temporary per page
+    # staged so far, with no page replaced. The next refresh's sweep owns both
+    # exact-shape names, so it removes them and writes every page.
+    if os.name == "posix":
+        if not hasattr(signal, "SIGKILL"):
+            pytest.skip("this platform cannot deliver SIGKILL")
+        kill_root = tmp_path / "kill"
+        kill_root.mkdir()
+        kill_pages = _write_split_parent_fixture(kill_root)
+        child = tmp_path / "kill_at_create_child.py"
+        child.write_text(_KILL_AT_CREATE_CHILD, encoding="utf-8")
+        with monkeypatch.context() as scoped:
+            scoped.setattr(module, "COUNT_PAGES", kill_pages)
+            kill_before = _page_snapshot(kill_root, module)
+            killed = subprocess.run(
+                [
+                    sys.executable,
+                    str(child),
+                    str(REFRESH_COUNTS),
+                    str(Path(__file__).resolve()),
+                    str(kill_root),
+                    *(str(page) for page in kill_pages),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=120,
+                check=False,
+                env=_nested_env(),
+            )
+            assert killed.returncode == -signal.SIGKILL, killed.stdout + killed.stderr
+            assert _page_snapshot(kill_root, module) == kill_before
+            leftovers = _temporaries(kill_root)
+            assert len(leftovers) == 2
+            names = "|".join(re.escape(page.name) for page in kill_pages)
+            for leftover in leftovers:
+                assert re.fullmatch(
+                    rf"\.(?:{names})\.[0-9]+-[0-9]+\.tmp", leftover.name
+                ), leftover
+            healed = module.refresh(
+                kill_root, _fixture_counts(module), _fixture_record(module)
+            )
+        healed_output = capsys.readouterr().out
+        healed_wrote = [
+            line for line in healed_output.splitlines() if line.startswith("wrote ")
+        ]
+        assert healed == 0
+        assert len(healed_wrote) == 3
+        for relative in kill_pages:
+            assert any(
+                line.startswith(f"wrote {kill_root / relative}:")
+                for line in healed_wrote
+            )
+        assert _temporaries(kill_root) == []
+
+    # Registration order: the path is recorded before the exclusive create, so
+    # the cleanup owns a name that does not exist yet. The recorder reads
+    # existence at registration and sees False for all three pages, which a
+    # registration moved after the create would report as True.
+    order_root = tmp_path / "order"
+    order_root.mkdir()
+    _write_fixture_tree(order_root)
+    registered: list[tuple[str, bool]] = []
+    real_register = module._register_staged
+
+    def record_registration(staged, target, real, temporary):
+        registered.append((temporary.name, temporary.exists()))
+        real_register(staged, target, real, temporary)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(module, "_register_staged", record_registration)
+        ordered = module.refresh(
+            order_root, _fixture_counts(module), _fixture_record(module)
+        )
+    order_output = capsys.readouterr().out
+    assert ordered == 0
+    assert "restored" not in order_output
+    assert len(registered) == 3
+    for (name, existed), relative in zip(registered, module.COUNT_PAGES):
+        assert re.fullmatch(
+            rf"\.{re.escape((order_root / relative).name)}\.[0-9]+-[0-9]+\.tmp", name
+        ), name
+        assert existed is False
+    assert _temporaries(order_root) == []
 
 
 def test_a_staging_fdopen_failure_reports_the_original_error(
@@ -1263,10 +1398,11 @@ def test_a_successful_refresh_fsyncs_each_staged_file_and_its_parent(
     The sweep owns only the exact staged shape, so a swept parent also holds
     files the tool never creates under the page's dotted prefix: a
     ``.<page>.notes.tmp`` user file, a ``.<page>.<digits>.tmp`` near miss with
-    no hyphen, and a ``.<page>.<digits>-<digits>.tmp.bak`` near miss with a
-    foreign suffix. All three must survive untouched and stay out of the
-    transcript, while the exact-shape stale temporary beside them is removed and
-    reported.
+    no hyphen, a ``.<page>.<digits>-<digits>.tmp.bak`` near miss with a foreign
+    suffix, and a ``.<page>.<Arabic-Indic digits>-<Arabic-Indic digits>.tmp``
+    near miss the ASCII digit class must not match. All four must survive
+    untouched and stay out of the transcript, while the exact-shape stale
+    temporary beside them is removed and reported.
     """
     module = _load_refresh_module()
     pages = _write_split_parent_fixture(tmp_path)
@@ -1285,13 +1421,18 @@ def test_a_successful_refresh_fsyncs_each_staged_file_and_its_parent(
     untouched = outside / ".qualification.md.987654321-2.tmp"
     untouched.write_text("keep", encoding="utf-8")
     # The same swept parent also holds names the tool never stages. Only the
-    # exact `.<page>.<digits>-<digits>.tmp` shape is owned, so these survive.
+    # exact `.<page>.<ASCII digits>-<ASCII digits>.tmp` shape is owned, so these
+    # survive.
     user_notes = tmp_path / "docs" / ".qualification.md.notes.tmp"
     user_notes.write_text("user notes", encoding="utf-8")
     near_digits = tmp_path / "docs" / ".qualification.md.4242.tmp"
     near_digits.write_text("near miss, no hyphen", encoding="utf-8")
     near_suffix = tmp_path / "docs" / ".qualification.md.4242-7.tmp.bak"
     near_suffix.write_text("near miss, foreign suffix", encoding="utf-8")
+    # The tail is ASCII digits only, so a name with Arabic-Indic decimal digits
+    # is not this tool's staged shape and must survive.
+    near_unicode = tmp_path / "docs" / ".qualification.md.\u0664\u0662-\u0667.tmp"
+    near_unicode.write_text("near miss, non-ASCII digits", encoding="utf-8")
     real_open = os.open
     real_fsync = os.fsync
     real_close = os.close
@@ -1426,7 +1567,9 @@ def test_a_successful_refresh_fsyncs_each_staged_file_and_its_parent(
     # no staged temporary leaked. The survivors are excluded here so a reverted
     # matcher fails on the user-file assertion below, not on this list.
     assert [
-        path for path in _temporaries(tmp_path) if path not in (user_notes, near_digits)
+        path
+        for path in _temporaries(tmp_path)
+        if path not in (user_notes, near_digits, near_unicode)
     ] == [untouched]
 
     # A stale temporary in each resolved page parent is removed and reported,
@@ -1444,12 +1587,15 @@ def test_a_successful_refresh_fsyncs_each_staged_file_and_its_parent(
     assert user_notes.exists(), "the sweep must not remove a user file"
     assert near_digits.exists(), "the sweep must not remove a digits-only near miss"
     assert near_suffix.exists(), "the sweep must not remove a foreign-suffix near miss"
+    assert near_unicode.exists(), "the sweep must not remove a non-ASCII digit near miss"
     assert user_notes.read_text(encoding="utf-8") == "user notes"
     assert near_digits.read_text(encoding="utf-8") == "near miss, no hyphen"
     assert near_suffix.read_text(encoding="utf-8") == "near miss, foreign suffix"
+    assert near_unicode.read_text(encoding="utf-8") == "near miss, non-ASCII digits"
     assert f"removed stale temporary {user_notes}" not in printed
     assert f"removed stale temporary {near_digits}" not in printed
     assert f"removed stale temporary {near_suffix}" not in printed
+    assert f"removed stale temporary {near_unicode}" not in printed
 
     # Every page is registered under the tool's deterministic name pattern and
     # created exclusively with the private mode before its write.
