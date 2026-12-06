@@ -1281,6 +1281,159 @@ OWNER_MODULE_CONDITIONAL_NON_CATCHER_ROWS_SOURCE = (
         1,
     )
 )
+
+# A catcher bound through a tuple, list or starred target hides a module
+# non-catcher, so the suppressed rows assert is refused. A literal tuple of the
+# same length is classified element-wise, so an unpacked non-catcher accepts.
+OWNER_TUPLE_TARGET_CATCHER_ROWS_SOURCE = (
+    "ERR = ValueError\n"
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        '    assert head.counts["projection_rows"] == 8',
+        '    ERR, = (AssertionError,)\n'
+        '    with contextlib.suppress(ERR):\n'
+        '        assert head.counts["projection_rows"] == 8',
+        1,
+    )
+)
+OWNER_LIST_TARGET_CATCHER_ROWS_SOURCE = (
+    "ERR = ValueError\n"
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        '    assert head.counts["projection_rows"] == 8',
+        '    [ERR] = (AssertionError,)\n'
+        '    with contextlib.suppress(ERR):\n'
+        '        assert head.counts["projection_rows"] == 8',
+        1,
+    )
+)
+OWNER_STARRED_TARGET_CATCHER_ROWS_SOURCE = (
+    "ERR = ValueError\n"
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        '    assert head.counts["projection_rows"] == 8',
+        '    *ERR, = (AssertionError,)\n'
+        '    with contextlib.suppress(ERR):\n'
+        '        assert head.counts["projection_rows"] == 8',
+        1,
+    )
+)
+OWNER_TUPLE_TARGET_VALUE_ERROR_CONTROL_ROWS_SOURCE = (
+    "ERR = AssertionError\n"
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        '    assert head.counts["projection_rows"] == 8',
+        '    ERR, = (ValueError,)\n'
+        '    with contextlib.suppress(ERR):\n'
+        '        assert head.counts["projection_rows"] == 8',
+        1,
+    )
+)
+
+# An import inside a guarded module block is recorded as unknown at its line,
+# so an earlier non-catcher does not survive it.
+OWNER_MODULE_CONDITIONAL_IMPORT_ROWS_SOURCE = (
+    "ERR = ValueError\n"
+    "if FLAG:\n"
+    "    from builtins import AssertionError as ERR\n"
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        '    assert head.counts["projection_rows"] == 8',
+        '    with contextlib.suppress(ERR):\n'
+        '        assert head.counts["projection_rows"] == 8',
+        1,
+    )
+)
+
+# An `async with` exit can suppress the failure, and this reader does not
+# resolve the exit, so the rows assert is not a pin.
+OWNER_ASYNC_WITH_ROWS_SOURCE = (
+    "class Quiet:\n"
+    "    async def __aenter__(self):\n"
+    "        return self\n"
+    "    async def __aexit__(self, *exc):\n"
+    "        return True\n"
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        "def test_rows(",
+        "async def test_rows(",
+        1,
+    ).replace(
+        '    assert head.counts["projection_rows"] == 8',
+        '    async with Quiet():\n'
+        '        assert head.counts["projection_rows"] == 8',
+        1,
+    )
+)
+
+# A decoy receiver that is not the scenario parameter, and not built from it,
+# cannot own either the calls tie or the rows pin. The live owner binds
+# `head, _head_dir = head_for(scenario)` and stays accepted.
+OWNER_DECOY_RECEIVER_ROWS_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_calls"] == scenario.head_projections\n'
+    '    assert head.counts["projection_rows"] == 8',
+    '    other = build_decoy()\n'
+    '    assert other.counts["projection_calls"] == scenario.head_projections\n'
+    '    assert other.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_DECOY_HEAD_BEFORE_TIE_ROWS_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_calls"] == scenario.head_projections\n'
+    '    assert head.counts["projection_rows"] == 8',
+    '    head = build_decoy()\n'
+    '    assert head.counts["projection_calls"] == 8\n'
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+
+# The handler and context classifiers use one rule for an attribute: a name
+# that is not a known non-catcher is a possible catcher. `errors.ASSERTION`
+# swallows on both paths and `errors.ValueError` is accepted on both.
+OWNER_TRY_ATTRIBUTE_CATCHER_ROWS_SOURCE = (
+    "errors = object()\n"
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        '    assert head.counts["projection_rows"] == 8',
+        '    try:\n        assert head.counts["projection_rows"] == 8\n'
+        '    except errors.ASSERTION:\n        pass',
+        1,
+    )
+)
+OWNER_SUPPRESS_ATTRIBUTE_CATCHER_ROWS_SOURCE = (
+    "errors = object()\n"
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        '    assert head.counts["projection_rows"] == 8',
+        '    with contextlib.suppress(errors.ASSERTION):\n'
+        '        assert head.counts["projection_rows"] == 8',
+        1,
+    )
+)
+OWNER_TRY_ATTRIBUTE_VALUE_ERROR_CONTROL_SOURCE = (
+    "errors = object()\n"
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        '    assert head.counts["projection_rows"] == 8',
+        '    try:\n        assert head.counts["projection_rows"] == 8\n'
+        '    except errors.ValueError:\n        pass',
+        1,
+    )
+)
+OWNER_SUPPRESS_ATTRIBUTE_VALUE_ERROR_CONTROL_SOURCE = (
+    "errors = object()\n"
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        '    assert head.counts["projection_rows"] == 8',
+        '    with contextlib.suppress(errors.ValueError):\n'
+        '        assert head.counts["projection_rows"] == 8',
+        1,
+    )
+)
+
+# A real rows pin under `mock.patch.object(...)` is refused: an attribute call
+# target is a possible suppressor and `target` is an unclassifiable object.
+# Recognizing the patch factories is not attempted, so the false rejection is
+# a named limit, pinned here so a change to it is deliberate.
+OWNER_PATCH_OBJECT_CONTROL_SOURCE = (
+    "from unittest import mock\n"
+    "target = object()\n"
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        '    assert head.counts["projection_rows"] == 8',
+        '    with mock.patch.object(target, "field"):\n'
+        '        assert head.counts["projection_rows"] == 8',
+        1,
+    )
+)
 OWNER_MODULE_FOR_TARGET_ROWS_SOURCE = (
     "ERR = ValueError\n"
     + VALID_DECOMPOSITION_SOURCE.replace(
@@ -8968,9 +9121,10 @@ def _guarded_binding_names(block: list[ast.stmt]) -> list[tuple[str, int]]:
 
     A binding inside one of those constructs may not run, or may run in only
     one branch, so its value is not readable statically. Each binding is
-    reported with its line so it can be recorded as unknown there. A store in a
-    nested def, class, lambda or comprehension is a different scope and is
-    skipped.
+    reported with its line so it can be recorded as unknown there. An import
+    inside a guarded block is reported by the name each alias binds, because a
+    conditional import can replace an earlier binding. A store in a nested def,
+    class, lambda or comprehension is a different scope and is skipped.
     """
     guarded_nodes: tuple[type[ast.AST], ...] = (
         ast.If,
@@ -9000,6 +9154,13 @@ def _guarded_binding_names(block: list[ast.stmt]) -> list[tuple[str, int]]:
         if guarded:
             if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
                 found.append((node.id, line))
+            elif isinstance(node, (ast.Import, ast.ImportFrom)):
+                for alias in node.names:
+                    if alias.name == "*":
+                        continue
+                    found.append(
+                        (alias.asname or alias.name.split(".")[0], line)
+                    )
             elif isinstance(node, ast.ExceptHandler) and node.name:
                 found.append((node.name, line))
             elif isinstance(node, (ast.MatchAs, ast.MatchStar)) and node.name:
@@ -9099,13 +9260,17 @@ def _record_catcher_assignment(
 ) -> None:
     """Record the alias value one assignment binds at its own line.
 
-    A value that cannot be classified is recorded as unknown when the
+    Every name a target binds is recorded, including the names inside a tuple,
+    list or starred target, so `ERR, = (AssertionError,)`,
+    `[ERR] = (AssertionError,)` and `*ERR, = (AssertionError,)` rebind the
+    name. A value that cannot be classified is recorded as unknown when the
     assignment rebinds a name, so an earlier classification does not survive.
+    A single tuple or list target whose value is a literal tuple or list of the
+    same length is classified element-wise, so a target element takes the value
+    of the element it unpacks.
     """
     if isinstance(node, ast.Assign):
-        targets = [
-            target for target in node.targets if isinstance(target, ast.Name)
-        ]
+        targets: list[ast.AST] = list(node.targets)
         value_node: ast.AST = node.value
     elif isinstance(node.target, ast.Name) and node.value is not None:
         targets = [node.target]
@@ -9113,23 +9278,40 @@ def _record_catcher_assignment(
     else:
         return
     line = node.lineno or 0
+    if (
+        len(targets) == 1
+        and isinstance(targets[0], (ast.Tuple, ast.List))
+        and isinstance(value_node, (ast.Tuple, ast.List))
+        and len(targets[0].elts) == len(value_node.elts)
+    ):
+        for element, element_value in zip(targets[0].elts, value_node.elts):
+            value = _catcher_alias_value(
+                element_value, aliases, builtins_names, line
+            )
+            for name in _all_target_names(element):
+                _append_catcher_binding(bindings, name, line, value)
+        return
     value = _catcher_alias_value(value_node, aliases, builtins_names, line)
     for target in targets:
-        _append_catcher_binding(bindings, target.id, line, value)
+        for name in _all_target_names(target):
+            _append_catcher_binding(bindings, name, line, value)
 
 
 def _local_catcher_names(function: ast.AST) -> set[str]:
-    """Every name a local import or assignment binds, before values are read."""
+    """Every name a local import or assignment binds, before values are read.
+
+    A tuple, list or starred target is read too, so a local
+    `ERR, = (AssertionError,)` hides a module binding for the whole function.
+    """
     names: set[str] = set()
     for node in _own_scope_nodes(function):
         if isinstance(node, (ast.Import, ast.ImportFrom)):
             names.update(alias.asname or alias.name for alias in node.names)
         elif isinstance(node, ast.Assign):
-            names.update(
-                target.id for target in node.targets if isinstance(target, ast.Name)
-            )
-        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
-            names.add(node.target.id)
+            for target in node.targets:
+                names.update(_all_target_names(target))
+        elif isinstance(node, ast.AnnAssign):
+            names.update(_all_target_names(node.target))
     return names
 
 
@@ -9179,13 +9361,24 @@ def _catcher_aliases(
     classification. A function-local binding hides the module's binding for the
     whole function, so a use before the first local binding is unknown. An
     assignment whose value cannot be classified is recorded as unknown when it
-    rebinds a name, so the earlier classification does not survive. An
-    assignment or target binding inside a conditional, loop, `with`, `try`,
-    `except ... as` or match capture is recorded as unknown at its line, because
-    the branch may not run. A walrus binding in this scope is recorded as
-    unknown too, including inside a comprehension. A non-builtins import that rebinds a name already
-    carrying a classification is unknown too. A binding through a tuple target
-    or a dynamic namespace write is still not read, which is a named limit.
+    rebinds a name, so the earlier classification does not survive. Every name
+    a tuple, list or starred target binds is recorded, and a single tuple or
+    list target whose value is a literal tuple or list of the same length is
+    classified element-wise. An assignment or target binding inside a
+    conditional, loop, `with`, `try`, `except ... as` or match capture is
+    recorded as unknown at its line, because the branch may not run. A
+    conditional import is recorded that way too, so
+    `if FLAG: from builtins import AssertionError as ERR` hides an earlier
+    `ERR` binding. A walrus binding in this scope is recorded as unknown too,
+    including inside a comprehension. A non-builtins import that rebinds a name
+    already carrying a classification is unknown too. Two limits remain. An
+    attribute store such as `builtins.open = contextlib.suppress` is not read,
+    so an unshadowed builtin call target is not treated as a suppressor; the
+    probe pairs it with a missed tuple target, and closing the tuple target is
+    the substantive fix. A context factory called through an attribute, such as
+    `with mock.patch.object(target, "field"):`, is read as a possible
+    suppressor and refused even around a real rows pin; recognizing the patch
+    factories is not attempted, so that shape costs a rewrite.
     """
     statements = tree.body if isinstance(tree, ast.Module) else []
     module_scope_nodes = _own_scope_nodes(tree) if statements else []
@@ -9311,8 +9504,11 @@ def _context_catches_assertion_error(
     call, a conditional and every other computed expression are assumed to
     catch it too: the value may be a catching class. A literal value cannot be
     one, so a string or number argument stays a non-catcher and
-    `mock.patch("f")` remains a control. Each fail-closed choice costs only a
-    false rejection when the computed value is a non-catcher.
+    `mock.patch("f")` remains a control. An attribute is classified by its name
+    alone, the same rule the handler classifier uses: an attribute whose name
+    is not a known non-catcher is a possible catcher, so `errors.ASSERTION`
+    catches and `errors.ValueError` does not. Each fail-closed choice costs
+    only a false rejection when the computed value is a non-catcher.
     """
     if node is None:
         return True
@@ -9338,7 +9534,7 @@ def _context_catches_assertion_error(
             return False
         return unknown_is_catcher
     if isinstance(node, ast.Attribute):
-        return node.attr in ASSERTION_ERROR_NAMES
+        return node.attr not in NON_ASSERTION_EXCEPTIONS
     if isinstance(node, (ast.Constant, ast.JoinedStr)):
         return False
     return True
@@ -9382,7 +9578,10 @@ def _swallowed_asserts(
     `finally` blocks of a `try` are not covered, because their exceptions do
     not reach the handlers. A `TryStar` (`except*`) handler is a catcher too: a
     bare assert raises a plain `AssertionError`, and `except* AssertionError`
-    catches it.
+    catches it. An `async with` is a catcher whatever its context manager,
+    because `__aexit__` can return true and this reader does not resolve the
+    exit; that refuses a benign async context around a real pin, which is a
+    named limit.
     """
     swallowed: set[int] = set()
     try_types: tuple[type[ast.AST], ...] = (ast.Try,)
@@ -9400,9 +9599,12 @@ def _swallowed_asserts(
                     for inner in ast.walk(statement)
                     if isinstance(inner, ast.Assert)
                 )
-        elif isinstance(node, ast.With) and any(
-            _suppresses_assertion_error(item.context_expr, aliases)
-            for item in node.items
+        elif isinstance(node, (ast.With, ast.AsyncWith)) and (
+            isinstance(node, ast.AsyncWith)
+            or any(
+                _suppresses_assertion_error(item.context_expr, aliases)
+                for item in node.items
+            )
         ):
             for statement in node.body:
                 swallowed.update(
@@ -9615,6 +9817,98 @@ def _own_scope_bindings(
     for statement in function.body:
         visit(statement, False)
     return found
+
+
+def _parameter_names(function: ast.AST) -> frozenset[str]:
+    """Every parameter name the test function binds, in any argument form."""
+    arguments = function.args
+    names = {
+        argument.arg
+        for argument in (
+            *arguments.posonlyargs,
+            *arguments.args,
+            *arguments.kwonlyargs,
+        )
+    }
+    if arguments.vararg is not None:
+        names.add(arguments.vararg.arg)
+    if arguments.kwarg is not None:
+        names.add(arguments.kwarg.arg)
+    return frozenset(names)
+
+
+def _own_binding_values(
+    function: ast.FunctionDef | ast.AsyncFunctionDef,
+) -> dict[tuple[str, int, int], ast.AST | None]:
+    """The value node each plain store target binds, keyed by its position.
+
+    Only an assignment or walrus target carries a readable value. A tuple, list
+    or starred target names each element, so an unpack such as
+    `head, _dir = head_for(scenario)` maps `head` to the whole call. Any other
+    binding form has no entry, and a missing entry is read as unknown.
+    """
+    values: dict[tuple[str, int, int], ast.AST | None] = {}
+
+    def record(target: ast.AST, value: ast.AST | None) -> None:
+        if isinstance(target, ast.Name):
+            values[(target.id, target.lineno, target.col_offset)] = value
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            for element in target.elts:
+                record(element, value)
+        elif isinstance(target, ast.Starred):
+            record(target.value, value)
+
+    for node in _own_scope_nodes(function):
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                record(target, node.value)
+        elif isinstance(node, ast.AnnAssign) and node.value is not None:
+            record(node.target, node.value)
+        elif isinstance(node, ast.NamedExpr):
+            record(node.target, node.value)
+    return values
+
+
+def _call_receives_scenario(value: ast.AST, scenario_names: frozenset[str]) -> bool:
+    """True when a call passes a `SCENARIOS` parameter as an argument."""
+    if not isinstance(value, ast.Call):
+        return False
+    return any(
+        isinstance(argument, ast.Name) and argument.id in scenario_names
+        for argument in (
+            *value.args,
+            *(keyword.value for keyword in value.keywords),
+        )
+    )
+
+
+def _receiver_derived_from_scenario(
+    function: ast.FunctionDef | ast.AsyncFunctionDef,
+    name: str,
+    line: int,
+    scenario_names: frozenset[str],
+) -> bool:
+    """True when the counts receiver is the scenario row or built from it.
+
+    A receiver the test never binds before the calls assert is the test's own
+    parameter, which is the row pytest fed it. A local receiver qualifies only
+    when its last binding before the calls assert is an assignment whose value
+    is a call that receives a `SCENARIOS` parameter, including a tuple unpack
+    such as `head, _dir = head_for(scenario)`. A binding from a call with no
+    scenario argument, from an import, a loop or any other form is refused, so
+    a decoy object cannot own the calls tie. A receiver reached through another
+    attribute is still not read, which is a named limit.
+    """
+    positions = [
+        (bound_line, bound_column)
+        for bound, bound_line, bound_column in _own_scope_bindings(function)
+        if bound == name and bound_line < line
+    ]
+    if not positions:
+        return name in _parameter_names(function)
+    last = max(positions)
+    value = _own_binding_values(function).get((name, last[0], last[1]))
+    return value is not None and _call_receives_scenario(value, scenario_names)
 
 
 def _rebound_between(
@@ -11925,15 +12219,24 @@ def pin_problems(
         if owner_calls is None:
             rows_receiver: str | None = None
             calls_position = (0, 0)
+            receiver_ok = False
         else:
             calls_assert, rows_receiver = owner_calls
             calls_position = (
                 calls_assert.lineno or 0,
                 calls_assert.col_offset,
             )
+            receiver_ok = _receiver_derived_from_scenario(
+                owner,
+                rows_receiver,
+                calls_position[0],
+                _scenario_argument_names(owner),
+            )
 
         def rows_pin(node: ast.Assert) -> bool:
             """True when the rows assert reads the calls receiver and is not rebound."""
+            if not receiver_ok:
+                return False
             if not _pins_projection_rows(
                 node, owner_bound_names, rows_receiver
             ):
@@ -12438,6 +12741,8 @@ def test_pin_tables_distinguish_their_cases():
         OWNER_ROWS_OTHER_RECEIVER_SOURCE,
         OWNER_ROWS_HEAD_REBOUND_SOURCE,
         OWNER_ROWS_BEFORE_CALLS_REBIND_SOURCE,
+        OWNER_DECOY_RECEIVER_ROWS_SOURCE,
+        OWNER_DECOY_HEAD_BEFORE_TIE_ROWS_SOURCE,
         OWNER_ROWS_IMPORT_REBIND_SOURCE,
         OWNER_ROWS_FROM_IMPORT_REBIND_SOURCE,
         OWNER_ROWS_DEF_REBIND_SOURCE,
@@ -13672,6 +13977,14 @@ def test_pin_tables_distinguish_their_cases():
         OWNER_RENAMED_SUPPRESSOR_IMPORTED_CATCHER_SOURCE,
         OWNER_MODULE_CONDITIONAL_CATCHER_ROWS_SOURCE,
         OWNER_MODULE_CONDITIONAL_NON_CATCHER_ROWS_SOURCE,
+        OWNER_TUPLE_TARGET_CATCHER_ROWS_SOURCE,
+        OWNER_LIST_TARGET_CATCHER_ROWS_SOURCE,
+        OWNER_STARRED_TARGET_CATCHER_ROWS_SOURCE,
+        OWNER_MODULE_CONDITIONAL_IMPORT_ROWS_SOURCE,
+        OWNER_ASYNC_WITH_ROWS_SOURCE,
+        OWNER_TRY_ATTRIBUTE_CATCHER_ROWS_SOURCE,
+        OWNER_SUPPRESS_ATTRIBUTE_CATCHER_ROWS_SOURCE,
+        OWNER_PATCH_OBJECT_CONTROL_SOURCE,
         OWNER_MODULE_FOR_TARGET_ROWS_SOURCE,
         OWNER_MODULE_WITH_TARGET_ROWS_SOURCE,
         OWNER_IMPORT_REBIND_ROWS_SOURCE,
@@ -13739,6 +14052,9 @@ def test_pin_tables_distinguish_their_cases():
         OWNER_MODULE_ALIAS_LATE_REBIND_ROWS_SOURCE,
         OWNER_LOCAL_ALIAS_SAME_LINE_VALUE_CONTROL_SOURCE,
         OWNER_SUPPRESS_VALUE_ERROR_CONTROL_SOURCE,
+        OWNER_TUPLE_TARGET_VALUE_ERROR_CONTROL_ROWS_SOURCE,
+        OWNER_TRY_ATTRIBUTE_VALUE_ERROR_CONTROL_SOURCE,
+        OWNER_SUPPRESS_ATTRIBUTE_VALUE_ERROR_CONTROL_SOURCE,
         OWNER_OPEN_CONTROL_SOURCE,
         OWNER_PATCH_CONTROL_SOURCE,
         OWNER_MARK_STATEMENT_ACCEPT_SOURCE,
