@@ -8321,6 +8321,12 @@ def _asserted_int_values(
     loop body records nothing, because the dynamic filter runs with no accepted
     presence guard. A swallowed assert is not a pin, so its literal is not
     read either.
+
+    A compound comparison such as
+    `facts["read_member_manifest"] == 750 and facts["target_reads"] == 500` is
+    a deliberate fail-closed refusal: it is not read as two pins. Each key must
+    be compared to its own literal int in a single comparison, as in
+    `assert facts["read_member_manifest"] == 750`.
     """
     values: dict[str, set[int]] = {}
     for node in _own_body_asserts(
@@ -10009,6 +10015,11 @@ def _pins_projection_rows(
     from an unbound name, a module-level object and a different local object do
     not count. The reader proves the same name and no rebind between the two
     asserts, not that the name is the scenario head at runtime.
+
+    The attribute form `head.counts.projection_rows` is a deliberate
+    fail-closed refusal. The shape is unambiguous to a reader, but this guard
+    does not resolve attribute values, so refusing it is safe and costs only a
+    rewrite to the subscript form `head.counts["projection_rows"]`.
     """
     compare = assert_node.test
     if not isinstance(compare, ast.Compare):
