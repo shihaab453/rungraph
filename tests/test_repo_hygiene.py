@@ -2257,6 +2257,77 @@ OWNER_FOR_ALWAYS_BREAK_ELSE_RETURN_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
     '    assert head.counts["projection_rows"] == 8',
     1,
 )
+# A loop that may run zero times still runs its `else`, so a return or skip
+# there carries; only `while True` or a statically non-empty `for` whose every
+# path breaks can prove the `else` never runs.
+OWNER_FOR_ITEMS_BREAK_ELSE_RETURN_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    for _ in ITEMS:\n'
+    '        break\n'
+    '    else:\n'
+    '        return\n'
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_WHILE_FLAG_BREAK_ELSE_RETURN_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    while FLAG:\n'
+    '        break\n'
+    '    else:\n'
+    '        return\n'
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_FOR_ITEMS_STATIC_BREAK_ELSE_RETURN_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    for _ in ITEMS:\n'
+    '        if True:\n'
+    '            break\n'
+    '    else:\n'
+    '        return\n'
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_WITH_AFTER_FOR_BREAK_ELSE_RETURN_ROWS_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    for _ in ITEMS:\n'
+    '        break\n'
+    '    else:\n'
+    '        return\n'
+    '    with open(__file__):\n'
+    '        assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_FOR_ITEMS_ELSE_SKIP_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    for _ in ITEMS:\n'
+    '        pass\n'
+    '    else:\n'
+    '        if FLAG:\n'
+    '            pytest.skip("no rows")\n'
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_FOR_LITERAL_COND_BREAK_ELSE_SKIP_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    for _ in [1]:\n'
+    '        if X:\n'
+    '            break\n'
+    '    else:\n'
+    '        pytest.skip("no rows")\n'
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_WHILE_COND_BREAK_ELSE_SKIP_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    while FLAG:\n'
+    '        if X:\n'
+    '            break\n'
+    '    else:\n'
+    '        pytest.skip("no rows")\n'
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
 OWNER_CONTROL_NONE_FIELD_ROWS_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
     '    assert head.counts["projection_rows"] == 8',
     '    if scenario.head_reads is not None:\n'
@@ -7467,6 +7538,9 @@ def _block_always_breaks(block: list[ast.stmt]) -> bool:
     Only a trailing `break`, a trailing `if` folded to a branch that always
     breaks, or a chain of the same proves it. A dynamic branch may finish
     without breaking, and a nested loop owns its own break, so neither counts.
+    The caller also requires the body to definitely run (`while True` or a
+    statically non-empty `for`): a loop that can be skipped entirely still runs
+    its `else`.
     """
     if not block:
         return False
@@ -7574,7 +7648,7 @@ def _dynamic_guarded_asserts(
                 truth = _branch_truth(node.test)
                 if truth is False:
                     visit(node.orelse, current)
-                    may_exit = may_exit or _may_return(node.orelse)
+                    may_exit = may_exit or _may_exit(node.orelse)
                     continue
                 visit(node.body, current if truth is True else True)
                 visit(node.orelse, True)
@@ -7584,13 +7658,15 @@ def _dynamic_guarded_asserts(
                 if truth is True and not _loop_has_break(node):
                     may_exit = may_exit or _block_exits(node.body)
                 may_exit = may_exit or _may_exit(node.body)
-                if not _block_always_breaks(node.body):
-                    may_exit = may_exit or _may_return(node.orelse)
+                # The `else` never runs only when the body definitely runs and
+                # every path breaks; a `while FLAG` may be skipped entirely.
+                if not (truth is True and _block_always_breaks(node.body)):
+                    may_exit = may_exit or _may_exit(node.orelse)
                 continue
             if isinstance(node, (ast.For, ast.AsyncFor)):
                 if _iter_never_runs(node.iter):
                     visit(node.orelse, current)
-                    may_exit = may_exit or _may_return(node.orelse)
+                    may_exit = may_exit or _may_exit(node.orelse)
                     continue
                 visit(
                     node.body,
@@ -7600,8 +7676,11 @@ def _dynamic_guarded_asserts(
                 if _statically_nonempty(node.iter) and not _loop_has_break(node):
                     may_exit = may_exit or _block_exits(node.body)
                 may_exit = may_exit or _may_exit(node.body)
-                if not _block_always_breaks(node.body):
-                    may_exit = may_exit or _may_return(node.orelse)
+                if not (
+                    _statically_nonempty(node.iter)
+                    and _block_always_breaks(node.body)
+                ):
+                    may_exit = may_exit or _may_exit(node.orelse)
                 continue
             try_types: tuple[type[ast.AST], ...] = (ast.Try,)
             if hasattr(ast, "TryStar"):
@@ -11395,6 +11474,13 @@ def test_pin_tables_distinguish_their_cases():
         OWNER_WITH_AFTER_GUARD_RETURN_ROWS_SOURCE,
         OWNER_WHILE_ELSE_DYNAMIC_RETURN_SOURCE,
         OWNER_FOR_ELSE_DYNAMIC_RETURN_SOURCE,
+        OWNER_FOR_ITEMS_BREAK_ELSE_RETURN_SOURCE,
+        OWNER_WHILE_FLAG_BREAK_ELSE_RETURN_SOURCE,
+        OWNER_FOR_ITEMS_STATIC_BREAK_ELSE_RETURN_SOURCE,
+        OWNER_WITH_AFTER_FOR_BREAK_ELSE_RETURN_ROWS_SOURCE,
+        OWNER_FOR_ITEMS_ELSE_SKIP_SOURCE,
+        OWNER_FOR_LITERAL_COND_BREAK_ELSE_SKIP_SOURCE,
+        OWNER_WHILE_COND_BREAK_ELSE_SKIP_SOURCE,
     ):
         control_flow_rows = pin_problems(
             VALID_SCALE_SOURCE,
