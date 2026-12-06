@@ -1464,6 +1464,108 @@ OWNER_OPEN_PATH_CONTROL_SOURCE = (
     )
 )
 
+# A context spelled `suppress` on a holder, or a bare `suppress` rebound to a
+# factory, swallows the rows assert at runtime. The spelling alone does not
+# prove the call is `contextlib` or `pytest`, so both are not known and the
+# context is refused even with a non-catcher argument. A tracked module alias
+# keeps `c.suppress(ValueError)` accepted, while a catcher argument through it
+# is still refused like `contextlib.suppress(AssertionError)`.
+OWNER_HOLDER_SUPPRESS_ROWS_SOURCE = (
+    "class Quiet:\n"
+    "    def __enter__(self):\n"
+    "        return self\n"
+    "    def __exit__(self, *exc):\n"
+    "        return True\n"
+    "class Holder:\n"
+    "    def suppress(self, *errors):\n"
+    "        return Quiet()\n"
+    "holder = Holder()\n"
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        '    assert head.counts["projection_rows"] == 8',
+        '    with holder.suppress(ValueError):\n'
+        '        assert head.counts["projection_rows"] == 8',
+        1,
+    )
+)
+OWNER_HOLDER_RAISES_ROWS_SOURCE = (
+    "class Quiet:\n"
+    "    def __enter__(self):\n"
+    "        return self\n"
+    "    def __exit__(self, *exc):\n"
+    "        return True\n"
+    "class Holder:\n"
+    "    def raises(self, *errors):\n"
+    "        return Quiet()\n"
+    "holder = Holder()\n"
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        '    assert head.counts["projection_rows"] == 8',
+        '    with holder.raises(ValueError):\n'
+        '        assert head.counts["projection_rows"] == 8',
+        1,
+    )
+)
+OWNER_REBOUND_SUPPRESS_FACTORY_ROWS_SOURCE = (
+    "class Quiet:\n"
+    "    def __enter__(self):\n"
+    "        return self\n"
+    "    def __exit__(self, *exc):\n"
+    "        return True\n"
+    "def factory(*errors):\n"
+    "    return Quiet()\n"
+    "suppress = factory\n"
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        '    assert head.counts["projection_rows"] == 8',
+        '    with suppress(ValueError):\n'
+        '        assert head.counts["projection_rows"] == 8',
+        1,
+    )
+)
+OWNER_ALIAS_SUPPRESS_CATCHER_ROWS_SOURCE = (
+    "import contextlib as c\n"
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        '    assert head.counts["projection_rows"] == 8',
+        '    with c.suppress(AssertionError):\n'
+        '        assert head.counts["projection_rows"] == 8',
+        1,
+    )
+)
+OWNER_CONTEXTLIB_ALIAS_VALUE_ERROR_CONTROL_SOURCE = (
+    "import contextlib as c\n"
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        '    assert head.counts["projection_rows"] == 8',
+        '    with c.suppress(ValueError):\n'
+        '        assert head.counts["projection_rows"] == 8',
+        1,
+    )
+)
+OWNER_PYTEST_ALIAS_VALUE_ERROR_CONTROL_SOURCE = (
+    "import pytest as pt\n"
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        '    assert head.counts["projection_rows"] == 8',
+        '    with pt.raises(ValueError):\n'
+        '        assert head.counts["projection_rows"] == 8',
+        1,
+    )
+)
+OWNER_BARE_SUPPRESS_VALUE_ERROR_CONTROL_SOURCE = (
+    "from contextlib import suppress\n"
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        '    assert head.counts["projection_rows"] == 8',
+        '    with suppress(ValueError):\n'
+        '        assert head.counts["projection_rows"] == 8',
+        1,
+    )
+)
+OWNER_BARE_RAISES_VALUE_ERROR_CONTROL_SOURCE = (
+    "from pytest import raises\n"
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        '    assert head.counts["projection_rows"] == 8',
+        '    with raises(ValueError):\n'
+        '        assert head.counts["projection_rows"] == 8',
+        1,
+    )
+)
+
 # A decoy assigned on the calls assert's own line, before it, is still a rebind.
 OWNER_DECOY_SAME_LINE_REBIND_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
     '    assert head.counts["projection_calls"] == scenario.head_projections\n'
@@ -9059,6 +9161,10 @@ class _CatcherAliases:
         module_shadowed: frozenset[str] | None = None,
         local_shadowed: frozenset[str] | None = None,
         star_import: bool = False,
+        module_suppressor_events: dict[str, list[tuple[int, bool]]] | None = None,
+        local_suppressor_events: dict[str, list[tuple[int, bool]]] | None = None,
+        module_module_events: dict[str, list[tuple[int, bool]]] | None = None,
+        local_module_events: dict[str, list[tuple[int, bool]]] | None = None,
     ) -> None:
         self._module = module
         self._local = local if local is not None else {}
@@ -9082,6 +9188,18 @@ class _CatcherAliases:
             local_shadowed if local_shadowed is not None else frozenset()
         )
         self._star_import = star_import
+        self._module_suppressor_events = (
+            module_suppressor_events if module_suppressor_events is not None else {}
+        )
+        self._local_suppressor_events = (
+            local_suppressor_events if local_suppressor_events is not None else {}
+        )
+        self._module_module_events = (
+            module_module_events if module_module_events is not None else {}
+        )
+        self._local_module_events = (
+            local_module_events if local_module_events is not None else {}
+        )
 
     def bound(self, name: str) -> bool:
         """True when the name has any local or module binding."""
@@ -9123,18 +9241,58 @@ class _CatcherAliases:
             return True
         return not hasattr(builtins, name)
 
-    def known_suppressor(self, name: str) -> bool:
-        """True when a name is a known `suppress` or `raises` call target.
-
-        The bare names and the module or local suppressor alias sets are
-        known. A name this reader cannot resolve is not, because it may be any
-        callable, so a call through it stays a possible catcher.
-        """
+    def _local_hides(self, name: str) -> bool:
+        """True when a function-local binding hides the module binding."""
         return (
-            name in {"suppress", "raises"}
-            or name in self._module_suppressors
-            or name in self._local_suppressors
+            name in self._local_names
+            or name in self._local
+            or name in self._local_shadowed
+            or name in self._local_unknown
+            or name in self._local_suppressor_events
+            or name in self._local_module_events
         )
+
+    def known_suppressor(self, name: str, line: int) -> bool:
+        """True when `name` is a known `suppress` or `raises` target at `line`.
+
+        The name must be bound to a suppressor by an import or assignment that
+        is in effect at the call. A bare name is not known on its spelling
+        alone: a local parameter, a def, a `for` or `with` target, a rebind or
+        a binding this reader cannot classify makes it unknown, so a call
+        through it stays a possible catcher. A function-local binding hides the
+        module's binding for the whole function, and a module binding resolves
+        to the last binding in the file because the module finishes first.
+        """
+        if self._local_hides(name):
+            return (
+                _alias_at(self._local_suppressor_events.get(name, []), line)
+                is True
+            )
+        return (
+            _alias_at(
+                self._module_suppressor_events.get(name, []), 1 << 60
+            )
+            is True
+        )
+
+    def known_suppressor_module(self, name: str, line: int) -> bool:
+        """True when `name` names `contextlib` or `pytest` at `line`.
+
+        The bare module names are known even without a visible import, because
+        the module fixtures spell `contextlib.suppress` directly. An import
+        alias such as `import contextlib as c` binds one too, while a shadowing
+        parameter, a local store, a def or an assignment to another value makes
+        the name unknown, so an attribute call through it is not known.
+        """
+        if self._local_hides(name):
+            events = self._local_module_events.get(name)
+            if events:
+                return _alias_at(events, line) is True
+            return False
+        events = self._module_module_events.get(name)
+        if events:
+            return _alias_at(events, 1 << 60) is True
+        return name in SUPPRESSOR_MODULES
 
     def resolve(self, name: str, line: int) -> bool | None:
         """The alias value this use sees, or None when it is unknown.
@@ -9379,6 +9537,230 @@ def _suppressor_alias_names(nodes: list[ast.AST]) -> set[str]:
         if _is_suppressor_value(value, names):
             names.update(targets)
     return names
+
+
+SUPPRESSOR_MODULES = frozenset({"contextlib", "pytest"})
+SUPPRESSOR_ATTRIBUTES = frozenset({"suppress", "raises"})
+
+
+def _append_suppressor_event(
+    events: dict[str, list[tuple[int, bool]]],
+    name: str,
+    line: int,
+    known: bool,
+) -> None:
+    """Record that `name` is bound at `line` to a known suppressor or not."""
+    events.setdefault(name, []).append((line, known))
+
+
+def _sort_suppressor_events(
+    events: dict[str, list[tuple[int, bool]]],
+) -> None:
+    """Order each name's bindings by line so the last one in effect wins."""
+    for entries in events.values():
+        entries.sort(key=lambda entry: entry[0])
+
+
+def _record_guarded_suppressor_events(
+    block: list[ast.stmt],
+    events: dict[str, list[tuple[int, bool]]],
+) -> None:
+    """Record a binding inside a conditional block as unknown at its line.
+
+    A conditional import or assignment may not run, so the value in effect at a
+    later call is unreadable and the name is not a known suppressor.
+    """
+    for name, line in _guarded_binding_names(block):
+        _append_suppressor_event(events, name, line, False)
+    _sort_suppressor_events(events)
+
+
+def _suppressor_binding_events(
+    roots: list[ast.AST],
+) -> dict[str, list[tuple[int, bool]]]:
+    """Every bare-name binding in this scope, with whether it is a suppressor.
+
+    A `from contextlib import suppress` or `from pytest import raises` import
+    binds a known suppressor. An assignment of `contextlib.suppress`, the bare
+    name or an earlier alias binds one too. Every other import, assignment,
+    `for` or `with` target, walrus, def or class binds the name to a value this
+    reader cannot classify, so a later call through it is not known. The line
+    lets a function-local use resolve the binding in effect at its call; a
+    module use resolves the last binding in the file, because the module runs
+    fully before pytest calls a test.
+    """
+    events: dict[str, list[tuple[int, bool]]] = {}
+    names: set[str] = set()
+    ordered = sorted(
+        _suppressor_alias_nodes(roots),
+        key=lambda item: (
+            getattr(item, "lineno", 0),
+            getattr(item, "col_offset", 0),
+        ),
+    )
+    for node in ordered:
+        line = getattr(node, "lineno", 0)
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                _append_suppressor_event(
+                    events, alias.asname or alias.name.split(".")[0], line, False
+                )
+            continue
+        if isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                if alias.name == "*":
+                    continue
+                name = alias.asname or alias.name
+                known = (
+                    node.module in SUPPRESSOR_MODULES
+                    and alias.name in SUPPRESSOR_ATTRIBUTES
+                )
+                _append_suppressor_event(events, name, line, known)
+                if known:
+                    names.add(name)
+            continue
+        if isinstance(node, ast.NamedExpr) and isinstance(node.target, ast.Name):
+            known = _is_suppressor_value(node.value, names)
+            _append_suppressor_event(events, node.target.id, line, known)
+            if known:
+                names.add(node.target.id)
+            continue
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            _append_suppressor_event(events, node.name, line, False)
+            continue
+        if isinstance(node, (ast.For, ast.AsyncFor)):
+            for name in _all_target_names(node.target):
+                _append_suppressor_event(events, name, line, False)
+            continue
+        if isinstance(node, (ast.With, ast.AsyncWith)):
+            for item in node.items:
+                if item.optional_vars is not None:
+                    for name in _all_target_names(item.optional_vars):
+                        _append_suppressor_event(events, name, line, False)
+            continue
+        if isinstance(node, ast.Assign):
+            value: ast.AST | None = node.value
+            targets: list[ast.AST] = list(node.targets)
+        elif isinstance(node, ast.AnnAssign):
+            value = node.value
+            targets = [node.target]
+        else:
+            continue
+        if value is None:
+            continue
+        if isinstance(value, (ast.Tuple, ast.List)):
+            for target in targets:
+                if (
+                    isinstance(target, ast.Tuple)
+                    and len(target.elts) == len(value.elts)
+                ):
+                    for element, element_value in zip(target.elts, value.elts):
+                        known = _is_suppressor_value(element_value, names)
+                        for name in _all_target_names(element):
+                            _append_suppressor_event(events, name, line, known)
+                            if known:
+                                names.add(name)
+                else:
+                    for name in _all_target_names(target):
+                        _append_suppressor_event(events, name, line, False)
+            continue
+        known = _is_suppressor_value(value, names)
+        for target in targets:
+            for name in _all_target_names(target):
+                _append_suppressor_event(events, name, line, known)
+                if known:
+                    names.add(name)
+    _sort_suppressor_events(events)
+    return events
+
+
+def _is_suppressor_module_value(value: ast.AST, names: set[str]) -> bool:
+    """True when a value names `contextlib`, `pytest` or an alias of one."""
+    if isinstance(value, ast.Name):
+        return value.id in SUPPRESSOR_MODULES or value.id in names
+    if isinstance(value, ast.IfExp):
+        return _is_suppressor_module_value(
+            value.body, names
+        ) or _is_suppressor_module_value(value.orelse, names)
+    return False
+
+
+def _suppressor_module_binding_events(
+    roots: list[ast.AST],
+) -> dict[str, list[tuple[int, bool]]]:
+    """Every bare-name binding in this scope, with whether it names a module.
+
+    A known suppressor module is `contextlib` or `pytest`, imported directly or
+    through an alias, or assigned from one of those names. Any other binding
+    makes the name unknown, so an attribute call through it is not known.
+    """
+    events: dict[str, list[tuple[int, bool]]] = {}
+    names: set[str] = set()
+    ordered = sorted(
+        _suppressor_alias_nodes(roots),
+        key=lambda item: (
+            getattr(item, "lineno", 0),
+            getattr(item, "col_offset", 0),
+        ),
+    )
+    for node in ordered:
+        line = getattr(node, "lineno", 0)
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                known = alias.name in SUPPRESSOR_MODULES
+                name = alias.asname or alias.name.split(".")[0]
+                _append_suppressor_event(events, name, line, known)
+                if known:
+                    names.add(name)
+            continue
+        if isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                if alias.name == "*":
+                    continue
+                _append_suppressor_event(
+                    events, alias.asname or alias.name, line, False
+                )
+            continue
+        if isinstance(node, ast.NamedExpr) and isinstance(node.target, ast.Name):
+            known = _is_suppressor_module_value(node.value, names)
+            _append_suppressor_event(events, node.target.id, line, known)
+            if known:
+                names.add(node.target.id)
+            continue
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            _append_suppressor_event(events, node.name, line, False)
+            continue
+        if isinstance(node, (ast.For, ast.AsyncFor)):
+            for name in _all_target_names(node.target):
+                _append_suppressor_event(events, name, line, False)
+            continue
+        if isinstance(node, (ast.With, ast.AsyncWith)):
+            for item in node.items:
+                if item.optional_vars is not None:
+                    for name in _all_target_names(item.optional_vars):
+                        _append_suppressor_event(events, name, line, False)
+            continue
+        if isinstance(node, ast.Assign):
+            value: ast.AST | None = node.value
+            targets: list[ast.AST] = list(node.targets)
+        elif isinstance(node, ast.AnnAssign):
+            value = node.value
+            targets = [node.target]
+        else:
+            continue
+        if value is None:
+            continue
+        known = _is_suppressor_module_value(value, names)
+        for target in targets:
+            if not isinstance(target, ast.Name):
+                for name in _all_target_names(target):
+                    _append_suppressor_event(events, name, line, False)
+                continue
+            _append_suppressor_event(events, target.id, line, known)
+            if known:
+                names.add(target.id)
+    _sort_suppressor_events(events)
+    return events
 
 
 def _guarded_binding_names(block: list[ast.stmt]) -> list[tuple[str, int]]:
@@ -9656,12 +10038,21 @@ def _catcher_aliases(
     )
     module_bindings: dict[str, list[tuple[int, bool | None]]] = {}
     builtins_names: set[str] = {"builtins"}
+    module_suppressor_events = _suppressor_binding_events([tree])
+    module_module_events = _suppressor_module_binding_events([tree])
+    if statements:
+        _record_guarded_suppressor_events(
+            statements, module_suppressor_events
+        )
+        _record_guarded_suppressor_events(statements, module_module_events)
     module_scope = _CatcherAliases(
         module_bindings,
         module_suppressors=module_suppressors,
         module_unknown=module_unknown,
         module_shadowed=module_shadowed,
         star_import=star_import,
+        module_suppressor_events=module_suppressor_events,
+        module_module_events=module_module_events,
     )
     for statement in sorted(
         statements, key=lambda node: (node.lineno, node.col_offset)
@@ -9698,6 +10089,10 @@ def _catcher_aliases(
     )
     local_unknown = _unknown_suppressor_names(function.body)
     local_shadowed = _own_bound_names(function)
+    local_suppressor_events = _suppressor_binding_events(function.body)
+    local_module_events = _suppressor_module_binding_events(function.body)
+    _record_guarded_suppressor_events(function.body, local_suppressor_events)
+    _record_guarded_suppressor_events(function.body, local_module_events)
     local_scope = _CatcherAliases(
         module_bindings,
         local_bindings,
@@ -9709,6 +10104,10 @@ def _catcher_aliases(
         module_shadowed,
         local_shadowed,
         star_import,
+        module_suppressor_events=module_suppressor_events,
+        module_module_events=module_module_events,
+        local_suppressor_events=local_suppressor_events,
+        local_module_events=local_module_events,
     )
     for node in local_nodes:
         if isinstance(node, (ast.Import, ast.ImportFrom)):
@@ -9750,20 +10149,30 @@ def _known_suppressor_call(
 ) -> bool:
     """True when the call target is a known `suppress` or `raises` call target.
 
-    Only an attribute spelled `suppress` or `raises`, the bare name, and a name
-    in the module or local suppressor alias set are known. Unlike
-    `_suppressor_call`, an unresolved name, a parameter, a star import binding
-    and another attribute are not known, because they may be any callable.
+    A bare name is known only when it is bound to a suppressor by an import or
+    assignment in effect at the call, so a parameter, a def, a rebound factory
+    and a name this reader cannot classify are not known. An attribute is known
+    only when its base resolves to `contextlib` or `pytest`, or to an alias of
+    one of them, and its name is `suppress` or `raises`. Another base, such as
+    `holder.suppress`, is not known: the spelling alone does not prove the call
+    cannot swallow. Unknown targets fail closed.
     """
     if not isinstance(node, ast.Call):
         return False
     func = node.func
+    line = node.lineno or 0
     if isinstance(func, ast.Attribute):
-        return func.attr in {"suppress", "raises"}
+        if func.attr not in SUPPRESSOR_ATTRIBUTES:
+            return False
+        if not isinstance(func.value, ast.Name):
+            return False
+        if aliases is None:
+            return func.value.id in SUPPRESSOR_MODULES
+        return aliases.known_suppressor_module(func.value.id, line)
     if isinstance(func, ast.Name):
-        if aliases is not None:
-            return aliases.known_suppressor(func.id)
-        return func.id in {"suppress", "raises"}
+        if aliases is None:
+            return False
+        return aliases.known_suppressor(func.id, line)
     return False
 
 
@@ -9861,8 +10270,11 @@ def _sync_context_may_swallow(
 
     A sync context is safe only in two cases: a call to an unshadowed builtin
     `open`, or a known `suppress` or `raises` call whose arguments are known
-    non-catchers. A shadowed `open` fails closed because a module or local
-    binding can replace it with a suppressor.
+    non-catchers. A known call is a bare name bound to one of those suppressors
+    in effect at the call, or `contextlib`/`pytest` (or a tracked import alias)
+    with the attribute spelled `suppress` or `raises`. Another base such as
+    `holder.suppress`, a rebound bare name and a shadowed `open` fail closed,
+    because the spelling does not prove the exit cannot swallow.
 
     Every other item is a possible catcher: a bare name, a zero-argument call,
     an attribute, a subscript, a conditional, a call to a possible suppressor
@@ -9901,10 +10313,13 @@ def _swallowed_asserts(
 
     A sync `with` is safe only in two cases: a call to an unshadowed builtin
     `open`, or a known `suppress` or `raises` call whose arguments are known
-    non-catchers. Every other item is a possible catcher: a bare name, a
-    zero-argument call, an attribute, a subscript, a conditional, a call to a
-    possible suppressor whose argument does not decide the exit behavior, and
-    any other expression. That refuses a benign
+    non-catchers. A bare name counts only when it is bound to a suppressor in
+    effect at the call, and an attribute only when its base resolves to
+    `contextlib` or `pytest` (or a tracked import alias); `holder.suppress` and
+    a rebound bare `suppress` are refused. Every other item is a possible
+    catcher: a bare name, a zero-argument call, an attribute, a subscript, a
+    conditional, a call to a possible suppressor whose argument does not decide
+    the exit behavior, and any other expression. That refuses a benign
     `with tempfile.TemporaryDirectory():`, `with warnings.catch_warnings():`,
     `with nullcontext():`, `with obj.lock:` and `with mock.patch("f"):` around
     a real rows assert; the accepted rewrite is to open the manager outside the
@@ -14371,6 +14786,10 @@ def test_pin_tables_distinguish_their_cases():
         OWNER_STAR_IMPORT_BUILTIN_SUPPRESSOR_ROWS_SOURCE,
         OWNER_MODULE_MATCH_BUILTIN_SUPPRESSOR_ROWS_SOURCE,
         OWNER_LOCAL_MATCH_BUILTIN_SUPPRESSOR_ROWS_SOURCE,
+        OWNER_HOLDER_SUPPRESS_ROWS_SOURCE,
+        OWNER_HOLDER_RAISES_ROWS_SOURCE,
+        OWNER_REBOUND_SUPPRESS_FACTORY_ROWS_SOURCE,
+        OWNER_ALIAS_SUPPRESS_CATCHER_ROWS_SOURCE,
     ):
         swallowed_rows = pin_problems(
             VALID_SCALE_SOURCE,
@@ -14400,6 +14819,10 @@ def test_pin_tables_distinguish_their_cases():
         OWNER_SUPPRESS_ATTRIBUTE_VALUE_ERROR_CONTROL_SOURCE,
         OWNER_OPEN_CONTROL_SOURCE,
         OWNER_OPEN_PATH_CONTROL_SOURCE,
+        OWNER_CONTEXTLIB_ALIAS_VALUE_ERROR_CONTROL_SOURCE,
+        OWNER_PYTEST_ALIAS_VALUE_ERROR_CONTROL_SOURCE,
+        OWNER_BARE_SUPPRESS_VALUE_ERROR_CONTROL_SOURCE,
+        OWNER_BARE_RAISES_VALUE_ERROR_CONTROL_SOURCE,
         OWNER_MARK_STATEMENT_ACCEPT_SOURCE,
         OWNER_CONTROL_ROW_PRESENCE_ROWS_SOURCE,
         OWNER_TUPLE_SCENARIOS_PRESENCE_ROWS_SOURCE,
