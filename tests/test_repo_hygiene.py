@@ -1453,6 +1453,68 @@ OWNER_ROWS_COMP_WALRUS_REBIND_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
     1,
 )
 
+# A nested def's default or decorator, a class base and a lambda default run in
+# the owner's scope, so a walrus there rebinds the receiver.
+OWNER_ROWS_DEF_DEFAULT_REBIND_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_calls"] == scenario.head_projections\n'
+    '    assert head.counts["projection_rows"] == 8',
+    '    assert head.counts["projection_calls"] == scenario.head_projections\n'
+    '    def f(x=(head := build_decoy())):\n'
+    '        pass\n'
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_ROWS_DECORATOR_REBIND_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_calls"] == scenario.head_projections\n'
+    '    assert head.counts["projection_rows"] == 8',
+    '    assert head.counts["projection_calls"] == scenario.head_projections\n'
+    '    @(head := build_decoy())\n'
+    '    def f():\n'
+    '        pass\n'
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_ROWS_CLASS_BASE_REBIND_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_calls"] == scenario.head_projections\n'
+    '    assert head.counts["projection_rows"] == 8',
+    '    assert head.counts["projection_calls"] == scenario.head_projections\n'
+    '    class C((head := build_decoy())):\n'
+    '        pass\n'
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_ROWS_LAMBDA_DEFAULT_REBIND_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_calls"] == scenario.head_projections\n'
+    '    assert head.counts["projection_rows"] == 8',
+    '    assert head.counts["projection_calls"] == scenario.head_projections\n'
+    '    g = lambda x=(head := build_decoy()): x\n'
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+
+# A walrus rebinds an earlier alias to a catcher. It is recorded as unknown, so
+# the suppressor call fails closed.
+OWNER_WALRUS_CATCHER_REBIND_ROWS_SOURCE = (
+    "ERR = ValueError\n"
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        '    assert head.counts["projection_rows"] == 8',
+        '    (ERR := AssertionError)\n'
+        '    with contextlib.suppress(ERR):\n'
+        '        assert head.counts["projection_rows"] == 8',
+        1,
+    )
+)
+OWNER_COMPREHENSION_WALRUS_CATCHER_REBIND_ROWS_SOURCE = (
+    "ERR = ValueError\n"
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        '    assert head.counts["projection_rows"] == 8',
+        '    [ERR := AssertionError for _ in (0,)]\n'
+        '    with contextlib.suppress(ERR):\n'
+        '        assert head.counts["projection_rows"] == 8',
+        1,
+    )
+)
+
 # The scale reader shares the catcher classifier and now runs the dynamic
 # filter with no accepted presence guard, so an aliased suppress and a total
 # under a dynamic `if` or a may-not-run loop body do not pin the total.
@@ -8261,6 +8323,32 @@ def _local_catcher_names(function: ast.AST) -> set[str]:
     return names
 
 
+def _record_namedexpr_bindings(
+    roots: list[ast.AST],
+    bindings: dict[str, list[tuple[int, bool | None]]],
+) -> None:
+    """Record every walrus binding in this scope as unknown at its line.
+
+    A walrus binds the enclosing scope even inside a comprehension, but a walrus
+    in a nested def, class or lambda binds that scope. The binding is recorded
+    as unknown so an earlier classification does not survive it, which is the
+    fail-closed direction when the walrus value is a catcher.
+    """
+    stack = list(roots)
+    while stack:
+        node = stack.pop()
+        if isinstance(
+            node,
+            (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda),
+        ):
+            continue
+        if isinstance(node, ast.NamedExpr) and isinstance(node.target, ast.Name):
+            _append_catcher_binding(
+                bindings, node.target.id, node.lineno or 0, None
+            )
+        stack.extend(ast.iter_child_nodes(node))
+
+
 def _catcher_aliases(
     tree: ast.AST,
     function: ast.FunctionDef | ast.AsyncFunctionDef | None = None,
@@ -8281,7 +8369,8 @@ def _catcher_aliases(
     rebinds a name, so the earlier classification does not survive. An
     assignment or target binding inside a conditional, loop, `with`, `try`,
     `except ... as` or match capture is recorded as unknown at its line, because
-    the branch may not run. A non-builtins import that rebinds a name already
+    the branch may not run. A walrus binding in this scope is recorded as
+    unknown too, including inside a comprehension. A non-builtins import that rebinds a name already
     carrying a classification is unknown too. A binding through a tuple target
     or a dynamic namespace write is still not read, which is a named limit.
     """
@@ -8312,6 +8401,7 @@ def _catcher_aliases(
             _record_catcher_assignment(
                 statement, module_bindings, builtins_names, module_scope
             )
+    _record_namedexpr_bindings([tree], module_bindings)
     _record_guarded_bindings(statements, module_bindings)
     _sort_bindings(module_bindings)
     if function is None:
@@ -8346,6 +8436,7 @@ def _catcher_aliases(
             _record_catcher_assignment(
                 node, local_bindings, local_builtins, local_scope
             )
+    _record_namedexpr_bindings(function.body, local_bindings)
     _record_guarded_bindings(function.body, local_bindings)
     _sort_bindings(local_bindings)
     return local_scope
@@ -8601,20 +8692,54 @@ def _own_scope_bindings(
     """Every name this function's own scope binds, with its position.
 
     A nested def or class binds its name here and its body is another scope, so
-    the name is recorded and the body is not entered. A lambda is skipped. A
-    comprehension target is local, but a walrus inside a comprehension binds
-    here, so the comprehension is walked for named expressions only. An import
-    binds its alias or the first component of the imported name. Stores,
-    deletes, `except ... as`, match captures and a match mapping rest are read
-    too.
+    the name is recorded and the body is not entered. The parts a nested def,
+    class or lambda evaluates in this scope are visited: decorators, defaults,
+    annotations, a class's bases and keywords. A comprehension target is local,
+    but a walrus inside a comprehension binds here, so the comprehension is
+    walked for named expressions only. An import binds its alias or the first
+    component of the imported name. Stores, deletes, `except ... as`, match
+    captures and a match mapping rest are read too.
     """
     found: list[tuple[str, int, int]] = []
 
     def visit(node: ast.AST, in_comprehension: bool) -> None:
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             found.append((node.name, node.lineno, node.col_offset))
+            annotations = [
+                argument.annotation
+                for argument in (
+                    *node.args.posonlyargs,
+                    *node.args.args,
+                    *node.args.kwonlyargs,
+                    node.args.vararg,
+                    node.args.kwarg,
+                )
+                if argument is not None and argument.annotation is not None
+            ]
+            for expression in (
+                *node.decorator_list,
+                *node.args.defaults,
+                *(default for default in node.args.kw_defaults if default is not None),
+                *annotations,
+                *([node.returns] if node.returns is not None else []),
+            ):
+                visit(expression, False)
+            return
+        if isinstance(node, ast.ClassDef):
+            found.append((node.name, node.lineno, node.col_offset))
+            for expression in (
+                *node.decorator_list,
+                *node.bases,
+                *(keyword.value for keyword in node.keywords),
+            ):
+                visit(expression, False)
             return
         if isinstance(node, ast.Lambda):
+            for expression in (
+                *node.args.defaults,
+                *(default for default in node.args.kw_defaults if default is not None),
+            ):
+                visit(expression, False)
             return
         if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
             for child in ast.iter_child_nodes(node):
@@ -11464,6 +11589,10 @@ def test_pin_tables_distinguish_their_cases():
         OWNER_ROWS_CLASS_REBIND_SOURCE,
         OWNER_ROWS_MATCH_MAPPING_REBIND_SOURCE,
         OWNER_ROWS_COMP_WALRUS_REBIND_SOURCE,
+        OWNER_ROWS_DEF_DEFAULT_REBIND_SOURCE,
+        OWNER_ROWS_DECORATOR_REBIND_SOURCE,
+        OWNER_ROWS_CLASS_BASE_REBIND_SOURCE,
+        OWNER_ROWS_LAMBDA_DEFAULT_REBIND_SOURCE,
     ):
         foreign_counts = pin_problems(
             VALID_SCALE_SOURCE,
@@ -12696,6 +12825,8 @@ def test_pin_tables_distinguish_their_cases():
         OWNER_MATCH_LIST_CAPTURE_ROWS_SOURCE,
         OWNER_MODULE_MATCH_CAPTURE_ROWS_SOURCE,
         OWNER_MATCH_MAPPING_CAPTURE_ROWS_SOURCE,
+        OWNER_WALRUS_CATCHER_REBIND_ROWS_SOURCE,
+        OWNER_COMPREHENSION_WALRUS_CATCHER_REBIND_ROWS_SOURCE,
     ):
         swallowed_rows = pin_problems(
             VALID_SCALE_SOURCE,
