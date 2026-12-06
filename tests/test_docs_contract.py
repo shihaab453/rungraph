@@ -652,42 +652,44 @@ def _write_fixture_tree(root: Path) -> None:
 
 
 _SPLIT_PARENT_FIRST = Path("docs") / "qualification.md"
-_SPLIT_PARENT_NOTES_PAGE = Path("notes") / "full-set-decomposition-rfc.md"
+_SPLIT_PARENT_EXTRA_PAGE = Path("extra") / "full-set-decomposition-rfc.md"
 
 
 def _write_split_parent_fixture(root: Path) -> tuple[Path, ...]:
     """Extend the fixture so the page order is not the shared-parent count.
 
     The first page stays under ``docs/``. The full-set page moves to a sibling
-    ``notes/`` directory. On POSIX the scale page remains addressable at its
-    ``docs/`` path through a symlink into ``notes/``; the refresh resolves that
-    link and replaces the real file, leaving the link in place. The returned
-    order is installed as ``COUNT_PAGES`` for one test only, so the earlier
-    pages of the last page share ``notes/`` without sharing ``docs/``.
+    ``extra/`` directory. On POSIX the scale page is a ``notes/`` symlink whose
+    resolved parent is ``extra/``; the refresh resolves that link and replaces
+    the real file, leaving the link in place. The resolved directory set is
+    therefore ``{docs, extra}``, while the lexical parents of those pages are
+    ``{docs, notes, extra}``. The returned order is installed as ``COUNT_PAGES``
+    for one test only, so the earlier pages of the last page resolve to
+    ``docs/`` and, through the link, ``extra/``; the earlier-share count is 0
+    for the middle page and 1 for the last, not the page index or a constant.
     """
     _write_fixture_tree(root)
     notes = root / "notes"
     notes.mkdir()
-    scale_page = notes / "scale-measurement.md"
-    scale_page.write_text(_FIXTURE_FULL_SET_PAGE, encoding="utf-8")
-    (root / "docs" / "full-set-decomposition-rfc.md").unlink()
-    (root / _SPLIT_PARENT_NOTES_PAGE).write_text(
+    extra = root / "extra"
+    extra.mkdir()
+    (extra / "scale-measurement.md").write_text(
         _FIXTURE_FULL_SET_PAGE, encoding="utf-8"
     )
+    (root / "docs" / "scale-measurement.md").unlink()
+    (root / "docs" / "full-set-decomposition-rfc.md").unlink()
+    (root / _SPLIT_PARENT_EXTRA_PAGE).write_text(
+        _FIXTURE_FULL_SET_PAGE, encoding="utf-8"
+    )
+    scale_page = notes / "scale-measurement.md"
     if os.name == "nt":
-        (root / "docs" / "scale-measurement.md").unlink()
-        return (
-            _SPLIT_PARENT_FIRST,
-            Path("notes") / "scale-measurement.md",
-            _SPLIT_PARENT_NOTES_PAGE,
-        )
-    link = root / "docs" / "scale-measurement.md"
-    link.unlink()
-    link.symlink_to(Path("..") / "notes" / "scale-measurement.md")
+        scale_page.write_text(_FIXTURE_FULL_SET_PAGE, encoding="utf-8")
+    else:
+        scale_page.symlink_to(Path("..") / "extra" / "scale-measurement.md")
     return (
         _SPLIT_PARENT_FIRST,
-        Path("docs") / "scale-measurement.md",
-        _SPLIT_PARENT_NOTES_PAGE,
+        Path("notes") / "scale-measurement.md",
+        _SPLIT_PARENT_EXTRA_PAGE,
     )
 
 
@@ -1245,11 +1247,13 @@ def test_a_successful_refresh_fsyncs_each_staged_file_and_its_parent(
     fsynced file descriptor belongs to that page's own temporary and the
     directory path is that page's parent.
 
-    The fixture puts the last page in a sibling directory and reaches the middle
-    page through a symlink into it, so the earlier pages share the last page's
-    parent without sharing the first page's. Counting the earlier pages that
-    share the parent is then not the page index, and both sides of that compare
-    resolve the full page path, so the symlink counts as its target directory.
+    The fixture puts the first page in ``docs/``, the last page in ``extra/``,
+    and reaches the middle page through a ``notes/`` symlink into ``extra/``,
+    so the earlier pages of the last page resolve into ``docs/`` and ``extra/``
+    rather than ``notes/``. Counting the earlier pages that share the parent is
+    then 0 for the middle page and 1 for the last, not the page index or a
+    constant, and both sides of that compare resolve the full page path, so the
+    symlink counts as its target directory.
     """
     module = _load_refresh_module()
     pages = _write_split_parent_fixture(tmp_path)
@@ -1375,11 +1379,11 @@ def test_a_successful_refresh_fsyncs_each_staged_file_and_its_parent(
             (tmp_path / relative).resolve().parent for relative in module.COUNT_PAGES
         }
         # The symlinked page is still a link; the refresh replaced its target,
-        # so its parent is the link's target directory, not docs/.
-        link = tmp_path / "docs" / "scale-measurement.md"
+        # so its parent is the target extra/ directory, not notes/.
+        link = tmp_path / "notes" / "scale-measurement.md"
         assert link.is_symlink()
-        assert os.readlink(link) == str(Path("..") / "notes" / "scale-measurement.md")
-        assert link.resolve().parent == (tmp_path / "notes").resolve()
+        assert os.readlink(link) == str(Path("..") / "extra" / "scale-measurement.md")
+        assert link.resolve().parent == (tmp_path / "extra").resolve()
     assert _temporaries(tmp_path) == []
 
 
