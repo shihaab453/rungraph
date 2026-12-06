@@ -82,6 +82,37 @@ def test_doc_citations_resolve_at_declared_base():
     assert not problems
 '''
 
+# A non-pytest `.skip` and a raise caught by a typed handler do not end the
+# block, so the `continue` after them must still be reported.
+SUPPRESSING_EXIT_GUARD_SOURCE = '''
+def test_doc_citations_resolve_at_declared_base():
+    seen = 0
+    problems: list[str] = []
+    for match in DOC_CITATION.finditer(text):
+        token = match.group(1)
+        tree.skip(path)
+        continue
+    if not seen:
+        pytest.skip("nothing to check")
+    assert not problems
+'''
+
+TRY_RAISE_GUARD_SOURCE = '''
+def test_doc_citations_resolve_at_declared_base():
+    seen = 0
+    problems: list[str] = []
+    for match in DOC_CITATION.finditer(text):
+        token = match.group(1)
+        try:
+            raise LookupError
+        except LookupError:
+            pass
+        continue
+    if not seen:
+        pytest.skip("nothing to check")
+    assert not problems
+'''
+
 # pytest runs the last definition, so a clean decoy cannot hide a fail-open real
 # guard: more than one definition is itself the problem.
 DUPLICATE_GUARD_SOURCE = '''
@@ -379,6 +410,351 @@ def test_full_set_baseline_250_rows(scale_fixtures, variant, output_bytes, proje
     assert facts["output_sha256"] == "a"
 '''
 
+SCALE_MODULE_TEST_FALSE_SOURCE = "__test__ = False\n" + VALID_SCALE_SOURCE
+
+SCALE_REBOUND_SKIP_SOURCE = (
+    VALID_SCALE_SOURCE
+    + '\ntest_full_set_baseline_250_rows = pytest.mark.skip(reason="late")(\n'
+    '    test_full_set_baseline_250_rows\n)\n'
+)
+
+SCALE_FOR_TARGET_SOURCE = (
+    VALID_SCALE_SOURCE
+    + "\nfor test_full_set_baseline_250_rows in [None]:\n    pass\n"
+)
+
+SCALE_GLOBAL_DEL_SOURCE = (
+    VALID_SCALE_SOURCE
+    + "\ndef _hide():\n    global test_full_set_baseline_250_rows\n"
+    "    del test_full_set_baseline_250_rows\n_hide()\n"
+)
+
+SCALE_NESTED_DEF_REBIND_SOURCE = (
+    VALID_SCALE_SOURCE
+    + "\nif True:\n    def test_full_set_baseline_250_rows():\n        pass\n"
+)
+SCALE_ASYNC_DEF_SOURCE = (
+    VALID_SCALE_SOURCE
+    + "\nasync def test_full_set_baseline_250_rows():\n    pass\n"
+)
+SCALE_NESTED_DEF_SOURCE = (
+    "if False:\n"
+    + "\n".join("    " + line for line in VALID_SCALE_SOURCE.splitlines())
+    + "\n"
+)
+SCALE_SYSMODULES_ATTR_SOURCE = (
+    VALID_SCALE_SOURCE
+    + "\nimport sys\nsys.modules[__name__].test_full_set_baseline_250_rows = None\n"
+)
+
+SCALE_MODULE_TEST_ZERO_SOURCE = "__test__ = 0\n" + VALID_SCALE_SOURCE
+SCALE_IMPORTLIB_AS_SOURCE = (
+    VALID_SCALE_SOURCE
+    + "\nimport importlib as il\n"
+    + "il.import_module(__name__).__test__ = False\n"
+)
+SCALE_CLASS_SLICE_THEN_LOCAL_SOURCE = (
+    "pytestmark = [pytest.mark.user]\n"
+    + VALID_SCALE_SOURCE
+    + "\nclass H:\n    pytestmark[:] = [pytest.mark.skip]\n    pytestmark = None\n"
+)
+SCALE_PYTESTMARK_WALRUS_ASSIGN_SOURCE = (
+    "pytestmark = [pytest.mark.slow]\n"
+    + VALID_SCALE_SOURCE
+    + "\n_hidden = (pytestmark := [pytest.mark.skip])\n"
+)
+SCALE_PYTESTMARK_SETATTR_CONCAT_SOURCE = (
+    "pytestmark = [pytest.mark.slow]\n"
+    + VALID_SCALE_SOURCE
+    + '\nMOD = sys.modules[__name__]\n'
+    + 'setattr(MOD, "pytest" + "mark", [pytest.mark.skip])\n'
+)
+SCALE_MODULE_IF_CLASS_APPEND_SOURCE = (
+    "pytestmark = [pytest.mark.slow]\n"
+    + VALID_SCALE_SOURCE
+    + "\nif True:\n    class C:\n        pytestmark.append(pytest.mark.skip)\n"
+)
+SCALE_HELPER_LOCAL_NESTED_GLOBAL_SOURCE = (
+    "pytestmark = [pytest.mark.slow]\n"
+    + VALID_SCALE_SOURCE
+    + "\ndef h():\n    pytestmark = []\n    def inner():\n"
+    + "        global pytestmark\n"
+    + "        pytestmark.append(pytest.mark.skip)\n    inner()\nh()\n"
+)
+SCALE_PYTESTMARK_GLOBALS_ITEM_APPEND_SOURCE = (
+    "pytestmark = [pytest.mark.user]\n"
+    + VALID_SCALE_SOURCE
+    + '\nglobals()["pytestmark"].append(pytest.mark.skip)\n'
+)
+SCALE_CLASS_LOCAL_IF_DEF_SOURCE = (
+    "pytestmark = [pytest.mark.user]\n"
+    + VALID_SCALE_SOURCE
+    + "\nclass H:\n    pytestmark = []\n    if True:\n"
+    + "        def m(): pytestmark.append(pytest.mark.skip)\n        m()\n"
+)
+SCALE_HELPER_COMP_STORE_SOURCE = (
+    "pytestmark = [pytest.mark.user]\n"
+    + VALID_SCALE_SOURCE
+    + "\ndef _h():\n    [0 for pytestmark in []]\n"
+    + "    pytestmark.append(pytest.mark.skip)\n_h()\n"
+)
+SCALE_CLASS_LOCAL_LISTCOMP_SOURCE = (
+    "pytestmark = [pytest.mark.user]\n"
+    + VALID_SCALE_SOURCE
+    + "\nclass H:\n    pytestmark = []\n"
+    + "    y = [pytestmark.append(pytest.mark.skip) for _ in [1]]\n"
+)
+SCALE_LAMBDA_APPEND_SOURCE = (
+    "pytestmark = [pytest.mark.user]\n"
+    + VALID_SCALE_SOURCE
+    + "\n_f = lambda: pytestmark.append(pytest.mark.skip)\n_f()\n"
+)
+SCALE_CLASS_APPEND_PYTESTMARK_SOURCE = (
+    "pytestmark = [pytest.mark.user]\n"
+    + VALID_SCALE_SOURCE
+    + "\nclass Holder:\n    pytestmark.append(pytest.mark.skip)\n"
+)
+SCALE_HELPER_GLOBALS_TEST_SOURCE = (
+    'def _hide():\n    globals()["__test__"] = False\n_hide()\n'
+    + VALID_SCALE_SOURCE
+)
+SCALE_PYTESTMARK_SETDEFAULT_SOURCE = (
+    'globals().setdefault("pytestmark", [pytest.mark.skip])\n'
+    + VALID_SCALE_SOURCE
+)
+SCALE_MODULE_HANDLE_ATTR_SOURCE = (
+    VALID_SCALE_SOURCE
+    + "\nimport sys\nMOD = sys.modules[__name__]\nMOD.__test__ = False\n"
+)
+SCALE_FOR_DEAD_BREAK_RETURN_SOURCE = VALID_SCALE_SOURCE.replace(
+    '    assert facts["output_sha256"] == "a"',
+    '    for _ in [1]:\n        if False:\n            break\n        return\n'
+    '    assert facts["output_sha256"] == "a"',
+    1,
+)
+SCALE_WHILE_DEAD_BREAK_SKIP_SOURCE = VALID_SCALE_SOURCE.replace(
+    '    assert facts["output_sha256"] == "a"',
+    '    while True:\n        if 0:\n            break\n'
+    '        pytest.skip("no rows")\n'
+    '    assert facts["output_sha256"] == "a"',
+    1,
+)
+SCALE_FOR_ASSIGN_EXIT_BREAK_SOURCE = VALID_SCALE_SOURCE.replace(
+    '    assert facts["output_sha256"] == "a"',
+    '    for _ in [1]:\n        x = pytest.skip("no rows")\n        break\n'
+    '    assert facts["output_sha256"] == "a"',
+    1,
+)
+SCALE_TRY_BREAK_ACCEPT_SOURCE = VALID_SCALE_SOURCE.replace(
+    '    assert facts["output_sha256"] == "a"',
+    '    while True:\n        try:\n            f()\n            break\n'
+    '        except ValueError:\n            pass\n        return\n'
+    '    assert facts["output_sha256"] == "a"',
+    1,
+)
+SCALE_TRY_RETURN_BREAK_SOURCE = VALID_SCALE_SOURCE.replace(
+    '    assert facts["output_sha256"] == "a"',
+    '    for _ in [1]:\n        try:\n            return\n            break\n'
+    '        except BaseException:\n            pass\n'
+    '    assert facts["output_sha256"] == "a"',
+    1,
+)
+SCALE_TRY_LITERAL_EMPTY_BREAK_ELSE_RETURN_SOURCE = VALID_SCALE_SOURCE.replace(
+    '    assert facts["output_sha256"] == "a"',
+    '    for _ in [1]:\n        try:\n            x = 1\n'
+    '        except BaseException:\n            break\n        else:\n            return\n'
+    '    assert facts["output_sha256"] == "a"',
+    1,
+)
+SCALE_MATCH_FALSE_GUARD_BREAK_SOURCE = VALID_SCALE_SOURCE.replace(
+    '    assert facts["output_sha256"] == "a"',
+    '    while True:\n        match 1:\n            case _ if False:\n'
+    '                break\n        return\n'
+    '    assert facts["output_sha256"] == "a"',
+    1,
+)
+SCALE_FOR_TRY_SKIP_EXCEPT_VALUE_BREAK_SOURCE = VALID_SCALE_SOURCE.replace(
+    '    assert facts["output_sha256"] == "a"',
+    '    for _ in [1]:\n        try:\n            pytest.skip("no rows")\n'
+    '        except ValueError:\n            break\n'
+    '    assert facts["output_sha256"] == "a"',
+    1,
+)
+SCALE_HELPER_GLOBAL_TEST_SOURCE = (
+    VALID_SCALE_SOURCE
+    + "\ndef _hide():\n    global __test__\n    __test__ = False\n_hide()\n"
+)
+SCALE_WHILE_ASSIGN_EXIT_BREAK_SOURCE = VALID_SCALE_SOURCE.replace(
+    '    assert facts["output_sha256"] == "a"',
+    '    while True:\n        x = pytest.skip("no rows")\n        break\n'
+    '    assert facts["output_sha256"] == "a"',
+    1,
+)
+SCALE_TRY_SKIP_EXCEPT_FAILED_SOURCE = VALID_SCALE_SOURCE.replace(
+    '    assert facts["output_sha256"] == "a"',
+    '    try:\n        pytest.skip("no rows")\n    except Failed:\n        pass\n'
+    '    assert facts["output_sha256"] == "a"',
+    1,
+)
+SCALE_FOR_ELSE_SKIP_SOURCE = VALID_SCALE_SOURCE.replace(
+    '    assert facts["output_sha256"] == "a"',
+    '    for _ in [1]:\n        pass\n    else:\n        pytest.skip("no rows")\n'
+    '    assert facts["output_sha256"] == "a"',
+    1,
+)
+SCALE_NAMESPACE_HANDLE_SOURCE = (
+    "G = globals()\n"
+    + VALID_SCALE_SOURCE
+    + "\nG.update(test_full_set_baseline_250_rows=None)\n"
+)
+SCALE_CLASS_BODY_SKIP_SOURCE = VALID_SCALE_SOURCE.replace(
+    '    assert facts["output_sha256"] == "a"',
+    '    class Inner:\n        pytest.skip("no rows")\n'
+    '    assert facts["output_sha256"] == "a"',
+    1,
+)
+SCALE_DEF_DEFAULT_SKIP_SOURCE = VALID_SCALE_SOURCE.replace(
+    '    assert facts["output_sha256"] == "a"',
+    '    def inner(value=pytest.skip("no rows")):\n        pass\n'
+    '    assert facts["output_sha256"] == "a"',
+    1,
+)
+
+SCALE_ROW_SKIP_SOURCE = VALID_SCALE_SOURCE.replace(
+    '[("identical", 161_424, 500, "a"), ("re-pathed", 161_424, 500, "b")]',
+    '[pytest.param("identical", 161_424, 500, "a", marks=pytest.mark.skip(reason="row")), '
+    '("re-pathed", 161_424, 500, "b")]',
+    1,
+)
+
+SCALE_ROW_ALIAS_SKIP_SOURCE = (
+    "SKIP = pytest.mark.skip\n"
+    + VALID_SCALE_SOURCE.replace(
+        '[("identical", 161_424, 500, "a"), ("re-pathed", 161_424, 500, "b")]',
+        '[pytest.param("identical", 161_424, 500, "a", marks=SKIP), '
+        '("re-pathed", 161_424, 500, "b")]',
+        1,
+    )
+)
+SCALE_ROW_GETATTR_SKIP_SOURCE = VALID_SCALE_SOURCE.replace(
+    '[("identical", 161_424, 500, "a"), ("re-pathed", 161_424, 500, "b")]',
+    '[pytest.param("identical", 161_424, 500, "a", '
+    'marks=getattr(pytest.mark, "skip")), '
+    '("re-pathed", 161_424, 500, "b")]',
+    1,
+)
+SCALE_ROW_LIST_SKIP_SOURCE = (
+    "MARKS = [pytest.mark.skip]\n"
+    + VALID_SCALE_SOURCE.replace(
+        '[("identical", 161_424, 500, "a"), ("re-pathed", 161_424, 500, "b")]',
+        '[pytest.param("identical", 161_424, 500, "a", marks=MARKS), '
+        '("re-pathed", 161_424, 500, "b")]',
+        1,
+    )
+)
+
+SCALE_ROW_STAR_MARKS_SOURCE = VALID_SCALE_SOURCE.replace(
+    '[("identical", 161_424, 500, "a"), ("re-pathed", 161_424, 500, "b")]',
+    '[pytest.param("identical", 161_424, 500, "a", '
+    '**{"marks": pytest.mark.skip}), ("re-pathed", 161_424, 500, "b")]',
+    1,
+)
+SCALE_ROW_XFAIL_SOURCE = VALID_SCALE_SOURCE.replace(
+    '[("identical", 161_424, 500, "a"), ("re-pathed", 161_424, 500, "b")]',
+    '[pytest.param("identical", 161_424, 500, "a", '
+    'marks=pytest.mark.xfail(run=False)), ("re-pathed", 161_424, 500, "b")]',
+    1,
+)
+SCALE_ROW_SKIPIF_SOURCE = VALID_SCALE_SOURCE.replace(
+    '[("identical", 161_424, 500, "a"), ("re-pathed", 161_424, 500, "b")]',
+    '[pytest.param("identical", 161_424, 500, "a", '
+    'marks=pytest.mark.skipif(True, reason="row")), '
+    '("re-pathed", 161_424, 500, "b")]',
+    1,
+)
+
+# A hiding mark on the scale module is as fatal as one on the decomposition
+# module: the scale fixture may not run, so its pins cannot be verified.
+SKIPPED_SCALE_SOURCE = (
+    'pytestmark = pytest.mark.skip(reason="whole module is skipped")\n'
+    + VALID_SCALE_SOURCE
+)
+SKIPPED_SCALE_FUNCTION_SOURCE = (
+    '@pytest.mark.skip(reason="scale function is skipped")\n' + VALID_SCALE_SOURCE
+)
+SCALE_ALIAS_SKIP_SOURCE = (
+    'full_set = pytest.mark.skip(reason="alias")\n'
+    + VALID_SCALE_SOURCE.replace(
+        "@pytest.mark.parametrize", "@full_set\n@pytest.mark.parametrize", 1
+    )
+)
+SCALE_ALIAS_XFAIL_SOURCE = (
+    'full_set = pytest.mark.xfail(run=False)\n'
+    + VALID_SCALE_SOURCE.replace(
+        "@pytest.mark.parametrize", "@full_set\n@pytest.mark.parametrize", 1
+    )
+)
+SCALE_ALIAS_SKIPIF_TRUE_SOURCE = (
+    'full_set = pytest.mark.skipif(True, reason="alias")\n'
+    + VALID_SCALE_SOURCE.replace(
+        "@pytest.mark.parametrize", "@full_set\n@pytest.mark.parametrize", 1
+    )
+)
+
+SCALE_ALIAS_SKIPIF_SPLAT_SOURCE = (
+    'CONDS = (True,)\n'
+    'full_set = pytest.mark.skipif(*CONDS, reason="alias")\n'
+    + VALID_SCALE_SOURCE.replace(
+        "@pytest.mark.parametrize", "@full_set\n@pytest.mark.parametrize", 1
+    )
+)
+
+SCALE_ALIAS_WITH_ARGS_SKIPIF_SOURCE = (
+    'full_set = pytest.mark.skipif(True, reason="alias").with_args(False)\n'
+    + VALID_SCALE_SOURCE.replace(
+        "@pytest.mark.parametrize", "@full_set\n@pytest.mark.parametrize", 1
+    )
+)
+
+SCALE_GETATTR_WITH_ARGS_SKIPIF_SOURCE = VALID_SCALE_SOURCE.replace(
+    "@pytest.mark.parametrize",
+    '@getattr(pytest.mark, "skipif")(True).with_args(False)\n'
+    "@pytest.mark.parametrize",
+    1,
+)
+
+SCALE_ALIAS_CALL_SOURCE = (
+    'full_set = pytest.mark.skipif(platform.system() != "linux", reason="linux")\n'
+    + VALID_SCALE_SOURCE.replace(
+        "@pytest.mark.parametrize", "@full_set(True)\n@pytest.mark.parametrize", 1
+    )
+)
+SCALE_ALIAS_WITH_ARGS_DECORATOR_SOURCE = (
+    'full_set = pytest.mark.skipif(platform.system() != "linux", reason="linux")\n'
+    + VALID_SCALE_SOURCE.replace(
+        "@pytest.mark.parametrize",
+        "@full_set.with_args(True)\n@pytest.mark.parametrize",
+        1,
+    )
+)
+SCALE_SKIPIF_CALL_CHAIN_SOURCE = VALID_SCALE_SOURCE.replace(
+    "@pytest.mark.parametrize",
+    '@pytest.mark.skipif(False, reason="r")(True)\n@pytest.mark.parametrize',
+    1,
+)
+SCALE_PARAMETRIZE_WITH_ARGS_ALIAS_SOURCE = (
+    'parametrize = pytest.mark.skipif(True).with_args(False)\n'
+    + VALID_SCALE_SOURCE.replace("@pytest.mark.parametrize", "@parametrize", 1)
+)
+SCALE_DIRECT_WITH_ARGS_SKIPIF_SOURCE = VALID_SCALE_SOURCE.replace(
+    "@pytest.mark.parametrize",
+    "@pytest.mark.skipif(True).with_args(False)\n@pytest.mark.parametrize",
+    1,
+)
+XFAILED_SCALE_FUNCTION_SOURCE = (
+    '@pytest.mark.xfail(run=False)\n' + VALID_SCALE_SOURCE
+)
+
 # The read total is required outright: without it the read split would silently
 # stop being checked.
 MISSING_READ_TOTAL_SOURCE = '''
@@ -549,6 +925,1364 @@ Scenario(
     head_projection_rows=8,
 )
 '''
+
+OWNER_MODULE_TEST_FALSE_SOURCE = "__test__ = False\n" + VALID_DECOMPOSITION_SOURCE
+OWNER_LOCALS_ACCESS_SOURCE = (
+    VALID_DECOMPOSITION_SOURCE + '\nlocals()["test_rows"] = None\n'
+)
+OWNER_SYS_MODULES_IMPORT_SOURCE = (
+    VALID_DECOMPOSITION_SOURCE
+    + '\nfrom sys import modules\nsetattr(modules[__name__], "test_rows", None)\n'
+)
+
+OWNER_MODULE_TEST_FALSY_SOURCES = tuple(
+    "__test__ = " + value + "\n" + VALID_DECOMPOSITION_SOURCE
+    for value in ("0", "None", "''", "()", "not True")
+)
+OWNER_MODULE_TEST_TUPLE_SOURCE = (
+    VALID_DECOMPOSITION_SOURCE + "\n__test__, _x = False, 1\n"
+)
+OWNER_MODULE_TEST_WALRUS_SOURCE = (
+    VALID_DECOMPOSITION_SOURCE + "\n(__test__ := False)\n"
+)
+OWNER_MODULE_TEST_IF_SOURCE = (
+    VALID_DECOMPOSITION_SOURCE + "\nif True:\n    __test__ = False\n"
+)
+OWNER_MODULE_TEST_GLOBALS_SOURCE = (
+    VALID_DECOMPOSITION_SOURCE + '\nglobals()["__test__"] = False\n'
+)
+OWNER_MODULE_TEST_UPDATE_SOURCE = (
+    VALID_DECOMPOSITION_SOURCE + "\nglobals().update(__test__=False)\n"
+)
+OWNER_MODULE_TEST_SETATTR_SOURCE = (
+    VALID_DECOMPOSITION_SOURCE
+    + '\nsetattr(sys.modules[__name__], "__test__", False)\n'
+)
+OWNER_MODULE_TEST_EXEC_SOURCE = (
+    VALID_DECOMPOSITION_SOURCE + '\nexec("__test__ = False")\n'
+)
+OWNER_MODULE_TEST_IMPORT_SOURCE = (
+    VALID_DECOMPOSITION_SOURCE + "\nfrom helpers import __test__\n"
+)
+OWNER_MODULE_TEST_TRUE_SOURCE = "__test__ = True\n" + VALID_DECOMPOSITION_SOURCE
+OWNER_NAMESPACE_HANDLE_SOURCE = (
+    "G = globals()\n"
+    + VALID_DECOMPOSITION_SOURCE
+    + "\nG.update(test_rows=None)\n"
+)
+OWNER_MODULE_HANDLE_SOURCE = (
+    "MOD = sys.modules[__name__]\n"
+    + VALID_DECOMPOSITION_SOURCE
+    + "\nMOD.__dict__.update(test_rows=None)\n"
+)
+OWNER_IMPORTLIB_HANDLE_SOURCE = (
+    VALID_DECOMPOSITION_SOURCE
+    + "\nimportlib.import_module(__name__).__dict__.update(test_rows=None)\n"
+)
+
+OWNER_MODULE_HANDLE_ATTR_SOURCE = (
+    VALID_DECOMPOSITION_SOURCE
+    + "\nimport sys\nMOD = sys.modules[__name__]\nMOD.__test__ = False\n"
+)
+OWNER_MODULE_IMPORTLIB_ATTR_SOURCE = (
+    VALID_DECOMPOSITION_SOURCE
+    + "\nimport importlib\n"
+    + "importlib.import_module(__name__).__test__ = False\n"
+)
+OWNER_MODULE_SYSMODULES_ALIAS_ATTR_SOURCE = (
+    VALID_DECOMPOSITION_SOURCE
+    + "\nimport sys\nS = sys.modules\nS[__name__].__test__ = False\n"
+)
+OWNER_MODULE_HANDLE_PYTESTMARK_SOURCE = (
+    VALID_DECOMPOSITION_SOURCE
+    + "\nimport sys\nMOD = sys.modules[__name__]\n"
+    + "MOD.pytestmark = [pytest.mark.skip(reason=\"module attribute\")]\n"
+)
+
+OWNER_IMPORTLIB_FROM_SOURCE = (
+    VALID_DECOMPOSITION_SOURCE
+    + "\nfrom importlib import import_module\n"
+    + "import_module(__name__).__test__ = False\n"
+)
+OWNER_IMPORTLIB_AS_SOURCE = (
+    VALID_DECOMPOSITION_SOURCE
+    + "\nimport importlib as il\n"
+    + "il.import_module(__name__).__test__ = False\n"
+)
+OWNER_IF_HANDLE_ATTR_SOURCE = (
+    VALID_DECOMPOSITION_SOURCE
+    + "\nif True:\n    MOD = sys.modules[__name__]\nMOD.__test__ = False\n"
+)
+OWNER_TRY_HANDLE_ATTR_SOURCE = (
+    VALID_DECOMPOSITION_SOURCE
+    + "\ntry:\n    MOD = sys.modules[__name__]\n"
+    + "except Exception:\n    MOD = None\nMOD.__test__ = False\n"
+)
+OWNER_FOR_HANDLE_ATTR_SOURCE = (
+    VALID_DECOMPOSITION_SOURCE
+    + "\nfor MOD in [sys.modules[__name__]]:\n    pass\n"
+    + "MOD.__test__ = False\n"
+)
+OWNER_WITH_HANDLE_ATTR_SOURCE = (
+    VALID_DECOMPOSITION_SOURCE
+    + "\nfrom contextlib import nullcontext\n"
+    + "with nullcontext(sys.modules[__name__]) as MOD:\n    pass\n"
+    + "MOD.__test__ = False\n"
+)
+OWNER_TUPLE_HANDLE_ATTR_SOURCE = (
+    VALID_DECOMPOSITION_SOURCE
+    + "\nMOD, X = sys.modules[__name__], 1\nMOD.__test__ = False\n"
+)
+OWNER_MODULES_GET_ATTR_SOURCE = (
+    VALID_DECOMPOSITION_SOURCE
+    + "\nM = sys.modules.get(__name__)\nM.__test__ = False\n"
+)
+OWNER_IF_HANDLE_SETATTR_SOURCE = (
+    VALID_DECOMPOSITION_SOURCE
+    + "\nif True:\n    MOD = sys.modules[__name__]\n"
+    + 'setattr(MOD, "__test__", False)\n'
+)
+OWNER_IF_HANDLE_PYTESTMARK_SOURCE = (
+    VALID_DECOMPOSITION_SOURCE
+    + "\nif True:\n    MOD = sys.modules[__name__]\n"
+    + "MOD.pytestmark = [pytest.mark.skip]\n"
+)
+OWNER_MATCH_HANDLE_ATTR_SOURCE = (
+    VALID_DECOMPOSITION_SOURCE
+    + "\nmatch sys.modules[__name__]:\n    case MOD:\n        pass\n"
+    + "MOD.__test__ = False\n"
+)
+OWNER_HELPER_HANDLE_ATTR_SOURCE = (
+    VALID_DECOMPOSITION_SOURCE + "\nM = helper()\nM.__test__ = False\n"
+)
+
+OWNER_GETATTR_MODULES_ATTR_SOURCE = (
+    VALID_DECOMPOSITION_SOURCE
+    + "\nM = getattr(sys, \"modules\")[__name__]\nM.__test__ = False\n"
+)
+OWNER_GETATTR_GET_ATTR_SOURCE = (
+    VALID_DECOMPOSITION_SOURCE
+    + "\nM = getattr(sys, \"modules\").get(__name__)\nM.__test__ = False\n"
+)
+OWNER_IFEXP_HANDLE_ATTR_SOURCE = (
+    VALID_DECOMPOSITION_SOURCE
+    + "\nM = sys.modules[__name__] if True else None\nM.__test__ = False\n"
+)
+OWNER_OR_HANDLE_ATTR_SOURCE = (
+    VALID_DECOMPOSITION_SOURCE
+    + "\nM = sys.modules[__name__] or None\nM.__test__ = False\n"
+)
+OWNER_LIST_HANDLE_ATTR_SOURCE = (
+    VALID_DECOMPOSITION_SOURCE
+    + "\nM = [sys.modules[__name__]][0]\nM.__test__ = False\n"
+)
+OWNER_NEXT_ITER_HANDLE_ATTR_SOURCE = (
+    VALID_DECOMPOSITION_SOURCE
+    + "\nM = next(iter([sys.modules[__name__]]))\nM.__test__ = False\n"
+)
+OWNER_HELPER_GLOBAL_TEST_SOURCE = (
+    VALID_DECOMPOSITION_SOURCE
+    + "\ndef _hide():\n    global __test__\n    __test__ = False\n_hide()\n"
+)
+OWNER_HELPER_GLOBAL_PYTESTMARK_SOURCE = (
+    VALID_DECOMPOSITION_SOURCE
+    + "\npytestmark = []\ndef _hide():\n    pytestmark.append(pytest.mark.skip)\n"
+    + "_hide()\n"
+)
+OWNER_LOCAL_PYTESTMARK_CONTROL_SOURCE = (
+    VALID_DECOMPOSITION_SOURCE
+    + "\ndef _helper():\n    pytestmark = [pytest.mark.skip]\n"
+    + "    return pytestmark\n"
+)
+OWNER_SHADOWED_BASE_EXCEPTION_SOURCE = (
+    "BaseException = ValueError\n" + VALID_DECOMPOSITION_SOURCE
+)
+OWNER_IMPORTLIB_ALIAS_HANDLE_SOURCE = (
+    VALID_DECOMPOSITION_SOURCE
+    + "\nfrom importlib import import_module as im\n"
+    + "M = im(__name__)\n"
+    + "M.pytestmark = [pytest.mark.skip(reason=\"alias handle\")]\n"
+)
+
+OWNER_REBOUND_SKIP_SOURCE = (
+    VALID_DECOMPOSITION_SOURCE
+    + '\ntest_rows = pytest.mark.skip(reason="late")(test_rows)\n'
+)
+OWNER_DELETED_SOURCE = VALID_DECOMPOSITION_SOURCE + "\ndel test_rows\n"
+OWNER_DISABLED_TEST_SOURCE = (
+    VALID_DECOMPOSITION_SOURCE + "\ntest_rows.__test__ = False\n"
+)
+OWNER_PYTESTMARK_ATTR_SOURCE = (
+    VALID_DECOMPOSITION_SOURCE + "\ntest_rows.pytestmark = [pytest.mark.skip]\n"
+)
+OWNER_APPEND_PYTESTMARK_SOURCE = (
+    VALID_DECOMPOSITION_SOURCE
+    + '\ntest_rows.pytestmark.append(pytest.mark.skip(reason="late"))\n'
+)
+OWNER_SETATTR_TEST_SOURCE = (
+    VALID_DECOMPOSITION_SOURCE + '\nsetattr(test_rows, "__test__", False)\n'
+)
+OWNER_FOR_TARGET_SOURCE = (
+    VALID_DECOMPOSITION_SOURCE + "\nfor test_rows in [None]:\n    pass\n"
+)
+OWNER_WALRUS_REBIND_SOURCE = (
+    VALID_DECOMPOSITION_SOURCE + "\n(test_rows := None)\n"
+)
+OWNER_CLASS_BODY_REBIND_SOURCE = (
+    VALID_DECOMPOSITION_SOURCE
+    + "\nclass _X:\n    test_rows.__test__ = False\n"
+)
+OWNER_GLOBAL_DEL_SOURCE = (
+    VALID_DECOMPOSITION_SOURCE
+    + "\ndef _hide():\n    global test_rows\n    del test_rows\n_hide()\n"
+)
+OWNER_DEFAULT_REBIND_SOURCE = (
+    VALID_DECOMPOSITION_SOURCE
+    + '\ndef _x(a=setattr(test_rows, "__test__", False)):\n    pass\n'
+)
+OWNER_GLOBALS_ACCESS_SOURCE = (
+    VALID_DECOMPOSITION_SOURCE + "\nglobals()['test_' + 'rows'] = None\n"
+)
+OWNER_SYSMODULES_ATTR_SOURCE = (
+    VALID_DECOMPOSITION_SOURCE
+    + "\nimport sys\nsys.modules[__name__].test_rows = None\n"
+)
+OWNER_IMPORT_ALIAS_REBIND_SOURCE = (
+    VALID_DECOMPOSITION_SOURCE + "\nimport os as test_rows\n"
+)
+OWNER_STAR_IMPORT_SOURCE = (
+    VALID_DECOMPOSITION_SOURCE + "\nfrom unknown import *\n"
+)
+OWNER_FUNC_GLOBALS_SOURCE = (
+    VALID_DECOMPOSITION_SOURCE
+    + '\ndef _f():\n    globals()["test_rows"] = None\n_f()\n'
+)
+
+OWNER_CLASS_NAME_REBIND_SOURCE = (
+    VALID_DECOMPOSITION_SOURCE + "\nclass test_rows:\n    pass\n"
+)
+OWNER_WITH_TARGET_REBIND_SOURCE = (
+    VALID_DECOMPOSITION_SOURCE
+    + "\nwith open(__file__) as test_rows:\n    pass\n"
+)
+OWNER_MATCH_TARGET_REBIND_SOURCE = (
+    VALID_DECOMPOSITION_SOURCE
+    + "\nmatch None:\n    case test_rows:\n        pass\n"
+)
+OWNER_EXEC_REBIND_SOURCE = (
+    VALID_DECOMPOSITION_SOURCE + '\nexec("test_rows = None")\n'
+)
+
+OWNER_NESTED_DEF_REBIND_SOURCE = (
+    VALID_DECOMPOSITION_SOURCE
+    + "\nif True:\n    def test_rows():\n        pass\n"
+)
+
+OWNER_CLASS_DECORATOR_REBIND_SOURCE = (
+    VALID_DECOMPOSITION_SOURCE
+    + "\ndef _hide(target):\n    target.__test__ = False\n    return lambda cls: cls\n"
+    "@_hide(test_rows)\nclass _X:\n    pass\n"
+)
+
+OWNER_ASSIGN_SKIP_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    hidden = pytest.skip("no rows")\n'
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_ASSERT_SKIP_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    assert pytest.skip("no rows")\n'
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_TERNARY_SKIP_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    pytest.skip("no rows") if 1 else None\n'
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_CLASS_BODY_SKIP_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    class Inner:\n        pytest.skip("no rows")\n'
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_CLASS_BASE_SKIP_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    class Inner(pytest.skip("no rows")):\n        pass\n'
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_DEF_DEFAULT_SKIP_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    def inner(value=pytest.skip("no rows")):\n        pass\n'
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_DEF_DECORATOR_SKIP_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    @pytest.skip("no rows")\n    def inner():\n        pass\n'
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_SUBSCRIPT_ASSIGN_SKIP_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    d[pytest.skip("no rows")] = 1\n'
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_SUBSCRIPT_AUGASSIGN_SKIP_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    d[pytest.skip("no rows")] += 1\n'
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_WITH_TARGET_SKIP_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    with open(__file__) as d[pytest.skip("no rows")]:\n        pass\n'
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_DEL_TARGET_SKIP_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    del [pytest.skip("no rows")][0]\n'
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_MATCH_GUARD_SKIP_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    match 1:\n        case _ if pytest.skip("no rows"):\n            pass\n'
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_TRY_ZERO_DIVISION_SKIP_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    try:\n        pytest.skip("no rows")\n    except ZeroDivisionError:\n        pass\n'
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_TRY_KEYBOARD_INTERRUPT_SKIP_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    try:\n        pytest.skip("no rows")\n    except KeyboardInterrupt:\n        pass\n'
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_TRY_SYSTEM_EXIT_SKIP_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    try:\n        pytest.skip("no rows")\n    except SystemExit:\n        pass\n'
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_TRY_ATTRIBUTE_EXCEPTION_SKIP_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    try:\n        pytest.skip("no rows")\n    except builtins.Exception:\n        pass\n'
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_TRY_TUPLE_NONCATCH_SKIP_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    try:\n        pytest.skip("no rows")\n    except (ZeroDivisionError,):\n        pass\n'
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_TRY_ELSE_SKIP_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    try:\n        x = 0\n    except BaseException:\n        raise\n    else:\n        pytest.skip("no rows")\n'
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_TRY_ELSE_RETURN_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    try:\n        pass\n    except ValueError:\n        pass\n    else:\n        return\n'
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_TRY_ELSE_LITERAL_SKIP_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    try:\n        x = 0\n    except BaseException:\n        pass\n    else:\n        pytest.skip("no rows")\n'
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_TRY_FILE_NOT_FOUND_SKIP_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    try:\n        pytest.skip("no rows")\n'
+    '    except FileNotFoundError:\n        pass\n'
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_TRY_STOP_ITERATION_SKIP_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    try:\n        pytest.skip("no rows")\n'
+    '    except StopIteration:\n        pass\n'
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_TRY_BASE_PASS_SKIP_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    try:\n        pytest.skip("no rows")\n'
+    '    except BaseException:\n        pass\n'
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_FOR_ELSE_SKIP_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    for _ in [1]:\n        pass\n    else:\n        pytest.skip("no rows")\n'
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_WHILE_ELSE_SKIP_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    while False:\n        pass\n    else:\n        pytest.skip("no rows")\n'
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_FOR_ELSE_RETURN_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    for _ in [1]:\n        pass\n    else:\n        return\n'
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_FOR_BREAK_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    for _ in [1]:\n        break\n'
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_FOR_DEAD_BREAK_RETURN_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    for _ in [1]:\n        if False:\n            break\n        return\n'
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_FOR_DEAD_BREAK_SKIP_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    for _ in [1]:\n        if False:\n            break\n        pytest.skip("no rows")\n'
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_WHILE_DEAD_BREAK_RETURN_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    while True:\n        if 0:\n            break\n        return\n'
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_FOR_DEAD_BREAK_ELSE_SKIP_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    for _ in [1]:\n        if 0:\n            break\n        pass\n    else:\n        pytest.skip("no rows")\n'
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_TRY_SKIP_EXCEPT_FAILED_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    try:\n        pytest.skip("no rows")\n    except Failed:\n        pass\n'
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_TRY_SKIP_EXCEPT_EXIT_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    try:\n        pytest.skip("no rows")\n    except Exit:\n        pass\n'
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_TRY_FAIL_EXCEPT_SKIPPED_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    try:\n        pytest.fail("no rows")\n    except Skipped:\n        pass\n'
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_FOR_ASSIGN_EXIT_BREAK_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    for _ in [1]:\n        x = pytest.skip("no rows")\n        break\n'
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_FOR_ASSERT_EXIT_BREAK_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    for _ in [1]:\n        assert pytest.skip("no rows")\n        break\n'
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_FOR_ALIAS_EXIT_BREAK_SOURCE = (
+    "bail = pytest.skip\n" + VALID_DECOMPOSITION_SOURCE
+).replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    for _ in [1]:\n        bail("no rows")\n        break\n'
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_FOR_IF_RETURN_BREAK_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    for _ in [1]:\n        if True:\n            return\n        break\n'
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_FOR_IF_SKIP_BREAK_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    for _ in [1]:\n        if True:\n            pytest.skip("no rows")\n        break\n'
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_FOR_WITH_RETURN_BREAK_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    for _ in [1]:\n        with ctx:\n            return\n        break\n'
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_FOR_TRY_SKIP_BREAK_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    for _ in [1]:\n        try:\n            pytest.skip("no rows")\n        finally:\n            pass\n        break\n'
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_FOR_TRY_RETURN_EXCEPT_BASE_BREAK_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    for _ in [1]:\n        try:\n            return\n        except BaseException:\n            break\n'
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_FOR_TRY_SKIP_EXCEPT_VALUE_BREAK_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    for _ in [1]:\n        try:\n            pytest.skip("no rows")\n        except ValueError:\n            break\n'
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_FOR_TRY_RETURN_EXCEPT_EXC_PASS_ELSE_BREAK_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    for _ in [1]:\n        try:\n            return\n        except Exception:\n            pass\n        else:\n            break\n'
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_TRY_SKIP_EXCEPT_HELPERS_BASE_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    try:\n        pytest.skip("no rows")\n    except Helpers.BaseException:\n        pass\n'
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_TRY_BREAK_ACCEPT_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    while True:\n        try:\n            break\n        except ValueError:\n            pass\n'
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_TRY_CALL_BREAK_ACCEPT_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    while True:\n        try:\n            f()\n            break\n        except ValueError:\n            pass\n        return\n'
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_TRY_BREAK_FINALLY_ACCEPT_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    for _ in [1]:\n        try:\n            break\n        finally:\n            pass\n'
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_TRY_RETURN_BREAK_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    for _ in [1]:\n        try:\n            return\n            break\n        except BaseException:\n            pass\n'
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_TRY_LITERAL_EMPTY_BREAK_ELSE_RETURN_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    for _ in [1]:\n        try:\n            x = 1\n        except BaseException:\n            break\n        else:\n            return\n'
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_TRY_PASS_VALUE_BREAK_ELSE_SKIP_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    for _ in [1]:\n        try:\n            pass\n        except ValueError:\n            break\n        else:\n            pytest.skip("no rows")\n'
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_WHILE_TRY_PASS_BASE_BREAK_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    while True:\n        try:\n            pass\n        except BaseException:\n            break\n    return\n'
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_FOR_TRY_LITERAL_VALUE_BREAK_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    for _ in [1]:\n        try:\n            x = 1\n        except ValueError:\n            break\n    return\n'
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_MATCH_FALSE_GUARD_BREAK_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    while True:\n        match 1:\n            case _ if False:\n                break\n        return\n'
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_MATCH_TRUE_GUARD_BREAK_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    for _ in [1]:\n        match 1:\n            case _ if True:\n                break\n'
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_TRY_RAISING_ELSE_CONTROL_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    try:\n        something()\n    except ValueError:\n        pass\n'
+    '    else:\n        pytest.skip("no rows")\n'
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_TRY_ELSE_DIV_SKIP_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    try:\n        x = 1 / 1\n    except ValueError:\n        pass\n    else:\n        pytest.skip("no rows")\n'
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_WHILE_ASSIGN_EXIT_BREAK_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    while True:\n        x = pytest.skip("no rows")\n        break\n'
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_TRY_SYS_EXIT_EXCEPT_OUTCOME_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    try:\n        sys.exit(1)\n    except OutcomeException:\n        pass\n'
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_FOR_BREAK_ELSE_SKIP_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    for _ in [1]:\n        break\n    else:\n        pytest.skip("no rows")\n'
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_TRY_BASE_RETURN_SKIP_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    try:\n        pytest.skip("no rows")\n'
+    '    except BaseException:\n        return\n'
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_TRY_BARE_RETURN_SKIP_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    try:\n        pytest.skip("no rows")\n'
+    '    except:\n        return\n'
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_TRY_MIXED_RETURN_SKIP_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    try:\n        pytest.skip("no rows")\n'
+    '    except ValueError:\n        pass\n'
+    '    except BaseException:\n        return\n'
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_TRY_BASE_SKIP_SKIP_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    try:\n        pytest.skip("no rows")\n'
+    '    except BaseException:\n        pytest.skip("caught")\n'
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+SCALE_TRY_ELSE_SKIP_SOURCE = VALID_SCALE_SOURCE.replace(
+    '    assert facts["output_sha256"] == "a"',
+    '    try:\n        x = 0\n    except BaseException:\n        raise\n'
+    '    else:\n        pytest.skip("no rows")\n'
+    '    assert facts["output_sha256"] == "a"',
+    1,
+)
+SCALE_TRY_BASE_RETURN_SKIP_SOURCE = VALID_SCALE_SOURCE.replace(
+    '    assert facts["output_sha256"] == "a"',
+    '    try:\n        pytest.skip("no rows")\n'
+    '    except BaseException:\n        return\n'
+    '    assert facts["output_sha256"] == "a"',
+    1,
+)
+OWNER_MODULE_CLASS_SKIP_SOURCE = (
+    VALID_DECOMPOSITION_SOURCE
+    + '\nclass _X:\n    pytest.skip("module", allow_module_level=True)\n'
+)
+OWNER_MODULE_DEFAULT_SKIP_SOURCE = (
+    VALID_DECOMPOSITION_SOURCE
+    + '\ndef _inner(value=pytest.skip("module", allow_module_level=True)):\n'
+    + "    pass\n"
+)
+OWNER_MODULE_DEL_TARGET_SKIP_SOURCE = (
+    VALID_DECOMPOSITION_SOURCE
+    + '\ndel [pytest.skip("module", allow_module_level=True)][0]\n'
+)
+OWNER_CONTROL_DUPLICATE_SOURCE = (
+    VALID_DECOMPOSITION_SOURCE
+    + "\nif False:\n"
+    "    Scenario(\n"
+    '        "report-baseline-edge-four-object",\n'
+    "        fixture,\n        command,\n        1,\n"
+    '        "report-baseline",\n'
+    "        head_projections=2,\n        head_projection_rows=8,\n    )\n"
+)
+OWNER_SETATTR_PYTESTMARK_SOURCE = (
+    VALID_DECOMPOSITION_SOURCE
+    + '\nsetattr(sys.modules[__name__], "pytestmark", [pytest.mark.skip])\n'
+)
+OWNER_UPDATE_PYTESTMARK_SOURCE = (
+    VALID_DECOMPOSITION_SOURCE
+    + "\nglobals().update(pytestmark=[pytest.mark.skip])\n"
+)
+OWNER_EXEC_PYTESTMARK_SOURCE = (
+    VALID_DECOMPOSITION_SOURCE
+    + '\nexec("pytestmark = [pytest.mark.skip]")\n'
+)
+
+OWNER_PYTESTMARK_SETDEFAULT_SOURCE = (
+    'globals().setdefault("pytestmark", [pytest.mark.skip])\n'
+    + VALID_DECOMPOSITION_SOURCE
+)
+OWNER_PYTESTMARK_SETITEM_SOURCE = (
+    'globals().__setitem__("pytestmark", [pytest.mark.skip])\n'
+    + VALID_DECOMPOSITION_SOURCE
+)
+OWNER_PYTESTMARK_UPDATE_SPLAT_SOURCE = (
+    'globals().update(**{"pytestmark": [pytest.mark.skip]})\n'
+    + VALID_DECOMPOSITION_SOURCE
+)
+OWNER_PYTESTMARK_HANDLE_SETDEFAULT_SOURCE = (
+    'g = globals()\ng.setdefault("pytestmark", [pytest.mark.skip])\n'
+    + VALID_DECOMPOSITION_SOURCE
+)
+OWNER_PYTESTMARK_GETATTR_APPEND_SOURCE = (
+    'getattr(globals(), "pytestmark").append(pytest.mark.skip)\n'
+    + VALID_DECOMPOSITION_SOURCE
+)
+OWNER_HELPER_GLOBAL_PYTESTMARK_ASSIGN_SOURCE = (
+    VALID_DECOMPOSITION_SOURCE
+    + "\ndef hide():\n    global pytestmark\n"
+    + "    pytestmark = [pytest.mark.skip]\nhide()\n"
+)
+OWNER_CLASS_GLOBAL_PYTESTMARK_SOURCE = (
+    VALID_DECOMPOSITION_SOURCE
+    + "\nclass C:\n    global pytestmark\n"
+    + "    pytestmark = [pytest.mark.skip]\n"
+)
+OWNER_CLASS_GLOBAL_TEST_SOURCE = (
+    VALID_DECOMPOSITION_SOURCE
+    + "\nclass C:\n    global __test__\n    __test__ = False\n"
+)
+
+OWNER_CLASS_APPEND_PYTESTMARK_SOURCE = (
+    "pytestmark = [pytest.mark.user]\n"
+    + VALID_DECOMPOSITION_SOURCE
+    + "\nclass Holder:\n    pytestmark.append(pytest.mark.skip)\n"
+)
+OWNER_CLASS_EXTEND_PYTESTMARK_SOURCE = (
+    "pytestmark = [pytest.mark.user]\n"
+    + VALID_DECOMPOSITION_SOURCE
+    + "\nclass Holder:\n    pytestmark.extend([pytest.mark.skip])\n"
+)
+OWNER_CLASS_SUBSCRIPT_PYTESTMARK_SOURCE = (
+    "pytestmark = [pytest.mark.user]\n"
+    + VALID_DECOMPOSITION_SOURCE
+    + '\nclass Holder:\n    globals()["pytestmark"] = [pytest.mark.skip]\n'
+)
+OWNER_CLASS_SLICE_PYTESTMARK_SOURCE = (
+    "pytestmark = [pytest.mark.user]\n"
+    + VALID_DECOMPOSITION_SOURCE
+    + "\nclass Holder:\n    pytestmark[:] = [pytest.mark.skip]\n"
+)
+OWNER_CLASS_LOCAL_PYTESTMARK_CONTROL_SOURCE = (
+    "pytestmark = [pytest.mark.user]\n"
+    + VALID_DECOMPOSITION_SOURCE
+    + "\nclass Holder:\n    pytestmark = [pytest.mark.skip]\n"
+)
+OWNER_HELPER_GLOBALS_TEST_SOURCE = (
+    'def _hide():\n    globals()["__test__"] = False\n_hide()\n'
+    + VALID_DECOMPOSITION_SOURCE
+)
+OWNER_HELPER_GLOBALS_PYTESTMARK_SOURCE = (
+    VALID_DECOMPOSITION_SOURCE
+    + '\ndef _hide():\n    globals()["pytestmark"] = [pytest.mark.skip]\n_hide()\n'
+)
+OWNER_HELPER_LOCAL_SUBSCRIPT_CONTROL_SOURCE = (
+    VALID_DECOMPOSITION_SOURCE
+    + '\ndef _helper():\n    d = {}\n    d["pytestmark"] = 1\n    return d\n'
+)
+
+OWNER_CLASS_SLICE_THEN_LOCAL_SOURCE = (
+    "pytestmark = [pytest.mark.user]\n"
+    + VALID_DECOMPOSITION_SOURCE
+    + "\nclass H:\n    pytestmark[:] = [pytest.mark.skip]\n    pytestmark = None\n"
+)
+OWNER_CLASS_APPEND_THEN_LOCAL_SOURCE = (
+    "pytestmark = [pytest.mark.user]\n"
+    + VALID_DECOMPOSITION_SOURCE
+    + "\nclass H:\n    pytestmark.append(pytest.mark.skip)\n    pytestmark = []\n"
+)
+OWNER_CLASS_AUGASSIGN_SOURCE = (
+    "pytestmark = [pytest.mark.user]\n"
+    + VALID_DECOMPOSITION_SOURCE
+    + "\nclass H:\n    pytestmark += [pytest.mark.skip]\n"
+)
+OWNER_CLASS_SELF_THEN_APPEND_SOURCE = (
+    "pytestmark = [pytest.mark.user]\n"
+    + VALID_DECOMPOSITION_SOURCE
+    + "\nclass H:\n    pytestmark = pytestmark\n"
+    + "    pytestmark.append(pytest.mark.skip)\n"
+)
+OWNER_CLASS_BASE_EXPR_SOURCE = (
+    "pytestmark = [pytest.mark.user]\n"
+    + VALID_DECOMPOSITION_SOURCE
+    + "\nclass H(object if pytestmark.append(pytest.mark.skip) else object):\n"
+    + "    pass\n"
+)
+OWNER_CLASS_DECORATOR_EXPR_SOURCE = (
+    "pytestmark = [pytest.mark.user]\n"
+    + "def deco(cls):\n    return cls\n"
+    + VALID_DECOMPOSITION_SOURCE
+    + "\n@(pytestmark.append(pytest.mark.skip) or deco)\nclass H:\n    pass\n"
+)
+OWNER_CLASS_NESTED_APPEND_SOURCE = (
+    "pytestmark = [pytest.mark.user]\n"
+    + VALID_DECOMPOSITION_SOURCE
+    + "\nclass A:\n    class B:\n        pytestmark.append(pytest.mark.skip)\n"
+)
+OWNER_METHOD_DEFAULT_APPEND_SOURCE = (
+    "pytestmark = [pytest.mark.user]\n"
+    + VALID_DECOMPOSITION_SOURCE
+    + "\nclass A:\n    def m(self, x=pytestmark.append(pytest.mark.skip)):\n"
+    + "        pass\n"
+)
+OWNER_LAMBDA_APPEND_SOURCE = (
+    "pytestmark = [pytest.mark.user]\n"
+    + VALID_DECOMPOSITION_SOURCE
+    + "\n_f = lambda: pytestmark.append(pytest.mark.skip)\n_f()\n"
+)
+OWNER_LAMBDA_UNUSED_CONTROL_SOURCE = (
+    "pytestmark = [pytest.mark.user]\n"
+    + VALID_DECOMPOSITION_SOURCE
+    + "\n_f = lambda: 1\n"
+)
+
+OWNER_CLASS_METHOD_CALLED_APPEND_SOURCE = (
+    "pytestmark = [pytest.mark.user]\n"
+    + VALID_DECOMPOSITION_SOURCE
+    + "\nclass Outer:\n    def m(self):\n"
+    + "        pytestmark.append(pytest.mark.skip)\n    m()\n"
+)
+OWNER_METHOD_LOCAL_CONTROL_SOURCE = (
+    "pytestmark = [pytest.mark.user]\n"
+    + VALID_DECOMPOSITION_SOURCE
+    + "\nclass A:\n    def m(self):\n        pytestmark = []\n"
+    + "        return pytestmark\n"
+)
+
+OWNER_CLASS_LOCAL_LISTCOMP_SOURCE = (
+    "pytestmark = [pytest.mark.user]\n"
+    + VALID_DECOMPOSITION_SOURCE
+    + "\nclass H:\n    pytestmark = []\n"
+    + "    y = [pytestmark.append(pytest.mark.skip) for _ in [1]]\n"
+)
+OWNER_CLASS_LOCAL_GENEXP_SOURCE = (
+    "pytestmark = [pytest.mark.user]\n"
+    + VALID_DECOMPOSITION_SOURCE
+    + "\nclass H:\n    pytestmark = []\n"
+    + "    y = any(pytestmark.append(pytest.mark.skip) for _ in [1])\n"
+)
+OWNER_CLASS_LOCAL_LAMBDA_SOURCE = (
+    "pytestmark = [pytest.mark.user]\n"
+    + VALID_DECOMPOSITION_SOURCE
+    + "\nclass H:\n    pytestmark = []\n"
+    + "    f = lambda: pytestmark.append(pytest.mark.skip)\n    f()\n"
+)
+OWNER_CLASS_LOCAL_METHOD_SOURCE = (
+    "pytestmark = [pytest.mark.user]\n"
+    + VALID_DECOMPOSITION_SOURCE
+    + "\nclass H:\n    pytestmark = []\n"
+    + "    def m(): pytestmark.append(pytest.mark.skip)\n    m()\n"
+)
+OWNER_CLASS_LOCAL_NESTED_CLASS_SOURCE = (
+    "pytestmark = [pytest.mark.user]\n"
+    + VALID_DECOMPOSITION_SOURCE
+    + "\nclass A:\n    pytestmark = []\n    class B:\n"
+    + "        pytestmark.append(pytest.mark.skip)\n"
+)
+OWNER_CLASS_LOCAL_DEL_APPEND_SOURCE = (
+    "pytestmark = [pytest.mark.user]\n"
+    + VALID_DECOMPOSITION_SOURCE
+    + "\nclass H:\n    pytestmark = []\n    del pytestmark\n"
+    + "    pytestmark.append(pytest.mark.skip)\n"
+)
+OWNER_CLASS_LOCAL_ONLY_CONTROL_SOURCE = (
+    "pytestmark = [pytest.mark.user]\n"
+    + VALID_DECOMPOSITION_SOURCE
+    + "\nclass H:\n    pytestmark = []\n"
+)
+OWNER_CLASS_LOCAL_APPEND_CONTROL_SOURCE = (
+    "pytestmark = [pytest.mark.user]\n"
+    + VALID_DECOMPOSITION_SOURCE
+    + "\nclass H:\n    pytestmark = []\n"
+    + "    pytestmark.append(pytest.mark.skip)\n"
+)
+
+OWNER_CLASS_LOCAL_IF_DEF_SOURCE = (
+    "pytestmark = [pytest.mark.user]\n"
+    + VALID_DECOMPOSITION_SOURCE
+    + "\nclass H:\n    pytestmark = []\n    if True:\n"
+    + "        def m(): pytestmark.append(pytest.mark.skip)\n        m()\n"
+)
+OWNER_CLASS_LOCAL_TRY_DEF_SOURCE = (
+    "pytestmark = [pytest.mark.user]\n"
+    + VALID_DECOMPOSITION_SOURCE
+    + "\nclass H:\n    pytestmark = []\n    try:\n"
+    + "        def m(): pytestmark.append(pytest.mark.skip)\n        m()\n"
+    + "    finally:\n        pass\n"
+)
+OWNER_CLASS_LOCAL_IF_CLASS_SOURCE = (
+    "pytestmark = [pytest.mark.user]\n"
+    + VALID_DECOMPOSITION_SOURCE
+    + "\nclass H:\n    pytestmark = []\n    if True:\n"
+    + "        class B: pytestmark.append(pytest.mark.skip)\n"
+)
+OWNER_CLASS_LOCAL_IF_DEL_SOURCE = (
+    "pytestmark = [pytest.mark.user]\n"
+    + VALID_DECOMPOSITION_SOURCE
+    + "\nclass H:\n    pytestmark = []\n    if True:\n        del pytestmark\n"
+    + "    pytestmark.append(pytest.mark.skip)\n"
+)
+OWNER_CLASS_DEL_TUPLE_SOURCE = (
+    "pytestmark = [pytest.mark.user]\n"
+    + VALID_DECOMPOSITION_SOURCE
+    + "\nclass H:\n    pytestmark = []\n    del (pytestmark,)\n"
+    + "    pytestmark.append(pytest.mark.skip)\n"
+)
+OWNER_CLASS_DEL_LIST_SOURCE = (
+    "pytestmark = [pytest.mark.user]\n"
+    + VALID_DECOMPOSITION_SOURCE
+    + "\nclass H:\n    pytestmark = []\n    del [pytestmark]\n"
+    + "    pytestmark.append(pytest.mark.skip)\n"
+)
+OWNER_HELPER_COMP_STORE_SOURCE = (
+    "pytestmark = [pytest.mark.user]\n"
+    + VALID_DECOMPOSITION_SOURCE
+    + "\ndef _h():\n    [0 for pytestmark in []]\n"
+    + "    pytestmark.append(pytest.mark.skip)\n_h()\n"
+)
+OWNER_HELPER_NESTED_DEF_STORE_SOURCE = (
+    "pytestmark = [pytest.mark.user]\n"
+    + VALID_DECOMPOSITION_SOURCE
+    + "\ndef _h():\n    def g(): pytestmark = 1\n"
+    + "    pytestmark.append(pytest.mark.skip)\n_h()\n"
+)
+OWNER_HELPER_NESTED_CLASS_STORE_SOURCE = (
+    "pytestmark = [pytest.mark.user]\n"
+    + VALID_DECOMPOSITION_SOURCE
+    + "\ndef _h():\n    class C: pytestmark = 1\n"
+    + "    pytestmark.append(pytest.mark.skip)\n_h()\n"
+)
+OWNER_HELPER_LOCAL_CLOSURE_CONTROL_SOURCE = (
+    "pytestmark = [pytest.mark.user]\n"
+    + VALID_DECOMPOSITION_SOURCE
+    + "\ndef _h():\n    pytestmark = []\n"
+    + "    f = lambda: pytestmark.append(pytest.mark.skip)\n_h()\n"
+)
+
+OWNER_PYTESTMARK_GLOBALS_ITEM_APPEND_SOURCE = (
+    "pytestmark = [pytest.mark.user]\n"
+    + VALID_DECOMPOSITION_SOURCE
+    + '\nglobals()["pytestmark"].append(pytest.mark.skip)\n'
+)
+OWNER_PYTESTMARK_GLOBALS_GET_APPEND_SOURCE = (
+    "pytestmark = [pytest.mark.user]\n"
+    + VALID_DECOMPOSITION_SOURCE
+    + '\nglobals().get("pytestmark").append(pytest.mark.skip)\n'
+)
+OWNER_PYTESTMARK_GLOBALS_CONCAT_APPEND_SOURCE = (
+    "pytestmark = [pytest.mark.user]\n"
+    + VALID_DECOMPOSITION_SOURCE
+    + '\nglobals()["pytest" + "mark"].append(pytest.mark.skip)\n'
+)
+OWNER_PYTESTMARK_VARS_ITEM_APPEND_SOURCE = (
+    "pytestmark = [pytest.mark.user]\n"
+    + VALID_DECOMPOSITION_SOURCE
+    + '\nvars()["pytestmark"].append(pytest.mark.skip)\n'
+)
+OWNER_CLASS_LOCAL_GLOBALS_ITEM_APPEND_SOURCE = (
+    "pytestmark = [pytest.mark.user]\n"
+    + VALID_DECOMPOSITION_SOURCE
+    + "\nclass H:\n    pytestmark = []\n"
+    + '    globals()["pytestmark"].append(pytest.mark.skip)\n'
+)
+
+OWNER_MODULE_IF_CLASS_APPEND_SOURCE = (
+    "pytestmark = [pytest.mark.slow]\n"
+    + VALID_DECOMPOSITION_SOURCE
+    + "\nif True:\n    class C:\n        pytestmark.append(pytest.mark.skip)\n"
+)
+OWNER_MODULE_IF_HELPER_APPEND_SOURCE = (
+    "pytestmark = [pytest.mark.slow]\n"
+    + VALID_DECOMPOSITION_SOURCE
+    + "\nif True:\n    def h():\n        pytestmark.append(pytest.mark.skip)\n"
+    + "    h()\n"
+)
+OWNER_MODULE_TRY_HELPER_APPEND_SOURCE = (
+    "pytestmark = [pytest.mark.slow]\n"
+    + VALID_DECOMPOSITION_SOURCE
+    + "\ntry:\n    def h():\n        pytestmark.append(pytest.mark.skip)\n"
+    + "    h()\nfinally:\n    pass\n"
+)
+OWNER_HELPER_LOCAL_NESTED_GLOBAL_SOURCE = (
+    "pytestmark = [pytest.mark.slow]\n"
+    + VALID_DECOMPOSITION_SOURCE
+    + "\ndef h():\n    pytestmark = []\n    def inner():\n"
+    + "        global pytestmark\n"
+    + "        pytestmark.append(pytest.mark.skip)\n    inner()\nh()\n"
+)
+OWNER_HELPER_LOCAL_NESTED_GLOBAL_TEST_SOURCE = (
+    "__test__ = True\n"
+    + VALID_DECOMPOSITION_SOURCE
+    + "\ndef h():\n    __test__ = True\n    def inner():\n"
+    + "        global __test__\n        __test__ = False\n    inner()\nh()\n"
+)
+
+OWNER_PYTESTMARK_WALRUS_ASSIGN_SOURCE = (
+    "pytestmark = [pytest.mark.slow]\n"
+    + VALID_DECOMPOSITION_SOURCE
+    + "\n_hidden = (pytestmark := [pytest.mark.skip])\n"
+)
+OWNER_PYTESTMARK_WALRUS_COMP_SOURCE = (
+    "pytestmark = [pytest.mark.slow]\n"
+    + VALID_DECOMPOSITION_SOURCE
+    + "\nrows = [(pytestmark := [pytest.mark.skip]) for _ in [1]]\n"
+)
+OWNER_PYTESTMARK_WALRUS_DEFAULT_SOURCE = (
+    "pytestmark = [pytest.mark.slow]\n"
+    + VALID_DECOMPOSITION_SOURCE
+    + "\ndef helper(x=(pytestmark := [pytest.mark.skip])):\n    pass\n"
+)
+OWNER_PYTESTMARK_WALRUS_DECORATOR_SOURCE = (
+    "pytestmark = [pytest.mark.slow]\n"
+    + VALID_DECOMPOSITION_SOURCE
+    + "\ndef deco(x):\n    return lambda f: f\n"
+    + "@deco(x=(pytestmark := [pytest.mark.skip]))\ndef helper():\n    pass\n"
+)
+OWNER_PYTESTMARK_DEFAULT_APPEND_SOURCE = (
+    "pytestmark = [pytest.mark.slow]\n"
+    + VALID_DECOMPOSITION_SOURCE
+    + "\ndef helper(x=pytestmark.append(pytest.mark.skip)):\n    pass\n"
+)
+OWNER_PYTESTMARK_DECORATOR_APPEND_SOURCE = (
+    "pytestmark = [pytest.mark.slow]\n"
+    + VALID_DECOMPOSITION_SOURCE
+    + "\ndef deco(f):\n    return f\n"
+    + "@(pytestmark.append(pytest.mark.skip) or deco)\ndef helper():\n    pass\n"
+)
+OWNER_PYTESTMARK_MATCH_CAPTURE_SOURCE = (
+    "pytestmark = [pytest.mark.slow]\n"
+    + VALID_DECOMPOSITION_SOURCE
+    + "\nmatch [pytest.mark.skip]:\n    case pytestmark:\n        pass\n"
+)
+OWNER_PYTESTMARK_MATCH_STAR_SOURCE = (
+    "pytestmark = [pytest.mark.slow]\n"
+    + VALID_DECOMPOSITION_SOURCE
+    + "\nmatch [pytest.mark.skip]:\n    case [*pytestmark]:\n        pass\n"
+)
+OWNER_PYTESTMARK_SETATTR_CONCAT_SOURCE = (
+    "pytestmark = [pytest.mark.slow]\n"
+    + VALID_DECOMPOSITION_SOURCE
+    + '\nMOD = sys.modules[__name__]\n'
+    + 'setattr(MOD, "pytest" + "mark", [pytest.mark.skip])\n'
+)
+OWNER_PYTESTMARK_TYPE_SETATTR_SOURCE = (
+    "pytestmark = [pytest.mark.slow]\n"
+    + VALID_DECOMPOSITION_SOURCE
+    + "\nMOD = sys.modules[__name__]\n"
+    + 'type(MOD).__setattr__(MOD, "pytestmark", [pytest.mark.skip])\n'
+)
+OWNER_TEST_SETATTR_CONCAT_SOURCE = (
+    "MOD = sys.modules[__name__]\n"
+    + 'setattr(MOD, "__test" + "__", False)\n'
+    + VALID_DECOMPOSITION_SOURCE
+)
+
+OWNER_CONTROL_ROW_SKIP_SOURCE = '''
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_rows(head, base, scenario):
+    assert head.counts["projection_calls"] == scenario.head_projections
+    assert head.counts["projection_rows"] == 8
+
+
+SCENARIOS = [
+    pytest.param(
+        Scenario(
+            "report-baseline-edge-four-object",
+            fixture,
+            command,
+            1,
+            "report-baseline",
+            head_projections=2,
+            head_projection_rows=8,
+        ),
+        marks=pytest.mark.skip(reason="row"),
+    )
+]
+'''
+
+OWNER_CONTROL_ALIAS_SOURCE = '''
+CONTROL = Scenario(
+    "report-baseline-edge-four-object",
+    fixture,
+    command,
+    1,
+    "report-baseline",
+    head_projections=2,
+    head_projection_rows=8,
+)
+SCENARIOS = [pytest.param(CONTROL, marks=pytest.mark.skip)]
+
+
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_rows(head, base, scenario):
+    assert head.counts["projection_calls"] == scenario.head_projections
+    assert head.counts["projection_rows"] == 8
+'''
+
+OWNER_CONTROL_STAR_MARKS_SOURCE = '''
+SCENARIOS = [
+    pytest.param(
+        Scenario(
+            "report-baseline-edge-four-object",
+            fixture,
+            command,
+            1,
+            "report-baseline",
+            head_projections=2,
+            head_projection_rows=8,
+        ),
+        **{"marks": pytest.mark.skip},
+    )
+]
+
+
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_rows(head, base, scenario):
+    assert head.counts["projection_calls"] == scenario.head_projections
+    assert head.counts["projection_rows"] == 8
+'''
+OWNER_DIRECT_WITH_ARGS_SKIPIF_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '@pytest.mark.parametrize("scenario", SCENARIOS)',
+    "@pytest.mark.skipif(True).with_args(False)\n"
+    '@pytest.mark.parametrize("scenario", SCENARIOS)',
+    1,
+)
+OWNER_ALIAS_SKIP_SOURCE = (
+    'hide = pytest.mark.skip(reason="alias")\n'
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        '@pytest.mark.parametrize("scenario", SCENARIOS)',
+        '@hide\n@pytest.mark.parametrize("scenario", SCENARIOS)',
+        1,
+    )
+)
+
+OWNER_TRY_RETURN_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    "    try:\n        return\n    finally:\n        pass\n"
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_TRY_SKIP_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    "    try:\n        pytest.skip(\"no rows\")\n    except Exception:\n        pass\n"
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_WITH_RETURN_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    "    with open(__file__):\n        return\n"
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_WHILE_TRUE_RETURN_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    "    while True:\n        return\n"
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_IF_COMPARE_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    "    if 1 == 1:\n        return\n"
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_IF_BOOLOP_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    "    if True and True:\n        return\n"
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_IF_ARITH_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    "    if 1 + 1:\n        return\n"
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_ALIAS_EXIT_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    "    import pytest as p\n    p.skip(\"no rows\")\n"
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_GETATTR_XFAIL_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '@pytest.mark.parametrize("scenario", SCENARIOS)',
+    '@getattr(pytest.mark, "xfail")\n@pytest.mark.parametrize("scenario", SCENARIOS)',
+    1,
+)
+
+OWNER_TRY_RETURN_BASE_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    "    try:\n        return\n    except BaseException:\n        pass\n"
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+
+OWNER_ANN_ALIAS_EXIT_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    "    bail: object = pytest.skip\n    bail(\"no rows\")\n"
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+
+OWNER_ALIAS_CHAIN_EXIT_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    "    first = pytest.skip\n    second = first\n    second(\"no rows\")\n"
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_IF_ALIAS_EXIT_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    "    if FLAG:\n        bail = pytest.skip\n    bail(\"no rows\")\n"
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_TRY_ALIAS_EXIT_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    "    try:\n        bail = pytest.skip\n    finally:\n        pass\n"
+    "    bail(\"no rows\")\n"
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_CHAINED_ALIAS_EXIT_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    "    bail = after = pytest.skip\n    bail(\"no rows\")\n"
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_TUPLE_ALIAS_EXIT_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    "    (bail,) = (pytest.skip,)\n    bail(\"no rows\")\n"
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_WALRUS_ALIAS_EXIT_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    "    (bail := pytest.skip)(\"no rows\")\n"
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_IF_TRUE_ALIAS_EXIT_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    "    if True:\n        bail = pytest.skip\n    bail(\"no rows\")\n"
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_BREAK_ROWS_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    "    for _ in [1]:\n        break\n"
+    '        assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_CONTINUE_ROWS_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    "    for _ in [1]:\n        continue\n"
+    '        assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_WHILE_BREAK_ROWS_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    "    while True:\n        break\n"
+    '        assert head.counts["projection_rows"] == 8',
+    1,
+)
+
+OWNER_PARAMETRIZE_ALIAS_SOURCE = (
+    'parametrize = pytest.mark.skip(reason="alias")\n'
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        '@pytest.mark.parametrize("scenario", SCENARIOS)', '@parametrize', 1
+    )
+)
+SCALE_PARAMETRIZE_ALIAS_SOURCE = (
+    'parametrize = pytest.mark.skip(reason="alias")\n'
+    + VALID_SCALE_SOURCE.replace('@pytest.mark.parametrize', '@parametrize', 1)
+)
+OWNER_MODULE_ALIAS_LOCAL_SOURCE = (
+    'bail = pytest.skip\n'
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        '    assert head.counts["projection_rows"] == 8',
+        '    bail("no rows")\n    assert head.counts["projection_rows"] == 8',
+        1,
+    )
+)
+OWNER_MODULE_ALIAS_IMPORT_SOURCE = (
+    'from pytest import skip as bail\n'
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        '    assert head.counts["projection_rows"] == 8',
+        '    bail("no rows")\n    assert head.counts["projection_rows"] == 8',
+        1,
+    )
+)
+
+OWNER_FOR_ONE_RETURN_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    "    for _ in [1]:\n        return\n"
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_ALIAS_LOCAL_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    "    quit_now = pytest.skip\n    quit_now(\"no rows\")\n"
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_ALIAS_IMPORT_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    "    from pytest import skip as s\n    s(\"no rows\")\n"
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_GETATTR_EXIT_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    "    getattr(pytest, \"skip\")(\"no rows\")\n"
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+
+SCALE_BELOW_XFAIL_SOURCE = (
+    'full_set = pytest.mark.skipif(platform.system() != "linux", reason="linux")\n'
+    + VALID_SCALE_SOURCE.replace(
+        "@pytest.mark.parametrize",
+        "@full_set\n@pytest.mark.xfail(run=False)\n@pytest.mark.parametrize",
+        1,
+    )
+)
+SCALE_ALIAS_REASSIGNED_SOURCE = (
+    'full_set = pytest.mark.skip(reason="alias")\n'
+    + VALID_SCALE_SOURCE.replace(
+        "@pytest.mark.parametrize", "@full_set\n@pytest.mark.parametrize", 1
+    )
+    + '\nfull_set = pytest.mark.skipif(platform.system() != "linux", reason="later")\n'
+)
+OWNER_HELPERS_ATTR_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '@pytest.mark.parametrize("scenario", SCENARIOS)',
+    "@helpers.SKIP_ALL\n@pytest.mark.parametrize(\"scenario\", SCENARIOS)",
+    1,
+)
+OWNER_HELPERS_CALL_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '@pytest.mark.parametrize("scenario", SCENARIOS)',
+    "@helpers.make_marks()\n@pytest.mark.parametrize(\"scenario\", SCENARIOS)",
+    1,
+)
 
 # No function asserts the scenario's projection_calls, so no test owns the row
 # count and the guard must say so instead of passing on an empty owner list.
@@ -1406,6 +3140,947 @@ Scenario(
 )
 '''
 
+# An xfail is never an owner: run=False never executes the body, and the plain
+# form turns a failing rows pin into an expected failure the suite accepts.
+OWNER_XFAIL_SOURCE = '''
+@pytest.mark.xfail(reason="known flake")
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_rows(head, base, scenario):
+    assert head.counts["projection_calls"] == scenario.head_projections
+    assert head.counts["projection_rows"] == 8
+
+
+Scenario(
+    "report-baseline-edge-four-object",
+    fixture,
+    command,
+    1,
+    "report-baseline",
+    head_projections=2,
+    head_projection_rows=8,
+)
+'''
+
+OWNER_XFAIL_RUN_FALSE_SOURCE = '''
+@pytest.mark.xfail(run=False, reason="body never runs")
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_rows(head, base, scenario):
+    assert head.counts["projection_calls"] == scenario.head_projections
+    assert head.counts["projection_rows"] == 8
+
+
+Scenario(
+    "report-baseline-edge-four-object",
+    fixture,
+    command,
+    1,
+    "report-baseline",
+    head_projections=2,
+    head_projection_rows=8,
+)
+'''
+
+# A bare imported mark is the same skip, and the report must name `skip`, not
+# invent a `pytest.mark.` prefix the source does not use.
+OWNER_BARE_SKIP_SOURCE = '''
+@skip(reason="not collected on this platform")
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_rows(head, base, scenario):
+    assert head.counts["projection_calls"] == scenario.head_projections
+    assert head.counts["projection_rows"] == 8
+
+
+Scenario(
+    "report-baseline-edge-four-object",
+    fixture,
+    command,
+    1,
+    "report-baseline",
+    head_projections=2,
+    head_projection_rows=8,
+)
+'''
+
+# Current pytest rejects `marks=` on `parametrize` at collection, so this form
+# cannot hide an owner. The guard still reads it conservatively, and the check
+# is harmless if an older pytest applies it like a decorator.
+OWNER_PARAMETRIZE_SKIP_SOURCE = '''
+@pytest.mark.parametrize(
+    "scenario", SCENARIOS, marks=pytest.mark.skip(reason="not collected here")
+)
+def test_rows(head, base, scenario):
+    assert head.counts["projection_calls"] == scenario.head_projections
+    assert head.counts["projection_rows"] == 8
+
+
+Scenario(
+    "report-baseline-edge-four-object",
+    fixture,
+    command,
+    1,
+    "report-baseline",
+    head_projections=2,
+    head_projection_rows=8,
+)
+'''
+
+# A module-level `pytestmark` skip applies to every test in the module, so no
+# collected test can own the row. The report names the module, not a missing
+# assert in one function.
+OWNER_MODULE_SKIP_SOURCE = '''
+pytestmark = pytest.mark.skip(reason="whole module is skipped")
+
+
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_rows(head, base, scenario):
+    assert head.counts["projection_calls"] == scenario.head_projections
+    assert head.counts["projection_rows"] == 8
+
+
+Scenario(
+    "report-baseline-edge-four-object",
+    fixture,
+    command,
+    1,
+    "report-baseline",
+    head_projections=2,
+    head_projection_rows=8,
+)
+'''
+
+OWNER_MODULE_SKIP_LIST_SOURCE = '''
+pytestmark = [pytest.mark.scale, pytest.mark.skip(reason="whole module is skipped")]
+
+
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_rows(head, base, scenario):
+    assert head.counts["projection_calls"] == scenario.head_projections
+    assert head.counts["projection_rows"] == 8
+
+
+Scenario(
+    "report-baseline-edge-four-object",
+    fixture,
+    command,
+    1,
+    "report-baseline",
+    head_projections=2,
+    head_projection_rows=8,
+)
+'''
+
+# A module-level xfail marks every test, so a failing rows pin becomes an
+# expected failure and the suite stays green.
+OWNER_MODULE_XFAIL_SOURCE = '''
+pytestmark = pytest.mark.xfail(reason="whole module is expected to fail")
+
+
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_rows(head, base, scenario):
+    assert head.counts["projection_calls"] == scenario.head_projections
+    assert head.counts["projection_rows"] == 8
+
+
+Scenario(
+    "report-baseline-edge-four-object",
+    fixture,
+    command,
+    1,
+    "report-baseline",
+    head_projections=2,
+    head_projection_rows=8,
+)
+'''
+
+OWNER_MODULE_XFAIL_LIST_SOURCE = '''
+pytestmark = [pytest.mark.scale, pytest.mark.xfail(run=False)]
+
+
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_rows(head, base, scenario):
+    assert head.counts["projection_calls"] == scenario.head_projections
+    assert head.counts["projection_rows"] == 8
+
+
+Scenario(
+    "report-baseline-edge-four-object",
+    fixture,
+    command,
+    1,
+    "report-baseline",
+    head_projections=2,
+    head_projection_rows=8,
+)
+'''
+
+# A module skipif hides every test only when its condition is true; a
+# statically true condition is a skip, a false one is ignored, and an
+# unreadable one fails closed.
+OWNER_MODULE_SKIPIF_TRUE_SOURCE = '''
+pytestmark = pytest.mark.skipif(True, reason="never runs")
+
+
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_rows(head, base, scenario):
+    assert head.counts["projection_calls"] == scenario.head_projections
+    assert head.counts["projection_rows"] == 8
+
+
+Scenario(
+    "report-baseline-edge-four-object",
+    fixture,
+    command,
+    1,
+    "report-baseline",
+    head_projections=2,
+    head_projection_rows=8,
+)
+'''
+
+OWNER_MODULE_SKIPIF_FALSE_SOURCE = '''
+pytestmark = pytest.mark.skipif(False, reason="always runs")
+
+
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_rows(head, base, scenario):
+    assert head.counts["projection_calls"] == scenario.head_projections
+    assert head.counts["projection_rows"] == 8
+
+
+Scenario(
+    "report-baseline-edge-four-object",
+    fixture,
+    command,
+    1,
+    "report-baseline",
+    head_projections=2,
+    head_projection_rows=8,
+)
+'''
+
+# The last `pytestmark` assignment wins at runtime, so a later unrelated mark
+# clears an earlier skip.
+OWNER_MODULE_SKIP_THEN_SCALE_SOURCE = '''
+pytestmark = pytest.mark.skip(reason="temporary")
+pytestmark = pytest.mark.scale
+
+
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_rows(head, base, scenario):
+    assert head.counts["projection_calls"] == scenario.head_projections
+    assert head.counts["projection_rows"] == 8
+
+
+Scenario(
+    "report-baseline-edge-four-object",
+    fixture,
+    command,
+    1,
+    "report-baseline",
+    head_projections=2,
+    head_projection_rows=8,
+)
+'''
+
+# A module mark that cannot be read statically might skip every test, so the
+# guard fails closed instead of assuming the module runs.
+OWNER_MODULE_ALIAS_SOURCE = '''
+SKIP_ALL = pytest.mark.skip(reason="whole module is skipped")
+pytestmark = SKIP_ALL
+
+
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_rows(head, base, scenario):
+    assert head.counts["projection_calls"] == scenario.head_projections
+    assert head.counts["projection_rows"] == 8
+
+
+Scenario(
+    "report-baseline-edge-four-object",
+    fixture,
+    command,
+    1,
+    "report-baseline",
+    head_projections=2,
+    head_projection_rows=8,
+)
+'''
+
+OWNER_MODULE_CALL_SOURCE = '''
+pytestmark = make_module_marks()
+
+
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_rows(head, base, scenario):
+    assert head.counts["projection_calls"] == scenario.head_projections
+    assert head.counts["projection_rows"] == 8
+
+
+Scenario(
+    "report-baseline-edge-four-object",
+    fixture,
+    command,
+    1,
+    "report-baseline",
+    head_projections=2,
+    head_projection_rows=8,
+)
+'''
+
+# An attribute alias, an attribute call, a conditional binding, an import and a
+# tuple target all fail closed: the module mark cannot be read.
+OWNER_MODULE_ATTR_ALIAS_SOURCE = '''
+pytestmark = helpers.SKIP_ALL
+
+
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_rows(head, base, scenario):
+    assert head.counts["projection_calls"] == scenario.head_projections
+    assert head.counts["projection_rows"] == 8
+
+
+Scenario(
+    "report-baseline-edge-four-object",
+    fixture,
+    command,
+    1,
+    "report-baseline",
+    head_projections=2,
+    head_projection_rows=8,
+)
+'''
+
+OWNER_MODULE_ATTR_CALL_SOURCE = '''
+pytestmark = helpers.make_module_marks()
+
+
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_rows(head, base, scenario):
+    assert head.counts["projection_calls"] == scenario.head_projections
+    assert head.counts["projection_rows"] == 8
+
+
+Scenario(
+    "report-baseline-edge-four-object",
+    fixture,
+    command,
+    1,
+    "report-baseline",
+    head_projections=2,
+    head_projection_rows=8,
+)
+'''
+
+OWNER_MODULE_IF_SOURCE = '''
+if True:
+    pytestmark = pytest.mark.skip(reason="whole module is skipped")
+
+
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_rows(head, base, scenario):
+    assert head.counts["projection_calls"] == scenario.head_projections
+    assert head.counts["projection_rows"] == 8
+
+
+Scenario(
+    "report-baseline-edge-four-object",
+    fixture,
+    command,
+    1,
+    "report-baseline",
+    head_projections=2,
+    head_projection_rows=8,
+)
+'''
+
+OWNER_MODULE_IMPORT_SOURCE = '''
+from conftest import pytestmark
+
+
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_rows(head, base, scenario):
+    assert head.counts["projection_calls"] == scenario.head_projections
+    assert head.counts["projection_rows"] == 8
+
+
+Scenario(
+    "report-baseline-edge-four-object",
+    fixture,
+    command,
+    1,
+    "report-baseline",
+    head_projections=2,
+    head_projection_rows=8,
+)
+'''
+
+OWNER_MODULE_TUPLE_SOURCE = '''
+pytestmark, other = pytest.mark.skip(reason="whole module is skipped"), None
+
+
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_rows(head, base, scenario):
+    assert head.counts["projection_calls"] == scenario.head_projections
+    assert head.counts["projection_rows"] == 8
+
+
+Scenario(
+    "report-baseline-edge-four-object",
+    fixture,
+    command,
+    1,
+    "report-baseline",
+    head_projections=2,
+    head_projection_rows=8,
+)
+'''
+
+# A bare annotation after a skip does not rebind `pytestmark` at runtime, so
+# the skip still applies.
+OWNER_MODULE_ANNOTATION_RESET_SOURCE = '''
+pytestmark = pytest.mark.skip(reason="whole module is skipped")
+pytestmark: list
+
+
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_rows(head, base, scenario):
+    assert head.counts["projection_calls"] == scenario.head_projections
+    assert head.counts["projection_rows"] == 8
+
+
+Scenario(
+    "report-baseline-edge-four-object",
+    fixture,
+    command,
+    1,
+    "report-baseline",
+    head_projections=2,
+    head_projection_rows=8,
+)
+'''
+
+# A dynamic skipif may still run, as the live Linux-only scale module does, so
+# it does not hide the owner.
+OWNER_MODULE_DYNAMIC_SKIPIF_SOURCE = '''
+pytestmark = pytest.mark.skipif(platform.system() != "Linux", reason="linux only")
+
+
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_rows(head, base, scenario):
+    assert head.counts["projection_calls"] == scenario.head_projections
+    assert head.counts["projection_rows"] == 8
+
+
+Scenario(
+    "report-baseline-edge-four-object",
+    fixture,
+    command,
+    1,
+    "report-baseline",
+    head_projections=2,
+    head_projection_rows=8,
+)
+'''
+
+# A module skipif is unconditional with no condition or any true condition.
+OWNER_MODULE_SKIPIF_NO_CONDITION_SOURCE = '''
+pytestmark = pytest.mark.skipif(reason="no condition means skip")
+
+
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_rows(head, base, scenario):
+    assert head.counts["projection_calls"] == scenario.head_projections
+    assert head.counts["projection_rows"] == 8
+
+
+Scenario(
+    "report-baseline-edge-four-object",
+    fixture,
+    command,
+    1,
+    "report-baseline",
+    head_projections=2,
+    head_projection_rows=8,
+)
+'''
+
+OWNER_MODULE_SKIPIF_KEYWORD_TRUE_SOURCE = '''
+pytestmark = pytest.mark.skipif(condition=True, reason="always skips")
+
+
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_rows(head, base, scenario):
+    assert head.counts["projection_calls"] == scenario.head_projections
+    assert head.counts["projection_rows"] == 8
+
+
+Scenario(
+    "report-baseline-edge-four-object",
+    fixture,
+    command,
+    1,
+    "report-baseline",
+    head_projections=2,
+    head_projection_rows=8,
+)
+'''
+
+OWNER_MODULE_SKIPIF_MULTI_SOURCE = '''
+pytestmark = pytest.mark.skipif(False, True, reason="one condition is true")
+
+
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_rows(head, base, scenario):
+    assert head.counts["projection_calls"] == scenario.head_projections
+    assert head.counts["projection_rows"] == 8
+
+
+Scenario(
+    "report-baseline-edge-four-object",
+    fixture,
+    command,
+    1,
+    "report-baseline",
+    head_projections=2,
+    head_projection_rows=8,
+)
+'''
+
+# Mutating the module mark after assigning it can add a skip, so a read of the
+# name outside a scope fails closed.
+OWNER_MODULE_APPEND_SOURCE = '''
+pytestmark = []
+pytestmark.append(pytest.mark.skip(reason="added later"))
+
+
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_rows(head, base, scenario):
+    assert head.counts["projection_calls"] == scenario.head_projections
+    assert head.counts["projection_rows"] == 8
+
+
+Scenario(
+    "report-baseline-edge-four-object",
+    fixture,
+    command,
+    1,
+    "report-baseline",
+    head_projections=2,
+    head_projection_rows=8,
+)
+'''
+
+OWNER_MODULE_EXTEND_SOURCE = '''
+pytestmark = []
+pytestmark.extend([pytest.mark.skip(reason="added later")])
+
+
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_rows(head, base, scenario):
+    assert head.counts["projection_calls"] == scenario.head_projections
+    assert head.counts["projection_rows"] == 8
+
+
+Scenario(
+    "report-baseline-edge-four-object",
+    fixture,
+    command,
+    1,
+    "report-baseline",
+    head_projections=2,
+    head_projection_rows=8,
+)
+'''
+
+# A `with_args` chain still names the mark it builds.
+OWNER_MARK_WITH_ARGS_SOURCE = '''
+pytestmark = pytest.mark.skip.with_args(reason="whole module is skipped")
+
+
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_rows(head, base, scenario):
+    assert head.counts["projection_calls"] == scenario.head_projections
+    assert head.counts["projection_rows"] == 8
+
+
+Scenario(
+    "report-baseline-edge-four-object",
+    fixture,
+    command,
+    1,
+    "report-baseline",
+    head_projections=2,
+    head_projection_rows=8,
+)
+'''
+
+OWNER_XFAIL_WITH_ARGS_SOURCE = '''
+@pytest.mark.xfail.with_args(run=False)
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_rows(head, base, scenario):
+    assert head.counts["projection_calls"] == scenario.head_projections
+    assert head.counts["projection_rows"] == 8
+
+
+Scenario(
+    "report-baseline-edge-four-object",
+    fixture,
+    command,
+    1,
+    "report-baseline",
+    head_projections=2,
+    head_projection_rows=8,
+)
+'''
+
+# A top-level `pytest.skip(..., allow_module_level=True)` skips the module
+# without a pytestmark.
+OWNER_MODULE_SKIP_CALL_SOURCE = '''
+pytest.skip("skip the module", allow_module_level=True)
+
+
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_rows(head, base, scenario):
+    assert head.counts["projection_calls"] == scenario.head_projections
+    assert head.counts["projection_rows"] == 8
+
+
+Scenario(
+    "report-baseline-edge-four-object",
+    fixture,
+    command,
+    1,
+    "report-baseline",
+    head_projections=2,
+    head_projection_rows=8,
+)
+'''
+
+OWNER_MODULE_SKIP_IF_SOURCE = '''
+if True:
+    pytest.skip("skip the module", allow_module_level=True)
+
+
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_rows(head, base, scenario):
+    assert head.counts["projection_calls"] == scenario.head_projections
+    assert head.counts["projection_rows"] == 8
+
+
+Scenario(
+    "report-baseline-edge-four-object",
+    fixture,
+    command,
+    1,
+    "report-baseline",
+    head_projections=2,
+    head_projection_rows=8,
+)
+'''
+
+# A module skip inside a try still skips every test.
+OWNER_MODULE_SKIP_TRY_SOURCE = '''
+try:
+    pytest.skip("skip the module", allow_module_level=True)
+except Exception:
+    pass
+
+
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_rows(head, base, scenario):
+    assert head.counts["projection_calls"] == scenario.head_projections
+    assert head.counts["projection_rows"] == 8
+
+
+Scenario(
+    "report-baseline-edge-four-object",
+    fixture,
+    command,
+    1,
+    "report-baseline",
+    head_projections=2,
+    head_projection_rows=8,
+)
+'''
+
+# A local `pytestmark` inside a helper or class is a different scope and does
+# not bind the module, so it does not hide the owner.
+OWNER_MODULE_LOCAL_MARK_SOURCE = '''
+def _build_marks():
+    pytestmark = []
+    return pytestmark
+
+
+class Holder:
+    pytestmark = []
+
+
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_rows(head, base, scenario):
+    assert head.counts["projection_calls"] == scenario.head_projections
+    assert head.counts["projection_rows"] == 8
+
+
+Scenario(
+    "report-baseline-edge-four-object",
+    fixture,
+    command,
+    1,
+    "report-baseline",
+    head_projections=2,
+    head_projection_rows=8,
+)
+'''
+
+# A with_args chain merges the arguments of every call, so a skipif chain fails
+# closed.
+OWNER_MODULE_SKIPIF_WITH_ARGS_SOURCE = '''
+pytestmark = pytest.mark.skipif(True, reason="chain").with_args(False)
+
+
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_rows(head, base, scenario):
+    assert head.counts["projection_calls"] == scenario.head_projections
+    assert head.counts["projection_rows"] == 8
+
+
+Scenario(
+    "report-baseline-edge-four-object",
+    fixture,
+    command,
+    1,
+    "report-baseline",
+    head_projections=2,
+    head_projection_rows=8,
+)
+'''
+
+# A positional splat in a skipif can hide a true condition, so it fails closed.
+OWNER_MODULE_SKIPIF_SPLAT_SOURCE = '''
+CONDITIONS = (True,)
+pytestmark = pytest.mark.skipif(*CONDITIONS)
+
+
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_rows(head, base, scenario):
+    assert head.counts["projection_calls"] == scenario.head_projections
+    assert head.counts["projection_rows"] == 8
+
+
+Scenario(
+    "report-baseline-edge-four-object",
+    fixture,
+    command,
+    1,
+    "report-baseline",
+    head_projections=2,
+    head_projection_rows=8,
+)
+'''
+
+# A `**` mapping in a skipif can hide a true condition, so it fails closed.
+OWNER_MODULE_SKIPIF_STAR_SOURCE = '''
+pytestmark = [pytest.mark.skipif(False, **{"condition": True, "reason": "hidden"})]
+
+
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_rows(head, base, scenario):
+    assert head.counts["projection_calls"] == scenario.head_projections
+    assert head.counts["projection_rows"] == 8
+
+
+Scenario(
+    "report-baseline-edge-four-object",
+    fixture,
+    command,
+    1,
+    "report-baseline",
+    head_projections=2,
+    head_projection_rows=8,
+)
+'''
+
+# A bare skip, fail or `sys.exit` before the rows assert always ends the test,
+# so the assert after it never runs.
+OWNER_IN_BODY_SKIP_SOURCE = '''
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_rows(head, base, scenario):
+    assert head.counts["projection_calls"] == scenario.head_projections
+    pytest.skip("no rows to check")
+    assert head.counts["projection_rows"] == 8
+
+
+Scenario(
+    "report-baseline-edge-four-object",
+    fixture,
+    command,
+    1,
+    "report-baseline",
+    head_projections=2,
+    head_projection_rows=8,
+)
+'''
+
+OWNER_IN_BODY_FAIL_SOURCE = '''
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_rows(head, base, scenario):
+    assert head.counts["projection_calls"] == scenario.head_projections
+    pytest.fail("no rows to check")
+    assert head.counts["projection_rows"] == 8
+
+
+Scenario(
+    "report-baseline-edge-four-object",
+    fixture,
+    command,
+    1,
+    "report-baseline",
+    head_projections=2,
+    head_projection_rows=8,
+)
+'''
+
+OWNER_IN_BODY_EXIT_SOURCE = '''
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_rows(head, base, scenario):
+    assert head.counts["projection_calls"] == scenario.head_projections
+    sys.exit(0)
+    assert head.counts["projection_rows"] == 8
+
+
+Scenario(
+    "report-baseline-edge-four-object",
+    fixture,
+    command,
+    1,
+    "report-baseline",
+    head_projections=2,
+    head_projection_rows=8,
+)
+'''
+
+OWNER_IN_BODY_XFAIL_SOURCE = '''
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_rows(head, base, scenario):
+    assert head.counts["projection_calls"] == scenario.head_projections
+    pytest.xfail("known rows difference")
+    assert head.counts["projection_rows"] == 8
+
+
+Scenario(
+    "report-baseline-edge-four-object",
+    fixture,
+    command,
+    1,
+    "report-baseline",
+    head_projections=2,
+    head_projection_rows=8,
+)
+'''
+
+OWNER_IN_BODY_PYTEST_EXIT_SOURCE = '''
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_rows(head, base, scenario):
+    assert head.counts["projection_calls"] == scenario.head_projections
+    pytest.exit("stop here")
+    assert head.counts["projection_rows"] == 8
+
+
+Scenario(
+    "report-baseline-edge-four-object",
+    fixture,
+    command,
+    1,
+    "report-baseline",
+    head_projections=2,
+    head_projection_rows=8,
+)
+'''
+
+# `if True: return` and `if 1: return` always exit, so the rows assert after
+# the `if` is dead even though the walker sees only an `If` node.
+OWNER_TRUE_IF_RETURN_SOURCE = '''
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_rows(head, base, scenario):
+    assert head.counts["projection_calls"] == scenario.head_projections
+    if True:
+        return
+    assert head.counts["projection_rows"] == 8
+
+
+Scenario(
+    "report-baseline-edge-four-object",
+    fixture,
+    command,
+    1,
+    "report-baseline",
+    head_projections=2,
+    head_projection_rows=8,
+)
+'''
+
+OWNER_ONE_IF_RETURN_SOURCE = '''
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_rows(head, base, scenario):
+    assert head.counts["projection_calls"] == scenario.head_projections
+    if 1:
+        return
+    assert head.counts["projection_rows"] == 8
+
+
+Scenario(
+    "report-baseline-edge-four-object",
+    fixture,
+    command,
+    1,
+    "report-baseline",
+    head_projections=2,
+    head_projection_rows=8,
+)
+'''
+
+# A conditional return and a skip inside an `if` may not run, so the rows
+# assert after them is still reachable and the owner is accepted.
+OWNER_CONDITIONAL_RETURN_SOURCE = '''
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_rows(head, base, scenario):
+    assert head.counts["projection_calls"] == scenario.head_projections
+    if scenario.head_rows:
+        return
+    assert head.counts["projection_rows"] == 8
+
+
+Scenario(
+    "report-baseline-edge-four-object",
+    fixture,
+    command,
+    1,
+    "report-baseline",
+    head_projections=2,
+    head_projection_rows=8,
+)
+'''
+
+OWNER_SKIP_IN_IF_SOURCE = '''
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_rows(head, base, scenario):
+    assert head.counts["projection_calls"] == scenario.head_projections
+    if scenario.head_projections:
+        pytest.skip("only the control row has projections")
+    assert head.counts["projection_rows"] == 8
+
+
+Scenario(
+    "report-baseline-edge-four-object",
+    fixture,
+    command,
+    1,
+    "report-baseline",
+    head_projections=2,
+    head_projection_rows=8,
+)
+'''
+
 # An assert after a `return` or `raise` in the same block never runs, so it
 # cannot be the rows pin even though the calls tie above it does run.
 OWNER_RETURN_ROWS_SOURCE = '''
@@ -2046,7 +4721,7 @@ def _bare_exits(loop: ast.For) -> list[ast.stmt]:
     """
     _parents, blocks = _statement_blocks(loop)
     offenders: list[ast.stmt] = []
-    for node in _walk_own(loop):
+    for node in _walk_own(loop, definite_only=True):
         if type(node) not in EXIT_LABELS:
             continue
         if isinstance(node, ast.Continue):
@@ -2083,27 +4758,122 @@ def _incremented_in_loop(loop: ast.For, name: str) -> bool:
         and isinstance(node.target, ast.Name)
         and node.target.id == name
         and _nonzero_literal(node.value)
-        for node in _walk_own(loop)
+        for node in _walk_own(loop, definite_only=True)
     )
 
 
 NESTED_SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)
 
 
-def _branch_truth(test: ast.expr) -> bool | None:
-    """The literal truth of a condition, or None when it is not a constant."""
+_COMPARE_OPS = {
+    ast.Eq: lambda left, right: left == right,
+    ast.NotEq: lambda left, right: left != right,
+    ast.Lt: lambda left, right: left < right,
+    ast.LtE: lambda left, right: left <= right,
+    ast.Gt: lambda left, right: left > right,
+    ast.GtE: lambda left, right: left >= right,
+    ast.Is: lambda left, right: left is right,
+    ast.IsNot: lambda left, right: left is not right,
+    ast.In: lambda left, right: left in right,
+    ast.NotIn: lambda left, right: left not in right,
+}
+_BIN_OPS = {
+    ast.Add: lambda left, right: left + right,
+    ast.Sub: lambda left, right: left - right,
+    ast.Mult: lambda left, right: left * right,
+    ast.FloorDiv: lambda left, right: left // right,
+    ast.Mod: lambda left, right: left % right,
+    ast.Div: lambda left, right: left / right,
+}
+
+
+def _constant_truth(test: ast.expr) -> bool | None:
+    """The truth of a constant expression, or None when it is not a constant.
+
+    This folds literal comparisons, boolean joins, integer arithmetic, `bool()`
+    and literal subscripts as well as plain literals, so `if 1 == 1: return`
+    and `if True and True: return` are known unconditional.
+    """
     if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
-        inner = _branch_truth(test.operand)
+        inner = _constant_truth(test.operand)
         return None if inner is None else not inner
     try:
         return bool(ast.literal_eval(test))
     except (ValueError, TypeError):
-        return None
+        pass
+    if isinstance(test, ast.BoolOp):
+        values = [_constant_truth(value) for value in test.values]
+        if isinstance(test.op, ast.And):
+            if any(value is False for value in values):
+                return False
+            return True if all(value is True for value in values) else None
+        if any(value is True for value in values):
+            return True
+        return False if all(value is False for value in values) else None
+    if isinstance(test, ast.Compare):
+        try:
+            left = ast.literal_eval(test.left)
+        except (ValueError, TypeError):
+            return None
+        result = True
+        for operator, right_node in zip(test.ops, test.comparators):
+            try:
+                right = ast.literal_eval(right_node)
+                operation = _COMPARE_OPS[type(operator)]
+            except (ValueError, TypeError, KeyError):
+                return None
+            try:
+                result = result and operation(left, right)
+            except TypeError:
+                return None
+            left = right
+        return result
+    if isinstance(test, ast.BinOp):
+        operation = _BIN_OPS.get(type(test.op))
+        if operation is None:
+            return None
+        try:
+            return bool(
+                operation(ast.literal_eval(test.left), ast.literal_eval(test.right))
+            )
+        except (ValueError, TypeError, ZeroDivisionError):
+            return None
+    if (
+        isinstance(test, ast.Call)
+        and isinstance(test.func, ast.Name)
+        and test.func.id == "bool"
+        and len(test.args) == 1
+        and not test.keywords
+    ):
+        return _constant_truth(test.args[0])
+    if isinstance(test, ast.Subscript):
+        try:
+            return bool(ast.literal_eval(test.value)[ast.literal_eval(test.slice)])
+        except (ValueError, TypeError, KeyError, IndexError):
+            return None
+    return None
+
+
+def _branch_truth(test: ast.expr) -> bool | None:
+    """The constant truth of a condition, or None when it is not constant."""
+    return _constant_truth(test)
 
 
 def _statically_false(test: ast.expr) -> bool:
     """True for a branch that cannot run: `if False`, `if 0`, `if not True`."""
     return _branch_truth(test) is False
+
+
+def _statically_nonempty(test: ast.expr) -> bool:
+    """True for a literal iterable with at least one element."""
+    try:
+        value = ast.literal_eval(test)
+    except (ValueError, TypeError):
+        return False
+    return (
+        isinstance(value, (str, bytes, list, tuple, dict, set, frozenset))
+        and bool(value)
+    )
 
 
 def _statically_empty(test: ast.expr) -> bool:
@@ -2116,6 +4886,601 @@ def _statically_empty(test: ast.expr) -> bool:
         isinstance(value, (str, bytes, list, tuple, dict, set, frozenset))
         and not value
     )
+
+
+EXIT_NAMES = frozenset({"skip", "fail", "xfail", "exit", "_exit"})
+
+
+def _is_exit_callable(node: ast.AST) -> bool:
+    """True for a value that is an exit function: `pytest.skip`, `getattr(...)`."""
+    if isinstance(node, ast.Attribute):
+        # `pytest.skip` and `sys.exit` are exits; `pytest.mark.skip` builds a
+        # mark and does not exit.
+        return node.attr in EXIT_NAMES and isinstance(node.value, ast.Name)
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "getattr"
+        and len(node.args) >= 2
+        and isinstance(node.args[1], ast.Constant)
+        and node.args[1].value in EXIT_NAMES
+    ):
+        return True
+    return False
+
+
+def _collect_exit_bindings(
+    block: list[ast.stmt], pairs: list[tuple[ast.AST, ast.AST]]
+) -> None:
+    """Collect (target, value) bindings from a block and its compound bodies."""
+    for statement in block:
+        if isinstance(statement, ast.Assign):
+            for target in statement.targets:
+                if isinstance(target, (ast.Tuple, ast.List)) and isinstance(
+                    statement.value, (ast.Tuple, ast.List)
+                ) and len(target.elts) == len(statement.value.elts):
+                    for inner_target, inner_value in zip(
+                        target.elts, statement.value.elts
+                    ):
+                        pairs.append((inner_target, inner_value))
+                else:
+                    pairs.append((target, statement.value))
+        elif isinstance(statement, ast.AnnAssign) and statement.value is not None:
+            pairs.append((statement.target, statement.value))
+        elif isinstance(statement, ast.ImportFrom):
+            for alias in statement.names:
+                if alias.name in EXIT_NAMES:
+                    # Represent an import as a synthetic binding.
+                    pairs.append(
+                        (
+                            ast.Name(id=alias.asname or alias.name, ctx=ast.Store()),
+                            ast.Name(id=alias.name, ctx=ast.Load()),
+                        )
+                    )
+        for node in ast.walk(statement):
+            if isinstance(node, ast.NamedExpr):
+                pairs.append((node.target, node.value))
+        if isinstance(statement, ast.If):
+            _collect_exit_bindings(statement.body, pairs)
+            _collect_exit_bindings(statement.orelse, pairs)
+        elif isinstance(statement, (ast.Try, *(() if not hasattr(ast, "TryStar") else (ast.TryStar,)))):
+            _collect_exit_bindings(statement.body, pairs)
+            for handler in statement.handlers:
+                _collect_exit_bindings(handler.body, pairs)
+            _collect_exit_bindings(statement.orelse, pairs)
+            _collect_exit_bindings(statement.finalbody, pairs)
+        elif isinstance(statement, (ast.With, ast.For, ast.While)):
+            _collect_exit_bindings(statement.body, pairs)
+            if isinstance(statement, (ast.For, ast.While)):
+                _collect_exit_bindings(statement.orelse, pairs)
+        elif isinstance(statement, ast.Match):
+            for case in statement.cases:
+                _collect_exit_bindings(case.body, pairs)
+
+
+def _target_names(target: ast.AST) -> list[str]:
+    if isinstance(target, ast.Name):
+        return [target.id]
+    if isinstance(target, (ast.Tuple, ast.List)):
+        names: list[str] = []
+        for element in target.elts:
+            names.extend(_target_names(element))
+        return names
+    return []
+
+
+def _exit_aliases(
+    block: list[ast.stmt], outer: frozenset[str] = frozenset()
+) -> frozenset[str]:
+    """The local names in this block that are bound to an exit function.
+
+    Bindings are followed transitively (`second = first`) and through compound
+    bodies, and a binding in a conditional or `try` body counts conservatively:
+    an alias that may be an exit is treated as one, which fails closed.
+    """
+    pairs: list[tuple[ast.AST, ast.AST]] = []
+    _collect_exit_bindings(block, pairs)
+    aliases = set(outer)
+    changed = True
+    while changed:
+        changed = False
+        for target, value in pairs:
+            is_exit = _is_exit_callable(value) or (
+                isinstance(value, ast.Name) and value.id in aliases
+            ) or (isinstance(value, ast.Name) and value.id in EXIT_NAMES)
+            if not is_exit:
+                continue
+            for name in _target_names(target):
+                if name not in aliases:
+                    aliases.add(name)
+                    changed = True
+    return frozenset(aliases)
+
+
+def _is_exit_statement(
+    node: ast.stmt, aliases: frozenset[str] = frozenset()
+) -> bool:
+    """True for a bare exit call, including through a local alias.
+
+    The call must be a whole expression statement in the block, not the value
+    of an `if` test or an argument, so only a top-level `pytest.skip`,
+    `pytest.fail`, `pytest.xfail`, `pytest.exit`, `sys.exit`, `os._exit`, a
+    local alias, a renamed import or a `getattr(pytest, "skip")` call ends it.
+    """
+    if not (isinstance(node, ast.Expr) and isinstance(node.value, ast.Call)):
+        return False
+    func = node.value.func
+    if isinstance(func, ast.NamedExpr):
+        func = func.value
+    if isinstance(func, ast.Attribute):
+        return func.attr in EXIT_NAMES
+    if isinstance(func, ast.Name):
+        return func.id in EXIT_NAMES or func.id in aliases
+    if isinstance(func, ast.Call):
+        return _is_exit_callable(func)
+    return False
+
+
+def _block_has_break(
+    block: list[ast.stmt], aliases: frozenset[str] = frozenset()
+) -> bool:
+    """True when this block can reach a `break` for the enclosing loop."""
+    local = _exit_aliases(block, aliases)
+    for statement in block:
+        if _statement_has_break(statement, local):
+            return True
+        if isinstance(statement, (ast.Return, ast.Raise, ast.Break, ast.Continue)):
+            return False
+        if _block_exits([statement], local):
+            return False
+    return False
+
+
+def _statement_has_break(
+    statement: ast.stmt, aliases: frozenset[str] = frozenset()
+) -> bool:
+    """True when this statement can reach a break for the enclosing loop.
+
+    A break under `if False` or `if 0` is dead, and a break inside a nested
+    loop belongs to that loop, except in its `else`, which belongs to the
+    enclosing loop.
+    """
+    if isinstance(statement, ast.Break):
+        return True
+    if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        return False
+    if isinstance(statement, ast.If):
+        truth = _branch_truth(statement.test)
+        if truth is False:
+            return _block_has_break(statement.orelse, aliases)
+        if truth is True:
+            return _block_has_break(statement.body, aliases)
+        return _block_has_break(statement.body, aliases) or _block_has_break(
+            statement.orelse, aliases
+        )
+    if isinstance(statement, (ast.For, ast.AsyncFor, ast.While)):
+        return _block_has_break(statement.orelse, aliases)
+    if isinstance(statement, (ast.With, ast.AsyncWith)):
+        return _block_has_break(statement.body, aliases)
+    if isinstance(
+        statement,
+        (ast.Try, *(() if not hasattr(ast, "TryStar") else (ast.TryStar,))),
+    ):
+        if _block_has_break(statement.body, aliases):
+            return True
+        if _block_returns(statement.body, aliases):
+            # A return is not an exception, so no handler runs.
+            return _block_has_break(statement.finalbody, aliases)
+        if _block_exits(statement.body, aliases):
+            # Only a handler that can catch the exit runs, and the `else` does
+            # not run because the body did not finish normally.
+            return any(
+                _block_has_break(handler.body, aliases)
+                for handler in statement.handlers
+                if _catches_base_exception(handler.type)
+            ) or _block_has_break(statement.finalbody, aliases)
+        if _block_has_break(statement.body, aliases):
+            return True
+        if _cannot_raise(statement.body):
+            # No handler can run; only the `else` and the final body do.
+            return (
+                _block_has_break(statement.orelse, aliases)
+                or _block_has_break(statement.finalbody, aliases)
+            )
+        return (
+            any(
+                _block_has_break(handler.body, aliases)
+                for handler in statement.handlers
+            )
+            or _block_has_break(statement.orelse, aliases)
+            or _block_has_break(statement.finalbody, aliases)
+        )
+    if isinstance(statement, ast.Match):
+        return any(
+            _block_has_break(case.body, aliases)
+            for case in statement.cases
+            if case.guard is None or _branch_truth(case.guard) is not False
+        )
+    return False
+
+
+def _loop_has_break(
+    loop: ast.While | ast.For | ast.AsyncFor,
+    aliases: frozenset[str] = frozenset(),
+) -> bool:
+    """True when this loop body can break out before its `else` runs."""
+    return _block_has_break(loop.body, aliases)
+
+
+def _block_returns(
+    block: list[ast.stmt], aliases: frozenset[str] = frozenset()
+) -> bool:
+    """True when this block cannot fall through except by a `return`."""
+    local = _exit_aliases(block, aliases)
+    for statement in block:
+        if isinstance(statement, ast.Return):
+            return True
+        if isinstance(statement, ast.If):
+            truth = _branch_truth(statement.test)
+            if truth is True and _block_returns(statement.body, local):
+                return True
+            if truth is False and _block_returns(statement.orelse, local):
+                return True
+            if (
+                truth is None
+                and _block_returns(statement.body, local)
+                and _block_returns(statement.orelse, local)
+            ):
+                return True
+        if isinstance(statement, ast.While):
+            if (
+                _branch_truth(statement.test) is True
+                and not _loop_has_break(statement, local)
+                and _block_returns(statement.body, local)
+            ):
+                return True
+            if (
+                statement.orelse
+                and _block_returns(statement.orelse, local)
+                and not _loop_has_break(statement, local)
+            ):
+                return True
+        if isinstance(statement, ast.For):
+            if _statically_empty(statement.iter):
+                if _block_returns(statement.orelse, local):
+                    return True
+            elif (
+                _statically_nonempty(statement.iter)
+                and not _loop_has_break(statement, local)
+                and _block_returns(statement.body, local)
+            ):
+                return True
+            if (
+                statement.orelse
+                and _block_returns(statement.orelse, local)
+                and not _loop_has_break(statement, local)
+            ):
+                return True
+        if isinstance(statement, ast.With):
+            if _block_returns(statement.body, local):
+                return True
+        if isinstance(statement, (ast.Try, *(() if not hasattr(ast, "TryStar") else (ast.TryStar,)))):
+            if statement.finalbody and _block_returns(statement.finalbody, local):
+                return True
+            if _block_returns(statement.body, local):
+                return True
+            if (
+                statement.orelse
+                and _block_returns(statement.orelse, local)
+                and (
+                    _cannot_raise(statement.body)
+                    or all(
+                        _block_returns(handler.body, local)
+                        for handler in statement.handlers
+                    )
+                )
+            ):
+                return True
+        if isinstance(statement, ast.Match) and statement.cases:
+            live = [
+                case
+                for case in statement.cases
+                if case.guard is None or _branch_truth(case.guard) is not False
+            ]
+            if live and all(_block_returns(case.body, local) for case in live):
+                return True
+    return False
+
+
+def _expression_exits(expression: ast.AST, aliases: frozenset[str]) -> bool:
+    """True when an expression calls an exit function when it is evaluated.
+
+    The body of a lambda does not run when the lambda object is created, so it
+    is skipped; its defaults and annotations do run.
+    """
+    if isinstance(expression, ast.Lambda):
+        return any(
+            _expression_exits(value, aliases)
+            for value in (
+                *expression.args.defaults,
+                *(default for default in expression.args.kw_defaults if default),
+                *(
+                    argument.annotation
+                    for argument in (
+                        *expression.args.posonlyargs,
+                        *expression.args.args,
+                        *expression.args.kwonlyargs,
+                        expression.args.vararg,
+                        expression.args.kwarg,
+                    )
+                    if argument is not None and argument.annotation is not None
+                ),
+            )
+        )
+    if isinstance(expression, ast.Call):
+        if _is_exit_callable(expression.func):
+            return True
+        if isinstance(expression.func, ast.Name) and expression.func.id in aliases:
+            return True
+    return any(
+        _expression_exits(child, aliases)
+        for child in ast.iter_child_nodes(expression)
+    )
+
+
+def _argument_expressions(arguments: ast.arguments) -> list[ast.AST]:
+    """The default values and annotations an `arguments` object evaluates."""
+    values: list[ast.AST] = list(arguments.defaults)
+    values.extend(
+        default for default in arguments.kw_defaults if default is not None
+    )
+    for argument in (
+        *arguments.posonlyargs,
+        *arguments.args,
+        *arguments.kwonlyargs,
+        arguments.vararg,
+        arguments.kwarg,
+    ):
+        if argument is not None and argument.annotation is not None:
+            values.append(argument.annotation)
+    return values
+
+
+def _statement_exit_expressions(statement: ast.stmt) -> list[ast.AST]:
+    """The expressions a statement evaluates whatever branch it takes.
+
+    A class body, a decorator, a default value, an annotation, a base class, an
+    assignment target, a `del` target and a match guard all run when the
+    statement is reached, so they are included. The body of a nested `def` or a
+    lambda, the body of an `if`/`for`/`while`/`with`/`try` branch, and an
+    assert's message do not run unconditionally and are handled separately or
+    not at all.
+    """
+    if isinstance(statement, ast.Expr):
+        return [statement.value]
+    if isinstance(statement, ast.Assign):
+        return [statement.value, *statement.targets]
+    if isinstance(statement, ast.AnnAssign):
+        values: list[ast.AST] = [statement.target, statement.annotation]
+        if statement.value is not None:
+            values.append(statement.value)
+        return values
+    if isinstance(statement, ast.AugAssign):
+        return [statement.value, statement.target]
+    if isinstance(statement, ast.Assert):
+        return [statement.test]
+    if isinstance(statement, (ast.If, ast.While)):
+        return [statement.test]
+    if isinstance(statement, (ast.For, ast.AsyncFor)):
+        return [statement.iter, statement.target]
+    if isinstance(statement, (ast.With, ast.AsyncWith)):
+        values = []
+        for item in statement.items:
+            values.append(item.context_expr)
+            if item.optional_vars is not None:
+                values.append(item.optional_vars)
+        return values
+    if isinstance(statement, ast.Return) and statement.value:
+        return [statement.value]
+    if isinstance(statement, ast.Raise) and statement.exc:
+        return [statement.exc]
+    if isinstance(statement, ast.Delete):
+        return list(statement.targets)
+    if isinstance(statement, ast.Match):
+        values = [statement.subject]
+        values.extend(
+            case.guard for case in statement.cases if case.guard is not None
+        )
+        return values
+    if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        values = [*statement.decorator_list, *_argument_expressions(statement.args)]
+        if statement.returns is not None:
+            values.append(statement.returns)
+        return values
+    if isinstance(statement, ast.ClassDef):
+        values = [*statement.decorator_list, *statement.bases]
+        values.extend(keyword.value for keyword in statement.keywords)
+        return values
+    return []
+
+
+_BASE_EXIT_EXCEPTIONS = frozenset({"BaseException"})
+
+
+def _catches_base_exception(node: ast.AST | None) -> bool:
+    """True when a handler type can catch a skip or fail.
+
+    `pytest.skip` and `pytest.fail` raise a `BaseException` subclass, so
+    `except Exception` and its subclasses do not catch them. Only a bare
+    handler or `BaseException` is a catcher. A named outcome exception
+    (`Skipped`, `Failed`, `Exit`, `OutcomeException`) is not assumed to match
+    the exit inside the `try`, because the matching class differs by exit and
+    `Exit` is an `Exception` subclass. An unknown name is assumed not to catch,
+    which reports a skipped test rather than accepting one.
+    """
+    if node is None:
+        return True
+    if isinstance(node, ast.Tuple):
+        return any(_catches_base_exception(element) for element in node.elts)
+    if isinstance(node, ast.Name):
+        return node.id in _BASE_EXIT_EXCEPTIONS
+    if isinstance(node, ast.Attribute):
+        return (
+            isinstance(node.value, ast.Name)
+            and node.value.id == "builtins"
+            and node.attr == "BaseException"
+        )
+    return False
+
+
+def _cannot_raise(block: list[ast.stmt]) -> bool:
+    """True when this block contains no statement that can raise in practice.
+
+    Only `pass`, an import, a literal assignment and a literal expression are
+    accepted. Anything else may raise, so a `try` body's exception path stays
+    open and its handlers decide whether the block can fall through.
+    """
+    if not block:
+        return False
+    for statement in block:
+        if isinstance(statement, (ast.Pass, ast.Global, ast.Nonlocal, ast.Import)):
+            continue
+        if isinstance(statement, ast.If):
+            truth = _branch_truth(statement.test)
+            if truth is False:
+                if not statement.orelse or _cannot_raise(statement.orelse):
+                    continue
+                return False
+            if truth is True and (
+                not statement.body or _cannot_raise(statement.body)
+            ):
+                continue
+            return False
+        if (
+            isinstance(statement, ast.Assign)
+            and _constant_truth(statement.value) is not None
+        ):
+            continue
+        if (
+            isinstance(statement, ast.AnnAssign)
+            and statement.value is not None
+            and _constant_truth(statement.value) is not None
+        ):
+            continue
+        if isinstance(statement, ast.Expr) and isinstance(
+            statement.value, ast.Constant
+        ):
+            continue
+        return False
+    return True
+
+
+def _block_exits(
+    block: list[ast.stmt], aliases: frozenset[str] = frozenset()
+) -> bool:
+    """True when this block cannot fall through to the statement after it.
+
+    A `return`, `raise` or exit call ends it. So does a compound statement whose
+    reachable path always exits: an `if` whose taken branch exits, a `while True`,
+    a `with`, a `try` (a return is not catchable; other exits are not caught by a
+    handler that cannot catch `BaseException`), an all-exiting `match`, or a
+    `for` over a statically empty literal. A conditional branch may not run, so
+    it never ends the enclosing block by itself.
+    """
+    local = _exit_aliases(block, aliases)
+    for statement in block:
+        if isinstance(statement, (ast.Return, ast.Raise, ast.Break, ast.Continue)) or _is_exit_statement(
+            statement, local
+        ):
+            return True
+        if any(
+            _expression_exits(expression, local)
+            for expression in _statement_exit_expressions(statement)
+        ):
+            return True
+        if isinstance(statement, ast.If):
+            truth = _branch_truth(statement.test)
+            if truth is True and _block_exits(statement.body, local):
+                return True
+            if truth is False and _block_exits(statement.orelse, local):
+                return True
+            if (
+                truth is None
+                and _block_exits(statement.body, local)
+                and _block_exits(statement.orelse, local)
+            ):
+                return True
+        if isinstance(statement, ast.While):
+            if (
+                _branch_truth(statement.test) is True
+                and not _loop_has_break(statement, local)
+                and _block_exits(statement.body, local)
+            ):
+                return True
+            if (
+                statement.orelse
+                and _block_exits(statement.orelse, local)
+                and not _loop_has_break(statement, local)
+            ):
+                return True
+        if isinstance(statement, ast.For):
+            if _statically_empty(statement.iter):
+                if _block_exits(statement.orelse, local):
+                    return True
+            elif (
+                _statically_nonempty(statement.iter)
+                and not _loop_has_break(statement, local)
+                and _block_exits(statement.body, local)
+            ):
+                return True
+            if (
+                statement.orelse
+                and _block_exits(statement.orelse, local)
+                and not _loop_has_break(statement, local)
+            ):
+                return True
+        if isinstance(statement, ast.With):
+            if _block_exits(statement.body, local):
+                return True
+        if isinstance(statement, ast.ClassDef):
+            if _block_exits(statement.body, local):
+                return True
+        if isinstance(statement, (ast.Try, *(() if not hasattr(ast, "TryStar") else (ast.TryStar,)))):
+            if statement.finalbody and _block_exits(statement.finalbody, local):
+                return True
+            if _block_returns(statement.body, local):
+                return True
+            catchers = [
+                handler
+                for handler in statement.handlers
+                if _catches_base_exception(handler.type)
+            ]
+            if _block_exits(statement.body, local):
+                if not catchers or all(
+                    _block_exits(handler.body, local) for handler in catchers
+                ):
+                    return True
+            elif (
+                statement.orelse
+                and _block_exits(statement.orelse, local)
+                and (
+                    _cannot_raise(statement.body)
+                    or all(
+                        _block_exits(handler.body, local)
+                        for handler in statement.handlers
+                    )
+                )
+            ):
+                return True
+        if isinstance(statement, ast.Match) and statement.cases:
+            live = [
+                case
+                for case in statement.cases
+                if case.guard is None or _branch_truth(case.guard) is not False
+            ]
+            if live and all(_block_exits(case.body, local) for case in live):
+                return True
+    return False
 
 
 def _child_blocks(node: ast.AST):
@@ -2132,42 +5497,59 @@ def _child_blocks(node: ast.AST):
             yield [value]
 
 
-def _walk_node(node: ast.AST):
+def _walk_node(
+    node: ast.AST,
+    definite_only: bool = False,
+    aliases: frozenset[str] = frozenset(),
+):
     """Yield one reachable node and everything it still runs."""
     if isinstance(node, NESTED_SCOPES):
         return
     if isinstance(node, ast.If):
         truth = _branch_truth(node.test)
         if truth is False:
-            yield from _walk_own(node.orelse)
+            yield from _walk_own(node.orelse, definite_only, aliases)
             return
         if truth is True:
-            yield from _walk_own(node.body)
+            yield from _walk_own(node.body, definite_only, aliases)
             return
     if isinstance(node, ast.While) and _statically_false(node.test):
-        yield from _walk_own(node.orelse)
+        yield from _walk_own(node.orelse, definite_only, aliases)
         return
     if isinstance(node, ast.For) and _statically_empty(node.iter):
-        yield from _walk_own(node.orelse)
+        yield from _walk_own(node.orelse, definite_only, aliases)
         return
     yield node
     for block in _child_blocks(node):
-        yield from _walk_own(block)
+        yield from _walk_own(block, definite_only, aliases)
 
 
-def _walk_own(nodes: ast.AST | list[ast.stmt]):
+def _walk_own(
+    nodes: ast.AST | list[ast.stmt],
+    definite_only: bool = False,
+    aliases: frozenset[str] = frozenset(),
+):
     """Walk the statements this scope can reach, not dead code or a nested scope.
 
     A guard body is only a guard on the path that runs. A `pytest.skip` inside
-    a nested `def`, a nested `class` or under `if False` never runs as part of
-    this function, so it cannot stand in for the zero guard. The same holds for
-    an assert after a `return` or `raise` in its own block and for the body of
-    a `while False` or a `for` over a statically empty literal.
+    a nested `def` body, a lambda body or under `if False` never runs as part of
+    this function, so it cannot stand in for the zero guard. A nested class
+    body, a decorator and a default value do run, but they are still not on the
+    test's own path, so they cannot be its guard. The same holds for an assert
+    after a `return`, `raise`, bare `pytest.skip`, `pytest.fail` or `sys.exit`
+    in its own block, after a statically true `if` whose body exits, and in the
+    body of a `while False` or a `for` over a statically empty literal.
     """
     block = list(nodes) if isinstance(nodes, list) else [nodes]
+    local = _exit_aliases(block, aliases)
     for node in block:
-        yield from _walk_node(node)
-        if isinstance(node, (ast.Return, ast.Raise)):
+        yield from _walk_node(node, definite_only, local)
+        if definite_only:
+            if isinstance(node, (ast.Return, ast.Raise)):
+                return
+        elif isinstance(node, (ast.Break, ast.Continue)):
+            return
+        elif _block_exits([node], local):
             return
 
 
@@ -2177,11 +5559,12 @@ def _has_zero_guard(function: ast.FunctionDef, loop: ast.For) -> bool:
     The counter must be incremented inside the citation loop, so a guard on a
     variable that is never updated always skips, and the guard must come after
     the loop so it can see the final count. A guard inside an unused nested
-    def, a nested class, or a dead `if False` branch does not count, and neither
-    does a skip that only runs inside one of them.
+    `def`, a class body, or a dead `if False` branch is not on the test's own
+    path and does not count, and neither does a skip that only runs inside one
+    of them.
     """
     loop_end = loop.end_lineno or loop.lineno
-    for node in _walk_own(function.body):
+    for node in _walk_own(function.body, definite_only=True):
         if not isinstance(node, ast.If) or not isinstance(node.test, ast.UnaryOp):
             continue
         if not isinstance(node.test.op, ast.Not):
@@ -2195,7 +5578,7 @@ def _has_zero_guard(function: ast.FunctionDef, loop: ast.For) -> bool:
             continue
         if not _incremented_in_loop(loop, name):
             continue
-        for inner in _walk_own(node.body):
+        for inner in _walk_own(node.body, definite_only=True):
             if isinstance(inner, (ast.Raise, ast.Assert)):
                 return True
             if (
@@ -2251,7 +5634,7 @@ def _final_assert_problems(
             f"loop, so a recorded problem can still exit green"
         ]
     problems: list[str] = []
-    for node in _walk_own(function.body):
+    for node in _walk_own(function.body, definite_only=True):
         if (
             isinstance(node, (ast.Return, ast.Raise))
             and loop_end < node.lineno < final.lineno
@@ -2346,6 +5729,14 @@ def test_docs_contract_guard_fails_closed():
         "guard and every remaining citation",
         zero_guard,
     ]
+    assert guard_problems(SUPPRESSING_EXIT_GUARD_SOURCE, "fixture.py") == [
+        "fixture.py:8: a citation is skipped without being counted or reported",
+        zero_guard,
+    ]
+    assert guard_problems(TRY_RAISE_GUARD_SOURCE, "fixture.py") == [
+        "fixture.py:11: a citation is skipped without being counted or reported",
+        zero_guard,
+    ]
 
     # pytest runs the last definition, so a clean decoy must not be allowed to
     # hide a fail-open real guard.
@@ -2400,14 +5791,88 @@ def test_docs_contract_guard_fails_closed():
 
 
 def _function_named(tree: ast.AST, name: str) -> ast.FunctionDef | None:
-    return next(
-        (
-            node
-            for node in ast.walk(tree)
-            if isinstance(node, ast.FunctionDef) and node.name == name
-        ),
-        None,
+    """The last module-level definition of `name`, or None.
+
+    Only a module-level def is the baseline. A def under `if False`,
+    `TYPE_CHECKING` or a `try` is refused conservatively: it may or may not bind
+    the module name, so the guard does not read its pins.
+    """
+    if not isinstance(tree, ast.Module):
+        return None
+    matches = [
+        node
+        for node in tree.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and node.name == name
+    ]
+    return matches[-1] if matches else None
+
+
+UNREADABLE_ROW_MARK = "<unreadable>"
+
+
+def _row_mark_hides(value: ast.AST, tree: ast.AST) -> str | None:
+    """The hiding mark on a row mark value, or None when it may run."""
+    mark, kind = _decorator_mark(value, tree)
+    if kind in ("skip", "xfail"):
+        return mark
+    if kind == "unreadable":
+        return UNREADABLE_ROW_MARK
+    return None
+
+
+def _row_param_call(node: ast.AST) -> bool:
+    """True for a `pytest.param(...)` or bare `param(...)` call."""
+    return isinstance(node, ast.Call) and (
+        (isinstance(node.func, ast.Attribute) and node.func.attr == "param")
+        or (isinstance(node.func, ast.Name) and node.func.id == "param")
     )
+
+
+def _param_row_mark(element: ast.expr, tree: ast.AST) -> str | None:
+    """The hiding mark on one `pytest.param(..., marks=...)` row, if any."""
+    if not _row_param_call(element):
+        return None
+    for keyword in element.keywords:
+        if keyword.arg is None:
+            # A `**` mapping can hide a `marks` key, so the row fails closed.
+            return UNREADABLE_ROW_MARK
+        if keyword.arg != "marks":
+            continue
+        values = (
+            keyword.value.elts
+            if isinstance(keyword.value, (ast.List, ast.Tuple))
+            else [keyword.value]
+        )
+        for value in values:
+            if isinstance(value, ast.Starred):
+                return UNREADABLE_ROW_MARK
+            hiding = _row_mark_hides(value, tree)
+            if hiding is not None:
+                return hiding
+    return None
+
+
+def _control_row_mark(tree: ast.AST) -> str | None:
+    """The hiding mark on a `param` row that could wrap the control Scenario."""
+    for node in ast.walk(tree):
+        hiding = _param_row_mark(node, tree)
+        if hiding is None:
+            continue
+        scenario = node.args[0] if node.args else None
+        if (
+            isinstance(scenario, ast.Call)
+            and isinstance(scenario.func, ast.Name)
+            and scenario.func.id == "Scenario"
+            and scenario.args
+            and isinstance(scenario.args[0], ast.Constant)
+            and scenario.args[0].value == "report-baseline-edge-four-object"
+        ):
+            return hiding
+        # A param row with a hiding mark over a name or call could be the
+        # control, so it fails closed.
+        return UNREADABLE_ROW_MARK
+    return None
 
 
 def _row_values(element: ast.expr) -> list[ast.expr] | None:
@@ -2424,7 +5889,7 @@ def _row_values(element: ast.expr) -> list[ast.expr] | None:
 
 
 def _parametrize_table(
-    function: ast.FunctionDef, path: str
+    function: ast.FunctionDef, path: str, tree: ast.AST
 ) -> tuple[list[str], list[tuple], list[str]] | None:
     """The argument names, literal rows and unreadable-row problems."""
     for decorator in function.decorator_list:
@@ -2453,6 +5918,24 @@ def _parametrize_table(
                     f"pytest.param, so it cannot be checked"
                 )
                 continue
+            hiding = _param_row_mark(element, tree)
+            if hiding is not None:
+                label = (
+                    values[0].value
+                    if values and isinstance(values[0], ast.Constant)
+                    else "a"
+                )
+                if hiding == UNREADABLE_ROW_MARK:
+                    problems.append(
+                        f"{path}: the {label!r} row in {BASELINE_ROWS} has a mark "
+                        f"that cannot be read statically, so its pin cannot be "
+                        f"verified"
+                    )
+                else:
+                    problems.append(
+                        f"{path}: the {label!r} row in {BASELINE_ROWS} is marked "
+                        f"with {hiding}, so its pin never runs"
+                    )
             try:
                 rows.append(tuple(ast.literal_eval(value) for value in values))
             except ValueError:
@@ -2510,6 +5993,7 @@ def _counts_read_key(node: ast.AST) -> str | None:
 
 def _asserted_keys(
     function: ast.FunctionDef | ast.AsyncFunctionDef,
+    aliases: frozenset[str] = frozenset(),
 ) -> set[str]:
     """Every string key read in a reachable assert, not a comment or a dead branch.
 
@@ -2518,7 +6002,7 @@ def _asserted_keys(
     anything. Both `facts["key"]` and `facts.get("key")` name the counter.
     """
     keys: set[str] = set()
-    for node in _walk_own(function.body):
+    for node in _walk_own(function.body, aliases=aliases):
         if not isinstance(node, ast.Assert):
             continue
         for child in ast.walk(node.test):
@@ -2530,6 +6014,7 @@ def _asserted_keys(
 
 def _asserted_int_values(
     function: ast.FunctionDef | ast.AsyncFunctionDef,
+    aliases: frozenset[str] = frozenset(),
 ) -> dict[str, set[int]]:
     """Every literal int a string key is compared to with `==` in a reachable assert.
 
@@ -2541,7 +6026,7 @@ def _asserted_int_values(
     split cannot be summed.
     """
     values: dict[str, set[int]] = {}
-    for node in _walk_own(function.body):
+    for node in _walk_own(function.body, aliases=aliases):
         if not isinstance(node, ast.Assert):
             continue
         compare = node.test
@@ -2649,16 +6134,23 @@ def _parametrized_over_scenarios(
 
 def _own_body_asserts(
     function: ast.FunctionDef | ast.AsyncFunctionDef,
+    aliases: frozenset[str] = frozenset(),
 ) -> list[ast.Assert]:
     """Asserts on the function's own reachable path, not a nested scope.
 
     This prunes nested scopes (`def`, `async def`, `class` and `lambda`), the
     `if` branch whose test is statically false, and the `else` of an `if` whose
-    test is statically true. A block ends at an unconditional `return` or
-    `raise`, so an assert after it is not on this path, and the body of
+    test is statically true. A block ends at an unconditional `return`, `raise`,
+    bare `pytest.skip`/`pytest.fail`/`pytest.xfail`/`pytest.exit`/`sys.exit`, or a
+    statically true `if` whose
+    body exits, so an assert after it is not on this path, and the body of
     `while False` or a statically empty `for` is not walked either.
     """
-    return [node for node in _walk_own(function.body) if isinstance(node, ast.Assert)]
+    return [
+        node
+        for node in _walk_own(function.body, aliases=aliases)
+        if isinstance(node, ast.Assert)
+    ]
 
 
 def _keys_in_assert(node: ast.Assert) -> set[str]:
@@ -2709,6 +6201,131 @@ def _pins_projection_rows(assert_node: ast.Assert) -> bool:
     return False
 
 
+def _call_chain(node: ast.AST) -> str:
+    """The dotted name of a call target, such as `sys.modules.update`."""
+    parts: list[str] = []
+    current: ast.AST = node
+    while isinstance(current, ast.Attribute):
+        parts.append(current.attr)
+        current = current.value
+    if isinstance(current, ast.Name):
+        parts.append(current.id)
+    return ".".join(reversed(parts))
+
+
+def _rebinding_problem(tree: ast.AST, name: str) -> ast.stmt | None:
+    """A module-level statement after the test definition that rebinds its name."""
+    definitions = [
+        node
+        for node in tree.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and node.name == name
+    ]
+    if not definitions:
+        return None
+    start_line = definitions[-1].end_lineno or definitions[-1].lineno
+
+    def mentions(statement: ast.stmt) -> bool:
+        stack: list[ast.AST] = [statement]
+        while stack:
+            node = stack.pop()
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if node.name == name:
+                    return True
+                # A later function may be called at import, so a body that names
+                # the test or reaches the module namespace fails closed.
+                if any(
+                    (isinstance(inner, ast.Name) and inner.id == name)
+                    or (
+                        isinstance(inner, ast.Constant)
+                        and isinstance(inner.value, str)
+                        and inner.value == name
+                    )
+                    or (isinstance(inner, ast.Attribute) and inner.attr == "modules")
+                    or (
+                        isinstance(inner, ast.Call)
+                        and _call_chain(inner.func)
+                        in (
+                            "globals",
+                            "locals",
+                            "vars",
+                            "sys.modules",
+                            "sys.modules.update",
+                            "exec",
+                            "eval",
+                        )
+                    )
+                    or (isinstance(inner, ast.Global) and name in inner.names)
+                    for inner in ast.walk(node)
+                ):
+                    return True
+                stack.extend(node.decorator_list)
+                stack.extend(node.args.defaults)
+                stack.extend(
+                    default
+                    for default in node.args.kw_defaults
+                    if default is not None
+                )
+                continue
+            if isinstance(node, ast.ClassDef):
+                if node.name == name:
+                    return True
+                # A class body runs at import, as do its decorators, bases and
+                # keywords.
+                stack.extend(node.decorator_list)
+                stack.extend(node.bases)
+                stack.extend(keyword.value for keyword in node.keywords)
+                stack.extend(node.body)
+                continue
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                if any(
+                    (alias.asname or alias.name.split(".")[0]) == name
+                    or alias.name == "*"
+                    for alias in node.names
+                ):
+                    return True
+                if isinstance(node, ast.ImportFrom) and node.module == "sys":
+                    if any(alias.name == "modules" for alias in node.names):
+                        return True
+            if isinstance(node, ast.Name) and node.id in (name, "modules"):
+                return True
+            if isinstance(node, ast.Attribute) and node.attr in (name, "modules"):
+                return True
+            if (
+                isinstance(node, ast.Constant)
+                and isinstance(node.value, str)
+                and node.value == name
+            ):
+                return True
+            if isinstance(node, (ast.MatchAs, ast.MatchStar)) and node.name == name:
+                return True
+            if isinstance(node, ast.ExceptHandler) and node.name == name:
+                return True
+            if isinstance(node, ast.Call) and any(
+                keyword.arg == name for keyword in node.keywords
+            ):
+                return True
+            if isinstance(node, ast.Call) and _call_chain(node.func) in (
+                "globals",
+                "locals",
+                "vars",
+                "sys.modules",
+                "sys.modules.update",
+                "exec",
+                "eval",
+            ):
+                return True
+            stack.extend(ast.iter_child_nodes(node))
+        return False
+
+    for statement in tree.body:
+        if statement.lineno <= start_line:
+            continue
+        if mentions(statement):
+            return statement
+    return None
+
+
 def _module_level_tests(tree: ast.AST) -> list[ast.FunctionDef | ast.AsyncFunctionDef]:
     """The module-level `test_` functions this guard recognizes.
 
@@ -2733,22 +6350,1157 @@ def _module_level_tests(tree: ast.AST) -> list[ast.FunctionDef | ast.AsyncFuncti
 
 
 SKIP_MARKS = frozenset({"skip", "skipif"})
+XFAIL_MARK = "xfail"
+OWNER_MARKS = SKIP_MARKS | {XFAIL_MARK}
 
 
-def _skip_mark(function: ast.FunctionDef | ast.AsyncFunctionDef) -> str | None:
-    """The skip marker on a test, when its body may never run.
+def _mark_name(node: ast.AST) -> str | None:
+    """The owner-hiding mark written in a decorator, pytestmark or marks value.
 
-    `@pytest.mark.skip`, `@pytest.mark.skipif(...)`, `@mark.skip` and a bare
-    `@skip` all withhold the body for the selected run, so such a test cannot
-    own the scenario row.
+    The result is the name as written, so `@skip` reports `skip` and
+    `@pytest.mark.skip` reports `pytest.mark.skip`, rather than forcing one
+    spelling on both.
     """
-    for decorator in function.decorator_list:
-        target = decorator.func if isinstance(decorator, ast.Call) else decorator
-        if isinstance(target, ast.Attribute) and target.attr in SKIP_MARKS:
-            return target.attr
-        if isinstance(target, ast.Name) and target.id in SKIP_MARKS:
-            return target.id
+    target = node.func if isinstance(node, ast.Call) else node
+    while isinstance(target, ast.Attribute) and target.attr == "with_args":
+        inner = target.value
+        target = inner.func if isinstance(inner, ast.Call) else inner
+    if isinstance(target, ast.Attribute) and target.attr in OWNER_MARKS:
+        return ast.unparse(target)
+    if isinstance(target, ast.Name) and target.id in OWNER_MARKS:
+        return target.id
     return None
+
+
+def _contains_name(node: ast.AST, name: str) -> bool:
+    """True when a statement binds or reads `name` outside a nested scope."""
+    if isinstance(
+        node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
+    ):
+        return False
+    stack = [node]
+    while stack:
+        current = stack.pop()
+        if current is not node and isinstance(
+            current, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
+        ):
+            continue
+        if isinstance(current, ast.Name) and current.id == name:
+            return True
+        stack.extend(ast.iter_child_nodes(current))
+    return False
+
+
+def _module_name_value(
+    tree: ast.AST, name: str, before: int | None = None
+) -> ast.expr | str | None:
+    """The plain top-level assignment to `name` above `before`, or "unreadable"."""
+    if not isinstance(tree, ast.Module):
+        return "unreadable"
+    value: ast.expr | None = None
+    unreadable = False
+    for statement in tree.body:
+        if before is not None and statement.lineno >= before:
+            continue
+        if isinstance(statement, ast.Assign):
+            for target in statement.targets:
+                if isinstance(target, ast.Name) and target.id == name:
+                    value = statement.value
+                    unreadable = False
+                elif _contains_name(target, name):
+                    unreadable = True
+        elif isinstance(statement, ast.AnnAssign):
+            if isinstance(statement.target, ast.Name) and statement.target.id == name:
+                if statement.value is not None:
+                    value = statement.value
+                    unreadable = False
+            elif _contains_name(statement.target, name):
+                unreadable = True
+        elif isinstance(statement, (ast.Import, ast.ImportFrom)):
+            if any(
+                (alias.asname or alias.name.split(".")[0]) == name
+                for alias in statement.names
+            ):
+                unreadable = True
+        elif _contains_name(statement, name):
+            unreadable = True
+    if unreadable:
+        return "unreadable"
+    return value
+
+
+def _has_with_args(node: ast.AST) -> bool:
+    """True when a mark expression is chained through `.with_args`."""
+    target = node.func if isinstance(node, ast.Call) else node
+    while isinstance(target, ast.Attribute):
+        if target.attr == "with_args":
+            return True
+        target = target.value
+    return False
+
+
+def _decorator_mark(
+    decorator: ast.AST, tree: ast.AST
+) -> tuple[str | None, str | None]:
+    """The hiding mark a decorator applies, its kind, or an unreadable flag."""
+    if (
+        isinstance(decorator, ast.Call)
+        and isinstance(decorator.func, ast.Name)
+        and decorator.func.id == "getattr"
+        and len(decorator.args) >= 2
+        and isinstance(decorator.args[1], ast.Constant)
+        and isinstance(decorator.args[1].value, str)
+        and decorator.args[1].value in OWNER_MARKS
+    ):
+        name = decorator.args[1].value
+        if name in ("skip", "xfail"):
+            return (f"pytest.mark.{name}", name)
+        if _has_with_args(decorator):
+            return (f"pytest.mark.{name}", "unreadable")
+        return (f"pytest.mark.{name}", "skip")
+    is_call = isinstance(decorator, ast.Call)
+    target = decorator.func if is_call else decorator
+    alias_call = is_call and isinstance(target, ast.Name)
+    extra_call = is_call and isinstance(target, ast.Call)
+    chained = _has_with_args(decorator)
+    while isinstance(target, ast.Attribute) and target.attr == "with_args":
+        inner = target.value
+        target = inner.func if isinstance(inner, ast.Call) else inner
+    if (
+        isinstance(target, ast.Call)
+        and isinstance(target.func, ast.Name)
+        and target.func.id == "getattr"
+        and len(target.args) >= 2
+        and isinstance(target.args[1], ast.Constant)
+        and isinstance(target.args[1].value, str)
+        and target.args[1].value in OWNER_MARKS
+    ):
+        name = target.args[1].value
+        if name in ("skip", "xfail"):
+            return (f"pytest.mark.{name}", name)
+        if _has_with_args(decorator):
+            return (f"pytest.mark.{name}", "unreadable")
+        node = decorator if isinstance(decorator, ast.Call) else target
+        return _mark_kind(node, f"pytest.mark.{name}")
+    mark = _mark_name(target)
+    if mark is not None:
+        if mark.split(".")[-1] == "skipif":
+            if chained or extra_call:
+                return (mark, "unreadable")
+            node = decorator if is_call else target
+            return _mark_kind(node, mark)
+        return _mark_kind(target, mark)
+    if isinstance(target, ast.Name):
+        if target.id == "parametrize":
+            bound = _module_name_value(tree, target.id, decorator.lineno)
+            if bound is None:
+                # A bare imported `parametrize` is the pytest decorator.
+                return (None, None)
+            if bound == "unreadable":
+                return (None, "unreadable")
+            resolved = _mark_name(bound)
+            if resolved is not None:
+                if resolved.split(".")[-1] == "skipif" and (
+                    alias_call or _has_with_args(bound)
+                ):
+                    return (resolved, "unreadable")
+                return _mark_kind(bound, resolved)
+            if isinstance(bound, ast.Attribute) and bound.attr == "parametrize":
+                return (None, None)
+            return (None, "unreadable")
+        value = _module_name_value(tree, target.id, decorator.lineno)
+        if value is None or value == "unreadable":
+            return (None, "unreadable")
+        mark = _mark_name(value)
+        if mark is not None:
+            if mark.split(".")[-1] == "skipif" and (
+                alias_call or chained or _has_with_args(value)
+            ):
+                return (mark, "unreadable")
+            return _mark_kind(value, mark)
+        if _mark_entry_is_pytest_mark(value):
+            return (None, None)
+        return (None, "unreadable")
+    if _mark_entry_is_pytest_mark(target):
+        return (None, None)
+    return (None, "unreadable")
+
+
+def _mark_kind(node: ast.AST, mark: str) -> tuple[str | None, str | None]:
+    """The hiding kind a resolved mark applies, if any."""
+    kind = mark.split(".")[-1]
+    if kind in ("skip", "xfail"):
+        return (mark, kind)
+    if kind == "skipif":
+        if isinstance(node, ast.Call) and any(
+            keyword.arg is None for keyword in node.keywords
+        ) or any(
+            isinstance(argument, ast.Starred)
+            for argument in (node.args if isinstance(node, ast.Call) else [])
+        ):
+            return (mark, "unreadable")
+        conditions = list(node.args) if isinstance(node, ast.Call) else []
+        if isinstance(node, ast.Call):
+            conditions.extend(
+                keyword.value
+                for keyword in node.keywords
+                if keyword.arg == "condition"
+            )
+        if not conditions:
+            return (mark, "skip")
+        if any(_branch_truth(condition) is True for condition in conditions):
+            return (mark, "skip")
+        return (mark, "skipif-unknown")
+    return (None, None)
+
+
+def _skip_mark(
+    function: ast.FunctionDef | ast.AsyncFunctionDef, tree: ast.AST
+) -> tuple[str | None, str | None]:
+    """The hiding mark on a test, when the test cannot own the row.
+
+    `@pytest.mark.skip` and a bare `@skip` always withhold the body, while a
+    `skipif` withholds it only when a condition is statically true. An `xfail`
+    hides a regression as an expected failure. A bare decorator name is looked
+    up in the module's plain assignments, so an alias such as the live
+    `full_set` is read as the mark it builds; an alias that cannot be resolved
+    is reported as unreadable. A mark passed through `parametrize(..., marks=...)`
+    is read conservatively even though current pytest rejects that keyword at
+    collection. The returned text is the mark as written, so `@skip` is not
+    reported as `pytest.mark.skip`.
+    """
+    unknown: tuple[str | None, str | None] = (None, None)
+    for decorator in function.decorator_list:
+        mark, kind = _decorator_mark(decorator, tree)
+        if kind in ("skip", "xfail", "unreadable"):
+            return (mark, kind)
+        if kind == "skipif-unknown":
+            unknown = (mark, kind)
+    for call in _parametrize_calls(function):
+        for keyword in call.keywords:
+            if keyword.arg != "marks":
+                continue
+            values = (
+                keyword.value.elts
+                if isinstance(keyword.value, (ast.List, ast.Tuple))
+                else [keyword.value]
+            )
+            for value in values:
+                mark = _mark_name(value)
+                if mark is not None:
+                    found = _mark_kind(value, mark)
+                    if found[1] in ("skip", "xfail", "unreadable"):
+                        return found
+                    unknown = found
+    return unknown
+
+
+def _mark_entry_is_pytest_mark(entry: ast.AST) -> bool:
+    """True for an unrelated `pytest.mark.x` or `mark.x` entry, not an alias."""
+    target = entry.func if isinstance(entry, ast.Call) else entry
+    if not isinstance(target, ast.Attribute):
+        return False
+    parts: list[str] = []
+    node: ast.AST = target
+    while isinstance(node, ast.Attribute):
+        parts.append(node.attr)
+        node = node.value
+    if not isinstance(node, ast.Name):
+        return False
+    parts.append(node.id)
+    parts.reverse()
+    if parts[:2] == ["pytest", "mark"]:
+        return len(parts) == 3
+    if parts[:1] == ["mark"]:
+        return len(parts) == 2
+    return False
+
+
+def _is_namespace_object(node: ast.AST) -> bool:
+    """True when an expression is a module namespace or its dict."""
+    if isinstance(node, ast.Call):
+        chain = _call_chain(node.func)
+        return chain in (
+            "globals",
+            "vars",
+            "locals",
+            "builtins.globals",
+            "builtins.vars",
+            "builtins.locals",
+        ) or chain.endswith((".f_globals", ".__globals__"))
+    if isinstance(node, ast.Attribute):
+        return node.attr in ("modules", "__dict__", "f_globals", "__globals__")
+    return False
+
+
+def _own_scope_nodes(function: ast.AST) -> list[ast.AST]:
+    """The nodes evaluated in the function's own scope, not a nested scope."""
+    block = function.body if isinstance(function.body, list) else [function.body]
+    nodes: list[ast.AST] = []
+    stack = list(block)
+    while stack:
+        node = stack.pop()
+        if isinstance(
+            node,
+            (
+                ast.FunctionDef,
+                ast.AsyncFunctionDef,
+                ast.ClassDef,
+                ast.Lambda,
+                ast.ListComp,
+                ast.SetComp,
+                ast.DictComp,
+                ast.GeneratorExp,
+            ),
+        ):
+            continue
+        nodes.append(node)
+        stack.extend(ast.iter_child_nodes(node))
+    return nodes
+
+
+def _nested_scope_mentions(function: ast.AST, name: str) -> bool:
+    """True when a nested def, class, lambda or comprehension mentions the name."""
+    for node in ast.walk(function):
+        if node is function:
+            continue
+        if isinstance(
+            node,
+            (
+                ast.FunctionDef,
+                ast.AsyncFunctionDef,
+                ast.ClassDef,
+                ast.Lambda,
+                ast.ListComp,
+                ast.SetComp,
+                ast.DictComp,
+                ast.GeneratorExp,
+            ),
+        ) and _expression_touches_name(node, name):
+            return True
+    return False
+
+
+def _nested_global_mentions(function: ast.AST, name: str) -> bool:
+    """True when a nested function or class declares `global <name>`."""
+    for node in ast.walk(function):
+        if node is function:
+            continue
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            if any(
+                isinstance(inner, ast.Global) and name in inner.names
+                for inner in ast.walk(node)
+            ):
+                return True
+    return False
+
+
+def _function_touches_module_name(function: ast.AST, name: str) -> bool:
+    """True when a module-level function can read or write a module global.
+
+    A local binding in the function's own scope shadows the module name, so it
+    is not a module write. A store in a nested def, class or comprehension does
+    not shadow the function's own read, so that read still reaches the module.
+    """
+    nodes = _own_scope_nodes(function)
+    if any(
+        isinstance(node, ast.Global) and name in node.names for node in nodes
+    ):
+        return True
+    for node in nodes:
+        if isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Store):
+            if _is_namespace_object(node.value):
+                key = _static_string_key(node.slice)
+                if key == name or key is None:
+                    return True
+        if (
+            isinstance(node, ast.Attribute)
+            and node.attr == name
+            and isinstance(node.ctx, ast.Store)
+            and _is_namespace_object(node.value)
+        ):
+            return True
+    if _nested_global_mentions(function, name):
+        return True
+    assigned = any(
+        isinstance(node, ast.Name)
+        and node.id == name
+        and isinstance(node.ctx, ast.Store)
+        for node in nodes
+    )
+    if assigned:
+        return False
+    return any(
+        isinstance(node, ast.Name) and node.id == name for node in nodes
+    ) or _nested_scope_mentions(function, name)
+
+
+def _expression_touches_name(node: ast.AST, name: str) -> bool:
+    """True when an expression mentions the name, as a read or a string key."""
+    return any(
+        (isinstance(inner, ast.Name) and inner.id == name)
+        or (isinstance(inner, ast.Constant) and inner.value == name)
+        for inner in ast.walk(node)
+    )
+
+
+def _argument_nodes(arguments: ast.arguments) -> list[ast.AST]:
+    values: list[ast.AST] = [*arguments.defaults]
+    values.extend(
+        default for default in arguments.kw_defaults if default is not None
+    )
+    for argument in (
+        *arguments.posonlyargs,
+        *arguments.args,
+        *arguments.kwonlyargs,
+        arguments.vararg,
+        arguments.kwarg,
+    ):
+        if argument is not None and argument.annotation is not None:
+            values.append(argument.annotation)
+    return values
+
+
+def _function_header_touches_name(function: ast.AST, name: str) -> bool:
+    """True when a function's decorators, defaults or annotations mention the name."""
+    nodes: list[ast.AST] = []
+    nodes.extend(getattr(function, "decorator_list", ()))
+    nodes.extend(_argument_nodes(function.args))
+    returns = getattr(function, "returns", None)
+    if returns is not None:
+        nodes.append(returns)
+    return any(_expression_touches_name(node, name) for node in nodes)
+
+
+def _class_touches_module_name(node: ast.ClassDef, name: str) -> bool:
+    """True when a class statement or its executed body can reach the module name."""
+    for expression in (
+        *node.decorator_list,
+        *node.bases,
+        *(keyword.value for keyword in node.keywords),
+    ):
+        if _expression_touches_name(expression, name):
+            return True
+    return _block_touches_module_name(node.body, name)
+
+
+def _plain_local_binding(statement: ast.stmt, name: str) -> ast.expr | None:
+    """The value of a plain class-local binding of the name, or None."""
+    if isinstance(statement, ast.Assign):
+        if any(
+            isinstance(target, ast.Name) and target.id == name
+            for target in statement.targets
+        ):
+            return statement.value
+    if (
+        isinstance(statement, ast.AnnAssign)
+        and isinstance(statement.target, ast.Name)
+        and statement.target.id == name
+    ):
+        return statement.value
+    return None
+
+
+def _namespace_read_touches_name(node: ast.AST, name: str) -> bool:
+    """True when a statement reads the name out of the module namespace."""
+    for inner in ast.walk(node):
+        if (
+            isinstance(inner, ast.Subscript)
+            and isinstance(inner.ctx, ast.Load)
+            and _is_namespace_object(inner.value)
+        ):
+            if _static_string_key(inner.slice) == name:
+                return True
+        if (
+            isinstance(inner, ast.Call)
+            and isinstance(inner.func, ast.Attribute)
+            and inner.func.attr in ("get", "__getitem__")
+            and _is_namespace_object(inner.func.value)
+            and any(
+                isinstance(argument, ast.Constant) and argument.value == name
+                for argument in inner.args
+            )
+        ):
+            return True
+    return False
+
+
+def _nested_scope_touches_name(node: ast.AST, name: str) -> bool:
+    """True when a lambda or a comprehension in the statement reads the name.
+
+    A class body's local name is not visible in a nested scope, so these read
+    the module global even after a class-local binding.
+    """
+    for inner in ast.walk(node):
+        if isinstance(
+            inner,
+            (ast.Lambda, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp),
+        ) and _expression_touches_name(inner, name):
+            return True
+    return False
+
+
+def _namespace_store_touches_name(node: ast.AST, name: str) -> bool:
+    """True when a statement stores the name on the module namespace."""
+    for inner in ast.walk(node):
+        if isinstance(inner, ast.Subscript) and isinstance(inner.ctx, ast.Store):
+            if _is_namespace_object(inner.value):
+                key = _static_string_key(inner.slice)
+                if key == name or key is None:
+                    return True
+        if (
+            isinstance(inner, ast.Attribute)
+            and inner.attr == name
+            and isinstance(inner.ctx, ast.Store)
+        ):
+            return True
+    return False
+
+
+def _deletes_name(statement: ast.stmt, name: str) -> bool:
+    if not isinstance(statement, ast.Delete):
+        return False
+    return any(name in _target_names(target) for target in statement.targets)
+
+
+def _block_touches_module_name(block: list[ast.stmt], name: str) -> bool:
+    """True when a class-body block can read or write the module name.
+
+    A class-local binding is visible only to later plain statements in the same
+    body. Comprehensions, lambdas, methods and nested classes skip the class
+    scope, so they still read the module, and a `del` removes the local name.
+    """
+    local = False
+    for statement in block:
+        if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if _function_header_touches_name(statement, name) or (
+                _function_touches_module_name(statement, name)
+            ):
+                return True
+            continue
+        if isinstance(statement, ast.ClassDef):
+            if _class_touches_module_name(statement, name):
+                return True
+            continue
+        if _nested_scope_touches_name(statement, name):
+            return True
+        if _namespace_read_touches_name(statement, name):
+            return True
+        if _namespace_store_touches_name(statement, name):
+            return True
+        if _deletes_name(statement, name):
+            if not local:
+                return True
+            local = False
+            continue
+        if local and isinstance(
+            statement,
+            (
+                ast.If,
+                ast.Try,
+                *(() if not hasattr(ast, "TryStar") else (ast.TryStar,)),
+                ast.With,
+                ast.AsyncWith,
+                ast.For,
+                ast.AsyncFor,
+                ast.While,
+                ast.Match,
+            ),
+        ) and _expression_touches_name(statement, name):
+            # A nested def, class or `del` inside a compound statement still
+            # reaches the module; reject it rather than model the reachability.
+            return True
+        value = _plain_local_binding(statement, name)
+        if value is not None:
+            if not local and _expression_touches_name(value, name):
+                return True
+            local = True
+            continue
+        if (
+            isinstance(statement, ast.AugAssign)
+            and isinstance(statement.target, ast.Name)
+            and statement.target.id == name
+        ):
+            if not local:
+                return True
+            continue
+        if any(
+            isinstance(inner, ast.Global) and name in inner.names
+            for inner in ast.walk(statement)
+        ):
+            return True
+        if _expression_touches_name(statement, name) and not local:
+            return True
+    return False
+
+
+def _contains_pytestmark_store(
+    node: ast.AST, test_names: frozenset[str] = frozenset()
+) -> bool:
+    """True when a module-level statement binds `pytestmark` in a non-plain way."""
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        return _function_header_touches_name(node, "pytestmark") or (
+            _function_touches_module_name(node, "pytestmark")
+        )
+    if isinstance(node, ast.ClassDef):
+        return _class_touches_module_name(node, "pytestmark")
+    if isinstance(node, ast.Lambda):
+        return _function_header_touches_name(node, "pytestmark") or (
+            _function_touches_module_name(node, "pytestmark")
+        )
+    stack = [node]
+    while stack:
+        current = stack.pop()
+        if current is not node and isinstance(current, ast.Lambda):
+            if _function_touches_module_name(current, "pytestmark"):
+                return True
+            continue
+        if current is not node and isinstance(
+            current, (ast.FunctionDef, ast.AsyncFunctionDef)
+        ):
+            if _function_touches_module_name(current, "pytestmark"):
+                return True
+            continue
+        if current is not node and isinstance(current, ast.ClassDef):
+            if _class_touches_module_name(current, "pytestmark"):
+                return True
+            continue
+        if (
+            isinstance(current, ast.Name)
+            and current.id == "pytestmark"
+            and isinstance(current.ctx, ast.Store)
+        ):
+            return True
+        if (
+            isinstance(current, ast.NamedExpr)
+            and isinstance(current.target, ast.Name)
+            and current.target.id == "pytestmark"
+        ):
+            return True
+        if isinstance(current, ast.Subscript) and isinstance(current.ctx, ast.Store):
+            key = _static_string_key(current.slice)
+            if key is not None:
+                if key == "pytestmark":
+                    return True
+            elif not isinstance(current.slice, ast.Constant):
+                return True
+        if (
+            isinstance(current, ast.Attribute)
+            and current.attr == "pytestmark"
+            and isinstance(current.ctx, ast.Store)
+        ):
+            if not (
+                isinstance(current.value, ast.Name)
+                and current.value.id in test_names
+            ):
+                return True
+        if (
+            isinstance(current, (ast.MatchAs, ast.MatchStar))
+            and current.name == "pytestmark"
+        ):
+            return True
+        stack.extend(ast.iter_child_nodes(current))
+    return False
+
+
+def _contains_pytestmark_load(
+    node: ast.AST, test_names: frozenset[str] = frozenset()
+) -> bool:
+    """True when a module-level statement reads `pytestmark` outside a scope."""
+    if _namespace_read_touches_name(node, "pytestmark"):
+        return True
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        return _function_header_touches_name(node, "pytestmark") or (
+            _function_touches_module_name(node, "pytestmark")
+        )
+    if isinstance(node, ast.ClassDef):
+        return _class_touches_module_name(node, "pytestmark")
+    if isinstance(node, ast.Lambda):
+        return _function_header_touches_name(node, "pytestmark") or (
+            _function_touches_module_name(node, "pytestmark")
+        )
+    stack = [node]
+    while stack:
+        current = stack.pop()
+        if current is not node and isinstance(current, ast.Lambda):
+            if _function_touches_module_name(current, "pytestmark"):
+                return True
+            continue
+        if current is not node and isinstance(
+            current, (ast.FunctionDef, ast.AsyncFunctionDef)
+        ):
+            if _function_touches_module_name(current, "pytestmark"):
+                return True
+            continue
+        if current is not node and isinstance(current, ast.ClassDef):
+            if _class_touches_module_name(current, "pytestmark"):
+                return True
+            continue
+        if (
+            isinstance(current, ast.Name)
+            and current.id == "pytestmark"
+            and isinstance(current.ctx, ast.Load)
+        ):
+            return True
+        if (
+            isinstance(current, ast.Attribute)
+            and current.attr == "pytestmark"
+            and isinstance(current.ctx, ast.Load)
+        ):
+            if not (
+                isinstance(current.value, ast.Name)
+                and current.value.id in test_names
+            ):
+                return True
+        stack.extend(ast.iter_child_nodes(current))
+    return False
+
+
+def _literal_pytestmark_injection(tree: ast.AST) -> bool:
+    """True when a literal call injects a module `pytestmark`."""
+    for statement in tree.body:
+        if _namespace_read_touches_name(statement, "pytestmark"):
+            return True
+        for node in ast.walk(statement):
+            if not isinstance(node, ast.Call):
+                continue
+            if (
+                isinstance(node.func, ast.Name)
+                and node.func.id in ("setattr", "getattr")
+                and len(node.args) >= 2
+                and _static_string_key(node.args[1]) == "pytestmark"
+            ):
+                return True
+            if (
+                isinstance(node.func, ast.Attribute)
+                and node.func.attr in ("__setattr__", "__delattr__")
+                and len(node.args) >= 2
+                and _static_string_key(node.args[1]) == "pytestmark"
+            ):
+                return True
+            if isinstance(node.func, ast.Attribute) and node.func.attr in (
+                "update",
+                "setdefault",
+                "__setitem__",
+            ):
+                if any(keyword.arg == "pytestmark" for keyword in node.keywords):
+                    return True
+                for keyword in node.keywords:
+                    if keyword.arg is None and isinstance(keyword.value, ast.Dict):
+                        if any(
+                            _static_string_key(key) == "pytestmark"
+                            for key in keyword.value.keys
+                        ):
+                            return True
+                for argument in node.args:
+                    if isinstance(argument, ast.Dict) and any(
+                        _static_string_key(key) == "pytestmark"
+                        for key in argument.keys
+                    ):
+                        return True
+                    if _static_string_key(argument) == "pytestmark":
+                        return True
+            if isinstance(node.func, ast.Name) and node.func.id in ("exec", "eval"):
+                for argument in node.args:
+                    if (
+                        isinstance(argument, ast.Constant)
+                        and isinstance(argument.value, str)
+                        and "pytestmark" in argument.value
+                    ):
+                        return True
+    return False
+
+
+def _module_pytestmark_mark(tree: ast.AST) -> tuple[str, str] | None:
+    """The owner-hiding mark a module-level `pytestmark` applies, if any.
+
+    The last plain assignment to `pytestmark` wins, as it does at runtime. A
+    direct mark, a list or a tuple is read. A `skip` skips the module and an
+    `xfail` makes a failing pin an expected failure, so neither can prove
+    ownership. A `skipif` hides the tests only when its condition is statically
+    true; a statically false one is ignored. A binding that is not a plain
+    top-level assignment (an `if` or `try` body, tuple unpacking, an import, a
+    walrus, a `for` target, a subscript or an augmented assignment) is reported
+    as unreadable, as is an entry that is not a `pytest.mark.x` mark or cannot
+    be read statically, so the guard fails closed instead of assuming the
+    module runs.
+    """
+    if not isinstance(tree, ast.Module):
+        return None
+    if _literal_pytestmark_injection(tree):
+        return ("pytestmark", "unreadable")
+    test_names = frozenset(test.name for test in _module_level_tests(tree))
+    value: ast.expr | None = None
+    unreadable = False
+    for statement in tree.body:
+        if isinstance(statement, ast.Assign):
+            for target in statement.targets:
+                if isinstance(target, ast.Name) and target.id == "pytestmark":
+                    value = statement.value
+                    unreadable = False
+                elif _contains_pytestmark_store(target, test_names):
+                    unreadable = True
+            if _contains_pytestmark_store(statement.value, test_names):
+                unreadable = True
+            continue
+        if isinstance(statement, ast.AnnAssign):
+            if (
+                isinstance(statement.target, ast.Name)
+                and statement.target.id == "pytestmark"
+            ):
+                if statement.value is not None:
+                    value = statement.value
+                    unreadable = False
+            elif _contains_pytestmark_store(statement.target, test_names):
+                unreadable = True
+            if statement.value is not None and _contains_pytestmark_store(
+                statement.value, test_names
+            ):
+                unreadable = True
+            continue
+        if isinstance(statement, (ast.Import, ast.ImportFrom)):
+            if any(
+                (alias.asname or alias.name.split(".")[0]) == "pytestmark"
+                for alias in statement.names
+            ):
+                unreadable = True
+            continue
+        if _contains_pytestmark_store(statement, test_names):
+            unreadable = True
+    if _block_exits(tree.body):
+        return ("pytest.skip", "skip")
+    if any(
+        _contains_pytestmark_load(statement, test_names)
+        for statement in tree.body
+    ):
+        # A later `.append`, `.extend`, item assignment or read can change or
+        # use the binding, so the final value is not knowable statically.
+        unreadable = True
+    if unreadable:
+        return ("pytestmark", "unreadable")
+    if value is None:
+        return None
+    entries = value.elts if isinstance(value, (ast.List, ast.Tuple)) else [value]
+    for entry in entries:
+        mark = _mark_name(entry)
+        if mark is None:
+            if isinstance(entry, ast.Constant):
+                continue
+            if _mark_entry_is_pytest_mark(entry):
+                continue
+            return ("pytestmark", "unreadable")
+        kind = mark.split(".")[-1]
+        if kind in ("skip", "xfail"):
+            return (mark, kind)
+        if kind == "skipif":
+            if _has_with_args(entry):
+                return (mark, "unreadable")
+            if isinstance(entry, ast.Call) and (
+                any(keyword.arg is None for keyword in entry.keywords)
+                or any(isinstance(argument, ast.Starred) for argument in entry.args)
+            ):
+                return (mark, "unreadable")
+            conditions = list(entry.args) if isinstance(entry, ast.Call) else []
+            if isinstance(entry, ast.Call):
+                conditions.extend(
+                    keyword.value
+                    for keyword in entry.keywords
+                    if keyword.arg == "condition"
+                )
+            # A skipif with no condition is unconditional, and several
+            # conditions skip when any is true.
+            if not conditions:
+                return (mark, "skip")
+            if any(_branch_truth(condition) is True for condition in conditions):
+                return (mark, "skip")
+            # A false or unknown condition may still run, as the live Linux-only
+            # scale module does, so it does not hide the owner.
+            continue
+    return None
+
+
+def _static_string_key(node: ast.AST) -> str | None:
+    """The literal string a subscript key evaluates to, or None."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left = _static_string_key(node.left)
+        right = _static_string_key(node.right)
+        if left is not None and right is not None:
+            return left + right
+    return None
+
+
+def _binds_target(
+    target: ast.AST, name: str, test_names: frozenset[str] = frozenset()
+) -> bool:
+    """True when an assignment target binds `name` on the module namespace.
+
+    Any attribute store of the flag is treated as a module write, whatever
+    object it names, so an expression-built module handle cannot hide it. A
+    store on a test function is left to the rebinding scan, which reports it.
+    """
+    if isinstance(target, ast.Name):
+        return target.id == name
+    if isinstance(target, (ast.Tuple, ast.List)):
+        return any(
+            _binds_target(element, name, test_names) for element in target.elts
+        )
+    if isinstance(target, ast.Starred):
+        return _binds_target(target.value, name, test_names)
+    if isinstance(target, ast.Attribute):
+        if target.attr != name:
+            return False
+        if isinstance(target.value, ast.Name) and target.value.id in test_names:
+            return False
+        return True
+    if isinstance(target, ast.Subscript):
+        key = _static_string_key(target.slice)
+        if key is not None:
+            return key == name
+        if isinstance(target.slice, ast.Constant):
+            return False
+        return _is_namespace_object(target.value)
+    return False
+
+
+def _dynamic_namespace_write(
+    node: ast.Call, name: str, test_names: frozenset[str] = frozenset()
+) -> bool:
+    """True when a call can write `name` into the module namespace."""
+    chain = _call_chain(node.func)
+    if isinstance(node.func, ast.Attribute) and node.func.attr in (
+        "update",
+        "setdefault",
+        "__setitem__",
+    ):
+        if any(keyword.arg == name for keyword in node.keywords):
+            return True
+        for argument in node.args:
+            if isinstance(argument, ast.Dict) and any(
+                _static_string_key(key) == name for key in argument.keys
+            ):
+                return True
+            if _static_string_key(argument) == name:
+                return True
+    if (
+        chain in ("setattr", "delattr")
+        or (
+            isinstance(node.func, ast.Attribute)
+            and node.func.attr in ("__setattr__", "__delattr__")
+        )
+    ) and len(node.args) >= 2:
+        if _static_string_key(node.args[1]) != name:
+            return False
+        if isinstance(node.args[0], ast.Name) and node.args[0].id in test_names:
+            return False
+        return True
+    if chain in ("exec", "eval"):
+        for argument in node.args:
+            if not (
+                isinstance(argument, ast.Constant)
+                and isinstance(argument.value, str)
+            ):
+                return True
+            if name in argument.value:
+                return True
+        return False
+    return any(keyword.arg == name for keyword in node.keywords)
+
+
+def _base_exception_rebound(tree: ast.AST) -> bool:
+    """True when a module-level statement rebinds the BaseException name."""
+    if not isinstance(tree, ast.Module):
+        return False
+    for statement in tree.body:
+        for node in ast.walk(statement):
+            if (
+                isinstance(node, ast.Name)
+                and node.id == "BaseException"
+                and isinstance(node.ctx, ast.Store)
+            ):
+                return True
+            if isinstance(
+                node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+            ) and node.name == "BaseException":
+                return True
+            if isinstance(node, (ast.Import, ast.ImportFrom)) and any(
+                (alias.asname or alias.name.split(".")[0]) == "BaseException"
+                for alias in node.names
+            ):
+                return True
+    return False
+
+
+def _module_name_other_binding(
+    tree: ast.Module, name: str, plain_targets: set[int]
+) -> bool:
+    """True when a module-level statement binds `name` in a form this reads.
+
+    A plain top-level assignment is read by the caller. An import, a nested
+    block, a tuple or subscript target, a walrus, `del`, a class or function
+    body that reaches the namespace, or a dynamic write (`globals`, `locals`,
+    `vars`, `sys.modules`, `.update`, `setattr`, `exec`, `eval`) can set the
+    name in a way this guard cannot follow, so it fails closed.
+    """
+
+    test_names = frozenset(test.name for test in _module_level_tests(tree))
+
+    def binds(statement: ast.stmt) -> bool:
+        stack: list[ast.AST] = [statement]
+        while stack:
+            node = stack.pop()
+            if isinstance(node, ast.Lambda):
+                if _function_touches_module_name(node, name) or any(
+                    isinstance(inner, ast.Call)
+                    and _dynamic_namespace_write(inner, name, test_names)
+                    for inner in ast.walk(node)
+                ):
+                    return True
+                continue
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if node.name == name:
+                    return True
+                if _function_touches_module_name(node, name) or any(
+                    isinstance(inner, ast.Call)
+                    and _dynamic_namespace_write(inner, name, test_names)
+                    for inner in ast.walk(node)
+                ):
+                    return True
+                stack.extend(node.decorator_list)
+                stack.extend(node.args.defaults)
+                stack.extend(
+                    default
+                    for default in node.args.kw_defaults
+                    if default is not None
+                )
+                continue
+            if isinstance(node, ast.ClassDef):
+                if node.name == name:
+                    return True
+                stack.extend(node.decorator_list)
+                stack.extend(node.bases)
+                stack.extend(keyword.value for keyword in node.keywords)
+                stack.extend(node.body)
+                continue
+            if isinstance(node, ast.Assign):
+                for target in node.targets:
+                    if id(target) not in plain_targets and _binds_target(
+                        target, name, test_names
+                    ):
+                        return True
+                stack.append(node.value)
+                continue
+            if isinstance(node, ast.AnnAssign):
+                if id(node.target) not in plain_targets and _binds_target(
+                    node.target, name, test_names
+                ):
+                    return True
+                if node.value is not None:
+                    stack.append(node.value)
+                continue
+            if isinstance(node, ast.AugAssign):
+                if _binds_target(node.target, name, test_names):
+                    return True
+                stack.append(node.value)
+                continue
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                if any(
+                    (alias.asname or alias.name.split(".")[0]) == name
+                    for alias in node.names
+                ):
+                    return True
+                continue
+            if isinstance(node, ast.Call) and _dynamic_namespace_write(
+                node, name, test_names
+            ):
+                return True
+            if isinstance(node, ast.NamedExpr) and _binds_target(
+                node.target, name, test_names
+            ):
+                return True
+            if isinstance(node, ast.Delete) and any(
+                _binds_target(target, name, test_names)
+                for target in node.targets
+            ):
+                return True
+            if isinstance(node, (ast.MatchAs, ast.MatchStar)) and node.name == name:
+                return True
+            if isinstance(node, ast.ExceptHandler) and node.name == name:
+                return True
+            if isinstance(node, ast.Subscript) and isinstance(
+                node.slice, ast.Constant
+            ):
+                if node.slice.value == name and isinstance(node.ctx, ast.Store):
+                    return True
+            stack.extend(ast.iter_child_nodes(node))
+        return False
+
+    return any(binds(statement) for statement in tree.body)
+
+
+def _module_disabled_problem(path: str, tree: ast.AST) -> str | None:
+    """A module-level `__test__` binding that stops pytest collecting the module.
+
+    Pytest skips a module when `__test__` is any falsy value, so a literal `0`,
+    `None`, `""`, `()` or `not True` disables it just as `False` does. A binding
+    that is not a plain top-level assignment, or a value that cannot be read
+    statically, fails closed: collection may be off and no pin can be verified.
+    """
+    if not isinstance(tree, ast.Module):
+        return None
+    plain_targets: set[int] = set()
+    values: list[ast.expr] = []
+    for statement in tree.body:
+        if isinstance(statement, ast.Assign):
+            for target in statement.targets:
+                if isinstance(target, ast.Name) and target.id == "__test__":
+                    plain_targets.add(id(target))
+                    values.append(statement.value)
+        elif (
+            isinstance(statement, ast.AnnAssign)
+            and isinstance(statement.target, ast.Name)
+            and statement.target.id == "__test__"
+            and statement.value is not None
+        ):
+            plain_targets.add(id(statement.target))
+            values.append(statement.value)
+    if values and _constant_truth(values[-1]) is False:
+        return (
+            f"{path}: the module sets __test__ to a false value, so pytest "
+            f"collects nothing and no pins can be verified"
+        )
+    if _module_name_other_binding(tree, "__test__", plain_targets) or (
+        values and _constant_truth(values[-1]) is None
+    ):
+        return (
+            f"{path}: the module-level __test__ flag cannot be read statically, "
+            f"so pytest may collect nothing and no pins can be verified"
+        )
+    return None
+
+
+def _module_mark_problem(path: str, tree: ast.AST) -> str | None:
+    """The pin problem a module-level hiding mark creates, if any."""
+    mark = _module_pytestmark_mark(tree)
+    if mark is None:
+        return None
+    name, kind = mark
+    if kind == "unreadable":
+        return (
+            f"{path}: the module-level pytestmark cannot be read statically, so "
+            f"no collected test can be shown to own projection_rows"
+        )
+    if kind == "xfail":
+        return (
+            f"{path}: the module is marked expected to fail by a module-level "
+            f"{name}, so an expected failure hides a regression and no collected "
+            f"test can own projection_rows"
+        )
+    return (
+        f"{path}: the module is skipped by a module-level {name}, so no collected "
+        f"test can own projection_rows"
+    )
 
 
 def _pins_projection_calls(assert_node: ast.Assert, allow_literal: bool) -> bool:
@@ -2802,18 +7554,31 @@ def _projection_owners(tree: ast.AST) -> list[ast.FunctionDef | ast.AsyncFunctio
     so they are not owners.
     """
     owners: list[ast.FunctionDef | ast.AsyncFunctionDef] = []
+    aliases = _exit_aliases(tree.body) if isinstance(tree, ast.Module) else frozenset()
     for node in _module_level_tests(tree):
         bound = _parametrized_over_scenarios(node)
         if any(
             _pins_projection_calls(assert_node, bound)
-            for assert_node in _own_body_asserts(node)
+            for assert_node in _own_body_asserts(node, aliases)
         ):
             owners.append(node)
     return owners
 
 
-def _scenario_named(tree: ast.AST, name: str) -> ast.Call | None:
-    """The `Scenario("<name>", ...)` call, if it exists."""
+def _constant_text(node: ast.AST) -> str | None:
+    """The string a literal or a placeholder-free f-string evaluates to."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.JoinedStr) and all(
+        isinstance(value, ast.Constant) for value in node.values
+    ):
+        return "".join(str(value.value) for value in node.values)
+    return None
+
+
+def _scenario_calls(tree: ast.AST, name: str) -> list[ast.Call]:
+    """Every `Scenario("<name>", ...)` call in the module."""
+    calls: list[ast.Call] = []
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
             continue
@@ -2822,9 +7587,10 @@ def _scenario_named(tree: ast.AST, name: str) -> ast.Call | None:
         if not node.args:
             continue
         first = node.args[0]
-        if isinstance(first, ast.Constant) and first.value == name:
-            return node
-    return None
+        text = _constant_text(first)
+        if text == name:
+            calls.append(node)
+    return calls
 
 
 def pin_problems(
@@ -2848,9 +7614,50 @@ def pin_problems(
     """
     problems: list[str] = []
     scale_tree = ast.parse(scale_source, filename=scale_path)
+    if _base_exception_rebound(scale_tree):
+        return [
+            f"{scale_path}: BaseException is rebound, so an except BaseException "
+            f"cannot be trusted to catch a skip"
+        ]
+    scale_aliases = _exit_aliases(scale_tree.body)
+    scale_disabled = _module_disabled_problem(scale_path, scale_tree)
+    if scale_disabled is not None:
+        return [scale_disabled]
+    scale_mark_problem = _module_mark_problem(scale_path, scale_tree)
+    if scale_mark_problem is not None:
+        return [scale_mark_problem]
     function = _function_named(scale_tree, BASELINE_ROWS)
     if function is None:
         return [f"{scale_path}: no {BASELINE_ROWS} to guard"]
+    if isinstance(function, ast.AsyncFunctionDef):
+        return [
+            f"{scale_path}: {BASELINE_ROWS} is async, so pytest cannot run it "
+            f"without an async plugin and its pins cannot be verified"
+        ]
+    scale_mark, scale_kind = _skip_mark(function, scale_tree)
+    if scale_kind == "unreadable":
+        return [
+            f"{scale_path}: {BASELINE_ROWS} has a mark that cannot be read "
+            f"statically, so its pins cannot be verified"
+        ]
+    if scale_kind in ("skip", "xfail"):
+        if scale_kind == "xfail":
+            consequence = (
+                "an expected failure hides a regression and cannot pin the read total"
+            )
+        else:
+            consequence = "it may never run and cannot pin the read total"
+        return [
+            f"{scale_path}: {BASELINE_ROWS} is marked with {scale_mark}, so "
+            f"{consequence}"
+        ]
+
+    scale_rebind = _rebinding_problem(scale_tree, BASELINE_ROWS)
+    if scale_rebind is not None:
+        return [
+            f"{scale_path}: {BASELINE_ROWS} is rebound, deleted or marked after its "
+            f"definition, so its pins cannot be verified"
+        ]
 
     parametrize_calls = _parametrize_calls(function)
     if len(parametrize_calls) > 1:
@@ -2860,7 +7667,7 @@ def pin_problems(
             f"table is never checked"
         )
 
-    table = _parametrize_table(function, scale_path)
+    table = _parametrize_table(function, scale_path, scale_tree)
     if table is None:
         problems.append(
             f"{scale_path}: {BASELINE_ROWS} has no readable parametrize table"
@@ -2876,7 +7683,7 @@ def pin_problems(
         if "output_bytes" in argnames:
             bytes_index = argnames.index("output_bytes")
             variant_index = argnames.index("variant") if "variant" in argnames else 0
-            tables_keys = _asserted_keys(function)
+            tables_keys = _asserted_keys(function, scale_aliases)
             by_bytes: dict[int, list[tuple[str, tuple]]] = {}
             for row in rows:
                 if len(row) <= bytes_index:
@@ -2923,8 +7730,8 @@ def pin_problems(
                             f"so the digests are never compared"
                         )
 
-    keys = _asserted_keys(function)
-    values = _asserted_int_values(function)
+    keys = _asserted_keys(function, scale_aliases)
+    values = _asserted_int_values(function, scale_aliases)
     read_split = {"target_reads", "baseline_reads"}
     if "read_member_manifest" not in keys:
         problems.append(
@@ -2994,6 +7801,23 @@ def pin_problems(
     decomposition_tree = ast.parse(
         decomposition_source, filename=decomposition_path
     )
+    if _base_exception_rebound(decomposition_tree):
+        problems.append(
+            f"{decomposition_path}: BaseException is rebound, so an except "
+            f"BaseException cannot be trusted to catch a skip"
+        )
+        return problems
+    decomposition_aliases = _exit_aliases(decomposition_tree.body)
+    decomposition_disabled = _module_disabled_problem(
+        decomposition_path, decomposition_tree
+    )
+    if decomposition_disabled is not None:
+        problems.append(decomposition_disabled)
+        return problems
+    module_mark_problem = _module_mark_problem(decomposition_path, decomposition_tree)
+    if module_mark_problem is not None:
+        problems.append(module_mark_problem)
+        return problems
     owners = _projection_owners(decomposition_tree)
     if not owners:
         problems.append(
@@ -3002,15 +7826,36 @@ def pin_problems(
             f"projection_rows"
         )
     for owner in owners:
-        skip_mark = _skip_mark(owner)
-        if skip_mark is not None:
+        if _rebinding_problem(decomposition_tree, owner.name) is not None:
             problems.append(
-                f"{decomposition_path}: {owner.name} is decorated with "
-                f"pytest.mark.{skip_mark}, so it may never run and cannot own "
-                f"projection_rows"
+                f"{decomposition_path}: {owner.name} is rebound, deleted or marked "
+                f"after its definition, so its pins cannot be verified"
             )
             continue
-        if not any(_pins_projection_rows(node) for node in _own_body_asserts(owner)):
+        skip_mark, skip_kind = _skip_mark(owner, decomposition_tree)
+        if skip_kind == "unreadable":
+            problems.append(
+                f"{decomposition_path}: {owner.name} has a mark that cannot be read "
+                f"statically, so it may not run and cannot own projection_rows"
+            )
+            continue
+        if skip_kind is not None:
+            if skip_kind == "xfail":
+                consequence = (
+                    "an expected failure hides a regression and cannot own "
+                    "projection_rows"
+                )
+            else:
+                consequence = "it may never run and cannot own projection_rows"
+            problems.append(
+                f"{decomposition_path}: {owner.name} is marked with "
+                f"{skip_mark}, so {consequence}"
+            )
+            continue
+        if not any(
+            _pins_projection_rows(node)
+            for node in _own_body_asserts(owner, decomposition_aliases)
+        ):
             problems.append(
                 f"{decomposition_path}: {owner.name} pins projection_calls but not "
                 f"projection_rows; a second test cannot lend its key"
@@ -3022,7 +7867,13 @@ def pin_problems(
                 f"SCENARIOS, so the control row never runs in the owner"
             )
 
-    control = _scenario_named(decomposition_tree, "report-baseline-edge-four-object")
+    controls = _scenario_calls(decomposition_tree, "report-baseline-edge-four-object")
+    if len(controls) > 1:
+        problems.append(
+            f"{decomposition_path}: more than one report-baseline-edge-four-object "
+            f"scenario, so the guard cannot tell which row runs"
+        )
+    control = controls[0] if controls else None
     if control is None:
         problems.append(
             f"{decomposition_path}: no report-baseline-edge-four-object scenario, "
@@ -3037,6 +7888,17 @@ def pin_problems(
                 pinned = ast.literal_eval(rows_value) is not None
             except ValueError:
                 pinned = False
+        control_mark = _control_row_mark(decomposition_tree)
+        if control_mark == UNREADABLE_ROW_MARK:
+            problems.append(
+                f"{decomposition_path}: a control-row param mark cannot be read "
+                f"statically, so the row pin cannot be verified"
+            )
+        elif control_mark is not None:
+            problems.append(
+                f"{decomposition_path}: the four-object control row is marked with "
+                f"{control_mark}, so its row pin never runs"
+            )
         if not pinned:
             problems.append(
                 f"{decomposition_path}: the four-object control does not set a "
@@ -3497,10 +8359,1063 @@ def test_pin_tables_distinguish_their_cases():
             "decomposition_fixture.py",
         )
         assert skipped_owner == [
-            f"decomposition_fixture.py: test_rows is decorated with "
+            f"decomposition_fixture.py: test_rows is marked with "
             f"pytest.mark.{mark}, so it may never run and cannot own "
             f"projection_rows"
         ]
+
+    # A bare `@skip` is the same skip, and the report repeats the decorator as
+    # written instead of inventing a `pytest.mark.` prefix.
+    bare_skip_owner = pin_problems(
+        VALID_SCALE_SOURCE,
+        "scale_fixture.py",
+        OWNER_BARE_SKIP_SOURCE,
+        "decomposition_fixture.py",
+    )
+    assert bare_skip_owner == [
+        "decomposition_fixture.py: test_rows is marked with skip, so it may "
+        "never run and cannot own projection_rows"
+    ]
+
+    # An xfail is not an owner in either form: run=False never runs the body,
+    # and the plain form turns a failing pin into an expected failure.
+    for source in (OWNER_XFAIL_SOURCE, OWNER_XFAIL_RUN_FALSE_SOURCE):
+        xfail_owner = pin_problems(
+            VALID_SCALE_SOURCE,
+            "scale_fixture.py",
+            source,
+            "decomposition_fixture.py",
+        )
+        assert xfail_owner == [
+            "decomposition_fixture.py: test_rows is marked with "
+            "pytest.mark.xfail, so an expected failure hides a regression and "
+            "cannot own projection_rows"
+        ]
+
+    owner_param_alias = pin_problems(
+        VALID_SCALE_SOURCE,
+        "scale_fixture.py",
+        OWNER_PARAMETRIZE_ALIAS_SOURCE,
+        "decomposition_fixture.py",
+    )
+    assert owner_param_alias == [
+        "decomposition_fixture.py: test_rows is marked with pytest.mark.skip, so "
+        "it may never run and cannot own projection_rows"
+    ]
+    scale_param_alias = pin_problems(
+        SCALE_PARAMETRIZE_ALIAS_SOURCE,
+        "scale_fixture.py",
+        VALID_DECOMPOSITION_SOURCE,
+        "decomposition_fixture.py",
+    )
+    assert scale_param_alias == [
+        "scale_fixture.py: test_full_set_baseline_250_rows is marked with "
+        "pytest.mark.skip, so it may never run and cannot pin the read total"
+    ]
+    getattr_xfail = pin_problems(
+        VALID_SCALE_SOURCE,
+        "scale_fixture.py",
+        OWNER_GETATTR_XFAIL_SOURCE,
+        "decomposition_fixture.py",
+    )
+    assert getattr_xfail == [
+        "decomposition_fixture.py: test_rows is marked with pytest.mark.xfail, so "
+        "an expected failure hides a regression and cannot own projection_rows"
+    ]
+
+    # `parametrize(marks=...)` is rejected by current pytest at collection; the
+    # guard reads it conservatively anyway, so the owner is never accepted
+    # through a mark it cannot see.
+    parametrize_skip_owner = pin_problems(
+        VALID_SCALE_SOURCE,
+        "scale_fixture.py",
+        OWNER_PARAMETRIZE_SKIP_SOURCE,
+        "decomposition_fixture.py",
+    )
+    assert parametrize_skip_owner == [
+        "decomposition_fixture.py: test_rows is marked with "
+        "pytest.mark.skip, so it may never run and cannot own projection_rows"
+    ]
+
+    # A module-level `pytestmark` skip applies to every test, so no collected
+    # test can own the row. The report names the skipped module rather than a
+    # missing assert in one function.
+    for source in (OWNER_MODULE_SKIP_SOURCE, OWNER_MODULE_SKIP_LIST_SOURCE):
+        module_skip_owner = pin_problems(
+            VALID_SCALE_SOURCE,
+            "scale_fixture.py",
+            source,
+            "decomposition_fixture.py",
+        )
+        assert module_skip_owner == [
+            "decomposition_fixture.py: the module is skipped by a module-level "
+            "pytest.mark.skip, so no collected test can own projection_rows"
+        ]
+
+    for source in (
+        OWNER_MODULE_CLASS_SKIP_SOURCE,
+        OWNER_MODULE_DEFAULT_SKIP_SOURCE,
+        OWNER_MODULE_DEL_TARGET_SKIP_SOURCE,
+    ):
+        module_exit_owner = pin_problems(
+            VALID_SCALE_SOURCE,
+            "scale_fixture.py",
+            source,
+            "decomposition_fixture.py",
+        )
+        assert module_exit_owner == [
+            "decomposition_fixture.py: the module is skipped by a module-level "
+            "pytest.skip, so no collected test can own projection_rows"
+        ]
+    disabled_scale = pin_problems(
+        SCALE_MODULE_TEST_FALSE_SOURCE,
+        "scale_fixture.py",
+        VALID_DECOMPOSITION_SOURCE,
+        "decomposition_fixture.py",
+    )
+    assert disabled_scale == [
+        "scale_fixture.py: the module sets __test__ to a false value, so pytest "
+        "collects nothing and no pins can be verified"
+    ]
+    for source in (
+        SCALE_CLASS_SLICE_THEN_LOCAL_SOURCE,
+        SCALE_LAMBDA_APPEND_SOURCE,
+        SCALE_CLASS_LOCAL_LISTCOMP_SOURCE,
+        SCALE_CLASS_LOCAL_IF_DEF_SOURCE,
+        SCALE_HELPER_COMP_STORE_SOURCE,
+        SCALE_PYTESTMARK_GLOBALS_ITEM_APPEND_SOURCE,
+        SCALE_MODULE_IF_CLASS_APPEND_SOURCE,
+        SCALE_HELPER_LOCAL_NESTED_GLOBAL_SOURCE,
+        SCALE_PYTESTMARK_WALRUS_ASSIGN_SOURCE,
+        SCALE_PYTESTMARK_SETATTR_CONCAT_SOURCE,
+    ):
+        scale_mark_mutation = pin_problems(
+            source,
+            "scale_fixture.py",
+            VALID_DECOMPOSITION_SOURCE,
+            "decomposition_fixture.py",
+        )
+        assert scale_mark_mutation == [
+            "scale_fixture.py: the module-level pytestmark cannot be read "
+            "statically, so no collected test can be shown to own projection_rows"
+        ]
+    scale_class_append = pin_problems(
+        SCALE_CLASS_APPEND_PYTESTMARK_SOURCE,
+        "scale_fixture.py",
+        VALID_DECOMPOSITION_SOURCE,
+        "decomposition_fixture.py",
+    )
+    assert scale_class_append == [
+        "scale_fixture.py: the module-level pytestmark cannot be read statically, "
+        "so no collected test can be shown to own projection_rows"
+    ]
+    scale_helper_globals = pin_problems(
+        SCALE_HELPER_GLOBALS_TEST_SOURCE,
+        "scale_fixture.py",
+        VALID_DECOMPOSITION_SOURCE,
+        "decomposition_fixture.py",
+    )
+    assert scale_helper_globals == [
+        "scale_fixture.py: the module-level __test__ flag cannot be read "
+        "statically, so pytest may collect nothing and no pins can be verified"
+    ]
+    scale_break_accept = pin_problems(
+        SCALE_TRY_BREAK_ACCEPT_SOURCE,
+        "scale_fixture.py",
+        VALID_DECOMPOSITION_SOURCE,
+        "decomposition_fixture.py",
+    )
+    assert scale_break_accept == []
+    scale_setdefault = pin_problems(
+        SCALE_PYTESTMARK_SETDEFAULT_SOURCE,
+        "scale_fixture.py",
+        VALID_DECOMPOSITION_SOURCE,
+        "decomposition_fixture.py",
+    )
+    assert scale_setdefault == [
+        "scale_fixture.py: the module-level pytestmark cannot be read statically, "
+        "so no collected test can be shown to own projection_rows"
+    ]
+    disabled_scale_import = pin_problems(
+        SCALE_IMPORTLIB_AS_SOURCE,
+        "scale_fixture.py",
+        VALID_DECOMPOSITION_SOURCE,
+        "decomposition_fixture.py",
+    )
+    assert disabled_scale_import == [
+        "scale_fixture.py: the module-level __test__ flag cannot be read "
+        "statically, so pytest may collect nothing and no pins can be verified"
+    ]
+    disabled_scale_handle = pin_problems(
+        SCALE_MODULE_HANDLE_ATTR_SOURCE,
+        "scale_fixture.py",
+        VALID_DECOMPOSITION_SOURCE,
+        "decomposition_fixture.py",
+    )
+    assert disabled_scale_handle == [
+        "scale_fixture.py: the module-level __test__ flag cannot be read "
+        "statically, so pytest may collect nothing and no pins can be verified"
+    ]
+    disabled_scale_zero = pin_problems(
+        SCALE_MODULE_TEST_ZERO_SOURCE,
+        "scale_fixture.py",
+        VALID_DECOMPOSITION_SOURCE,
+        "decomposition_fixture.py",
+    )
+    assert disabled_scale_zero == [
+        "scale_fixture.py: the module sets __test__ to a false value, so pytest "
+        "collects nothing and no pins can be verified"
+    ]
+    duplicate_control = pin_problems(
+        VALID_SCALE_SOURCE,
+        "scale_fixture.py",
+        OWNER_CONTROL_DUPLICATE_SOURCE,
+        "decomposition_fixture.py",
+    )
+    assert duplicate_control == [
+        "decomposition_fixture.py: more than one "
+        "report-baseline-edge-four-object scenario, so the guard cannot tell "
+        "which row runs"
+    ]
+    for source in (
+        OWNER_SETATTR_PYTESTMARK_SOURCE,
+        OWNER_UPDATE_PYTESTMARK_SOURCE,
+        OWNER_EXEC_PYTESTMARK_SOURCE,
+        OWNER_MODULE_HANDLE_PYTESTMARK_SOURCE,
+        OWNER_IMPORTLIB_ALIAS_HANDLE_SOURCE,
+        OWNER_IF_HANDLE_PYTESTMARK_SOURCE,
+        OWNER_HELPER_GLOBAL_PYTESTMARK_SOURCE,
+        OWNER_PYTESTMARK_SETDEFAULT_SOURCE,
+        OWNER_PYTESTMARK_SETITEM_SOURCE,
+        OWNER_PYTESTMARK_UPDATE_SPLAT_SOURCE,
+        OWNER_PYTESTMARK_HANDLE_SETDEFAULT_SOURCE,
+        OWNER_PYTESTMARK_GETATTR_APPEND_SOURCE,
+        OWNER_HELPER_GLOBAL_PYTESTMARK_ASSIGN_SOURCE,
+        OWNER_CLASS_GLOBAL_PYTESTMARK_SOURCE,
+        OWNER_CLASS_APPEND_PYTESTMARK_SOURCE,
+        OWNER_CLASS_EXTEND_PYTESTMARK_SOURCE,
+        OWNER_CLASS_SUBSCRIPT_PYTESTMARK_SOURCE,
+        OWNER_CLASS_SLICE_PYTESTMARK_SOURCE,
+        OWNER_HELPER_GLOBALS_PYTESTMARK_SOURCE,
+        OWNER_PYTESTMARK_GLOBALS_ITEM_APPEND_SOURCE,
+        OWNER_PYTESTMARK_GLOBALS_GET_APPEND_SOURCE,
+        OWNER_PYTESTMARK_GLOBALS_CONCAT_APPEND_SOURCE,
+        OWNER_PYTESTMARK_VARS_ITEM_APPEND_SOURCE,
+        OWNER_CLASS_LOCAL_GLOBALS_ITEM_APPEND_SOURCE,
+        OWNER_MODULE_IF_CLASS_APPEND_SOURCE,
+        OWNER_MODULE_IF_HELPER_APPEND_SOURCE,
+        OWNER_MODULE_TRY_HELPER_APPEND_SOURCE,
+        OWNER_HELPER_LOCAL_NESTED_GLOBAL_SOURCE,
+        OWNER_PYTESTMARK_WALRUS_ASSIGN_SOURCE,
+        OWNER_PYTESTMARK_WALRUS_COMP_SOURCE,
+        OWNER_PYTESTMARK_WALRUS_DEFAULT_SOURCE,
+        OWNER_PYTESTMARK_WALRUS_DECORATOR_SOURCE,
+        OWNER_PYTESTMARK_DEFAULT_APPEND_SOURCE,
+        OWNER_PYTESTMARK_DECORATOR_APPEND_SOURCE,
+        OWNER_PYTESTMARK_MATCH_CAPTURE_SOURCE,
+        OWNER_PYTESTMARK_MATCH_STAR_SOURCE,
+        OWNER_PYTESTMARK_SETATTR_CONCAT_SOURCE,
+        OWNER_PYTESTMARK_TYPE_SETATTR_SOURCE,
+        OWNER_CLASS_SLICE_THEN_LOCAL_SOURCE,
+        OWNER_CLASS_APPEND_THEN_LOCAL_SOURCE,
+        OWNER_CLASS_AUGASSIGN_SOURCE,
+        OWNER_CLASS_SELF_THEN_APPEND_SOURCE,
+        OWNER_CLASS_BASE_EXPR_SOURCE,
+        OWNER_CLASS_DECORATOR_EXPR_SOURCE,
+        OWNER_CLASS_NESTED_APPEND_SOURCE,
+        OWNER_METHOD_DEFAULT_APPEND_SOURCE,
+        OWNER_LAMBDA_APPEND_SOURCE,
+        OWNER_CLASS_METHOD_CALLED_APPEND_SOURCE,
+        OWNER_CLASS_LOCAL_LISTCOMP_SOURCE,
+        OWNER_CLASS_LOCAL_GENEXP_SOURCE,
+        OWNER_CLASS_LOCAL_LAMBDA_SOURCE,
+        OWNER_CLASS_LOCAL_METHOD_SOURCE,
+        OWNER_CLASS_LOCAL_NESTED_CLASS_SOURCE,
+        OWNER_CLASS_LOCAL_DEL_APPEND_SOURCE,
+        OWNER_CLASS_LOCAL_IF_DEF_SOURCE,
+        OWNER_CLASS_LOCAL_TRY_DEF_SOURCE,
+        OWNER_CLASS_LOCAL_IF_CLASS_SOURCE,
+        OWNER_CLASS_LOCAL_IF_DEL_SOURCE,
+        OWNER_CLASS_DEL_TUPLE_SOURCE,
+        OWNER_CLASS_DEL_LIST_SOURCE,
+        OWNER_HELPER_COMP_STORE_SOURCE,
+        OWNER_HELPER_NESTED_DEF_STORE_SOURCE,
+        OWNER_HELPER_NESTED_CLASS_STORE_SOURCE,
+    ):
+        injected_mark = pin_problems(
+            VALID_SCALE_SOURCE,
+            "scale_fixture.py",
+            source,
+            "decomposition_fixture.py",
+        )
+        assert injected_mark == [
+            "decomposition_fixture.py: the module-level pytestmark cannot be read "
+            "statically, so no collected test can be shown to own projection_rows"
+        ]
+    control_row_mark = pin_problems(
+        VALID_SCALE_SOURCE,
+        "scale_fixture.py",
+        OWNER_CONTROL_ROW_SKIP_SOURCE,
+        "decomposition_fixture.py",
+    )
+    assert control_row_mark == [
+        "decomposition_fixture.py: the four-object control row is marked with "
+        "pytest.mark.skip, so its row pin never runs"
+    ]
+
+    nested_scale = pin_problems(
+        SCALE_NESTED_DEF_SOURCE,
+        "scale_fixture.py",
+        VALID_DECOMPOSITION_SOURCE,
+        "decomposition_fixture.py",
+    )
+    assert nested_scale == [
+        "scale_fixture.py: no test_full_set_baseline_250_rows to guard"
+    ]
+    nested_rebind = pin_problems(
+        SCALE_NESTED_DEF_REBIND_SOURCE,
+        "scale_fixture.py",
+        VALID_DECOMPOSITION_SOURCE,
+        "decomposition_fixture.py",
+    )
+    assert nested_rebind == [
+        "scale_fixture.py: test_full_set_baseline_250_rows is rebound, deleted "
+        "or marked after its definition, so its pins cannot be verified"
+    ]
+    async_scale = pin_problems(
+        SCALE_ASYNC_DEF_SOURCE,
+        "scale_fixture.py",
+        VALID_DECOMPOSITION_SOURCE,
+        "decomposition_fixture.py",
+    )
+    assert async_scale == [
+        "scale_fixture.py: test_full_set_baseline_250_rows is async, so pytest "
+        "cannot run it without an async plugin and its pins cannot be verified"
+    ]
+    for source in (
+        SCALE_REBOUND_SKIP_SOURCE,
+        SCALE_FOR_TARGET_SOURCE,
+        SCALE_GLOBAL_DEL_SOURCE,
+        SCALE_SYSMODULES_ATTR_SOURCE,
+        SCALE_NAMESPACE_HANDLE_SOURCE,
+    ):
+        rebound_scale = pin_problems(
+            source,
+            "scale_fixture.py",
+            VALID_DECOMPOSITION_SOURCE,
+            "decomposition_fixture.py",
+        )
+        assert rebound_scale == [
+            "scale_fixture.py: test_full_set_baseline_250_rows is rebound, deleted "
+            "or marked after its definition, so its pins cannot be verified"
+        ]
+    disabled_owner = pin_problems(
+        VALID_SCALE_SOURCE,
+        "scale_fixture.py",
+        OWNER_MODULE_TEST_FALSE_SOURCE,
+        "decomposition_fixture.py",
+    )
+    assert disabled_owner == [
+        "decomposition_fixture.py: the module sets __test__ to a false value, "
+        "so pytest collects nothing and no pins can be verified"
+    ]
+    for source in OWNER_MODULE_TEST_FALSY_SOURCES:
+        falsy_owner = pin_problems(
+            VALID_SCALE_SOURCE,
+            "scale_fixture.py",
+            source,
+            "decomposition_fixture.py",
+        )
+        assert falsy_owner == [
+            "decomposition_fixture.py: the module sets __test__ to a false value, "
+            "so pytest collects nothing and no pins can be verified"
+        ]
+    for source in (
+        OWNER_MODULE_TEST_TUPLE_SOURCE,
+        OWNER_MODULE_TEST_WALRUS_SOURCE,
+        OWNER_MODULE_TEST_IF_SOURCE,
+        OWNER_MODULE_TEST_GLOBALS_SOURCE,
+        OWNER_MODULE_TEST_UPDATE_SOURCE,
+        OWNER_MODULE_TEST_SETATTR_SOURCE,
+        OWNER_MODULE_TEST_EXEC_SOURCE,
+        OWNER_MODULE_TEST_IMPORT_SOURCE,
+        OWNER_MODULE_HANDLE_ATTR_SOURCE,
+        OWNER_MODULE_IMPORTLIB_ATTR_SOURCE,
+        OWNER_MODULE_SYSMODULES_ALIAS_ATTR_SOURCE,
+        OWNER_IMPORTLIB_FROM_SOURCE,
+        OWNER_IMPORTLIB_AS_SOURCE,
+        OWNER_IF_HANDLE_ATTR_SOURCE,
+        OWNER_TRY_HANDLE_ATTR_SOURCE,
+        OWNER_FOR_HANDLE_ATTR_SOURCE,
+        OWNER_WITH_HANDLE_ATTR_SOURCE,
+        OWNER_TUPLE_HANDLE_ATTR_SOURCE,
+        OWNER_CLASS_GLOBAL_TEST_SOURCE,
+        OWNER_HELPER_GLOBALS_TEST_SOURCE,
+        OWNER_HELPER_LOCAL_NESTED_GLOBAL_TEST_SOURCE,
+        OWNER_TEST_SETATTR_CONCAT_SOURCE,
+        OWNER_MODULES_GET_ATTR_SOURCE,
+        OWNER_IF_HANDLE_SETATTR_SOURCE,
+        OWNER_MATCH_HANDLE_ATTR_SOURCE,
+        OWNER_HELPER_HANDLE_ATTR_SOURCE,
+        OWNER_GETATTR_MODULES_ATTR_SOURCE,
+        OWNER_GETATTR_GET_ATTR_SOURCE,
+        OWNER_IFEXP_HANDLE_ATTR_SOURCE,
+        OWNER_OR_HANDLE_ATTR_SOURCE,
+        OWNER_LIST_HANDLE_ATTR_SOURCE,
+        OWNER_NEXT_ITER_HANDLE_ATTR_SOURCE,
+    ):
+        unreadable_owner = pin_problems(
+            VALID_SCALE_SOURCE,
+            "scale_fixture.py",
+            source,
+            "decomposition_fixture.py",
+        )
+        assert unreadable_owner == [
+            "decomposition_fixture.py: the module-level __test__ flag cannot be "
+            "read statically, so pytest may collect nothing and no pins can be "
+            "verified"
+        ]
+    helper_global_test = pin_problems(
+        VALID_SCALE_SOURCE,
+        "scale_fixture.py",
+        OWNER_HELPER_GLOBAL_TEST_SOURCE,
+        "decomposition_fixture.py",
+    )
+    assert helper_global_test == [
+        "decomposition_fixture.py: the module-level __test__ flag cannot be read "
+        "statically, so pytest may collect nothing and no pins can be verified"
+    ]
+    shadowed_base = pin_problems(
+        VALID_SCALE_SOURCE,
+        "scale_fixture.py",
+        OWNER_SHADOWED_BASE_EXCEPTION_SOURCE,
+        "decomposition_fixture.py",
+    )
+    assert shadowed_base == [
+        "decomposition_fixture.py: BaseException is rebound, so an except "
+        "BaseException cannot be trusted to catch a skip"
+    ]
+    local_pytestmark = pin_problems(
+        VALID_SCALE_SOURCE,
+        "scale_fixture.py",
+        OWNER_LOCAL_PYTESTMARK_CONTROL_SOURCE,
+        "decomposition_fixture.py",
+    )
+    assert local_pytestmark == []
+    scale_helper_global = pin_problems(
+        SCALE_HELPER_GLOBAL_TEST_SOURCE,
+        "scale_fixture.py",
+        VALID_DECOMPOSITION_SOURCE,
+        "decomposition_fixture.py",
+    )
+    assert scale_helper_global == [
+        "scale_fixture.py: the module-level __test__ flag cannot be read "
+        "statically, so pytest may collect nothing and no pins can be verified"
+    ]
+    truthy_owner = pin_problems(
+        VALID_SCALE_SOURCE,
+        "scale_fixture.py",
+        OWNER_MODULE_TEST_TRUE_SOURCE,
+        "decomposition_fixture.py",
+    )
+    assert truthy_owner == []
+    for source in (
+        OWNER_REBOUND_SKIP_SOURCE,
+        OWNER_DELETED_SOURCE,
+        OWNER_DISABLED_TEST_SOURCE,
+        OWNER_PYTESTMARK_ATTR_SOURCE,
+        OWNER_APPEND_PYTESTMARK_SOURCE,
+        OWNER_SETATTR_TEST_SOURCE,
+        OWNER_FOR_TARGET_SOURCE,
+        OWNER_WALRUS_REBIND_SOURCE,
+        OWNER_CLASS_BODY_REBIND_SOURCE,
+        OWNER_GLOBAL_DEL_SOURCE,
+        OWNER_DEFAULT_REBIND_SOURCE,
+        OWNER_GLOBALS_ACCESS_SOURCE,
+        OWNER_SYSMODULES_ATTR_SOURCE,
+        OWNER_IMPORT_ALIAS_REBIND_SOURCE,
+        OWNER_STAR_IMPORT_SOURCE,
+        OWNER_FUNC_GLOBALS_SOURCE,
+        OWNER_CLASS_NAME_REBIND_SOURCE,
+        OWNER_LOCALS_ACCESS_SOURCE,
+        OWNER_SYS_MODULES_IMPORT_SOURCE,
+        OWNER_WITH_TARGET_REBIND_SOURCE,
+        OWNER_MATCH_TARGET_REBIND_SOURCE,
+        OWNER_EXEC_REBIND_SOURCE,
+        OWNER_NESTED_DEF_REBIND_SOURCE,
+        OWNER_CLASS_DECORATOR_REBIND_SOURCE,
+        OWNER_NAMESPACE_HANDLE_SOURCE,
+        OWNER_MODULE_HANDLE_SOURCE,
+        OWNER_IMPORTLIB_HANDLE_SOURCE,
+    ):
+        rebound_owner = pin_problems(
+            VALID_SCALE_SOURCE,
+            "scale_fixture.py",
+            source,
+            "decomposition_fixture.py",
+        )
+        assert rebound_owner == [
+            "decomposition_fixture.py: test_rows is rebound, deleted or marked "
+            "after its definition, so its pins cannot be verified"
+        ]
+
+    # A module mark on the scale fixture hides the scale pins too.
+    skipped_scale = pin_problems(
+        SKIPPED_SCALE_SOURCE,
+        "scale_fixture.py",
+        VALID_DECOMPOSITION_SOURCE,
+        "decomposition_fixture.py",
+    )
+    assert skipped_scale == [
+        "scale_fixture.py: the module is skipped by a module-level "
+        "pytest.mark.skip, so no collected test can own projection_rows"
+    ]
+
+    # A decorator mark on the scale function disables its pins just as a
+    # module mark does.
+    skipped_scale_function = pin_problems(
+        SKIPPED_SCALE_FUNCTION_SOURCE,
+        "scale_fixture.py",
+        VALID_DECOMPOSITION_SOURCE,
+        "decomposition_fixture.py",
+    )
+    assert skipped_scale_function == [
+        "scale_fixture.py: test_full_set_baseline_250_rows is marked with "
+        "pytest.mark.skip, so it may never run and cannot pin the read total"
+    ]
+    for source, mark in (
+        (SCALE_ROW_ALIAS_SKIP_SOURCE, "pytest.mark.skip"),
+        (SCALE_ROW_GETATTR_SKIP_SOURCE, "pytest.mark.skip"),
+    ):
+        alias_row = pin_problems(
+            source,
+            "scale_fixture.py",
+            VALID_DECOMPOSITION_SOURCE,
+            "decomposition_fixture.py",
+        )
+        assert alias_row == [
+            f"scale_fixture.py: the 'identical' row in "
+            f"test_full_set_baseline_250_rows is marked with {mark}, so its pin "
+            f"never runs"
+        ]
+    star_row = pin_problems(
+        SCALE_ROW_STAR_MARKS_SOURCE,
+        "scale_fixture.py",
+        VALID_DECOMPOSITION_SOURCE,
+        "decomposition_fixture.py",
+    )
+    assert star_row == [
+        "scale_fixture.py: the 'identical' row in test_full_set_baseline_250_rows "
+        "has a mark that cannot be read statically, so its pin cannot be verified"
+    ]
+    list_row = pin_problems(
+        SCALE_ROW_LIST_SKIP_SOURCE,
+        "scale_fixture.py",
+        VALID_DECOMPOSITION_SOURCE,
+        "decomposition_fixture.py",
+    )
+    assert list_row == [
+        "scale_fixture.py: the 'identical' row in test_full_set_baseline_250_rows "
+        "has a mark that cannot be read statically, so its pin cannot be verified"
+    ]
+    for source in (
+        SCALE_CLASS_BODY_SKIP_SOURCE,
+        SCALE_DEF_DEFAULT_SKIP_SOURCE,
+        SCALE_TRY_BASE_RETURN_SKIP_SOURCE,
+        SCALE_TRY_ELSE_SKIP_SOURCE,
+        SCALE_FOR_ELSE_SKIP_SOURCE,
+        SCALE_FOR_DEAD_BREAK_RETURN_SOURCE,
+        SCALE_WHILE_DEAD_BREAK_SKIP_SOURCE,
+        SCALE_TRY_SKIP_EXCEPT_FAILED_SOURCE,
+        SCALE_FOR_ASSIGN_EXIT_BREAK_SOURCE,
+        SCALE_WHILE_ASSIGN_EXIT_BREAK_SOURCE,
+        SCALE_FOR_TRY_SKIP_EXCEPT_VALUE_BREAK_SOURCE,
+        SCALE_TRY_LITERAL_EMPTY_BREAK_ELSE_RETURN_SOURCE,
+        SCALE_MATCH_FALSE_GUARD_BREAK_SOURCE,
+        SCALE_TRY_RETURN_BREAK_SOURCE,
+    ):
+        scale_exit = pin_problems(
+            source,
+            "scale_fixture.py",
+            VALID_DECOMPOSITION_SOURCE,
+            "decomposition_fixture.py",
+        )
+        assert scale_exit == [
+            "scale_fixture.py: variants ['identical', 're-pathed'] all pin "
+            "output_bytes=161424 and no digest column is asserted, so the digests "
+            "are never compared"
+        ]
+    control_star = pin_problems(
+        VALID_SCALE_SOURCE,
+        "scale_fixture.py",
+        OWNER_CONTROL_STAR_MARKS_SOURCE,
+        "decomposition_fixture.py",
+    )
+    assert control_star == [
+        "decomposition_fixture.py: a control-row param mark cannot be read "
+        "statically, so the row pin cannot be verified"
+    ]
+    control_alias = pin_problems(
+        VALID_SCALE_SOURCE,
+        "scale_fixture.py",
+        OWNER_CONTROL_ALIAS_SOURCE,
+        "decomposition_fixture.py",
+    )
+    assert control_alias == [
+        "decomposition_fixture.py: a control-row param mark cannot be read "
+        "statically, so the row pin cannot be verified"
+    ]
+    for source in (SCALE_ROW_SKIP_SOURCE, SCALE_ROW_XFAIL_SOURCE, SCALE_ROW_SKIPIF_SOURCE):
+        row_marked = pin_problems(
+            source,
+            "scale_fixture.py",
+            VALID_DECOMPOSITION_SOURCE,
+            "decomposition_fixture.py",
+        )
+        assert row_marked == [
+            "scale_fixture.py: the 'identical' row in test_full_set_baseline_250_rows "
+            "is marked with "
+            + (
+                "pytest.mark.skip"
+                if source is SCALE_ROW_SKIP_SOURCE
+                else "pytest.mark.xfail"
+                if source is SCALE_ROW_XFAIL_SOURCE
+                else "pytest.mark.skipif"
+            )
+            + ", so its pin never runs"
+        ]
+    xfailed_scale_function = pin_problems(
+        XFAILED_SCALE_FUNCTION_SOURCE,
+        "scale_fixture.py",
+        VALID_DECOMPOSITION_SOURCE,
+        "decomposition_fixture.py",
+    )
+    assert xfailed_scale_function == [
+        "scale_fixture.py: test_full_set_baseline_250_rows is marked with "
+        "pytest.mark.xfail, so an expected failure hides a regression and cannot "
+        "pin the read total"
+    ]
+    for source, mark, consequence in (
+        (
+            SCALE_ALIAS_SKIP_SOURCE,
+            "pytest.mark.skip",
+            "it may never run and cannot pin the read total",
+        ),
+        (
+            SCALE_ALIAS_XFAIL_SOURCE,
+            "pytest.mark.xfail",
+            "an expected failure hides a regression and cannot pin the read total",
+        ),
+        (
+            SCALE_ALIAS_SKIPIF_TRUE_SOURCE,
+            "pytest.mark.skipif",
+            "it may never run and cannot pin the read total",
+        ),
+    ):
+        alias_scale_function = pin_problems(
+            source,
+            "scale_fixture.py",
+            VALID_DECOMPOSITION_SOURCE,
+            "decomposition_fixture.py",
+        )
+        assert alias_scale_function == [
+            f"scale_fixture.py: test_full_set_baseline_250_rows is marked with "
+            f"{mark}, so {consequence}"
+        ]
+    below_xfail = pin_problems(
+        SCALE_BELOW_XFAIL_SOURCE,
+        "scale_fixture.py",
+        VALID_DECOMPOSITION_SOURCE,
+        "decomposition_fixture.py",
+    )
+    assert below_xfail == [
+        "scale_fixture.py: test_full_set_baseline_250_rows is marked with "
+        "pytest.mark.xfail, so an expected failure hides a regression and "
+        "cannot pin the read total"
+    ]
+    for source in (
+        SCALE_GETATTR_WITH_ARGS_SKIPIF_SOURCE,
+        SCALE_DIRECT_WITH_ARGS_SKIPIF_SOURCE,
+        SCALE_ALIAS_CALL_SOURCE,
+        SCALE_ALIAS_WITH_ARGS_DECORATOR_SOURCE,
+        SCALE_SKIPIF_CALL_CHAIN_SOURCE,
+        SCALE_PARAMETRIZE_WITH_ARGS_ALIAS_SOURCE,
+    ):
+        chained_direct = pin_problems(
+            source,
+            "scale_fixture.py",
+            VALID_DECOMPOSITION_SOURCE,
+            "decomposition_fixture.py",
+        )
+        assert chained_direct == [
+            "scale_fixture.py: test_full_set_baseline_250_rows has a mark that "
+            "cannot be read statically, so its pins cannot be verified"
+        ]
+    owner_chained = pin_problems(
+        VALID_SCALE_SOURCE,
+        "scale_fixture.py",
+        OWNER_DIRECT_WITH_ARGS_SKIPIF_SOURCE,
+        "decomposition_fixture.py",
+    )
+    assert owner_chained == [
+        "decomposition_fixture.py: test_rows has a mark that cannot be read "
+        "statically, so it may not run and cannot own projection_rows"
+    ]
+    chained_alias = pin_problems(
+        SCALE_ALIAS_WITH_ARGS_SKIPIF_SOURCE,
+        "scale_fixture.py",
+        VALID_DECOMPOSITION_SOURCE,
+        "decomposition_fixture.py",
+    )
+    assert chained_alias == [
+        "scale_fixture.py: test_full_set_baseline_250_rows has a mark that cannot "
+        "be read statically, so its pins cannot be verified"
+    ]
+    splat_alias = pin_problems(
+        SCALE_ALIAS_SKIPIF_SPLAT_SOURCE,
+        "scale_fixture.py",
+        VALID_DECOMPOSITION_SOURCE,
+        "decomposition_fixture.py",
+    )
+    assert splat_alias == [
+        "scale_fixture.py: test_full_set_baseline_250_rows has a mark that cannot "
+        "be read statically, so its pins cannot be verified"
+    ]
+    reassigned_alias = pin_problems(
+        SCALE_ALIAS_REASSIGNED_SOURCE,
+        "scale_fixture.py",
+        VALID_DECOMPOSITION_SOURCE,
+        "decomposition_fixture.py",
+    )
+    assert reassigned_alias == [
+        "scale_fixture.py: test_full_set_baseline_250_rows is marked with "
+        "pytest.mark.skip, so it may never run and cannot pin the read total"
+    ]
+    for source in (OWNER_HELPERS_ATTR_SOURCE, OWNER_HELPERS_CALL_SOURCE):
+        helpers_owner = pin_problems(
+            VALID_SCALE_SOURCE,
+            "scale_fixture.py",
+            source,
+            "decomposition_fixture.py",
+        )
+        assert helpers_owner == [
+            "decomposition_fixture.py: test_rows has a mark that cannot be read "
+            "statically, so it may not run and cannot own projection_rows"
+        ]
+    alias_owner = pin_problems(
+        VALID_SCALE_SOURCE,
+        "scale_fixture.py",
+        OWNER_ALIAS_SKIP_SOURCE,
+        "decomposition_fixture.py",
+    )
+    assert alias_owner == [
+        "decomposition_fixture.py: test_rows is marked with pytest.mark.skip, so "
+        "it may never run and cannot own projection_rows"
+    ]
+
+    # A module xfail marks every test as expected to fail, so a failing rows
+    # pin would not fail the suite.
+    for source in (OWNER_MODULE_XFAIL_SOURCE, OWNER_MODULE_XFAIL_LIST_SOURCE):
+        module_xfail_owner = pin_problems(
+            VALID_SCALE_SOURCE,
+            "scale_fixture.py",
+            source,
+            "decomposition_fixture.py",
+        )
+        assert module_xfail_owner == [
+            "decomposition_fixture.py: the module is marked expected to fail by a "
+            "module-level pytest.mark.xfail, so an expected failure hides a "
+            "regression and no collected test can own projection_rows"
+        ]
+
+    # A module skipif hides the tests only when its condition is true.
+    module_skipif_true = pin_problems(
+        VALID_SCALE_SOURCE,
+        "scale_fixture.py",
+        OWNER_MODULE_SKIPIF_TRUE_SOURCE,
+        "decomposition_fixture.py",
+    )
+    assert module_skipif_true == [
+        "decomposition_fixture.py: the module is skipped by a module-level "
+        "pytest.mark.skipif, so no collected test can own projection_rows"
+    ]
+    module_skipif_false = pin_problems(
+        VALID_SCALE_SOURCE,
+        "scale_fixture.py",
+        OWNER_MODULE_SKIPIF_FALSE_SOURCE,
+        "decomposition_fixture.py",
+    )
+    assert module_skipif_false == []
+    reassigned_module = pin_problems(
+        VALID_SCALE_SOURCE,
+        "scale_fixture.py",
+        OWNER_MODULE_SKIP_THEN_SCALE_SOURCE,
+        "decomposition_fixture.py",
+    )
+    assert reassigned_module == []
+    annotation_reset = pin_problems(
+        VALID_SCALE_SOURCE,
+        "scale_fixture.py",
+        OWNER_MODULE_ANNOTATION_RESET_SOURCE,
+        "decomposition_fixture.py",
+    )
+    assert annotation_reset == [
+        "decomposition_fixture.py: the module is skipped by a module-level "
+        "pytest.mark.skip, so no collected test can own projection_rows"
+    ]
+    dynamic_skipif = pin_problems(
+        VALID_SCALE_SOURCE,
+        "scale_fixture.py",
+        OWNER_MODULE_DYNAMIC_SKIPIF_SOURCE,
+        "decomposition_fixture.py",
+    )
+    assert dynamic_skipif == []
+    for source in (
+        OWNER_MODULE_SKIPIF_NO_CONDITION_SOURCE,
+        OWNER_MODULE_SKIPIF_KEYWORD_TRUE_SOURCE,
+        OWNER_MODULE_SKIPIF_MULTI_SOURCE,
+    ):
+        unconditional_skipif = pin_problems(
+            VALID_SCALE_SOURCE,
+            "scale_fixture.py",
+            source,
+            "decomposition_fixture.py",
+        )
+        assert unconditional_skipif == [
+            "decomposition_fixture.py: the module is skipped by a module-level "
+            "pytest.mark.skipif, so no collected test can own projection_rows"
+        ]
+    for source in (
+        OWNER_MARK_WITH_ARGS_SOURCE,
+        OWNER_MODULE_SKIP_CALL_SOURCE,
+        OWNER_MODULE_SKIP_IF_SOURCE,
+        OWNER_MODULE_SKIP_TRY_SOURCE,
+    ):
+        named_mark = pin_problems(
+            VALID_SCALE_SOURCE,
+            "scale_fixture.py",
+            source,
+            "decomposition_fixture.py",
+        )
+        mark = "pytest.mark.skip" if source == OWNER_MARK_WITH_ARGS_SOURCE else "pytest.skip"
+        assert named_mark == [
+            f"decomposition_fixture.py: the module is skipped by a module-level "
+            f"{mark}, so no collected test can own projection_rows"
+        ]
+    xfail_with_args = pin_problems(
+        VALID_SCALE_SOURCE,
+        "scale_fixture.py",
+        OWNER_XFAIL_WITH_ARGS_SOURCE,
+        "decomposition_fixture.py",
+    )
+    assert xfail_with_args == [
+        "decomposition_fixture.py: test_rows is marked with pytest.mark.xfail, so "
+        "an expected failure hides a regression and cannot own projection_rows"
+    ]
+    local_mark = pin_problems(
+        VALID_SCALE_SOURCE,
+        "scale_fixture.py",
+        OWNER_MODULE_LOCAL_MARK_SOURCE,
+        "decomposition_fixture.py",
+    )
+    assert local_mark == []
+    for source in (
+        OWNER_MODULE_SKIPIF_STAR_SOURCE,
+        OWNER_MODULE_SKIPIF_SPLAT_SOURCE,
+        OWNER_MODULE_SKIPIF_WITH_ARGS_SOURCE,
+    ):
+        unreadable_skipif = pin_problems(
+            VALID_SCALE_SOURCE,
+            "scale_fixture.py",
+            source,
+            "decomposition_fixture.py",
+        )
+        assert unreadable_skipif == [
+            "decomposition_fixture.py: the module-level pytestmark cannot be read "
+            "statically, so no collected test can be shown to own projection_rows"
+        ]
+    for source in (OWNER_MODULE_APPEND_SOURCE, OWNER_MODULE_EXTEND_SOURCE):
+        mutated_module = pin_problems(
+            VALID_SCALE_SOURCE,
+            "scale_fixture.py",
+            source,
+            "decomposition_fixture.py",
+        )
+        assert mutated_module == [
+            "decomposition_fixture.py: the module-level pytestmark cannot be read "
+            "statically, so no collected test can be shown to own projection_rows"
+        ]
+
+    # A module mark that cannot be read statically might hide every test, so
+    # the guard reports it instead of assuming the module runs.
+    for source in (
+        OWNER_MODULE_ALIAS_SOURCE,
+        OWNER_MODULE_CALL_SOURCE,
+        OWNER_MODULE_ATTR_ALIAS_SOURCE,
+        OWNER_MODULE_ATTR_CALL_SOURCE,
+        OWNER_MODULE_IF_SOURCE,
+        OWNER_MODULE_IMPORT_SOURCE,
+        OWNER_MODULE_TUPLE_SOURCE,
+    ):
+        unreadable_module = pin_problems(
+            VALID_SCALE_SOURCE,
+            "scale_fixture.py",
+            source,
+            "decomposition_fixture.py",
+        )
+        assert unreadable_module == [
+            "decomposition_fixture.py: the module-level pytestmark cannot be read "
+            "statically, so no collected test can be shown to own projection_rows"
+        ]
+
+    # A bare skip, fail or `sys.exit` before the rows assert always ends the
+    # test; the assert after it is not on the reachable path.
+    for source in (
+        OWNER_IN_BODY_SKIP_SOURCE,
+        OWNER_IN_BODY_FAIL_SOURCE,
+        OWNER_IN_BODY_EXIT_SOURCE,
+        OWNER_IN_BODY_XFAIL_SOURCE,
+        OWNER_IN_BODY_PYTEST_EXIT_SOURCE,
+        OWNER_TRY_RETURN_SOURCE,
+        OWNER_TRY_SKIP_SOURCE,
+        OWNER_WITH_RETURN_SOURCE,
+        OWNER_WHILE_TRUE_RETURN_SOURCE,
+        OWNER_IF_COMPARE_SOURCE,
+        OWNER_IF_BOOLOP_SOURCE,
+        OWNER_IF_ARITH_SOURCE,
+        OWNER_ALIAS_EXIT_SOURCE,
+        OWNER_TRY_RETURN_BASE_SOURCE,
+        OWNER_ALIAS_LOCAL_SOURCE,
+        OWNER_ALIAS_IMPORT_SOURCE,
+        OWNER_GETATTR_EXIT_SOURCE,
+        OWNER_FOR_ONE_RETURN_SOURCE,
+        OWNER_MODULE_ALIAS_LOCAL_SOURCE,
+        OWNER_MODULE_ALIAS_IMPORT_SOURCE,
+        OWNER_ASSIGN_SKIP_SOURCE,
+        OWNER_ASSERT_SKIP_SOURCE,
+        OWNER_TERNARY_SKIP_SOURCE,
+        OWNER_ANN_ALIAS_EXIT_SOURCE,
+        OWNER_ALIAS_CHAIN_EXIT_SOURCE,
+        OWNER_IF_ALIAS_EXIT_SOURCE,
+        OWNER_TRY_ALIAS_EXIT_SOURCE,
+        OWNER_CHAINED_ALIAS_EXIT_SOURCE,
+        OWNER_TUPLE_ALIAS_EXIT_SOURCE,
+        OWNER_WALRUS_ALIAS_EXIT_SOURCE,
+        OWNER_IF_TRUE_ALIAS_EXIT_SOURCE,
+        OWNER_BREAK_ROWS_SOURCE,
+        OWNER_CONTINUE_ROWS_SOURCE,
+        OWNER_WHILE_BREAK_ROWS_SOURCE,
+        OWNER_CLASS_BODY_SKIP_SOURCE,
+        OWNER_CLASS_BASE_SKIP_SOURCE,
+        OWNER_DEF_DEFAULT_SKIP_SOURCE,
+        OWNER_DEF_DECORATOR_SKIP_SOURCE,
+        OWNER_SUBSCRIPT_ASSIGN_SKIP_SOURCE,
+        OWNER_SUBSCRIPT_AUGASSIGN_SKIP_SOURCE,
+        OWNER_WITH_TARGET_SKIP_SOURCE,
+        OWNER_DEL_TARGET_SKIP_SOURCE,
+        OWNER_MATCH_GUARD_SKIP_SOURCE,
+        OWNER_TRY_BASE_RETURN_SKIP_SOURCE,
+        OWNER_TRY_BARE_RETURN_SKIP_SOURCE,
+        OWNER_TRY_BASE_SKIP_SKIP_SOURCE,
+        OWNER_TRY_MIXED_RETURN_SKIP_SOURCE,
+        OWNER_TRY_ZERO_DIVISION_SKIP_SOURCE,
+        OWNER_TRY_KEYBOARD_INTERRUPT_SKIP_SOURCE,
+        OWNER_TRY_SYSTEM_EXIT_SKIP_SOURCE,
+        OWNER_TRY_ATTRIBUTE_EXCEPTION_SKIP_SOURCE,
+        OWNER_TRY_TUPLE_NONCATCH_SKIP_SOURCE,
+        OWNER_TRY_ELSE_SKIP_SOURCE,
+        OWNER_TRY_ELSE_RETURN_SOURCE,
+        OWNER_TRY_ELSE_LITERAL_SKIP_SOURCE,
+        OWNER_TRY_FILE_NOT_FOUND_SKIP_SOURCE,
+        OWNER_TRY_STOP_ITERATION_SKIP_SOURCE,
+        OWNER_FOR_ELSE_SKIP_SOURCE,
+        OWNER_WHILE_ELSE_SKIP_SOURCE,
+        OWNER_FOR_ELSE_RETURN_SOURCE,
+        OWNER_FOR_DEAD_BREAK_RETURN_SOURCE,
+        OWNER_FOR_DEAD_BREAK_SKIP_SOURCE,
+        OWNER_WHILE_DEAD_BREAK_RETURN_SOURCE,
+        OWNER_FOR_DEAD_BREAK_ELSE_SKIP_SOURCE,
+        OWNER_TRY_SKIP_EXCEPT_FAILED_SOURCE,
+        OWNER_TRY_SKIP_EXCEPT_EXIT_SOURCE,
+        OWNER_TRY_FAIL_EXCEPT_SKIPPED_SOURCE,
+        OWNER_TRY_SYS_EXIT_EXCEPT_OUTCOME_SOURCE,
+        OWNER_FOR_ASSIGN_EXIT_BREAK_SOURCE,
+        OWNER_FOR_ASSERT_EXIT_BREAK_SOURCE,
+        OWNER_FOR_ALIAS_EXIT_BREAK_SOURCE,
+        OWNER_FOR_IF_RETURN_BREAK_SOURCE,
+        OWNER_FOR_IF_SKIP_BREAK_SOURCE,
+        OWNER_FOR_WITH_RETURN_BREAK_SOURCE,
+        OWNER_FOR_TRY_SKIP_BREAK_SOURCE,
+        OWNER_WHILE_ASSIGN_EXIT_BREAK_SOURCE,
+        OWNER_FOR_TRY_RETURN_EXCEPT_BASE_BREAK_SOURCE,
+        OWNER_FOR_TRY_SKIP_EXCEPT_VALUE_BREAK_SOURCE,
+        OWNER_FOR_TRY_RETURN_EXCEPT_EXC_PASS_ELSE_BREAK_SOURCE,
+        OWNER_TRY_SKIP_EXCEPT_HELPERS_BASE_SOURCE,
+        OWNER_TRY_ELSE_DIV_SKIP_SOURCE,
+        OWNER_TRY_LITERAL_EMPTY_BREAK_ELSE_RETURN_SOURCE,
+        OWNER_TRY_PASS_VALUE_BREAK_ELSE_SKIP_SOURCE,
+        OWNER_WHILE_TRY_PASS_BASE_BREAK_SOURCE,
+        OWNER_FOR_TRY_LITERAL_VALUE_BREAK_SOURCE,
+        OWNER_MATCH_FALSE_GUARD_BREAK_SOURCE,
+        OWNER_TRY_RETURN_BREAK_SOURCE,
+    ):
+        in_body_exit_owner = pin_problems(
+            VALID_SCALE_SOURCE,
+            "scale_fixture.py",
+            source,
+            "decomposition_fixture.py",
+        )
+        assert in_body_exit_owner == [owner_rows_message]
+
+    # A break leaves its own loop but not the block after it, and a caught skip
+    # falls through, so the rows assert still runs. A raising try body with a
+    # non-catching handler can fall through too, so its else may not run.
+    for source in (
+        OWNER_FOR_BREAK_SOURCE,
+        OWNER_FOR_BREAK_ELSE_SKIP_SOURCE,
+        OWNER_TRY_BASE_PASS_SKIP_SOURCE,
+        OWNER_TRY_RAISING_ELSE_CONTROL_SOURCE,
+        OWNER_MATCH_TRUE_GUARD_BREAK_SOURCE,
+        OWNER_TRY_BREAK_ACCEPT_SOURCE,
+        OWNER_TRY_CALL_BREAK_ACCEPT_SOURCE,
+        OWNER_TRY_BREAK_FINALLY_ACCEPT_SOURCE,
+        OWNER_CLASS_LOCAL_PYTESTMARK_CONTROL_SOURCE,
+        OWNER_HELPER_LOCAL_SUBSCRIPT_CONTROL_SOURCE,
+        OWNER_LAMBDA_UNUSED_CONTROL_SOURCE,
+        OWNER_METHOD_LOCAL_CONTROL_SOURCE,
+        OWNER_CLASS_LOCAL_ONLY_CONTROL_SOURCE,
+        OWNER_CLASS_LOCAL_APPEND_CONTROL_SOURCE,
+        OWNER_HELPER_LOCAL_CLOSURE_CONTROL_SOURCE,
+    ):
+        accepted_exit = pin_problems(
+            VALID_SCALE_SOURCE,
+            "scale_fixture.py",
+            source,
+            "decomposition_fixture.py",
+        )
+        assert accepted_exit == []
+
+    # A statically true `if` whose body returns is an unconditional exit, so
+    # the rows assert after it is dead even though the walker sees an `If`.
+    for source in (OWNER_TRUE_IF_RETURN_SOURCE, OWNER_ONE_IF_RETURN_SOURCE):
+        true_if_exit_owner = pin_problems(
+            VALID_SCALE_SOURCE,
+            "scale_fixture.py",
+            source,
+            "decomposition_fixture.py",
+        )
+        assert true_if_exit_owner == [owner_rows_message]
+
+    # A conditional return and a skip inside a non-static `if` may not run, so
+    # the rows assert after them stays reachable and the owner is accepted.
+    for source in (OWNER_CONDITIONAL_RETURN_SOURCE, OWNER_SKIP_IN_IF_SOURCE):
+        conditional_exit_owner = pin_problems(
+            VALID_SCALE_SOURCE,
+            "scale_fixture.py",
+            source,
+            "decomposition_fixture.py",
+        )
+        assert conditional_exit_owner == []
 
     # Asserts after a return or raise, and inside `while False` or a `for` over
     # a statically empty literal, never run, so none of them is the rows pin.
