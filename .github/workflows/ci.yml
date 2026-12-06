@@ -578,7 +578,13 @@ jobs:
   # This job is not in the recorded required checks, and a repository change
   # cannot add it. The repository owner must add "durability mutations" to the
   # required checks by hand; until then a failing harness does not block a
-  # merge. This workflow does not claim the job is required.
+  # merge. This workflow does not claim the job is required. `main` is not
+  # branch protected either, so the owner must change both settings together.
+  #
+  # The harness restores every caught failure, including SIGTERM, but a SIGKILL
+  # cannot run its restore, so a killed local run leaves the mutated file in
+  # the working tree. After an interrupted local run, reset the tree from git
+  # before continuing; a CI run uses a throwaway checkout and is unaffected.
   durability-mutations:
     name: durability mutations
     runs-on: ubuntu-latest

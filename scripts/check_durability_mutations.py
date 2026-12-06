@@ -4,17 +4,20 @@
 The class 10 fix made the refresh fixture load-bearing, but its proof used to be
 mutations run by hand. This harness runs the focused test unmutated, then each
 of nine single textual mutations, and requires every one to fail for the reason
-the fixture pins: exit code 1, an ``AssertionError`` in the output, and a
-failure line in ``tests/test_docs_contract.py``. Anything else is a harness
-failure, reported as ``bites for the wrong reason`` with exit 2, so a syntax
-error or a ``NameError`` cannot pass as a bite. A surviving mutation prints
-``PASSES`` and turns the job red.
+the fixture pins: exit code 1 and a failure line that is exactly
+``tests/test_docs_contract.py:<expected line>: AssertionError``, where the line
+is where that mutation's expected assertion sits in the mutated text. Anything
+else is a harness failure, reported as ``bites for the wrong reason`` with exit
+2, so a syntax error, a ``NameError``, or an unrelated assertion cannot pass as
+a bite. A surviving mutation prints ``PASSES`` and turns the job red.
 
-Bytecode writing is disabled for every run, so a same-size source mutation
-cannot be masked by a stale timestamp ``.pyc``. Each file is restored byte for
-byte after its run, a ``SIGTERM`` handler restores the active file and exits 2
-if the harness is interrupted mid-mutation, and a missing anchor also fails the
-job.
+Bytecode writing is disabled and the bytecode cache is redirected to a fresh
+temporary directory for every run, so a same-size source mutation cannot be
+masked by a stale timestamp ``.pyc``. That directory is removed at the end.
+Each file is restored byte for byte after its run, a ``SIGTERM`` handler
+restores the active file and exits 2 if the harness is interrupted mid-mutation,
+and a missing anchor also fails the job. A ``SIGKILL`` cannot be caught, so it
+can still leave the mutated file.
 """
 
 from __future__ import annotations
@@ -22,9 +25,11 @@ from __future__ import annotations
 import argparse
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import textwrap
 from pathlib import Path
 
@@ -36,7 +41,9 @@ FOCUSED_TEST = (
     "test_a_successful_refresh_fsyncs_each_staged_file_and_its_parent"
 )
 TIMEOUT = 180
-ASSERTION = re.compile(r"tests/test_docs_contract\.py:(\d+):")
+ASSERTION = re.compile(
+    r"^tests/test_docs_contract\.py:(\d+): AssertionError$", re.MULTILINE
+)
 FSYNC = "_fsync_directory(real.parent)\n"
 BEFORE = """\
 expected_before = sum(
@@ -46,7 +53,8 @@ expected_before = sum(
 )
 """
 
-# (label, file, base indentation, old text, new text); one replacement per run.
+# (label, file, base indentation, old text, new text, expected assertion);
+# one replacement per run.
 MUTATIONS = (
     (
         "test: final directory set uses the lexical parent", TEST, 8,
@@ -60,23 +68,31 @@ MUTATIONS = (
             (tmp_path / relative.parent).resolve() for relative in module.COUNT_PAGES
         }
         """,
+        "assert {path.resolve() for path in directory_fsynced} == {",
     ),
     (
         "test: earlier side uses the lexical parent", TEST, 16,
         "if (tmp_path / earlier).resolve().parent == page.parent",
         "if (tmp_path / earlier).parent.resolve() == page.parent",
+        "assert len(before) == expected_before",
     ),
     (
         "test: expected_before is the page index", TEST, 12, BEFORE,
         "expected_before = index",
+        "assert len(before) == expected_before",
     ),
-    ("test: expected_before is zero", TEST, 12, BEFORE, "expected_before = 0"),
+    (
+        "test: expected_before is zero", TEST, 12, BEFORE,
+        "expected_before = 0",
+        "assert len(before) == expected_before",
+    ),
     (
         "test: expected_before is one",
         TEST,
         12,
         BEFORE,
         "expected_before = 1",
+        "assert len(before) == expected_before",
     ),
     (
         "source: directory fsyncs run after the last replace", SOURCE, 8,
@@ -100,6 +116,7 @@ MUTATIONS = (
             _fsync_directory(real.parent)
         return 0
         """,
+        "assert len(before) == expected_before",
     ),
     (
         "source: a repeated directory fsync is skipped", SOURCE, 12,
@@ -109,14 +126,17 @@ MUTATIONS = (
         if real.parent not in seen:
             _fsync_directory(real.parent)
         """,
+        "assert any(position > replace_at for position in directory_positions)",
     ),
     (
         "source: the display target replaces the resolved path", SOURCE, 16,
         "real = target.resolve()", "real = target",
+        "assert link.is_symlink()",
     ),
     (
         "source: the lexical parent is fsynced instead", SOURCE, 12, FSYNC,
         "_fsync_directory(target.parent)",
+        "assert len(before) == expected_before",
     ),
 )
 
@@ -162,14 +182,35 @@ def _tail(result: subprocess.CompletedProcess[str]) -> str:
     return "\n".join(output.strip().splitlines()[-15:])
 
 
-def _run(interpreter: str) -> subprocess.CompletedProcess[str]:
+def _expected_line(path: Path, snippet: str) -> int:
+    """Return the one line in ``path`` whose stripped text is ``snippet``."""
+    needle = snippet.strip()
+    matches = [
+        number
+        for number, line in enumerate(
+            path.read_text(encoding="utf-8").splitlines(), 1
+        )
+        if line.strip() == needle
+    ]
+    if len(matches) != 1:
+        raise HarnessError(
+            f"expected assertion occurs {len(matches)} times in {path.name}, "
+            "expected 1"
+        )
+    return matches[0]
+
+
+def _run(interpreter: str, pycache: Path) -> subprocess.CompletedProcess[str]:
     source = str(REPO_ROOT / "src")
     existing = os.environ.get("PYTHONPATH")
     environment = os.environ | {
         "PYTHONPATH": os.pathsep.join(filter(None, (source, existing))),
         # A timestamp ``.pyc`` from an earlier run must not stand in for the
         # mutated source, or a same-size mutation can survive or false-bite.
+        # The fresh prefix means an existing cache is never read, and no write
+        # escapes into it because bytecode writing is disabled too.
         "PYTHONDONTWRITEBYTECODE": "1",
+        "PYTHONPYCACHEPREFIX": str(pycache),
     }
     return subprocess.run(
         [interpreter, "-m", "pytest", FOCUSED_TEST, "-q", "-p", "no:cacheprovider"],
@@ -182,8 +223,10 @@ def _run(interpreter: str) -> subprocess.CompletedProcess[str]:
     )
 
 
-def _mutate(mutation, interpreter: str) -> subprocess.CompletedProcess[str]:
-    label, relative, indent, old_text, new_text = mutation
+def _mutate(
+    mutation, interpreter: str, pycache: Path
+) -> tuple[subprocess.CompletedProcess[str], int]:
+    label, relative, indent, old_text, new_text, expected = mutation
     path = REPO_ROOT / relative
     original = path.read_bytes()
     text = original.decode("utf-8")
@@ -203,7 +246,10 @@ def _mutate(mutation, interpreter: str) -> subprocess.CompletedProcess[str]:
         path.write_bytes(written)
         if path.read_bytes() != written:
             raise HarnessError(f"{label}: {relative} did not take the mutation")
-        return _run(interpreter)
+        # The expected line is read from the mutated text, so a mutation that
+        # changes the test file's line count must report the shifted line.
+        expected_line = _expected_line(REPO_ROOT / TEST, expected)
+        return _run(interpreter, pycache), expected_line
     finally:
         path.write_bytes(original)
         _clear_active()
@@ -219,32 +265,40 @@ def main(argv: list[str] | None = None) -> int:
         print("FAIL: the durability mutation harness is POSIX-only")
         return 2
     signal.signal(signal.SIGTERM, _on_sigterm)
-    baseline = _run(arguments.pytest)
-    if baseline.returncode != 0:
-        print("FAIL: the unmutated durability test is not green")
-        print(_tail(baseline))
-        return 1
-    print("baseline: green")
+    pycache = Path(tempfile.mkdtemp(prefix="durability-pycache-"))
     try:
-        for mutation in MUTATIONS:
-            result = _mutate(mutation, arguments.pytest)
-            if result.returncode == 0:
-                print(f"{mutation[0]}: PASSES")
-                print(_tail(result))
-                return 1
-            output = result.stdout + result.stderr
-            lines = ASSERTION.findall(output)
-            line = lines[-1] if lines else None
-            if result.returncode != 1 or line is None or "AssertionError" not in output:
-                print(f"{mutation[0]}: bites for the wrong reason")
-                print(_tail(result))
-                return 2
-            print(f"{mutation[0]}: bites (tests/test_docs_contract.py:{line})")
-    except (HarnessError, OSError, subprocess.SubprocessError) as error:
-        print(f"FAIL: {error}")
-        return 2
-    print(f"PASS: baseline green and all {len(MUTATIONS)} mutations bite")
-    return 0
+        baseline = _run(arguments.pytest, pycache)
+        if baseline.returncode != 0:
+            print("FAIL: the unmutated durability test is not green")
+            print(_tail(baseline))
+            return 1
+        print("baseline: green")
+        try:
+            for mutation in MUTATIONS:
+                result, expected_line = _mutate(mutation, arguments.pytest, pycache)
+                if result.returncode == 0:
+                    print(f"{mutation[0]}: PASSES")
+                    print(_tail(result))
+                    return 1
+                output = result.stdout + result.stderr
+                lines = ASSERTION.findall(output)
+                line = lines[-1] if lines else None
+                if (
+                    result.returncode != 1
+                    or line is None
+                    or int(line) != expected_line
+                ):
+                    print(f"{mutation[0]}: bites for the wrong reason")
+                    print(_tail(result))
+                    return 2
+                print(f"{mutation[0]}: bites (tests/test_docs_contract.py:{line})")
+        except (HarnessError, OSError, subprocess.SubprocessError) as error:
+            print(f"FAIL: {error}")
+            return 2
+        print(f"PASS: baseline green and all {len(MUTATIONS)} mutations bite")
+        return 0
+    finally:
+        shutil.rmtree(pycache, ignore_errors=True)
 
 
 if __name__ == "__main__":
