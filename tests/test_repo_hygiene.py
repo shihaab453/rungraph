@@ -545,7 +545,14 @@ SCALE_FOR_ASSIGN_EXIT_BREAK_SOURCE = VALID_SCALE_SOURCE.replace(
     '    assert facts["output_sha256"] == "a"',
     1,
 )
-SCALE_TRY_BREAK_ACCEPT_SOURCE = VALID_SCALE_SOURCE.replace(
+SCALE_TRY_RETURN_BREAK_REJECTS_SOURCE = VALID_SCALE_SOURCE.replace(
+    '    assert facts["output_sha256"] == "a"',
+    '    while True:\n        try:\n            f()\n            break\n'
+    '        except ValueError:\n            pass\n        return\n'
+    '    assert facts["output_sha256"] == "a"',
+    1,
+)
+SCALE_TRY_CONTINUE_ACCEPT_SOURCE = VALID_SCALE_SOURCE.replace(
     '    assert facts["output_sha256"] == "a"',
     '    while True:\n        try:\n            f()\n            break\n'
     '        except ValueError:\n            continue\n'
@@ -10876,13 +10883,27 @@ def test_pin_tables_distinguish_their_cases():
         "scale_fixture.py: the module-level __test__ flag cannot be read "
         "statically, so pytest may collect nothing and no pins can be verified"
     ]
-    scale_break_accept = pin_problems(
-        SCALE_TRY_BREAK_ACCEPT_SOURCE,
+    # A return after a breaking loop may end the test before the digest assert,
+    # so the scale total is refused, matching the owner reader. A continue in a
+    # handler leaves the break reachable, so that shape stays accepted.
+    scale_break_reject = pin_problems(
+        SCALE_TRY_RETURN_BREAK_REJECTS_SOURCE,
         "scale_fixture.py",
         VALID_DECOMPOSITION_SOURCE,
         "decomposition_fixture.py",
     )
-    assert scale_break_accept == []
+    assert scale_break_reject == [
+        "scale_fixture.py: variants ['identical', 're-pathed'] all pin "
+        "output_bytes=161424 and no digest column is asserted, so the digests "
+        "are never compared"
+    ]
+    scale_continue_accept = pin_problems(
+        SCALE_TRY_CONTINUE_ACCEPT_SOURCE,
+        "scale_fixture.py",
+        VALID_DECOMPOSITION_SOURCE,
+        "decomposition_fixture.py",
+    )
+    assert scale_continue_accept == []
     scale_setdefault = pin_problems(
         SCALE_PYTESTMARK_SETDEFAULT_SOURCE,
         "scale_fixture.py",
