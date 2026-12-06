@@ -651,6 +651,46 @@ def _write_fixture_tree(root: Path) -> None:
         (root / "docs" / name).write_text(_FIXTURE_FULL_SET_PAGE, encoding="utf-8")
 
 
+_SPLIT_PARENT_FIRST = Path("docs") / "qualification.md"
+_SPLIT_PARENT_NOTES_PAGE = Path("notes") / "full-set-decomposition-rfc.md"
+
+
+def _write_split_parent_fixture(root: Path) -> tuple[Path, ...]:
+    """Extend the fixture so the page order is not the shared-parent count.
+
+    The first page stays under ``docs/``. The full-set page moves to a sibling
+    ``notes/`` directory. On POSIX the scale page remains addressable at its
+    ``docs/`` path through a symlink into ``notes/``; the refresh resolves that
+    link and replaces the real file, leaving the link in place. The returned
+    order is installed as ``COUNT_PAGES`` for one test only, so the earlier
+    pages of the last page share ``notes/`` without sharing ``docs/``.
+    """
+    _write_fixture_tree(root)
+    notes = root / "notes"
+    notes.mkdir()
+    scale_page = notes / "scale-measurement.md"
+    scale_page.write_text(_FIXTURE_FULL_SET_PAGE, encoding="utf-8")
+    (root / "docs" / "full-set-decomposition-rfc.md").unlink()
+    (root / _SPLIT_PARENT_NOTES_PAGE).write_text(
+        _FIXTURE_FULL_SET_PAGE, encoding="utf-8"
+    )
+    if os.name == "nt":
+        (root / "docs" / "scale-measurement.md").unlink()
+        return (
+            _SPLIT_PARENT_FIRST,
+            Path("notes") / "scale-measurement.md",
+            _SPLIT_PARENT_NOTES_PAGE,
+        )
+    link = root / "docs" / "scale-measurement.md"
+    link.unlink()
+    link.symlink_to(Path("..") / "notes" / "scale-measurement.md")
+    return (
+        _SPLIT_PARENT_FIRST,
+        Path("docs") / "scale-measurement.md",
+        _SPLIT_PARENT_NOTES_PAGE,
+    )
+
+
 def test_refresh_counts_generates_and_detects_drift_on_a_fixture_tree(tmp_path):
     """The generator is tested on a two-test tree, without the real collection.
 
@@ -1204,9 +1244,16 @@ def test_a_successful_refresh_fsyncs_each_staged_file_and_its_parent(
     its replace, and the parent directory is fsynced after the replace. The
     fsynced file descriptor belongs to that page's own temporary and the
     directory path is that page's parent.
+
+    The fixture puts the last page in a sibling directory and reaches the middle
+    page through a symlink into it, so the earlier pages share the last page's
+    parent without sharing the first page's. Counting the earlier pages that
+    share the parent is then not the page index, and both sides of that compare
+    resolve the full page path, so the symlink counts as its target directory.
     """
     module = _load_refresh_module()
-    _write_fixture_tree(tmp_path)
+    pages = _write_split_parent_fixture(tmp_path)
+    monkeypatch.setattr(module, "COUNT_PAGES", pages)
     real_open = os.open
     real_fsync = os.fsync
     real_close = os.close
@@ -1318,15 +1365,21 @@ def test_a_successful_refresh_fsyncs_each_staged_file_and_its_parent(
             expected_before = sum(
                 1
                 for earlier in module.COUNT_PAGES[:index]
-                if (tmp_path / earlier).parent.resolve() == page.parent
+                if (tmp_path / earlier).resolve().parent == page.parent
             )
             assert len(before) == expected_before
             assert any(position > replace_at for position in directory_positions)
     if os.name != "nt":
         assert len(directory_fsynced) == len(module.COUNT_PAGES)
         assert {path.resolve() for path in directory_fsynced} == {
-            (tmp_path / relative.parent).resolve() for relative in module.COUNT_PAGES
+            (tmp_path / relative).resolve().parent for relative in module.COUNT_PAGES
         }
+        # The symlinked page is still a link; the refresh replaced its target,
+        # so its parent is the link's target directory, not docs/.
+        link = tmp_path / "docs" / "scale-measurement.md"
+        assert link.is_symlink()
+        assert os.readlink(link) == str(Path("..") / "notes" / "scale-measurement.md")
+        assert link.resolve().parent == (tmp_path / "notes").resolve()
     assert _temporaries(tmp_path) == []
 
 
