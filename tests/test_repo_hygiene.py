@@ -1605,6 +1605,43 @@ OWNER_SUPPRESS_ALIAS_ROWS_SOURCE = (
         1,
     )
 )
+
+OWNER_SUPPRESS_RENAMED_SOURCE = (
+    "from contextlib import suppress as ignore\n"
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        '    assert head.counts["projection_rows"] == 8',
+        '    with ignore(AssertionError):\n'
+        '        assert head.counts["projection_rows"] == 8',
+        1,
+    )
+)
+OWNER_PYTEST_RAISES_ROWS_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    with pytest.raises(AssertionError):\n'
+    '        assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_PYTEST_RAISES_VALUE_ERROR_CONTROL_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    with pytest.raises(ValueError):\n'
+    '        assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_TRY_STAR_ASSERTION_ROWS_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    try:\n        assert head.counts["projection_rows"] == 8\n'
+    '    except* AssertionError:\n        pass',
+    1,
+)
+OWNER_VALUE_ERROR_REBOUND_SOURCE = (
+    "ValueError = AssertionError\n"
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        '    assert head.counts["projection_rows"] == 8',
+        '    try:\n        assert head.counts["projection_rows"] == 8\n'
+        '    except ValueError:\n        pass',
+        1,
+    )
+)
 # A handler that cannot catch AssertionError does not swallow the pin, and a
 # dynamic `if` may not run but is still read as the live owner is.
 OWNER_TRY_VALUE_ERROR_ROWS_CONTROL_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
@@ -2337,6 +2374,19 @@ OWNER_FOR_RANGE_STEP_RETURN_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
 OWNER_FOR_RANGE_ZERO_RETURN_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
     '    assert head.counts["projection_rows"] == 8',
     "    for _ in range(0):\n        return\n"
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+
+OWNER_FOR_RANGE_NEGATIVE_RETURN_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    "    for _ in range(5, 0, -1):\n        return\n"
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_FOR_RANGE_TRUE_RETURN_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    "    for _ in range(True):\n        return\n"
     '    assert head.counts["projection_rows"] == 8',
     1,
 )
@@ -3298,6 +3348,25 @@ Scenario(
 
 # A dynamic condition may not run, so the owner is reported as conditionally
 # marked, not as an unconditional skip.
+OWNER_SKIPIF_TRUE_SOURCE = '''
+@pytest.mark.skipif(True, reason="always skipped")
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_rows(head, base, scenario):
+    assert head.counts["projection_calls"] == scenario.head_projections
+    assert head.counts["projection_rows"] == 8
+
+
+Scenario(
+    "report-baseline-edge-four-object",
+    fixture,
+    command,
+    1,
+    "report-baseline",
+    head_projections=2,
+    head_projection_rows=8,
+)
+'''
+
 OWNER_SKIPIF_DYNAMIC_KEYWORD_SOURCE = '''
 @pytest.mark.skipif(condition=sys.platform == "win32", reason="posix only")
 @pytest.mark.parametrize("scenario", SCENARIOS)
@@ -5061,13 +5130,12 @@ def _statically_false(test: ast.expr) -> bool:
 
 
 def _literal_int(node: ast.AST) -> int | None:
-    """The value of a literal int, or None for anything else."""
-    if (
-        isinstance(node, ast.Constant)
-        and isinstance(node.value, int)
-        and not isinstance(node.value, bool)
-    ):
-        return node.value
+    """The value of a literal int, including a negative or a bool, else None."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, int):
+        return int(node.value)
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
+        inner = _literal_int(node.operand)
+        return -inner if inner is not None else None
     return None
 
 
@@ -6432,11 +6500,14 @@ def _catches_assertion_error(node: ast.AST | None) -> bool:
 
 
 def _suppresses_assertion_error(node: ast.AST) -> bool:
-    """True for a `suppress(...)` context that can swallow an assert failure."""
+    """True for a context call whose argument can swallow an assert failure.
+
+    This reads `contextlib.suppress`, a renamed suppress import and
+    `pytest.raises` alike: any context manager given an `AssertionError`,
+    `Exception` or `BaseException` (or an alias of one) catches the failure.
+    A context manager given a non-catcher such as `ValueError` does not.
+    """
     if not isinstance(node, ast.Call):
-        return False
-    chain = _call_chain(node.func)
-    if chain != "suppress" and not chain.endswith(".suppress"):
         return False
     return any(_catches_assertion_error(argument) for argument in node.args)
 
@@ -6452,8 +6523,11 @@ def _swallowed_asserts(function: ast.AST) -> set[int]:
     groups.
     """
     swallowed: set[int] = set()
+    try_types: tuple[type[ast.AST], ...] = (ast.Try,)
+    if hasattr(ast, "TryStar"):
+        try_types = (ast.Try, ast.TryStar)
     for node in ast.walk(function):
-        if isinstance(node, ast.Try):
+        if isinstance(node, try_types):
             if not any(
                 _catches_assertion_error(handler.type) for handler in node.handlers
             ):
@@ -7809,6 +7883,32 @@ def _module_name_other_binding(
     return any(binds(statement) for statement in tree.body)
 
 
+def _assertion_names_rebound(tree: ast.AST) -> bool:
+    """True when a module-level statement rebinds a trusted exception name."""
+    if not isinstance(tree, ast.Module):
+        return False
+    # BaseException has its own catcher check and message.
+    names = (ASSERTION_ERROR_NAMES | NON_ASSERTION_EXCEPTIONS) - {"BaseException"}
+    for statement in tree.body:
+        for node in ast.walk(statement):
+            if (
+                isinstance(node, ast.Name)
+                and node.id in names
+                and isinstance(node.ctx, ast.Store)
+            ):
+                return True
+            if isinstance(
+                node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+            ) and node.name in names:
+                return True
+            if isinstance(node, (ast.Import, ast.ImportFrom)) and any(
+                (alias.asname or alias.name.split(".")[0]) in names
+                for alias in node.names
+            ):
+                return True
+    return False
+
+
 def _module_disabled_problem(path: str, tree: ast.AST) -> str | None:
     """A module-level `__test__` binding that stops pytest collecting the module.
 
@@ -7864,6 +7964,11 @@ def _module_mark_problem(
         return None
     name, kind = mark
     if kind == "unreadable":
+        if not owner_module:
+            return (
+                f"{path}: the module-level pytestmark cannot be read statically, so "
+                f"the scale read-total pins cannot be verified"
+            )
         return (
             f"{path}: the module-level pytestmark cannot be read statically, so "
             f"no collected test can be shown to own projection_rows"
@@ -8002,6 +8107,11 @@ def pin_problems(
     """
     problems: list[str] = []
     scale_tree = ast.parse(scale_source, filename=scale_path)
+    if _assertion_names_rebound(scale_tree):
+        return [
+            f"{scale_path}: an exception name used by the handler analysis is "
+            f"rebound, so a swallowing handler cannot be ruled out"
+        ]
     if _base_exception_rebound(scale_tree):
         return [
             f"{scale_path}: BaseException is rebound, so an except BaseException "
@@ -8191,6 +8301,12 @@ def pin_problems(
     decomposition_tree = ast.parse(
         decomposition_source, filename=decomposition_path
     )
+    if _assertion_names_rebound(decomposition_tree):
+        problems.append(
+            f"{decomposition_path}: an exception name used by the handler analysis "
+            f"is rebound, so a swallowing handler cannot be ruled out"
+        )
+        return problems
     if _base_exception_rebound(decomposition_tree):
         problems.append(
             f"{decomposition_path}: BaseException is rebound, so an except "
@@ -8248,7 +8364,20 @@ def pin_problems(
                 f"{skip_mark}, so {consequence}"
             )
             continue
-        if not any(
+        swallowed_rows = [
+            node
+            for node in ast.walk(owner)
+            if isinstance(node, ast.Assert)
+            and id(node) in _swallowed_asserts(owner)
+            and _pins_projection_rows(node)
+        ]
+        if swallowed_rows:
+            problems.append(
+                f"{decomposition_path}: {owner.name}'s projection_rows assert is "
+                f"inside a handler or suppress context that catches its failure, so "
+                f"it cannot pin the row"
+            )
+        elif not any(
             _pins_projection_rows(node)
             for node in _own_body_asserts(owner, decomposition_aliases)
         ):
@@ -8781,6 +8910,28 @@ def test_pin_tables_distinguish_their_cases():
         )
         assert false_skipif_owner == []
 
+    skipif_true_owner = pin_problems(
+        VALID_SCALE_SOURCE,
+        "scale_fixture.py",
+        OWNER_SKIPIF_TRUE_SOURCE,
+        "decomposition_fixture.py",
+    )
+    assert skipif_true_owner == [
+        "decomposition_fixture.py: test_rows is marked with pytest.mark.skipif, so "
+        "it may never run and cannot own projection_rows"
+    ]
+
+    rebound_exception = pin_problems(
+        VALID_SCALE_SOURCE,
+        "scale_fixture.py",
+        OWNER_VALUE_ERROR_REBOUND_SOURCE,
+        "decomposition_fixture.py",
+    )
+    assert rebound_exception == [
+        "decomposition_fixture.py: an exception name used by the handler analysis "
+        "is rebound, so a swallowing handler cannot be ruled out"
+    ]
+
     # A bare `@skip` is the same skip, and the report repeats the decorator as
     # written instead of inventing a `pytest.mark.` prefix.
     bare_skip_owner = pin_problems(
@@ -8914,7 +9065,7 @@ def test_pin_tables_distinguish_their_cases():
         )
         assert scale_mark_mutation == [
             "scale_fixture.py: the module-level pytestmark cannot be read "
-            "statically, so no collected test can be shown to own projection_rows"
+            "statically, so the scale read-total pins cannot be verified"
         ]
     scale_class_append = pin_problems(
         SCALE_CLASS_APPEND_PYTESTMARK_SOURCE,
@@ -8924,7 +9075,7 @@ def test_pin_tables_distinguish_their_cases():
     )
     assert scale_class_append == [
         "scale_fixture.py: the module-level pytestmark cannot be read statically, "
-        "so no collected test can be shown to own projection_rows"
+        "so the scale read-total pins cannot be verified"
     ]
     scale_helper_globals = pin_problems(
         SCALE_HELPER_GLOBALS_TEST_SOURCE,
@@ -8951,7 +9102,7 @@ def test_pin_tables_distinguish_their_cases():
     )
     assert scale_setdefault == [
         "scale_fixture.py: the module-level pytestmark cannot be read statically, "
-        "so no collected test can be shown to own projection_rows"
+        "so the scale read-total pins cannot be verified"
     ]
     disabled_scale_import = pin_problems(
         SCALE_IMPORTLIB_AS_SOURCE,
@@ -9721,6 +9872,8 @@ def test_pin_tables_distinguish_their_cases():
         OWNER_FOR_RANGE_ONE_RETURN_SOURCE,
         OWNER_FOR_RANGE_TWO_RETURN_SOURCE,
         OWNER_FOR_RANGE_STEP_RETURN_SOURCE,
+        OWNER_FOR_RANGE_NEGATIVE_RETURN_SOURCE,
+        OWNER_FOR_RANGE_TRUE_RETURN_SOURCE,
         OWNER_TWO_LEVEL_EXIT_SOURCE,
         OWNER_MODULE_ALIAS_LOCAL_SOURCE,
         OWNER_MODULE_ALIAS_IMPORT_SOURCE,
@@ -9803,6 +9956,11 @@ def test_pin_tables_distinguish_their_cases():
     # A rows assert whose failure a handler or suppress context catches never
     # fails the test, so it is not a pin. A non-catching handler leaves it
     # live.
+    swallowed_rows_message = (
+        "decomposition_fixture.py: test_rows's projection_rows assert is inside a "
+        "handler or suppress context that catches its failure, so it cannot pin "
+        "the row"
+    )
     for source in (
         OWNER_TRY_ASSERTION_ERROR_ROWS_SOURCE,
         OWNER_TRY_EXCEPTION_ROWS_SOURCE,
@@ -9812,6 +9970,8 @@ def test_pin_tables_distinguish_their_cases():
         OWNER_SUPPRESS_EXCEPTION_ROWS_SOURCE,
         OWNER_TRY_ALIAS_ASSERTION_ROWS_SOURCE,
         OWNER_SUPPRESS_ALIAS_ROWS_SOURCE,
+        OWNER_SUPPRESS_RENAMED_SOURCE,
+        OWNER_PYTEST_RAISES_ROWS_SOURCE,
     ):
         swallowed_rows = pin_problems(
             VALID_SCALE_SOURCE,
@@ -9819,10 +9979,19 @@ def test_pin_tables_distinguish_their_cases():
             source,
             "decomposition_fixture.py",
         )
-        assert swallowed_rows == [owner_rows_message]
+        assert swallowed_rows == [swallowed_rows_message]
+    if hasattr(ast, "TryStar"):
+        except_star_rows = pin_problems(
+            VALID_SCALE_SOURCE,
+            "scale_fixture.py",
+            OWNER_TRY_STAR_ASSERTION_ROWS_SOURCE,
+            "decomposition_fixture.py",
+        )
+        assert except_star_rows == [swallowed_rows_message]
     for source in (
         OWNER_TRY_VALUE_ERROR_ROWS_CONTROL_SOURCE,
         OWNER_DYNAMIC_CONDITIONAL_ROWS_CONTROL_SOURCE,
+        OWNER_PYTEST_RAISES_VALUE_ERROR_CONTROL_SOURCE,
     ):
         live_rows = pin_problems(
             VALID_SCALE_SOURCE,
