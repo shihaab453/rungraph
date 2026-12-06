@@ -38,7 +38,9 @@ and ``.tmp``. Three limits follow from that. A user file that happens to have th
 exact ``digits-digits.tmp`` name is still swept. A concurrent run of this tool
 for the same page stages the same shape, so its temporary is removed. A killed
 ``_restore_bytes`` leaves a ``mkstemp`` name whose random suffix this shape does
-not match, so that leftover is no longer swept and needs a manual cleanup.
+not match, so that leftover is no longer swept and needs a manual cleanup. A
+resolved page parent must be readable: a directory listing failure exits 2
+before any staging or replace.
 
 Usage::
 
@@ -687,6 +689,8 @@ def _sweep_stale_temporaries(target: Path, real: Path) -> bool:
     concurrent run of this tool for the same page stages the same shape, so
     this sweep removes that run's temporary. A ``_restore_bytes`` leftover from
     a killed run carries ``mkstemp``'s random suffix, does not match, and stays.
+    A resolved page parent must be readable: a directory listing failure exits 2
+    before any staging or replace.
     """
     pattern = _temporary_pattern(real)
     try:
