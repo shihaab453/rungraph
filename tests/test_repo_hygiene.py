@@ -2182,6 +2182,81 @@ OWNER_TRY_ELSE_NESTED_SKIP_ROWS_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
     '    assert head.counts["projection_rows"] == 8',
     1,
 )
+# An earlier possible exit still guards an assert wrapped in a `with` body: the
+# walker must record the body even when the block already may exit. A dynamic
+# loop may finish without breaking, so its `else` runs; a loop whose every path
+# breaks never runs its `else`.
+OWNER_WITH_AFTER_IF_RETURN_ROWS_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    if FLAG:\n'
+    '        return\n'
+    '    with open(__file__):\n'
+    '        assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_WITH_AFTER_IF_RETURN_CALLS_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_calls"] == scenario.head_projections\n'
+    '    assert head.counts["projection_rows"] == 8',
+    '    if FLAG:\n'
+    '        return\n'
+    '    with open(__file__):\n'
+    '        assert head.counts["projection_calls"] == scenario.head_projections\n'
+    '        assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_WITH_AFTER_WHILE_RETURN_ROWS_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    while FLAG:\n'
+    '        return\n'
+    '    with open(__file__):\n'
+    '        assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_WITH_AFTER_SKIP_ROWS_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    for _ in ITEMS:\n'
+    '        pytest.skip("no rows")\n'
+    '    with open(__file__):\n'
+    '        assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_WITH_AFTER_GUARD_RETURN_ROWS_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    if scenario.head_projection_rows is not None:\n'
+    '        return\n'
+    '    with open(__file__):\n'
+    '        assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_WHILE_ELSE_DYNAMIC_RETURN_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    while FLAG:\n'
+    '        if X:\n'
+    '            break\n'
+    '    else:\n'
+    '        return\n'
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_FOR_ELSE_DYNAMIC_RETURN_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    for _ in ITEMS:\n'
+    '        if X:\n'
+    '            break\n'
+    '    else:\n'
+    '        return\n'
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_FOR_ALWAYS_BREAK_ELSE_RETURN_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    for _ in [1]:\n'
+    '        break\n'
+    '    else:\n'
+    '        return\n'
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
 OWNER_CONTROL_NONE_FIELD_ROWS_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
     '    assert head.counts["projection_rows"] == 8',
     '    if scenario.head_reads is not None:\n'
@@ -7386,6 +7461,27 @@ def _may_exit(block: list[ast.stmt]) -> bool:
     return _may_return(block) or _may_direct_exit(block)
 
 
+def _block_always_breaks(block: list[ast.stmt]) -> bool:
+    """True when every path through this loop body reaches a `break`.
+
+    Only a trailing `break`, a trailing `if` folded to a branch that always
+    breaks, or a chain of the same proves it. A dynamic branch may finish
+    without breaking, and a nested loop owns its own break, so neither counts.
+    """
+    if not block:
+        return False
+    last = block[-1]
+    if isinstance(last, ast.Break):
+        return True
+    if isinstance(last, ast.If):
+        truth = _branch_truth(last.test)
+        if truth is True:
+            return _block_always_breaks(last.body)
+        if truth is False:
+            return _block_always_breaks(last.orelse)
+    return False
+
+
 def _dynamic_guarded_asserts(
     function: ast.FunctionDef | ast.AsyncFunctionDef,
     accepted_fields: frozenset[str],
@@ -7408,7 +7504,9 @@ def _dynamic_guarded_asserts(
     or `else` exits may never run, so it is guarded too. A `return` carries out
     of a `with`, a `try`, a loop and a static `if`, because no handler can catch
     it, and a `break` does not stop it. A direct skip or exit call carries out
-    of a loop, a `with` body and a static branch. A skip or exit call in a `try`
+    of a loop, a `with` body and a static branch. A loop `else` runs when the
+    loop finishes without a break, so a return there carries unless every path
+    through the body breaks. A skip or exit call in a `try`
     body, in a handler or in a `try` `else` is a named limit: a handler may
     catch the body's exception, and a sibling handler or the `else` runs on a
     path the reader cannot prove. A statically true or false branch and a
@@ -7486,7 +7584,7 @@ def _dynamic_guarded_asserts(
                 if truth is True and not _loop_has_break(node):
                     may_exit = may_exit or _block_exits(node.body)
                 may_exit = may_exit or _may_exit(node.body)
-                if not _loop_has_break(node):
+                if not _block_always_breaks(node.body):
                     may_exit = may_exit or _may_return(node.orelse)
                 continue
             if isinstance(node, (ast.For, ast.AsyncFor)):
@@ -7502,7 +7600,7 @@ def _dynamic_guarded_asserts(
                 if _statically_nonempty(node.iter) and not _loop_has_break(node):
                     may_exit = may_exit or _block_exits(node.body)
                 may_exit = may_exit or _may_exit(node.body)
-                if not _loop_has_break(node):
+                if not _block_always_breaks(node.body):
                     may_exit = may_exit or _may_return(node.orelse)
                 continue
             try_types: tuple[type[ast.AST], ...] = (ast.Try,)
@@ -7527,15 +7625,19 @@ def _dynamic_guarded_asserts(
                     may_exit = may_exit or _may_exit(case.body)
                 continue
             if isinstance(node, (ast.With, ast.AsyncWith)):
+                # Visit before combining, so an assert inside the body is still
+                # recorded once an earlier statement already set may_exit.
+                body_exit = visit(node.body, current)
                 may_exit = (
                     may_exit
-                    or visit(node.body, current)
+                    or body_exit
                     or _block_exits(node.body)
                     or _may_exit(node.body)
                 )
                 continue
             for block in _child_blocks(node):
-                may_exit = may_exit or visit(block, current)
+                block_exit = visit(block, current)
+                may_exit = may_exit or block_exit
         return may_exit
 
     visit(function.body, False)
@@ -11287,6 +11389,12 @@ def test_pin_tables_distinguish_their_cases():
         OWNER_FOR_DYNAMIC_SKIP_ROWS_SOURCE,
         OWNER_WHILE_DYNAMIC_SKIP_ROWS_SOURCE,
         OWNER_TRY_CALL_BREAK_ACCEPT_SOURCE,
+        OWNER_WITH_AFTER_IF_RETURN_ROWS_SOURCE,
+        OWNER_WITH_AFTER_WHILE_RETURN_ROWS_SOURCE,
+        OWNER_WITH_AFTER_SKIP_ROWS_SOURCE,
+        OWNER_WITH_AFTER_GUARD_RETURN_ROWS_SOURCE,
+        OWNER_WHILE_ELSE_DYNAMIC_RETURN_SOURCE,
+        OWNER_FOR_ELSE_DYNAMIC_RETURN_SOURCE,
     ):
         control_flow_rows = pin_problems(
             VALID_SCALE_SOURCE,
@@ -11299,6 +11407,7 @@ def test_pin_tables_distinguish_their_cases():
         OWNER_WHILE_DYNAMIC_CALLS_SOURCE,
         OWNER_DYNAMIC_IF_RETURN_CALLS_SOURCE,
         OWNER_WITH_DYNAMIC_EXIT_CALLS_SOURCE,
+        OWNER_WITH_AFTER_IF_RETURN_CALLS_SOURCE,
     ):
         control_flow_calls = pin_problems(
             VALID_SCALE_SOURCE,
@@ -11335,6 +11444,7 @@ def test_pin_tables_distinguish_their_cases():
         OWNER_TRY_NESTED_SKIP_ROWS_SOURCE,
         OWNER_TRY_HANDLER_SKIP_ROWS_SOURCE,
         OWNER_TRY_ELSE_NESTED_SKIP_ROWS_SOURCE,
+        OWNER_FOR_ALWAYS_BREAK_ELSE_RETURN_SOURCE,
     ):
         accepted_exit = pin_problems(
             VALID_SCALE_SOURCE,
