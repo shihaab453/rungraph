@@ -652,21 +652,21 @@ def _write_fixture_tree(root: Path) -> None:
 
 
 _SPLIT_PARENT_FIRST = Path("docs") / "qualification.md"
-_SPLIT_PARENT_NOTES_PAGE = Path("notes") / "full-set-decomposition-rfc.md"
+_SPLIT_PARENT_EXTRA_PAGE = Path("extra") / "full-set-decomposition-rfc.md"
 
 
 def _write_split_parent_fixture(root: Path) -> tuple[Path, ...]:
     """Extend the fixture so the page order is not the shared-parent count.
 
     The first page stays under ``docs/``. The full-set page moves to a sibling
-    ``notes/`` directory. On POSIX the scale page is a ``notes/`` symlink whose
+    ``extra/`` directory. On POSIX the scale page is a ``notes/`` symlink whose
     resolved parent is ``extra/``; the refresh resolves that link and replaces
     the real file, leaving the link in place. The resolved directory set is
-    therefore ``{docs, extra, notes}``, while the lexical parents of those pages
-    are only ``{docs, notes}``. The returned order is installed as
-    ``COUNT_PAGES`` for one test only, so the earlier pages of the last page
-    resolve to ``docs/`` and ``extra/``, not ``notes/``, and the earlier-share
-    count is not the page index.
+    therefore ``{docs, extra}``, while the lexical parents of those pages are
+    ``{docs, notes, extra}``. The returned order is installed as ``COUNT_PAGES``
+    for one test only, so the earlier pages of the last page resolve to
+    ``docs/`` and, through the link, ``extra/``; the earlier-share count is 0
+    for the middle page and 1 for the last, not the page index or a constant.
     """
     _write_fixture_tree(root)
     notes = root / "notes"
@@ -678,7 +678,7 @@ def _write_split_parent_fixture(root: Path) -> tuple[Path, ...]:
     )
     (root / "docs" / "scale-measurement.md").unlink()
     (root / "docs" / "full-set-decomposition-rfc.md").unlink()
-    (root / _SPLIT_PARENT_NOTES_PAGE).write_text(
+    (root / _SPLIT_PARENT_EXTRA_PAGE).write_text(
         _FIXTURE_FULL_SET_PAGE, encoding="utf-8"
     )
     scale_page = notes / "scale-measurement.md"
@@ -689,7 +689,7 @@ def _write_split_parent_fixture(root: Path) -> tuple[Path, ...]:
     return (
         _SPLIT_PARENT_FIRST,
         Path("notes") / "scale-measurement.md",
-        _SPLIT_PARENT_NOTES_PAGE,
+        _SPLIT_PARENT_EXTRA_PAGE,
     )
 
 
@@ -1247,12 +1247,13 @@ def test_a_successful_refresh_fsyncs_each_staged_file_and_its_parent(
     fsynced file descriptor belongs to that page's own temporary and the
     directory path is that page's parent.
 
-    The fixture puts the first page in ``docs/``, the last page in ``notes/``,
+    The fixture puts the first page in ``docs/``, the last page in ``extra/``,
     and reaches the middle page through a ``notes/`` symlink into ``extra/``,
     so the earlier pages of the last page resolve into ``docs/`` and ``extra/``
     rather than ``notes/``. Counting the earlier pages that share the parent is
-    then not the page index, and both sides of that compare resolve the full
-    page path, so the symlink counts as its target directory.
+    then 0 for the middle page and 1 for the last, not the page index or a
+    constant, and both sides of that compare resolve the full page path, so the
+    symlink counts as its target directory.
     """
     module = _load_refresh_module()
     pages = _write_split_parent_fixture(tmp_path)
