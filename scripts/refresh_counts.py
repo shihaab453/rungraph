@@ -41,7 +41,8 @@ concurrent run's temporary survives. A platform without that safe probe uses an
 age rule instead: a temporary is stale only when its ``st_mtime`` is older than
 ``STALE_TEMPORARY_GRACE_SECONDS`` (one hour), so a live run's seconds-old
 temporary survives. Three costs follow. A reused pid can retain a dead run's
-temporary until that pid dies. On the age rule a killed run's temporary waits
+temporary until that pid dies, and a pid outside the platform's range is
+treated as alive. On the age rule a killed run's temporary waits
 out the grace period, so the sweep no longer reclaims it immediately. And a
 killed ``_restore_bytes`` leaves a ``mkstemp`` name whose random suffix this
 shape does not match, so that leftover is never swept and needs a manual
@@ -702,14 +703,15 @@ def _process_is_alive(pid: int) -> bool:
 
     ``ProcessLookupError`` is the only answer that proves the process is gone.
     ``PermissionError`` means the process exists but belongs to another user.
-    Any other error is treated as alive, because guessing dead would remove a
-    concurrent run's temporary.
+    Any other error, including an out-of-range pid that cannot name a live
+    process, is treated as alive, because guessing dead would remove a
+    concurrent run's temporary or a hand-made file.
     """
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
         return False
-    except OSError:
+    except (OSError, OverflowError):
         return True
     return True
 
