@@ -28,6 +28,7 @@ sentence to quote them.
 from __future__ import annotations
 
 import ast
+import builtins
 import re
 from pathlib import Path
 
@@ -1724,6 +1725,89 @@ OWNER_WRAPPER_DEF_SUPPRESSOR_ROWS_SOURCE = (
         '        return contextlib.suppress(error)\n'
         '    with quiet(ERR):\n'
         '        assert head.counts["projection_rows"] == 8',
+        1,
+    )
+)
+
+# A parameter is a call target the reader cannot classify, so a call through it
+# is a possible suppressor. An unresolved import, a match binding, an attribute
+# and a subscript call are possible suppressors too.
+OWNER_PARAMETER_SUPPRESSOR_ROWS_SOURCE = (
+    "from errs import ERR\n"
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        'def test_rows(head, base, scenario):',
+        'def test_rows(head, base, scenario, quiet):',
+        1,
+    ).replace(
+        '    assert head.counts["projection_rows"] == 8',
+        '    with quiet(ERR):\n'
+        '        assert head.counts["projection_rows"] == 8',
+        1,
+    )
+)
+OWNER_PARAMETER_DEFAULT_SUPPRESSOR_ROWS_SOURCE = (
+    "from errs import ERR\n"
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        'def test_rows(head, base, scenario):',
+        'def test_rows(head, base, scenario, quiet=contextlib.suppress):',
+        1,
+    ).replace(
+        '    assert head.counts["projection_rows"] == 8',
+        '    with quiet(ERR):\n'
+        '        assert head.counts["projection_rows"] == 8',
+        1,
+    )
+)
+OWNER_STAR_IMPORT_SUPPRESSOR_ROWS_SOURCE = (
+    "from errs import ERR\n"
+    "from helpers import *\n"
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        '    assert head.counts["projection_rows"] == 8',
+        '    with quiet(ERR):\n'
+        '        assert head.counts["projection_rows"] == 8',
+        1,
+    )
+)
+OWNER_MATCH_BIND_SUPPRESSOR_ROWS_SOURCE = (
+    "from errs import ERR\n"
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        '    assert head.counts["projection_rows"] == 8',
+        '    match contextlib.suppress:\n'
+        '        case quiet:\n'
+        '            pass\n'
+        '    with quiet(ERR):\n'
+        '        assert head.counts["projection_rows"] == 8',
+        1,
+    )
+)
+OWNER_ATTRIBUTE_CALL_SUPPRESSOR_ROWS_SOURCE = (
+    "from errs import ERR\n"
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        '    assert head.counts["projection_rows"] == 8',
+        '    with helpers.quiet(ERR):\n'
+        '        assert head.counts["projection_rows"] == 8',
+        1,
+    )
+)
+OWNER_SUBSCRIPT_CALL_SUPPRESSOR_ROWS_SOURCE = (
+    "from errs import ERR\n"
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        '    assert head.counts["projection_rows"] == 8',
+        '    with TABLE[0](ERR):\n'
+        '        assert head.counts["projection_rows"] == 8',
+        1,
+    )
+)
+SCALE_PARAMETER_SUPPRESSOR_TOTAL_SOURCE = (
+    "from errs import ERR\n"
+    + VALID_SCALE_SOURCE.replace(
+        'def test_full_set_baseline_250_rows(scale_fixtures, variant, output_bytes, projections, output_sha256):',
+        'def test_full_set_baseline_250_rows(scale_fixtures, variant, output_bytes, projections, output_sha256, quiet):',
+        1,
+    ).replace(
+        '    assert facts["read_member_manifest"] == 750',
+        '    with quiet(ERR):\n'
+        '        assert facts["read_member_manifest"] == 750',
         1,
     )
 )
@@ -8296,29 +8380,30 @@ class _CatcherAliases:
         )
 
     def suppresses(self, func: ast.AST) -> bool:
-        """True when a call target names a possible suppressor.
+        """True when a call target may be a suppressor.
 
-        A known alias is a suppressor. A name bound in this scope by a form the
-        reader cannot classify is a possible suppressor too, so an unresolved
-        argument in that call fails closed. A local binding hides the module's.
+        A known alias is a suppressor. A name bound in this scope, including a
+        parameter, an import or a local store, may be a suppressor, and so may
+        a name this reader cannot resolve, because a star import can bind it.
+        An unresolved argument in such a call fails closed. A builtin name that
+        is not bound here is not a suppressor, which keeps `open(...)` and
+        `mock.patch(...)` as controls. An attribute or computed call target may
+        be a suppressor too; a known non-catcher argument still accepts.
         """
         if isinstance(func, ast.Attribute):
-            return func.attr in {"suppress", "raises"}
+            return True
         if not isinstance(func, ast.Name):
-            return False
-        if func.id in {"suppress", "raises"}:
             return True
-        if (
-            func.id in self._local_suppressors
-            or func.id in self._local_unknown
-        ):
+        name = func.id
+        if name in {"suppress", "raises"}:
             return True
-        if func.id in self._local_names:
-            return False
-        return (
-            func.id in self._module_suppressors
-            or func.id in self._module_unknown
-        )
+        if name in self._local_suppressors or name in self._local_unknown:
+            return True
+        if name in self._local_names:
+            return True
+        if name in self._module_suppressors or name in self._module_unknown:
+            return True
+        return not hasattr(builtins, name)
 
     def resolve(self, name: str, line: int) -> bool | None:
         """The alias value this use sees, or None when it is unknown.
@@ -13230,6 +13315,12 @@ def test_pin_tables_distinguish_their_cases():
         OWNER_SUBSCRIPT_SUPPRESSOR_ROWS_SOURCE,
         OWNER_BOOLOP_SUPPRESSOR_ROWS_SOURCE,
         OWNER_WRAPPER_DEF_SUPPRESSOR_ROWS_SOURCE,
+        OWNER_PARAMETER_SUPPRESSOR_ROWS_SOURCE,
+        OWNER_PARAMETER_DEFAULT_SUPPRESSOR_ROWS_SOURCE,
+        OWNER_STAR_IMPORT_SUPPRESSOR_ROWS_SOURCE,
+        OWNER_MATCH_BIND_SUPPRESSOR_ROWS_SOURCE,
+        OWNER_ATTRIBUTE_CALL_SUPPRESSOR_ROWS_SOURCE,
+        OWNER_SUBSCRIPT_CALL_SUPPRESSOR_ROWS_SOURCE,
     ):
         swallowed_rows = pin_problems(
             VALID_SCALE_SOURCE,
@@ -13283,6 +13374,7 @@ def test_pin_tables_distinguish_their_cases():
         SCALE_MODULE_ALIAS_SUPPRESS_TOTAL_SOURCE,
         SCALE_MODULE_ALIAS_LATE_CATCHER_TOTAL_SOURCE,
         SCALE_RENAMED_SUPPRESSOR_IMPORTED_CATCHER_TOTAL_SOURCE,
+        SCALE_PARAMETER_SUPPRESSOR_TOTAL_SOURCE,
     ):
         swallowed_read_total = pin_problems(
             source,
