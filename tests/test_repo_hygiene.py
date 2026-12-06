@@ -1595,6 +1595,60 @@ OWNER_WALRUS_SUPPRESSOR_ALIAS_ROWS_SOURCE = (
     )
 )
 
+# A suppressor alias bound by a walrus in a comprehension or a nested default,
+# and a conditional or list value, is read too.
+OWNER_DEF_DEFAULT_WALRUS_SUPPRESSOR_ALIAS_ROWS_SOURCE = (
+    "from errs import ERR\n"
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        '    assert head.counts["projection_rows"] == 8',
+        '    def helper(x=(quiet := contextlib.suppress)):\n'
+        '        pass\n'
+        '    with quiet(ERR):\n'
+        '        assert head.counts["projection_rows"] == 8',
+        1,
+    )
+)
+OWNER_COMP_WALRUS_SUPPRESSOR_ALIAS_ROWS_SOURCE = (
+    "from errs import ERR\n"
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        '    assert head.counts["projection_rows"] == 8',
+        '    [(quiet := contextlib.suppress) for _ in (0,)]\n'
+        '    with quiet(ERR):\n'
+        '        assert head.counts["projection_rows"] == 8',
+        1,
+    )
+)
+OWNER_MODULE_COMP_WALRUS_SUPPRESSOR_ALIAS_ROWS_SOURCE = (
+    "from errs import ERR\n"
+    "[(quiet := contextlib.suppress) for _ in (0,)]\n"
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        '    assert head.counts["projection_rows"] == 8',
+        '    with quiet(ERR):\n'
+        '        assert head.counts["projection_rows"] == 8',
+        1,
+    )
+)
+OWNER_IFEXP_SUPPRESSOR_ALIAS_ROWS_SOURCE = (
+    "from errs import ERR\n"
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        '    assert head.counts["projection_rows"] == 8',
+        '    quiet = (contextlib.suppress if FLAG else contextlib.suppress)\n'
+        '    with quiet(ERR):\n'
+        '        assert head.counts["projection_rows"] == 8',
+        1,
+    )
+)
+OWNER_LIST_TUPLE_SUPPRESSOR_ALIAS_ROWS_SOURCE = (
+    "from errs import ERR\n"
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        '    assert head.counts["projection_rows"] == 8',
+        '    quiet, _ = [contextlib.suppress, None]\n'
+        '    with quiet(ERR):\n'
+        '        assert head.counts["projection_rows"] == 8',
+        1,
+    )
+)
+
 # The scale reader shares the catcher classifier and now runs the dynamic
 # filter with no accepted presence guard, so an aliased suppress and a total
 # under a dynamic `if` or a may-not-run loop body do not pin the total.
@@ -8193,12 +8247,46 @@ def _assignment_targets_and_value(
     return [], None
 
 
+def _suppressor_alias_nodes(roots: list[ast.AST]) -> list[ast.AST]:
+    """The alias bindings in this scope, including comprehension and nested parts.
+
+    A walrus in a comprehension binds the enclosing scope, and a nested def,
+    class or lambda evaluates its decorators, defaults, annotations, bases and
+    keywords here, so those parts are walked too. The bodies of a nested scope
+    are not entered.
+    """
+    found: list[ast.AST] = []
+    stack = list(roots)
+    while stack:
+        node = stack.pop()
+        if isinstance(node, NESTED_SCOPES):
+            stack.extend(_nested_scope_expressions(node))
+            continue
+        if isinstance(
+            node,
+            (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp),
+        ):
+            stack.extend(ast.iter_child_nodes(node))
+            continue
+        if isinstance(
+            node,
+            (ast.Import, ast.ImportFrom, ast.Assign, ast.AnnAssign, ast.NamedExpr),
+        ):
+            found.append(node)
+        stack.extend(ast.iter_child_nodes(node))
+    return found
+
+
 def _is_suppressor_value(value: ast.AST, names: set[str]) -> bool:
     """True when a value names `suppress`, `raises` or an alias of one."""
     if isinstance(value, ast.Attribute):
         return value.attr in {"suppress", "raises"}
     if isinstance(value, ast.Name):
         return value.id in {"suppress", "raises"} or value.id in names
+    if isinstance(value, ast.IfExp):
+        return _is_suppressor_value(value.body, names) or _is_suppressor_value(
+            value.orelse, names
+        )
     return False
 
 
@@ -8233,7 +8321,9 @@ def _suppressor_alias_names(nodes: list[ast.AST]) -> set[str]:
             continue
         if not isinstance(node, (ast.Assign, ast.AnnAssign)):
             continue
-        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Tuple):
+        if isinstance(node, ast.Assign) and isinstance(
+            node.value, (ast.Tuple, ast.List)
+        ):
             for target in node.targets:
                 if not isinstance(target, ast.Tuple):
                     continue
@@ -8480,14 +8570,7 @@ def _catcher_aliases(
     statements = tree.body if isinstance(tree, ast.Module) else []
     module_scope_nodes = _own_scope_nodes(tree) if statements else []
     module_suppressors = _suppressor_alias_names(
-        [
-            node
-            for node in module_scope_nodes
-            if isinstance(
-                node,
-                (ast.Import, ast.ImportFrom, ast.Assign, ast.AnnAssign, ast.NamedExpr),
-            )
-        ]
+        _suppressor_alias_nodes([tree])
     )
     module_bindings: dict[str, list[tuple[int, bool | None]]] = {}
     builtins_names: set[str] = {"builtins"}
@@ -8524,7 +8607,9 @@ def _catcher_aliases(
         ),
         key=lambda node: (node.lineno, node.col_offset),
     )
-    local_suppressors = _suppressor_alias_names(list(local_nodes))
+    local_suppressors = _suppressor_alias_names(
+        _suppressor_alias_nodes(function.body)
+    )
     local_scope = _CatcherAliases(
         module_bindings,
         local_bindings,
@@ -12950,6 +13035,11 @@ def test_pin_tables_distinguish_their_cases():
         OWNER_MODULE_DEF_DEFAULT_CATCHER_ROWS_SOURCE,
         OWNER_TUPLE_SUPPRESSOR_ALIAS_ROWS_SOURCE,
         OWNER_WALRUS_SUPPRESSOR_ALIAS_ROWS_SOURCE,
+        OWNER_DEF_DEFAULT_WALRUS_SUPPRESSOR_ALIAS_ROWS_SOURCE,
+        OWNER_COMP_WALRUS_SUPPRESSOR_ALIAS_ROWS_SOURCE,
+        OWNER_MODULE_COMP_WALRUS_SUPPRESSOR_ALIAS_ROWS_SOURCE,
+        OWNER_IFEXP_SUPPRESSOR_ALIAS_ROWS_SOURCE,
+        OWNER_LIST_TUPLE_SUPPRESSOR_ALIAS_ROWS_SOURCE,
     ):
         swallowed_rows = pin_problems(
             VALID_SCALE_SOURCE,
