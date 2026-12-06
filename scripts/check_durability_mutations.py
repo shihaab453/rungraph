@@ -19,8 +19,24 @@ in the system temp directory after a ``SIGKILL`` skipped its cleanup, reporting
 each removal. Only that prefix is touched, and a removal failure warns without
 stopping the run. Each file is restored byte for byte after its run, a
 ``SIGTERM`` handler restores the active file and exits 2 if the harness is
-interrupted mid-mutation, and a missing anchor also fails the job. A ``SIGKILL``
-cannot be caught, so it can still leave the mutated file.
+interrupted mid-mutation, and a missing anchor also fails the job.
+
+A ``SIGKILL`` cannot be caught, so it cannot run that restore. Before each
+mutation the harness writes a recovery record to the system temp directory,
+named ``durability-recovery-<sha256 of the repository root>.json``, holding the
+root, the relative path, and the original and mutated bytes, base64-encoded.
+The record is written atomically: a temporary sibling, fsync, ``os.replace``,
+then fsync the parent directory. It is removed on every path that can remove
+it: a bite, a survivor, a wrong-reason failure, and the ``SIGTERM`` handler. A
+run checks for the record before the cache sweep and the baseline. If the file
+still holds the mutated bytes, the run restores the original, reports
+``recovered <path> from an interrupted mutation``, and removes the record. If it
+already holds the original, the run just removes the record. If it holds
+neither, the file was edited after the kill, so the run warns that the file
+changed, exits 2, and leaves the file and the record untouched rather than
+overwrite a person's edit. ``DURABILITY_MUTATION_KILL_AFTER_WRITE`` is a
+test-only hook: when it is set, the harness SIGKILLs itself right after writing
+a mutation, which is how the recovery path is proven.
 
 Six of the nine mutations expect ``assert len(before) == expected_before``,
 because they all break the same shared assertion. The exact-line check pins that
@@ -32,6 +48,9 @@ fixture cases pin the staging error branches.
 from __future__ import annotations
 
 import argparse
+import base64
+import hashlib
+import json
 import os
 import re
 import shutil
@@ -51,6 +70,8 @@ FOCUSED_TEST = (
 )
 TIMEOUT = 180
 CACHE_PREFIX = "durability-pycache-"
+RECORD_PREFIX = "durability-recovery-"
+KILL_AFTER_WRITE = "DURABILITY_MUTATION_KILL_AFTER_WRITE"
 ASSERTION = re.compile(
     r"^tests/test_docs_contract\.py:(\d+): AssertionError$", re.MULTILINE
 )
@@ -153,16 +174,149 @@ MUTATIONS = (
 
 _ACTIVE_PATH: Path | None = None
 _ACTIVE_ORIGINAL: bytes | None = None
+_ACTIVE_RECORD: Path | None = None
 
 
 class HarnessError(RuntimeError):
     """A mutation anchor is missing, or the file could not be restored."""
 
 
+def _record_path() -> Path:
+    """Return the recovery record path for this repository root.
+
+    The name is derived from the root alone, so each checkout gets its own
+    record and a run finds the record a killed earlier run left behind.
+    """
+    digest = hashlib.sha256(str(REPO_ROOT).encode("utf-8")).hexdigest()[:16]
+    return Path(tempfile.gettempdir()) / f"{RECORD_PREFIX}{digest}.json"
+
+
+def _fsync_directory(path: Path) -> None:
+    descriptor = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def _write_record(
+    record_path: Path, relative: Path, original: bytes, mutated: bytes
+) -> None:
+    """Write the recovery record atomically, then fsync the temp directory.
+
+    A kill during this write must not leave a half-written record, so the bytes
+    land in a temporary sibling, are fsynced, and are renamed into place. The
+    parent is fsynced after the rename so the record outlives a crash.
+    """
+    payload = {
+        "root": str(REPO_ROOT),
+        "files": [
+            {
+                "path": relative.as_posix(),
+                "original": base64.b64encode(original).decode("ascii"),
+                "mutated": base64.b64encode(mutated).decode("ascii"),
+            }
+        ],
+    }
+    data = json.dumps(payload, sort_keys=True).encode("utf-8") + b"\n"
+    temporary = record_path.with_name(f"{record_path.name}.{os.getpid()}.tmp")
+    try:
+        descriptor = os.open(
+            temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600
+        )
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, record_path)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
+    _fsync_directory(record_path.parent)
+
+
+def _remove_record(record_path: Path) -> None:
+    try:
+        record_path.unlink()
+    except FileNotFoundError:
+        return
+    _fsync_directory(record_path.parent)
+
+
+def _recover(record_path: Path) -> bool:
+    """Restore a mutation a ``SIGKILL`` left behind, before any other work.
+
+    Return True when there is nothing left to do, and False when the file
+    changed after the interrupted run. A changed file is never overwritten: the
+    warning names it, and the record stays in place for a person to inspect.
+    """
+    try:
+        raw = record_path.read_bytes()
+    except FileNotFoundError:
+        return True
+    except OSError as error:
+        raise HarnessError(f"cannot read the recovery record {record_path}: {error}")
+    try:
+        payload = json.loads(raw)
+        root = payload["root"]
+        entries = [
+            (
+                Path(entry["path"]),
+                base64.b64decode(entry["original"]),
+                base64.b64decode(entry["mutated"]),
+            )
+            for entry in payload["files"]
+        ]
+    except (KeyError, TypeError, ValueError) as error:
+        raise HarnessError(
+            f"the recovery record {record_path} is unreadable ({error}); "
+            "inspect it by hand"
+        )
+    if root != str(REPO_ROOT):
+        raise HarnessError(
+            f"the recovery record {record_path} names {root}, not {REPO_ROOT}; "
+            "inspect it by hand"
+        )
+    pending = []
+    for relative, original, mutated in entries:
+        path = REPO_ROOT / relative
+        try:
+            current = path.read_bytes()
+        except OSError as error:
+            raise HarnessError(f"cannot read {relative} for recovery: {error}")
+        if current == mutated:
+            pending.append((path, relative, original))
+        elif current != original:
+            print(
+                f"warning: {path} changed after the interrupted run, so it "
+                "matches neither the original nor the mutated bytes"
+            )
+            print(
+                f"warning: restoring nothing and leaving the record {record_path} "
+                "in place; undo the edit or reset the file from git, then rerun"
+            )
+            return False
+    for path, relative, original in pending:
+        path.write_bytes(original)
+        if path.read_bytes() != original:
+            raise HarnessError(
+                f"could not restore {relative} from the recovery record"
+            )
+        print(f"recovered {relative} from an interrupted mutation")
+    _remove_record(record_path)
+    return True
+
+
 def _clear_active() -> None:
-    global _ACTIVE_PATH, _ACTIVE_ORIGINAL
+    global _ACTIVE_PATH, _ACTIVE_ORIGINAL, _ACTIVE_RECORD
+    record, _ACTIVE_RECORD = _ACTIVE_RECORD, None
     _ACTIVE_PATH = None
     _ACTIVE_ORIGINAL = None
+    if record is not None:
+        try:
+            _remove_record(record)
+        except OSError as error:
+            print(f"warning: cannot remove the recovery record {record}: {error}")
 
 
 def _restore_active() -> Path | None:
@@ -275,13 +429,20 @@ def _mutate(
     updated = text.replace(old, new, 1)
     if updated == text:
         raise HarnessError(f"{label}: replacement did not change {relative}")
-    global _ACTIVE_PATH, _ACTIVE_ORIGINAL
+    global _ACTIVE_PATH, _ACTIVE_ORIGINAL, _ACTIVE_RECORD
+    written = updated.encode("utf-8")
+    record_path = _record_path()
+    _write_record(record_path, relative, original, written)
+    _ACTIVE_RECORD = record_path
     try:
-        written = updated.encode("utf-8")
         _ACTIVE_PATH, _ACTIVE_ORIGINAL = path, original
         path.write_bytes(written)
         if path.read_bytes() != written:
             raise HarnessError(f"{label}: {relative} did not take the mutation")
+        if os.environ.get(KILL_AFTER_WRITE):
+            # Test-only hook: a SIGKILL cannot run the restore above, so this
+            # proves the next run recovers from the record. Crashes by design.
+            os.kill(os.getpid(), signal.SIGKILL)
         # The expected line is read from the mutated text, so a mutation that
         # changes the test file's line count must report the shifted line.
         expected_line = _expected_line(REPO_ROOT / TEST, expected)
@@ -301,6 +462,12 @@ def main(argv: list[str] | None = None) -> int:
         print("FAIL: the durability mutation harness is POSIX-only")
         return 2
     signal.signal(signal.SIGTERM, _on_sigterm)
+    try:
+        if not _recover(_record_path()):
+            return 2
+    except (HarnessError, OSError) as error:
+        print(f"FAIL: {error}")
+        return 2
     _sweep_cache_dirs()
     pycache = Path(tempfile.mkdtemp(prefix=CACHE_PREFIX))
     try:
