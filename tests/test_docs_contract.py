@@ -1258,6 +1258,19 @@ def test_a_successful_refresh_fsyncs_each_staged_file_and_its_parent(
     module = _load_refresh_module()
     pages = _write_split_parent_fixture(tmp_path)
     monkeypatch.setattr(module, "COUNT_PAGES", pages)
+    # A stale temporary in each resolved page parent must be swept, while the
+    # same name outside those parents must survive.
+    stale_here = tmp_path / "docs" / ".qualification.md.987654321-0.tmp"
+    stale_here.write_text("stale", encoding="utf-8")
+    # The scale page resolves to extra/ behind a symlink on POSIX and stays in
+    # notes/ on Windows, so plant the stale in whichever parent it resolves to.
+    stale_parent = (tmp_path / pages[1]).resolve().parent
+    stale_extra = stale_parent / ".scale-measurement.md.987654321-1.tmp"
+    stale_extra.write_text("stale", encoding="utf-8")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    untouched = outside / ".qualification.md.987654321-2.tmp"
+    untouched.write_text("keep", encoding="utf-8")
     real_open = os.open
     real_fsync = os.fsync
     real_close = os.close
@@ -1269,11 +1282,15 @@ def test_a_successful_refresh_fsyncs_each_staged_file_and_its_parent(
     events: list[tuple] = []
     staged_fds: list[int] = []
     staged_identity: list[tuple[int, int]] = []
+    created: list[tuple[Path, int, int]] = []
     replace_identity: dict[Path, tuple[int, int]] = {}
 
     def record_open(path, flags, *args, **kwargs):
         descriptor = real_open(path, flags, *args, **kwargs)
-        open_directories[descriptor] = Path(path)
+        if flags & getattr(os, "O_DIRECTORY", 0):
+            open_directories[descriptor] = Path(path)
+        else:
+            created.append((Path(path), flags, args[0] if args else 0))
         return descriptor
 
     def record_fsync(descriptor):
@@ -1319,7 +1336,7 @@ def test_a_successful_refresh_fsyncs_each_staged_file_and_its_parent(
 
     result = module.refresh(tmp_path, _fixture_counts(module), _fixture_record(module))
 
-    capsys.readouterr()
+    printed = capsys.readouterr().out
     assert result == 0
     assert len(staged_fds) == len(module.COUNT_PAGES)
     assert len(file_fsynced) == len(module.COUNT_PAGES)
@@ -1384,7 +1401,31 @@ def test_a_successful_refresh_fsyncs_each_staged_file_and_its_parent(
         assert link.is_symlink()
         assert os.readlink(link) == str(Path("..") / "extra" / "scale-measurement.md")
         assert link.resolve().parent == (tmp_path / "extra").resolve()
-    assert _temporaries(tmp_path) == []
+    assert _temporaries(tmp_path) == [untouched]
+
+    # A stale temporary in each resolved page parent is removed and reported,
+    # while the same name outside those parents survives.
+    assert not stale_here.exists()
+    assert not stale_extra.exists()
+    assert untouched.read_text(encoding="utf-8") == "keep"
+    assert f"removed stale temporary {stale_here}" in printed
+    assert f"removed stale temporary {stale_extra}" in printed
+    assert f"removed stale temporary {untouched}" not in printed
+
+    # Every page is registered under the tool's deterministic name pattern and
+    # created exclusively with the private mode before its write.
+    assert len(created) == len(module.COUNT_PAGES)
+    for index, relative in enumerate(module.COUNT_PAGES):
+        page = (tmp_path / relative).resolve()
+        temporary, flags, mode = created[index]
+        assert temporary.parent == page.parent
+        assert temporary.name.startswith(f".{page.name}.")
+        assert temporary.name.endswith(".tmp")
+        assert re.fullmatch(
+            rf"\.{re.escape(page.name)}\.\d+-\d+\.tmp", temporary.name
+        )
+        assert all(flags & flag for flag in (os.O_CREAT, os.O_EXCL, os.O_WRONLY))
+        assert mode == 0o600
 
 
 def test_a_total_restore_failure_reports_restored_zero(tmp_path, monkeypatch, capsys):

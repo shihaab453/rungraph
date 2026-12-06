@@ -25,6 +25,13 @@ separate "last recorded full-suite run" line. That line is filled from a real
 pytest JUnit XML report (``--record``) and the check enforces
 ``passed + skipped == selected`` so a stale record cannot hide.
 
+A refresh stages every page beside its target and replaces the targets only
+after every write and fsync succeeds. A ``SIGKILL`` cannot be caught, so two
+residuals remain. A kill between page replacements leaves a mixed page set;
+the next refresh recomputes and rewrites every page, so it heals. A kill after
+a temporary is created but before that run can sweep it leaves one temporary,
+which the next refresh's sweep removes.
+
 Usage::
 
     python scripts/refresh_counts.py                     # rewrite every block
@@ -636,6 +643,44 @@ def _remove_temporary(temporary: Path) -> None:
         print(f"FAIL: cannot remove {temporary}: {error}")
 
 
+def _temporary_prefix(real: Path) -> str:
+    """The name prefix shared by this tool's temporaries for one page."""
+    return f".{real.name}."
+
+
+def _temporary_path(real: Path, serial: int) -> Path:
+    """The deterministic staging name for one page in its resolved parent."""
+    return real.parent / f"{_temporary_prefix(real)}{os.getpid()}-{serial}.tmp"
+
+
+def _sweep_stale_temporaries(target: Path, real: Path) -> bool:
+    """Remove this tool's own temporaries for ``target`` from an earlier run.
+
+    Only the resolved parent is scanned, and only names built from the page
+    name, the dot prefix and the ``.tmp`` suffix are touched, so a user file
+    with another name survives. A removal failure goes through the same write
+    error path as staging, and the caller exits 2 before replacing anything.
+    """
+    prefix = _temporary_prefix(real)
+    try:
+        candidates = sorted(
+            child
+            for child in real.parent.iterdir()
+            if child.name.startswith(prefix) and child.name.endswith(".tmp")
+        )
+    except OSError as error:
+        print(f"FAIL: cannot write {target}: {error}")
+        return False
+    for temporary in candidates:
+        try:
+            temporary.unlink()
+        except OSError as error:
+            print(f"FAIL: cannot write {target}: {error}")
+            return False
+        print(f"removed stale temporary {temporary}")
+    return True
+
+
 def _restore_bytes(real: Path, original: bytes) -> None:
     """Put the original bytes back through a temporary file and a rename."""
     descriptor, name = tempfile.mkstemp(
@@ -668,14 +713,16 @@ def _restore_bytes(real: Path, original: bytes) -> None:
 def refresh(root: Path, counts: Counts, record: Record) -> int:
     """Rewrite every count page only after all of them are staged.
 
-    Each rendered page is written to a temporary file beside its target, and
-    the targets are replaced only once every temporary write has succeeded. A
-    failure before that point removes the temporary files and leaves every
-    target byte-identical. If a replace fails partway through, the pages
-    already replaced are restored from bytes kept before the first replace.
-    That rollback is best effort: a fault that stops a rename can also stop the
-    write that would undo it, so each restore is attempted on its own and the
-    original failure is still reported.
+    Stale temporaries from an earlier run are swept from each resolved page
+    parent first. Each rendered page is then registered under a deterministic
+    temporary name and created exclusively, so the path is known to the cleanup
+    before it exists. The targets are replaced only once every temporary write
+    has succeeded. A failure before that point removes the temporary files and
+    leaves every target byte-identical. If a replace fails partway through, the
+    pages already replaced are restored from bytes kept before the first
+    replace. That rollback is best effort: a fault that stops a rename can also
+    stop the write that would undo it, so each restore is attempted on its own
+    and the original failure is still reported.
     """
     if record.passed + record.skipped != counts.selected:
         print(
@@ -735,7 +782,8 @@ def refresh(root: Path, counts: Counts, record: Record) -> int:
     # it for a regular file.
     staged: list[tuple[Path, Path, Path]] = []
     try:
-        for relative, page_text in updated_pages:
+        resolved: list[tuple[Path, Path]] = []
+        for relative, _ in updated_pages:
             target = root / relative
             try:
                 real = target.resolve()
@@ -746,18 +794,29 @@ def refresh(root: Path, counts: Counts, record: Record) -> int:
             if not exists:
                 print(f"FAIL: cannot write {target}: target disappeared")
                 return 2
+            resolved.append((target, real))
+        for target, real in resolved:
+            if not _sweep_stale_temporaries(target, real):
+                return 2
+        for index, (relative, page_text) in enumerate(updated_pages):
+            target, real = resolved[index]
+            temporary = _temporary_path(real, index)
+            # Register the deterministic path before creating it, so a kill
+            # after the create but before the finally can only leave a name the
+            # next run's sweep knows how to remove.
+            staged.append((target, real, temporary))
             try:
-                descriptor, name = tempfile.mkstemp(
-                    dir=real.parent,
-                    prefix=f".{real.name}.",
-                    suffix=".tmp",
+                descriptor = os.open(
+                    temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600
                 )
-                temporary = Path(name)
-                # mkstemp creates the path and returns its name together, so
-                # it is registered before the descriptor is wrapped. An
-                # interrupt or a non-OSError during the write must still be
-                # removed by the finally, and no path may exist unregistered.
-                staged.append((target, real, temporary))
+            except OSError as error:
+                # The exclusive create did not make this path. Drop the
+                # registration so the cleanup cannot unlink a file that was
+                # already there under the same name.
+                staged.pop()
+                print(f"FAIL: cannot write {target}: {error}")
+                return 2
+            try:
                 try:
                     handle = os.fdopen(
                         descriptor, "w", encoding="utf-8", newline="\n"
