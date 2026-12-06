@@ -1586,6 +1586,25 @@ OWNER_SUPPRESS_EXCEPTION_ROWS_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
     '        assert head.counts["projection_rows"] == 8',
     1,
 )
+
+OWNER_TRY_ALIAS_ASSERTION_ROWS_SOURCE = (
+    "AE = AssertionError\n"
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        '    assert head.counts["projection_rows"] == 8',
+        '    try:\n        assert head.counts["projection_rows"] == 8\n'
+        '    except AE:\n        pass',
+        1,
+    )
+)
+OWNER_SUPPRESS_ALIAS_ROWS_SOURCE = (
+    "import contextlib as ctx\n"
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        '    assert head.counts["projection_rows"] == 8',
+        '    with ctx.suppress(AssertionError):\n'
+        '        assert head.counts["projection_rows"] == 8',
+        1,
+    )
+)
 # A handler that cannot catch AssertionError does not swallow the pin, and a
 # dynamic `if` may not run but is still read as the live owner is.
 OWNER_TRY_VALUE_ERROR_ROWS_CONTROL_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
@@ -6372,32 +6391,52 @@ def _parametrized_over_scenarios(
 
 
 ASSERTION_ERROR_NAMES = frozenset({"AssertionError", "Exception", "BaseException"})
+NON_ASSERTION_EXCEPTIONS = frozenset(
+    {
+        "ValueError",
+        "TypeError",
+        "KeyError",
+        "IndexError",
+        "AttributeError",
+        "RuntimeError",
+        "OSError",
+        "IOError",
+        "StopIteration",
+        "ImportError",
+        "NameError",
+        "ArithmeticError",
+        "LookupError",
+    }
+)
 
 
 def _catches_assertion_error(node: ast.AST | None) -> bool:
-    """True when a handler type can catch an `AssertionError`.
+    """True when a handler type may catch an `AssertionError`.
 
     A bare handler, `AssertionError`, a base exception class or a tuple that
-    names one catches it. An unrelated type such as `ValueError` does not, and
-    an alias this guard cannot resolve is assumed not to catch, matching the
-    conservative reading of a skip handler elsewhere.
+    names one catches it. A known unrelated type such as `ValueError` does not.
+    An alias or custom class this guard cannot resolve is assumed to catch it,
+    because treating a swallowing handler as a live pin is the unsafe direction;
+    the cost is a false rejection for an unknown class that cannot catch an
+    assert.
     """
     if node is None:
         return True
     if isinstance(node, ast.Tuple):
         return any(_catches_assertion_error(element) for element in node.elts)
     if isinstance(node, ast.Name):
-        return node.id in ASSERTION_ERROR_NAMES
+        return node.id not in NON_ASSERTION_EXCEPTIONS
     if isinstance(node, ast.Attribute):
-        return node.attr in ASSERTION_ERROR_NAMES
-    return False
+        return node.attr not in NON_ASSERTION_EXCEPTIONS
+    return True
 
 
 def _suppresses_assertion_error(node: ast.AST) -> bool:
     """True for a `suppress(...)` context that can swallow an assert failure."""
     if not isinstance(node, ast.Call):
         return False
-    if _call_chain(node.func) not in ("suppress", "contextlib.suppress"):
+    chain = _call_chain(node.func)
+    if chain != "suppress" and not chain.endswith(".suppress"):
         return False
     return any(_catches_assertion_error(argument) for argument in node.args)
 
@@ -9771,6 +9810,8 @@ def test_pin_tables_distinguish_their_cases():
         OWNER_TRY_TUPLE_ASSERTION_ROWS_SOURCE,
         OWNER_SUPPRESS_ROWS_SOURCE,
         OWNER_SUPPRESS_EXCEPTION_ROWS_SOURCE,
+        OWNER_TRY_ALIAS_ASSERTION_ROWS_SOURCE,
+        OWNER_SUPPRESS_ALIAS_ROWS_SOURCE,
     ):
         swallowed_rows = pin_problems(
             VALID_SCALE_SOURCE,
