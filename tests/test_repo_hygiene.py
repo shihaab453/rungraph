@@ -1714,6 +1714,20 @@ OWNER_BOOLOP_SUPPRESSOR_ROWS_SOURCE = (
     )
 )
 
+# A wrapper def binds a callable the reader cannot classify, so a call through
+# it is a possible suppressor.
+OWNER_WRAPPER_DEF_SUPPRESSOR_ROWS_SOURCE = (
+    "from errs import ERR\n"
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        '    assert head.counts["projection_rows"] == 8',
+        '    def quiet(error):\n'
+        '        return contextlib.suppress(error)\n'
+        '    with quiet(ERR):\n'
+        '        assert head.counts["projection_rows"] == 8',
+        1,
+    )
+)
+
 # The scale reader shares the catcher classifier and now runs the dynamic
 # filter with no accepted presence guard, so an aliased suppress and a total
 # under a dynamic `if` or a may-not-run loop body do not pin the total.
@@ -8348,6 +8362,8 @@ def _suppressor_alias_nodes(roots: list[ast.AST]) -> list[ast.AST]:
     while stack:
         node = stack.pop()
         if isinstance(node, NESTED_SCOPES):
+            if not isinstance(node, ast.Lambda):
+                found.append(node)
             stack.extend(_nested_scope_expressions(node))
             continue
         if isinstance(
@@ -8408,7 +8424,9 @@ def _unknown_suppressor_names(roots: list[ast.AST]) -> set[str]:
     A call through such a name is a possible suppressor, so an unresolved
     argument fails closed. A known suppressor value or a literal constant is
     classified and not included. A non-builtins import is unclassified. A
-    `for` or `with` target is unclassified. A list, nested tuple or starred
+    nested or module `def` or `class` name is unclassified, so a call through a
+    wrapper or a class is a possible suppressor. A `for` or `with` target is
+    unclassified. A list, nested tuple or starred
     target is unclassified even when one element is a known suppressor.
     """
     unknown: set[str] = set()
@@ -8436,6 +8454,10 @@ def _unknown_suppressor_names(roots: list[ast.AST]) -> set[str]:
             if node.module != "builtins":
                 for alias in node.names:
                     unknown.add(alias.asname or alias.name)
+        elif isinstance(
+            node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+        ):
+            unknown.add(node.name)
         elif isinstance(node, (ast.For, ast.AsyncFor)):
             unknown.update(_all_target_names(node.target))
         elif isinstance(node, (ast.With, ast.AsyncWith)):
@@ -13207,6 +13229,7 @@ def test_pin_tables_distinguish_their_cases():
         OWNER_FOR_TARGET_SUPPRESSOR_ROWS_SOURCE,
         OWNER_SUBSCRIPT_SUPPRESSOR_ROWS_SOURCE,
         OWNER_BOOLOP_SUPPRESSOR_ROWS_SOURCE,
+        OWNER_WRAPPER_DEF_SUPPRESSOR_ROWS_SOURCE,
     ):
         swallowed_rows = pin_problems(
             VALID_SCALE_SOURCE,
