@@ -1621,6 +1621,31 @@ OWNER_PYTEST_RAISES_ROWS_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
     '        assert head.counts["projection_rows"] == 8',
     1,
 )
+
+OWNER_PYTEST_RAISES_KEYWORD_ROWS_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    with pytest.raises(expected_exception=AssertionError):\n'
+    '        assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_OPEN_CONTROL_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    with open(__file__):\n'
+    '        assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_PATCH_CONTROL_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    with mock.patch("__name__"):\n'
+    '        assert head.counts["projection_rows"] == 8',
+    1,
+)
+OWNER_MARK_STATEMENT_ACCEPT_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_rows"] == 8',
+    '    pytest.mark.skip(reason="a mark, not an exit")\n'
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
 OWNER_PYTEST_RAISES_VALUE_ERROR_CONTROL_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
     '    assert head.counts["projection_rows"] == 8',
     '    with pytest.raises(ValueError):\n'
@@ -5167,7 +5192,8 @@ def _statically_nonempty(test: ast.expr) -> bool:
 
     A one-element `range(...)` call over literal ints is folded too, so
     `for _ in range(1): return` is an unconditional exit and `range(0)` stays
-    empty.
+    empty. A locally shadowed `range` is treated as the builtin; that is a named
+    limit.
     """
     if (
         isinstance(test, ast.Call)
@@ -5205,9 +5231,11 @@ def _is_exit_callable(node: ast.AST) -> bool:
 
     A two-level attribute such as `a.b.skip` is read too, because a module or
     object handle can hold the exit. `pytest.mark.skip` and `mark.skip` build a
-    mark and do not exit, so the mark-builder chains are excluded. A callable
-    that is not one of the exit names, such as `pytest.importorskip`, is not
-    read.
+    mark and do not exit, so the mark-builder chains are excluded. The `mark.`
+    exclusion also hides a real exit reached through `import pytest as mark;`
+    that alias form is a named limit; the intended mark spelling is
+    `from pytest import mark`. A callable that is not one of the exit names,
+    such as `pytest.importorskip`, is not read.
     """
     if isinstance(node, ast.Attribute):
         # `pytest.skip` and `sys.exit` are exits; `pytest.mark.skip` builds a
@@ -5335,7 +5363,9 @@ def _is_exit_statement(
     if isinstance(func, ast.NamedExpr):
         func = func.value
     if isinstance(func, ast.Attribute):
-        return func.attr in EXIT_NAMES
+        if func.attr not in EXIT_NAMES:
+            return False
+        return not _call_chain(func).startswith(("pytest.mark.", "mark."))
     if isinstance(func, ast.Name):
         return func.id in EXIT_NAMES or func.id in aliases
     if isinstance(func, ast.Call):
@@ -5367,8 +5397,9 @@ def _statement_has_break(
     loop belongs to that loop, except in its `else`, which belongs to the
     enclosing loop. A break in a handler of a nested `try` counts as live
     unless the body is known not to raise; a body that only appears to raise
-    keeps a dead handler break counted, which is the safe direction for a loop
-    that may not exit.
+    keeps a dead handler break counted. That is an accepted fail-open direction
+    for this guard, named as a limit: the loop may not exit, so the rows assert
+    may never run.
     """
     if isinstance(statement, ast.Break):
         return True
@@ -6496,31 +6527,53 @@ def _catches_assertion_error(node: ast.AST | None) -> bool:
         return node.id not in NON_ASSERTION_EXCEPTIONS
     if isinstance(node, ast.Attribute):
         return node.attr not in NON_ASSERTION_EXCEPTIONS
-    return True
+    return False
+
+
+def _context_catches_assertion_error(node: ast.AST | None) -> bool:
+    """True when a context-manager argument is a known catching exception type.
+
+    A context argument is a value, not a handler type, so an unknown name is not
+    assumed to be an exception: `open(path)` and `mock.patch("f")` must not look
+    like suppressors. `AssertionError`, `Exception` and `BaseException` (and
+    their `builtins.` spellings) do. An aliased exception in a context is a named
+    limit.
+    """
+    if node is None:
+        return True
+    if isinstance(node, ast.Tuple):
+        return any(_context_catches_assertion_error(element) for element in node.elts)
+    if isinstance(node, ast.Name):
+        return node.id in ASSERTION_ERROR_NAMES
+    if isinstance(node, ast.Attribute):
+        return node.attr in ASSERTION_ERROR_NAMES
+    return False
 
 
 def _suppresses_assertion_error(node: ast.AST) -> bool:
     """True for a context call whose argument can swallow an assert failure.
 
     This reads `contextlib.suppress`, a renamed suppress import and
-    `pytest.raises` alike: any context manager given an `AssertionError`,
-    `Exception` or `BaseException` (or an alias of one) catches the failure.
-    A context manager given a non-catcher such as `ValueError` does not.
+    `pytest.raises` alike, including the `expected_exception=` keyword. Any
+    context manager given `AssertionError`, `Exception` or `BaseException`
+    catches the failure; a non-catcher such as `ValueError`, a string or an
+    object does not.
     """
     if not isinstance(node, ast.Call):
         return False
-    return any(_catches_assertion_error(argument) for argument in node.args)
+    values = list(node.args) + [keyword.value for keyword in node.keywords]
+    return any(_context_catches_assertion_error(value) for value in values)
 
 
 def _swallowed_asserts(function: ast.AST) -> set[int]:
     """The ids of asserts whose failure a handler or `suppress` context catches.
 
     An assert in a `try` body with a handler that can catch `AssertionError`
-    never fails the test, and neither does one inside `contextlib.suppress(...)`
-    for a catching type. Neither is a pin. The `else` and `finally` blocks of a
-    `try` are not covered, because their exceptions do not reach the handlers,
-    and an `except*` handler is not a catcher because it only takes exception
-    groups.
+    never fails the test, and neither does one inside a context manager given a
+    catching type. Neither is a pin. The `else` and `finally` blocks of a `try`
+    are not covered, because their exceptions do not reach the handlers. A
+    `TryStar` (`except*`) handler is a catcher too: a bare assert raises a plain
+    `AssertionError`, and `except* AssertionError` catches it.
     """
     swallowed: set[int] = set()
     try_types: tuple[type[ast.AST], ...] = (ast.Try,)
@@ -9972,6 +10025,7 @@ def test_pin_tables_distinguish_their_cases():
         OWNER_SUPPRESS_ALIAS_ROWS_SOURCE,
         OWNER_SUPPRESS_RENAMED_SOURCE,
         OWNER_PYTEST_RAISES_ROWS_SOURCE,
+        OWNER_PYTEST_RAISES_KEYWORD_ROWS_SOURCE,
     ):
         swallowed_rows = pin_problems(
             VALID_SCALE_SOURCE,
@@ -9992,6 +10046,9 @@ def test_pin_tables_distinguish_their_cases():
         OWNER_TRY_VALUE_ERROR_ROWS_CONTROL_SOURCE,
         OWNER_DYNAMIC_CONDITIONAL_ROWS_CONTROL_SOURCE,
         OWNER_PYTEST_RAISES_VALUE_ERROR_CONTROL_SOURCE,
+        OWNER_OPEN_CONTROL_SOURCE,
+        OWNER_PATCH_CONTROL_SOURCE,
+        OWNER_MARK_STATEMENT_ACCEPT_SOURCE,
     ):
         live_rows = pin_problems(
             VALID_SCALE_SOURCE,
