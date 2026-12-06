@@ -1360,6 +1360,16 @@ OWNER_ASYNC_WITH_ROWS_SOURCE = (
     )
 )
 
+# A decoy assigned on the calls assert's own line, before it, is still a rebind.
+OWNER_DECOY_SAME_LINE_REBIND_SOURCE = VALID_DECOMPOSITION_SOURCE.replace(
+    '    assert head.counts["projection_calls"] == scenario.head_projections\n'
+    '    assert head.counts["projection_rows"] == 8',
+    '    head = build_decoy(); '
+    'assert head.counts["projection_calls"] == scenario.head_projections\n'
+    '    assert head.counts["projection_rows"] == 8',
+    1,
+)
+
 # A decoy receiver that is not the scenario parameter, and not built from it,
 # cannot own either the calls tie or the rows pin. The live owner binds
 # `head, _head_dir = head_for(scenario)` and stays accepted.
@@ -9885,7 +9895,7 @@ def _call_receives_scenario(value: ast.AST, scenario_names: frozenset[str]) -> b
 def _receiver_derived_from_scenario(
     function: ast.FunctionDef | ast.AsyncFunctionDef,
     name: str,
-    line: int,
+    position: tuple[int, int],
     scenario_names: frozenset[str],
 ) -> bool:
     """True when the counts receiver is the scenario row or built from it.
@@ -9902,7 +9912,7 @@ def _receiver_derived_from_scenario(
     positions = [
         (bound_line, bound_column)
         for bound, bound_line, bound_column in _own_scope_bindings(function)
-        if bound == name and bound_line < line
+        if bound == name and (bound_line, bound_column) < position
     ]
     if not positions:
         return name in _parameter_names(function)
@@ -12229,7 +12239,7 @@ def pin_problems(
             receiver_ok = _receiver_derived_from_scenario(
                 owner,
                 rows_receiver,
-                calls_position[0],
+                calls_position,
                 _scenario_argument_names(owner),
             )
 
@@ -12743,6 +12753,7 @@ def test_pin_tables_distinguish_their_cases():
         OWNER_ROWS_BEFORE_CALLS_REBIND_SOURCE,
         OWNER_DECOY_RECEIVER_ROWS_SOURCE,
         OWNER_DECOY_HEAD_BEFORE_TIE_ROWS_SOURCE,
+        OWNER_DECOY_SAME_LINE_REBIND_SOURCE,
         OWNER_ROWS_IMPORT_REBIND_SOURCE,
         OWNER_ROWS_FROM_IMPORT_REBIND_SOURCE,
         OWNER_ROWS_DEF_REBIND_SOURCE,
