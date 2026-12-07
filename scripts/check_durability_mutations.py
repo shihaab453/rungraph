@@ -51,14 +51,17 @@ the target with ``os.replace``, so a kill leaves either the complete original
 or the complete mutation in the target, never a prefix of the mutation in it. A
 kill during the staged write can leave that sibling behind, so a startup sweep
 removes only that exact name shape in the parents of the two mutation targets,
-reporting each removal and warning without stopping on a removal failure. Any
-other name survives. The restores use the same staged write. That write reads
-the target's mode before staging and applies it to the sibling before the
-rename, so the replace keeps the permission bits, the execute bit included, and
-a ``0600`` target stays ``0600``. One node pins that mode through a mutation
-write; its restore assertion is only a behaviour check, because both writes
-share the one stage chmod and a ``_recover`` reverted to a direct write would
-keep the mode too. The two interrupt nodes, one on each restore site, carry the
+reporting each removal and warning without stopping on a removal failure. Each
+parent is listed once and swept with the shapes of the targets it holds only, so
+a bystander in one target's parent that happens to match the other target's
+shape survives, because only a target's own sibling can be this harness's
+leftover. Any other name survives. The restores use the same staged write. That
+write reads the target's mode before staging and applies it to the sibling
+before the rename, so the replace keeps the permission bits, the execute bit
+included, and a ``0600`` target stays ``0600``. One node pins that mode through
+a mutation write; its restore assertion is only a behaviour check, because both
+writes share the one stage chmod and a ``_recover`` reverted to a direct write
+would keep the mode too. The two interrupt nodes, one on each restore site, carry the
 pin that a restore stages its own write.
 
 The writer refuses a target it must not rewrite. Before staging, it applies the
@@ -436,7 +439,7 @@ def _recover(record_path: Path) -> bool:
     if not isinstance(files, list):
         raise HarnessError(
             f"the recovery record {record_path} is unreadable "
-            f"(files is a {type(files).__name__}, not a list of entries); "
+            f"(files is {type(files).__name__}, not a list of entries); "
             "inspect it by hand"
         )
     if not files:
@@ -610,19 +613,18 @@ def _stage_name_pattern(path: Path) -> re.Pattern[str]:
 def _sweep_stage_temporaries() -> None:
     """Remove stage siblings a killed earlier write left beside the targets.
 
-    Only the parents of the two mutation targets are listed, and only a name
-    that fullmatches this harness's exact stage shape is removed, so a near
-    miss or any foreign file survives. A removal failure is reported and
-    skipped: a leftover sibling must not stop this run. The pid in the name is
-    not probed, so a second run in the same checkout can remove a live sibling.
+    Each target's parent is listed once, and only with the name shapes of the
+    targets that parent holds, so a bystander in one target's parent whose name
+    matches the other target's shape survives: only a target's own sibling can
+    be a leftover write of this harness. A near miss or any foreign file
+    survives too. A removal failure is reported and skipped: a leftover sibling
+    must not stop this run. The pid in the name is not probed, so a second run
+    in the same checkout can remove a live sibling.
     """
-    targets = (REPO_ROOT / TEST, REPO_ROOT / SOURCE)
-    patterns = [_stage_name_pattern(target) for target in targets]
-    parents: list[Path] = []
-    for target in targets:
-        if target.parent not in parents:
-            parents.append(target.parent)
-    for parent in parents:
+    per_parent: dict[Path, list[re.Pattern[str]]] = {}
+    for target in (REPO_ROOT / TEST, REPO_ROOT / SOURCE):
+        per_parent.setdefault(target.parent, []).append(_stage_name_pattern(target))
+    for parent, patterns in per_parent.items():
         try:
             entries = sorted(parent.iterdir())
         except OSError as error:

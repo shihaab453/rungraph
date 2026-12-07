@@ -13,18 +13,20 @@ in-place rewrite at the OS, and a staged replacement, a new file in the root or
 a write to stderr fails the inode, root-listing or stderr check, four malformed
 records that are refused and left in place, a record that carries no entries
 refused rather than read as a completed recovery, its ``files`` value rejected
-when it is not a list at all, a real one-entry record still restoring, the
-record's own trust checks, that the record lands on disk before the mutation
-does, the run installing its termination handler, the mutation arming the
-active path and original bytes that handler restores, the staged write that
-keeps a kill from leaving a prefix in the target, the mode node whose write
-assertion pins the stage chmod while its restore assertion is only a behaviour
-check, both restore sites staging their own write under the two interrupt
-nodes, the startup sweep of stage siblings, the writer refusing a symlinked or
-hardlinked target with exit 2 before it stages anything, and the record's own
-uid check, the recovery entry's uid check and the writer's own uid check, each
-reached by patching ``os.getuid`` on the loaded module, so a deletion at any of
-those seams fails a node instead of surviving.
+when it is not a list at all with its type named in the message, the same
+refusal reaching exit 2 through ``main`` before the baseline, a real one-entry
+record still restoring, the record's own trust checks, that the record lands on
+disk before the mutation does, the run installing its termination handler, the
+mutation arming the active path and original bytes that handler restores, the
+staged write that keeps a kill from leaving a prefix in the target, the mode
+node whose write assertion pins the stage chmod while its restore assertion is
+only a behaviour check, both restore sites staging their own write under the two
+interrupt nodes, the startup sweep of stage siblings, each parent swept only
+with its own target's name shape so a cross-pattern bystander survives, the
+writer refusing a symlinked or hardlinked target with exit 2 before it stages
+anything, and the record's own uid check, the recovery entry's uid check and the
+writer's own uid check, each reached by patching ``os.getuid`` on the loaded
+module, so a deletion at any of those seams fails a node instead of surviving.
 
 The harness has three ``status.st_uid != os.getuid()`` terms: the write path's
 target check in ``_require_mutation_target``, the recovery record's own check
@@ -55,8 +57,11 @@ falls away for a run as root, and a same-inode, same-byte rewrite is not always
 visible: the inode check catches a replacement, the mode check catches a rewrite
 that had to lift the read-only mode and left it widened, and the mtime check
 catches it only where the filesystem moves the timestamp, which two writes
-inside one clock tick do not. The record and entry nodes pin the distinct
-message of their own guard, not that the term alone refuses: because the patch
+inside one clock tick do not. The clear-only node pins the inode and mtime of
+its own target around the call, so a same-byte staged replacement of a target
+that already holds the original fails there even though the bytes and the mode
+are unchanged. The record and entry nodes pin the distinct message of their own
+guard, not that the term alone refuses: because the patch
 stays active for the whole call, deleting either term still leaves the next
 ``st_uid`` guard to refuse the same run, so only the message changes. Only the
 write node has no next guard behind it, so deleting its term changes the
@@ -272,16 +277,20 @@ def test_an_original_file_only_clears_the_record(tmp_path, monkeypatch, capsys):
     target.parent.mkdir()
     target.write_bytes(ORIGINAL)
     # A read-only file makes a direct in-place rewrite raise instead of silently
-    # passing the byte comparison; a same-byte staged replacement would still
-    # pass this node, so the no-record node above carries the inode pin.
+    # passing the byte comparison.
     target.chmod(0o444)
     record = _plant_record(module, "pkg/thing.py")
+    # The clear branch must not touch the target at all. A same-byte staged
+    # replacement keeps the bytes and the mode, so the inode and mtime are the
+    # pair that catches it.
+    target_before = (target.stat().st_ino, target.stat().st_mtime_ns)
 
     assert module._recover(record) is True
 
     assert capsys.readouterr().out == ""
     assert target.read_bytes() == ORIGINAL
     assert stat.S_IMODE(target.stat().st_mode) == 0o444
+    assert (target.stat().st_ino, target.stat().st_mtime_ns) == target_before
     assert not record.exists()
     assert list(scratch.iterdir()) == []
 
@@ -622,7 +631,7 @@ def test_a_malformed_record_is_refused_and_left_in_place(
 # A record must carry at least one entry.
 
 
-EMPTY_RECORD_CASES = ("empty-list", "empty-mapping", "string")
+EMPTY_RECORD_CASES = ("empty-list", "empty-mapping", "string", "integer")
 
 
 @POSIX_ONLY
@@ -636,16 +645,23 @@ def test_a_record_without_entries_is_refused_and_left_in_place(
     ``pending`` stayed empty, the record was removed and the call returned True,
     so the target stayed mutated and the record that named it was gone. An empty
     mapping did the same by iterating to nothing, and a bare string raised only
-    by accident, when indexing a character failed. Each case now raises, and the
-    target and the record are left byte for byte as the test wrote them. The
-    message is pinned per case, so a refusal from the later root or containment
-    guards cannot stand in for the entry-count guard.
+    by accident, when indexing a character failed. A number did not raise at
+    all. Each case now raises, and the target and the record are left byte for
+    byte as the test wrote them. The message is pinned per case with the type
+    name, so a refusal from the later root or containment guards cannot stand in
+    for the entry-count guard, and the wording is pinned as well: the type is
+    named once, so a number reads ``files is int`` and not ``files is a int``.
     """
     module = _load_harness()
     root, scratch = _isolate(module, tmp_path, monkeypatch)
     target = root / "data.txt"
     target.write_bytes(MUTATED)
-    files = {"empty-list": [], "empty-mapping": {}, "string": "data.txt"}[case]
+    files = {
+        "empty-list": [],
+        "empty-mapping": {},
+        "string": "data.txt",
+        "integer": 7,
+    }[case]
     record = module._record_path()
     record.write_text(
         json.dumps({"root": str(root), "files": files}, sort_keys=True) + "\n",
@@ -661,7 +677,7 @@ def test_a_record_without_entries_is_refused_and_left_in_place(
     if case == "empty-list":
         assert "it contains no entries" in message
     else:
-        assert "not a list of entries" in message
+        assert f"files is {type(files).__name__}, not a list of entries" in message
     assert target.read_bytes() == MUTATED
     assert record.read_bytes() == record_before
     assert list(scratch.iterdir()) == [record]
@@ -808,6 +824,74 @@ def test_a_changed_file_stops_the_startup_before_the_baseline(
 
 
 @POSIX_ONLY
+def test_an_unreadable_record_stops_the_startup_before_the_baseline(
+    tmp_path, monkeypatch, capsys
+):
+    """Pin ``main``'s own refusal path: a raising ``_recover`` becomes exit 2.
+
+    No other node calls ``main([])`` with a record that makes ``_recover``
+    raise, so the ``except (HarnessError, OSError)`` around it was unpinned: a
+    refusal could turn into a traceback, or be swallowed and let the baseline
+    run. The record here carries an empty ``files`` list, which the recovery
+    refuses. ``_run`` is stubbed and records every call, so a refusal that ran
+    the baseline or a mutation would fail this node, and the fixture is stubbed
+    too so a deleted refusal mutates only this test's scratch file. The record
+    and the target are left byte for byte for a person to inspect.
+    """
+    module = _load_harness()
+    root, scratch = _isolate(module, tmp_path, monkeypatch)
+    target = root / "fake.txt"
+    target.write_bytes(MUTATED)
+    expectation = root / "fake_test.py"
+    expectation.write_text("assert fake_value == 1\n", encoding="utf-8")
+    record = module._record_path()
+    record.write_text(
+        json.dumps({"root": str(root), "files": []}, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+    record_before = record.read_bytes()
+    calls = []
+
+    def stub(interpreter, pycache):
+        calls.append(1)
+        return types.SimpleNamespace(
+            returncode=1,
+            stdout="tests/test_docs_contract.py:1: AssertionError\n",
+            stderr="",
+        )
+
+    monkeypatch.setattr(module, "_run", stub)
+    monkeypatch.setattr(module, "TEST", Path("fake_test.py"))
+    monkeypatch.setattr(
+        module,
+        "MUTATIONS",
+        (
+            (
+                "test: the fake line changes",
+                Path("fake.txt"),
+                0,
+                "beta",
+                "gamma",
+                "assert fake_value == 1",
+            ),
+        ),
+    )
+    previous = signal.getsignal(signal.SIGTERM)
+    try:
+        assert module.main([]) == 2
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+    output = capsys.readouterr().out
+    assert calls == []
+    assert f"FAIL: the recovery record {record} is unreadable" in output
+    assert "it contains no entries" in output
+    assert target.read_bytes() == MUTATED
+    assert record.read_bytes() == record_before
+    assert list(scratch.iterdir()) == [record]
+
+
+@POSIX_ONLY
 def test_a_planted_stage_temporary_is_swept_at_startup(
     tmp_path, monkeypatch, capsys
 ):
@@ -870,6 +954,82 @@ def test_a_planted_stage_temporary_is_swept_at_startup(
     assert foreign.read_bytes() == UNTOUCHED
     assert near_miss.name not in output
     assert foreign.name not in output
+
+
+@POSIX_ONLY
+def test_a_cross_pattern_bystander_survives_the_sweep(
+    tmp_path, monkeypatch, capsys
+):
+    """Pin that each parent is swept with its own target's name shape only.
+
+    The sweep used to build one pattern per target and then apply the whole list
+    to every parent, so a file in the test target's parent named like the source
+    target's sibling was deleted even though only the source target can have
+    written it, and the reverse. Each parent now carries only the shapes of the
+    targets it holds: both own-shape siblings are removed, and both
+    cross-pattern bystanders survive byte for byte.
+    """
+    module = _load_harness()
+    root, scratch = _isolate(module, tmp_path, monkeypatch)
+    scripts = root / "scripts"
+    scripts.mkdir()
+    target = root / "fake.txt"
+    target.write_bytes(ORIGINAL)
+    expectation = root / "fake_test.py"
+    expectation.write_text("assert fake_value == 1\n", encoding="utf-8")
+    own_in_root = root / ".fake_test.py.900-1.durability-stage.tmp"
+    own_in_root.write_bytes(b"half a write")
+    cross_in_root = root / ".refresh_counts.py.900-2.durability-stage.tmp"
+    cross_in_root.write_bytes(UNTOUCHED)
+    own_in_scripts = scripts / ".refresh_counts.py.900-3.durability-stage.tmp"
+    own_in_scripts.write_bytes(b"half a write")
+    cross_in_scripts = scripts / ".fake_test.py.900-4.durability-stage.tmp"
+    cross_in_scripts.write_bytes(UNTOUCHED)
+    calls = []
+
+    def stub(interpreter, pycache):
+        calls.append(1)
+        if len(calls) == 1:
+            return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+        return types.SimpleNamespace(
+            returncode=1,
+            stdout="tests/test_docs_contract.py:1: AssertionError\n",
+            stderr="",
+        )
+
+    monkeypatch.setattr(module, "_run", stub)
+    monkeypatch.setattr(module, "TEST", Path("fake_test.py"))
+    monkeypatch.setattr(
+        module,
+        "MUTATIONS",
+        (
+            (
+                "test: the fake line changes",
+                Path("fake.txt"),
+                0,
+                "beta",
+                "gamma",
+                "assert fake_value == 1",
+            ),
+        ),
+    )
+    previous = signal.getsignal(signal.SIGTERM)
+    try:
+        assert module.main([]) == 0
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+    output = capsys.readouterr().out
+    assert f"removed stale stage temporary {own_in_root}" in output
+    assert f"removed stale stage temporary {own_in_scripts}" in output
+    assert not own_in_root.exists()
+    assert not own_in_scripts.exists()
+    # The bystander matches the other target's shape, so only its bytes can
+    # show whether the sweep left it alone.
+    assert cross_in_root.read_bytes() == UNTOUCHED
+    assert cross_in_scripts.read_bytes() == UNTOUCHED
+    assert cross_in_root.name not in output
+    assert cross_in_scripts.name not in output
 
 
 # A termination signal restores the active mutation in the child itself.
