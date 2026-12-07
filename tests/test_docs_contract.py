@@ -1415,7 +1415,8 @@ def test_a_successful_refresh_fsyncs_each_staged_file_and_its_parent(
     rather than ``notes/``. Counting the earlier pages that share the parent is
     then 0 for the middle page and 1 for the last, not the page index or a
     constant, and both sides of that compare resolve the full page path, so the
-    symlink counts as its target directory.
+    symlink counts as its target directory. Those counts are pinned per page
+    below, so a mutation that departs on one page is named on that page's line.
 
     Two further roots pin the staging error branches. A failed exclusive create
     must keep its planted temporary and leave every page untouched, and a
@@ -1477,6 +1478,8 @@ def test_a_successful_refresh_fsyncs_each_staged_file_and_its_parent(
     open_directories: dict[int, Path] = {}
     file_fsynced: list[int] = []
     directory_fsynced: list[Path] = []
+    before_counts: list[int] = []
+    expected_counts: list[int] = []
     events: list[tuple] = []
     staged_fds: list[int] = []
     staged_identity: list[tuple[int, int]] = []
@@ -1586,9 +1589,16 @@ def test_a_successful_refresh_fsyncs_each_staged_file_and_its_parent(
                 for earlier in module.COUNT_PAGES[:index]
                 if (tmp_path / earlier).resolve().parent == page.parent
             )
-            assert len(before) == expected_before
+            before_counts.append(len(before))
+            expected_counts.append(expected_before)
             assert any(position > replace_at for position in directory_positions)
     if os.name != "nt":
+        # Only a directory a page resolves into may be fsynced. A lexical
+        # parent that no page resolves into is still a real directory, so it is
+        # named here, before the exact set equality below.
+        assert {path.resolve() for path in directory_fsynced} <= {
+            (tmp_path / relative).resolve().parent for relative in module.COUNT_PAGES
+        }
         assert len(directory_fsynced) == len(module.COUNT_PAGES)
         assert {path.resolve() for path in directory_fsynced} == {
             (tmp_path / relative).resolve().parent for relative in module.COUNT_PAGES
@@ -1599,6 +1609,17 @@ def test_a_successful_refresh_fsyncs_each_staged_file_and_its_parent(
         assert link.is_symlink()
         assert os.readlink(link) == str(Path("..") / "extra" / "scale-measurement.md")
         assert link.resolve().parent == (tmp_path / "extra").resolve()
+        # The count each page expects is the fixture's, not the page index or a
+        # constant: no earlier page shares the first page's parent, none shares
+        # the middle page's, and the last page follows the symlinked middle page
+        # into extra/. Each page is pinned on its own line.
+        assert expected_counts[0] == 0
+        assert expected_counts[1] == 0
+        assert expected_counts[2] == 1
+        # The run fsynced each parent at exactly that point and no later, so the
+        # observed counts, which never come from the expectation above, are the
+        # same fixture figures.
+        assert before_counts == [0, 0, 1]
     # Only the planted survivors and the out-of-parent exact-shape file remain;
     # no staged temporary leaked. The survivors are excluded here so a reverted
     # matcher fails on the user-file assertion below, not on this list.

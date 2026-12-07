@@ -97,10 +97,16 @@ the empty file, is restored like the harness's own partial write.
 set, the harness SIGKILLs itself right after replacing a mutation, which is how
 the recovery path is proven.
 
-Six of the nine mutations expect ``assert len(before) == expected_before``,
-because they all break the same shared assertion. The exact-line check pins that
-assertion, not which of the six branches broke: the distinct mutated values and
-the other three assertions separate those behaviours, and the test's own
+Each of the nine mutations names the assertion it breaks, so a reported bite
+says which branch broke as well as where. The resolved-parent subset catches
+the lexical parent fsync, the set equality catches the lexical final directory
+set, the symlink assertion catches the display target, the ordering assertion
+catches the skipped repeat, one line per page catches the earlier-share
+expectation, and the observed count catches the deferred directory fsync. Two
+mutations read the same assertion: the lexical earlier side and the zero
+expectation both leave the last page's expected count at zero in this fixture,
+so no assertion separates them, and only their reported line numbers differ,
+because the collapsed expectation block shifts that line. The test's own
 fixture cases pin the staging error branches.
 """
 
@@ -167,17 +173,17 @@ MUTATIONS = (
         "test: earlier side uses the lexical parent", TEST, 16,
         "if (tmp_path / earlier).resolve().parent == page.parent",
         "if (tmp_path / earlier).parent.resolve() == page.parent",
-        "assert len(before) == expected_before",
+        "assert expected_counts[2] == 1",
     ),
     (
         "test: expected_before is the page index", TEST, 12, BEFORE,
         "expected_before = index",
-        "assert len(before) == expected_before",
+        "assert expected_counts[1] == 0",
     ),
     (
         "test: expected_before is zero", TEST, 12, BEFORE,
         "expected_before = 0",
-        "assert len(before) == expected_before",
+        "assert expected_counts[2] == 1",
     ),
     (
         "test: expected_before is one",
@@ -185,7 +191,7 @@ MUTATIONS = (
         12,
         BEFORE,
         "expected_before = 1",
-        "assert len(before) == expected_before",
+        "assert expected_counts[0] == 0",
     ),
     (
         "source: directory fsyncs run after the last replace", SOURCE, 8,
@@ -209,7 +215,7 @@ MUTATIONS = (
             _fsync_directory(real.parent)
         return 0
         """,
-        "assert len(before) == expected_before",
+        "assert before_counts == [0, 0, 1]",
     ),
     (
         "source: a repeated directory fsync is skipped", SOURCE, 12,
@@ -229,7 +235,7 @@ MUTATIONS = (
     (
         "source: the lexical parent is fsynced instead", SOURCE, 12, FSYNC,
         "_fsync_directory(target.parent)",
-        "assert len(before) == expected_before",
+        "assert {path.resolve() for path in directory_fsynced} <= {",
     ),
 )
 
