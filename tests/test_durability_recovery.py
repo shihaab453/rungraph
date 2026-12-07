@@ -1,13 +1,20 @@
 """Fixtures for the durability harness's SIGKILL recovery record.
 
 The harness writes a record before every mutation, and a later run uses it to
-restore the file a kill left mutated, to clear the record when the file already
-holds the original, and to refuse when a person edited the file in between.
-Those branches used to have no merged fixture, so deleting any one of them left
-every check green. The nodes also pin the startup caller that turns a refusal
-into exit 2 before the baseline, the record's own trust checks, and that the
-record lands on disk before the mutation does, so a deletion at any of those
-seams fails a node instead of surviving.
+restore the file a kill left mutated, to restore a proper prefix of the mutation
+when a pre-change direct-write leg, an outside truncation or a future
+non-atomic writer left one, to clear the record when the file already holds the
+original, and to refuse when a person edited the file in between. Those branches
+used to have no merged fixture, so deleting any one of them left every check
+green. The nodes also pin the startup caller that turns a refusal into exit 2
+before the baseline, the record's own trust checks, that the record lands on
+disk before the mutation does, the staged write that keeps a kill from leaving a
+prefix in the target, the mode node whose write assertion pins the stage chmod
+while its restore assertion is only a behaviour check, both restore sites
+staging their own write under the two interrupt nodes, the startup sweep of
+stage siblings, and the writer refusing a symlinked or hardlinked target with
+exit 2 before it stages anything, so a deletion at any of those seams fails a
+node instead of surviving.
 
 This module loads the harness by path, the way the docs-contract check loads the
 counts tool, and points its ``REPO_ROOT`` and temp directory at each test's
@@ -81,6 +88,29 @@ def _plant_record(module, relative, original=ORIGINAL, mutated=MUTATED):
     record = module._record_path()
     module._write_record(record, Path(relative), original, mutated)
     return record
+
+
+def _interrupt_a_restore_stage(monkeypatch, target):
+    """Make a staged write of the original bytes die half way through.
+
+    ``_write_atomic`` writes into a stage sibling and renames it in, so the
+    target is untouched when the write dies. Only a write to a sibling of
+    ``target`` is interrupted: a restore site that writes the target directly
+    gets no interrupt, so the node built on this helper fails when that site
+    stops staging. Return the names of the siblings the interrupt wrote to.
+    """
+    real_write = Path.write_bytes
+    observed = []
+
+    def interrupted_write(self, data):
+        if data == ORIGINAL and Path(self) != target:
+            observed.append(Path(self).name)
+            real_write(self, data[: len(data) // 2])
+            raise KeyboardInterrupt("simulated kill during the restore")
+        return real_write(self, data)
+
+    monkeypatch.setattr(Path, "write_bytes", interrupted_write)
+    return observed
 
 
 # The record payload.
@@ -165,10 +195,36 @@ def test_a_changed_file_is_refused_and_both_warnings_print(
     assert target.read_bytes() == EDITED
     assert record.read_bytes() == record_before
     assert f"warning: {target} changed after the interrupted run" in output
+    assert "matches neither the original nor a complete mutation" in output
     assert (
         f"warning: restoring nothing and leaving the record {record} in place"
         in output
     )
+
+
+@POSIX_ONLY
+def test_a_partial_prefix_of_the_mutated_bytes_is_restored(
+    tmp_path, monkeypatch, capsys
+):
+    module = _load_harness()
+    root, scratch = _isolate(module, tmp_path, monkeypatch)
+    target = root / "pkg" / "thing.py"
+    target.parent.mkdir()
+    # The staged write cannot leave a prefix in the target, so this shape now
+    # comes from a pre-change direct-write record, an outside truncation or a
+    # future non-atomic writer. The branch stays as defence in depth, and its
+    # restore covers every proper prefix, including the empty file.
+    target.write_bytes(MUTATED[:4])
+    record = _plant_record(module, "pkg/thing.py")
+
+    assert module._recover(record) is True
+
+    output = capsys.readouterr().out
+    assert target.read_bytes() == ORIGINAL
+    assert not record.exists()
+    assert list(scratch.iterdir()) == []
+    assert "recovered pkg/thing.py from a partial interrupted write" in output
+    assert "changed after the interrupted run" not in output
 
 
 # The entry rules that keep a record from naming anything outside the tree.
@@ -406,10 +462,76 @@ def test_a_changed_file_stops_the_startup_before_the_baseline(
     assert target.read_bytes() == EDITED
     assert record.read_bytes() == record_before
     assert f"warning: {target} changed after the interrupted run" in output
+    assert "matches neither the original nor a complete mutation" in output
     assert (
         f"warning: restoring nothing and leaving the record {record} in place"
         in output
     )
+
+
+@POSIX_ONLY
+def test_a_planted_stage_temporary_is_swept_at_startup(
+    tmp_path, monkeypatch, capsys
+):
+    module = _load_harness()
+    root, scratch = _isolate(module, tmp_path, monkeypatch)
+    scripts = root / "scripts"
+    scripts.mkdir()
+    target = root / "fake.txt"
+    target.write_bytes(ORIGINAL)
+    expectation = root / "fake_test.py"
+    expectation.write_text("assert fake_value == 1\n", encoding="utf-8")
+    planted = root / ".fake_test.py.123-4.durability-stage.tmp"
+    planted.write_bytes(b"half a write")
+    in_scripts = scripts / ".refresh_counts.py.123-5.durability-stage.tmp"
+    in_scripts.write_bytes(b"half a write")
+    near_miss = root / ".fake_test.py.abc-4.durability-stage.tmp"
+    near_miss.write_bytes(UNTOUCHED)
+    foreign = root / "notes.durability-stage.tmp"
+    foreign.write_bytes(UNTOUCHED)
+    calls = []
+
+    def stub(interpreter, pycache):
+        calls.append(1)
+        if len(calls) == 1:
+            return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+        return types.SimpleNamespace(
+            returncode=1,
+            stdout="tests/test_docs_contract.py:1: AssertionError\n",
+            stderr="",
+        )
+
+    monkeypatch.setattr(module, "_run", stub)
+    monkeypatch.setattr(module, "TEST", Path("fake_test.py"))
+    monkeypatch.setattr(
+        module,
+        "MUTATIONS",
+        (
+            (
+                "test: the fake line changes",
+                Path("fake.txt"),
+                0,
+                "beta",
+                "gamma",
+                "assert fake_value == 1",
+            ),
+        ),
+    )
+    previous = signal.getsignal(signal.SIGTERM)
+    try:
+        assert module.main([]) == 0
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+    output = capsys.readouterr().out
+    assert f"removed stale stage temporary {planted}" in output
+    assert f"removed stale stage temporary {in_scripts}" in output
+    assert not planted.exists()
+    assert not in_scripts.exists()
+    assert near_miss.read_bytes() == UNTOUCHED
+    assert foreign.read_bytes() == UNTOUCHED
+    assert near_miss.name not in output
+    assert foreign.name not in output
 
 
 # A termination signal restores the active mutation in the child itself.
@@ -485,6 +607,244 @@ def test_sigterm_restores_the_active_mutation_and_exits_two(tmp_path):
     assert "the handler returned instead of exiting" not in result.stdout
 
 
+# A kill during a restore leaves the mutation, the record and the active state.
+
+
+@POSIX_ONLY
+def test_a_kill_during_the_recover_restore_leaves_the_mutation_and_record(
+    tmp_path, monkeypatch
+):
+    module = _load_harness()
+    root, scratch = _isolate(module, tmp_path, monkeypatch)
+    target = root / "pkg" / "thing.py"
+    target.parent.mkdir()
+    target.write_bytes(MUTATED)
+    record = _plant_record(module, "pkg/thing.py")
+    record_before = record.read_bytes()
+    observed = _interrupt_a_restore_stage(monkeypatch, target)
+
+    with pytest.raises(KeyboardInterrupt):
+        module._recover(record)
+
+    # The restore died in a stage sibling, so the target keeps the complete
+    # mutation and the record stays for the next run. A direct write would
+    # truncate the target, complete the restore and remove the record instead.
+    assert len(observed) == 1
+    assert observed[0].startswith(".thing.py.")
+    assert observed[0].endswith(module.STAGE_SUFFIX)
+    assert target.read_bytes() == MUTATED
+    assert record.read_bytes() == record_before
+    assert [
+        path
+        for path in target.parent.iterdir()
+        if path.name.endswith(module.STAGE_SUFFIX)
+    ] == []
+    assert list(scratch.iterdir()) == [record]
+
+
+@POSIX_ONLY
+def test_a_kill_during_the_active_restore_leaves_the_mutation_and_state(
+    tmp_path, monkeypatch
+):
+    module = _load_harness()
+    root, scratch = _isolate(module, tmp_path, monkeypatch)
+    target = root / "data.txt"
+    target.write_bytes(MUTATED)
+    record = _plant_record(module, "data.txt")
+    # The active triple is set by hand, as the SIGTERM child sets it, so this
+    # reaches ``_restore_active`` rather than ``_mutate``'s own finally.
+    monkeypatch.setattr(module, "_ACTIVE_RECORD", record)
+    monkeypatch.setattr(module, "_ACTIVE_PATH", target)
+    monkeypatch.setattr(module, "_ACTIVE_ORIGINAL", ORIGINAL)
+    observed = _interrupt_a_restore_stage(monkeypatch, target)
+
+    with pytest.raises(KeyboardInterrupt):
+        module._restore_active()
+
+    # The restore died before the rename, so the target keeps the complete
+    # mutation and the active state and the record are still there.
+    assert len(observed) == 1
+    assert observed[0].startswith(".data.txt.")
+    assert observed[0].endswith(module.STAGE_SUFFIX)
+    assert target.read_bytes() == MUTATED
+    assert module._ACTIVE_PATH == target
+    assert module._ACTIVE_ORIGINAL == ORIGINAL
+    assert module._ACTIVE_RECORD == record
+    assert record.is_file()
+    assert [
+        path for path in root.iterdir() if path.name.endswith(module.STAGE_SUFFIX)
+    ] == []
+
+
+# A linked target is refused before the record or the target is written.
+
+LINK_CASES = ("symlink", "hardlink")
+
+
+@POSIX_ONLY
+@pytest.mark.parametrize("case", LINK_CASES)
+def test_a_linked_target_is_refused_with_exit_two(case, tmp_path, monkeypatch, capsys):
+    module = _load_harness()
+    root, scratch = _isolate(module, tmp_path, monkeypatch)
+    referent = root / "real_source.py"
+    referent.write_bytes(ORIGINAL)
+    if case == "symlink":
+        target = root / "fake_test.py"
+        target.symlink_to("real_source.py")
+    else:
+        target = root / "fake_test.py"
+        os.link(referent, target)
+    calls = []
+
+    def stub(interpreter, pycache):
+        calls.append(1)
+        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(module, "_run", stub)
+    monkeypatch.setattr(module, "TEST", Path("fake_test.py"))
+    monkeypatch.setattr(
+        module,
+        "MUTATIONS",
+        (
+            (
+                "test: the fake line changes",
+                Path("fake_test.py"),
+                0,
+                "beta",
+                "gamma",
+                "assert fake_value == 1",
+            ),
+        ),
+    )
+    previous = signal.getsignal(signal.SIGTERM)
+    try:
+        assert module.main([]) == 2
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+    output = capsys.readouterr().out
+    assert (
+        f"FAIL: the mutation target {target} is not a regular file owned by "
+        "this user with a single link" in output
+    )
+    # The refusal happens on the first mutation, so only the baseline ran and
+    # the referent and the link are byte-identical and untied.
+    assert len(calls) == 1
+    assert referent.read_bytes() == ORIGINAL
+    assert target.read_bytes() == ORIGINAL
+    if case == "symlink":
+        assert target.is_symlink()
+        assert target.resolve() == referent.resolve()
+    else:
+        assert referent.stat().st_nlink == 2
+        assert target.stat().st_nlink == 2
+    assert [
+        path for path in root.iterdir() if path.name.endswith(module.STAGE_SUFFIX)
+    ] == []
+    # The record is written before the target, so a refused write removes it:
+    # nothing was mutated and the next run must not refuse a stale record.
+    assert list(scratch.iterdir()) == []
+
+
+# A staged write keeps the target's mode.
+
+
+@POSIX_ONLY
+def test_a_staged_write_and_a_restore_keep_the_target_mode(tmp_path, monkeypatch):
+    module = _load_harness()
+    root, scratch = _isolate(module, tmp_path, monkeypatch)
+    target = root / "pkg" / "thing.py"
+    target.parent.mkdir()
+    target.write_bytes(ORIGINAL)
+    target.chmod(0o600)
+
+    # This node is the mode pin. A mutation write through the stage sibling
+    # must not swap in the mode the sibling was created with, which the default
+    # umask would widen, and removing the stage chmod in ``_write_atomic``
+    # fails the next assertion.
+    module._write_atomic(target, MUTATED)
+
+    assert target.read_bytes() == MUTATED
+    assert stat.S_IMODE(target.stat().st_mode) == 0o600
+
+    record = _plant_record(module, "pkg/thing.py")
+    assert module._recover(record) is True
+
+    # This restore assertion is a behaviour check only: a restore keeps the
+    # target's mode. It does not pin the restore's staging, because the two
+    # writes share the one stage chmod and a ``_recover`` reverted to a direct
+    # write keeps the mode as well. The two interrupt nodes carry that pin.
+    assert target.read_bytes() == ORIGINAL
+    assert stat.S_IMODE(target.stat().st_mode) == 0o600
+    assert not record.exists()
+
+    # The execute bit is part of the same mode and survives the same write, so
+    # this second write is also a mode pin.
+    target.chmod(0o751)
+    module._write_atomic(target, MUTATED)
+
+    assert stat.S_IMODE(target.stat().st_mode) == 0o751
+
+    # The execute bit survives a restore too, but this assertion is again a
+    # behaviour check: the restore-staging pin stays with the interrupt nodes.
+    record = _plant_record(module, "pkg/thing.py")
+    assert module._recover(record) is True
+
+    assert target.read_bytes() == ORIGINAL
+    assert stat.S_IMODE(target.stat().st_mode) == 0o751
+    assert not record.exists()
+
+
+# A kill during the staged write leaves the target alone.
+
+
+@POSIX_ONLY
+def test_a_kill_during_the_staged_write_leaves_the_original_intact(
+    tmp_path, monkeypatch
+):
+    module = _load_harness()
+    root, scratch = _isolate(module, tmp_path, monkeypatch)
+    target = root / "fake.txt"
+    target.write_bytes(ORIGINAL)
+    expectation = root / "fake_test.py"
+    expectation.write_text("assert fake_value == 1\n", encoding="utf-8")
+    monkeypatch.setattr(module, "TEST", Path("fake_test.py"))
+    mutation = (
+        "test: the fake line changes",
+        Path("fake.txt"),
+        0,
+        "beta",
+        "gamma",
+        "assert fake_value == 1",
+    )
+    observed = []
+    real_write = Path.write_bytes
+
+    def interrupted_write(self, data):
+        # The mutated bytes only ever land in a stage sibling, so a kill here
+        # leaves the target untouched. A direct write would truncate the target
+        # instead, never reach this branch, and let the mutate call return.
+        if data == MUTATED and Path(self) != target:
+            observed.append((Path(self).name, target.read_bytes()))
+            real_write(self, data[: len(data) // 2])
+            raise KeyboardInterrupt("simulated kill during the staged write")
+        return real_write(self, data)
+
+    monkeypatch.setattr(Path, "write_bytes", interrupted_write)
+
+    with pytest.raises(KeyboardInterrupt):
+        module._mutate(mutation, sys.executable, scratch / "pycache")
+
+    assert len(observed) == 1
+    name, before = observed[0]
+    assert name.startswith(".fake.txt.")
+    assert name.endswith(module.STAGE_SUFFIX)
+    assert before == ORIGINAL
+    assert target.read_bytes() == ORIGINAL
+    assert not module._record_path().exists()
+    assert [p for p in root.iterdir() if p.name.endswith(module.STAGE_SUFFIX)] == []
+
+
 # A real kill, then the next run restores.
 
 
@@ -510,6 +870,8 @@ def test_a_real_kill_leaves_a_record_and_the_next_run_restores(
             HARNESS = {str(DURABILITY)!r}
             ROOT = {str(root)!r}
             SCRATCH = {str(scratch)!r}
+            ORIGINAL = {ORIGINAL!r}
+            MUTATED = {MUTATED!r}
             MUTATION = (
                 "test: the fake line changes",
                 Path("data.txt"),
@@ -532,9 +894,10 @@ def test_a_real_kill_leaves_a_record_and_the_next_run_restores(
             write_bytes = Path.write_bytes
 
             def guarded_write(self, data):
-                if Path(self) == target:
-                    # The record has to be on disk before the mutation is, or
-                    # a kill at this point would leave nothing to restore.
+                if data == MUTATED:
+                    # The record has to be on disk before the mutation is
+                    # written anywhere, stage sibling or target, or a kill at
+                    # this point would leave nothing to restore.
                     assert record.is_file(), "mutation written before the record"
                 return write_bytes(self, data)
 
@@ -572,7 +935,10 @@ def test_a_real_kill_leaves_a_record_and_the_next_run_restores(
     assert entry["path"] == "data.txt"
     assert base64.b64decode(entry["original"]) == ORIGINAL
     assert base64.b64decode(entry["mutated"]) == MUTATED
+    # The staged write means the target holds the original or the complete
+    # mutation, never a prefix, and the hook fires after the rename.
     assert target.read_bytes() == MUTATED
+    assert [p for p in root.iterdir() if p.name.endswith(module.STAGE_SUFFIX)] == []
 
     assert module._recover(record) is True
 
