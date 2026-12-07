@@ -28,8 +28,11 @@ root, the relative path, and the original and mutated bytes, base64-encoded.
 The record is written atomically: a temporary sibling, fsync, ``os.replace``,
 then fsync the parent directory. It is removed on every path that can remove
 it: a bite, a survivor, a wrong-reason failure, and the ``SIGTERM`` handler. A
-run checks for the record before the cache sweep and the baseline. If the file
-still holds the mutated bytes, the run restores the original, reports
+run checks for the record before the cache sweep and the baseline. The record
+is untrusted input, so each entry must name a relative path to a regular file
+owned by this user with a single link, and must resolve inside this checkout,
+or the run refuses the record and leaves the file and the record untouched. If
+the file still holds the mutated bytes, the run restores the original, reports
 ``recovered <path> from an interrupted mutation``, and removes the record. If it
 already holds the original, the run just removes the record. If it holds
 neither, the file was edited after the kill, so the run warns that the file
@@ -290,15 +293,34 @@ def _recover(record_path: Path) -> bool:
     root_resolved = REPO_ROOT.resolve()
     pending = []
     for relative, original, mutated in entries:
-        path = REPO_ROOT / relative
-        if relative.is_absolute() or path.is_symlink():
+        if relative.is_absolute():
             raise HarnessError(
                 f"the recovery record {record_path} names {relative}, which is "
                 "not a relative regular path under the repository; inspect it by hand"
             )
+        path = REPO_ROOT / relative
+        try:
+            status = path.lstat()
+        except (TypeError, ValueError) as error:
+            raise HarnessError(
+                f"the recovery record {record_path} names {relative!r}, which is "
+                f"not a usable path ({error}); inspect it by hand"
+            )
+        except OSError as error:
+            raise HarnessError(f"cannot inspect {relative} for recovery: {error}")
+        if (
+            not stat.S_ISREG(status.st_mode)
+            or status.st_uid != os.getuid()
+            or status.st_nlink != 1
+        ):
+            raise HarnessError(
+                f"the recovery record {record_path} names {relative}, which is not "
+                "a regular file owned by this user with a single link; inspect it "
+                "by hand"
+            )
         try:
             resolved = path.resolve()
-        except OSError as error:
+        except (OSError, ValueError) as error:
             raise HarnessError(f"cannot resolve {relative} for recovery: {error}")
         if not resolved.is_relative_to(root_resolved):
             raise HarnessError(
