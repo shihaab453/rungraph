@@ -33,6 +33,13 @@ is untrusted input, so each entry must name a relative path to a regular file
 owned by this user with a single link, and must resolve inside this checkout,
 or the run refuses the record and leaves the file and the record untouched.
 
+A ``SIGKILL`` inside that write, before its ``os.replace``, leaves a
+``durability-recovery-*.json.<random>`` sibling from ``tempfile.mkstemp`` in the
+system temp directory, and nothing sweeps it. The mutation is not applied in
+that window, because the record is written before the target is touched, so the
+next run has nothing to restore from that attempt and removes the record itself
+if one is present. The leftover sibling needs a manual cleanup.
+
 The mutation is staged as well. The complete mutated bytes land in a sibling
 named ``.<target>.<pid>-<serial>.durability-stage.tmp`` and are renamed onto
 the target with ``os.replace``, so a kill leaves either the complete original
@@ -280,7 +287,13 @@ def _write_record(
 
     A kill during this write must not leave a half-written record, so the bytes
     land in a temporary sibling, are fsynced, and are renamed into place. The
-    parent is fsynced after the rename so the record outlives a crash.
+    parent is fsynced after the rename so the record outlives a crash. A
+    ``SIGKILL`` before the rename leaves that ``tempfile.mkstemp`` sibling,
+    named ``durability-recovery-*.json.<random>``, in the system temp directory,
+    and nothing sweeps it. The mutation is not applied in that window, because
+    the record is written before the target is touched, so the next run has
+    nothing to restore from that attempt and removes the record itself if one is
+    present. The sibling needs a manual cleanup.
     """
     payload = {
         "root": str(REPO_ROOT),
