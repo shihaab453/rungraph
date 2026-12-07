@@ -11,18 +11,20 @@ before the baseline, the ordinary path where no record exists at all, checked
 against a read-only target and a read-only bystander: ``0o444`` blocks a direct
 in-place rewrite at the OS, and a staged replacement, a new file in the root or
 a write to stderr fails the inode, root-listing or stderr check, four malformed
-records that are refused and left in place, the record's own trust checks, that
-the record lands on disk before the mutation does, the run installing its
-termination handler, the mutation arming the active path and original bytes that
-handler restores, the staged write that keeps a kill from leaving a prefix in
-the target, the mode node whose write assertion pins the stage chmod while its
-restore assertion is only a behaviour check, both restore sites staging their
-own write under the two interrupt nodes, the startup sweep of stage siblings,
-the writer refusing a symlinked or hardlinked target with exit 2 before it
-stages anything, and the record's own uid check, the recovery entry's uid check
-and the writer's own uid check, each reached by patching ``os.getuid`` on the
-loaded module, so a deletion at any of those seams fails a node instead of
-surviving.
+records that are refused and left in place, a record that carries no entries
+refused rather than read as a completed recovery, its ``files`` value rejected
+when it is not a list at all, a real one-entry record still restoring, the
+record's own trust checks, that the record lands on disk before the mutation
+does, the run installing its termination handler, the mutation arming the
+active path and original bytes that handler restores, the staged write that
+keeps a kill from leaving a prefix in the target, the mode node whose write
+assertion pins the stage chmod while its restore assertion is only a behaviour
+check, both restore sites staging their own write under the two interrupt
+nodes, the startup sweep of stage siblings, the writer refusing a symlinked or
+hardlinked target with exit 2 before it stages anything, and the record's own
+uid check, the recovery entry's uid check and the writer's own uid check, each
+reached by patching ``os.getuid`` on the loaded module, so a deletion at any of
+those seams fails a node instead of surviving.
 
 The harness has three ``status.st_uid != os.getuid()`` terms: the write path's
 target check in ``_require_mutation_target``, the recovery record's own check
@@ -615,6 +617,73 @@ def test_a_malformed_record_is_refused_and_left_in_place(
     assert "is unreadable" in str(raised.value)
     assert target.read_bytes() == MUTATED
     assert record.read_bytes() == record_before
+
+
+# A record must carry at least one entry.
+
+
+EMPTY_RECORD_CASES = ("empty-list", "empty-mapping", "string")
+
+
+@POSIX_ONLY
+@pytest.mark.parametrize("case", EMPTY_RECORD_CASES)
+def test_a_record_without_entries_is_refused_and_left_in_place(
+    case, tmp_path, monkeypatch
+):
+    """Pin the rule that a record carries at least one entry.
+
+    Before the guard, an empty ``files`` list left the loop nothing to check,
+    ``pending`` stayed empty, the record was removed and the call returned True,
+    so the target stayed mutated and the record that named it was gone. An empty
+    mapping did the same by iterating to nothing, and a bare string raised only
+    by accident, when indexing a character failed. Each case now raises, and the
+    target and the record are left byte for byte as the test wrote them. The
+    message is pinned per case, so a refusal from the later root or containment
+    guards cannot stand in for the entry-count guard.
+    """
+    module = _load_harness()
+    root, scratch = _isolate(module, tmp_path, monkeypatch)
+    target = root / "data.txt"
+    target.write_bytes(MUTATED)
+    files = {"empty-list": [], "empty-mapping": {}, "string": "data.txt"}[case]
+    record = module._record_path()
+    record.write_text(
+        json.dumps({"root": str(root), "files": files}, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+    record_before = record.read_bytes()
+
+    with pytest.raises(module.HarnessError) as raised:
+        module._recover(record)
+
+    message = str(raised.value)
+    assert f"the recovery record {record} is unreadable" in message
+    if case == "empty-list":
+        assert "it contains no entries" in message
+    else:
+        assert "not a list of entries" in message
+    assert target.read_bytes() == MUTATED
+    assert record.read_bytes() == record_before
+    assert list(scratch.iterdir()) == [record]
+
+
+@POSIX_ONLY
+def test_a_single_entry_record_still_restores(tmp_path, monkeypatch, capsys):
+    """A real one-entry record is not caught by the at-least-one-entry guard."""
+    module = _load_harness()
+    root, scratch = _isolate(module, tmp_path, monkeypatch)
+    target = root / "data.txt"
+    target.write_bytes(MUTATED)
+    record = module._record_path()
+    module._write_record(record, Path("data.txt"), ORIGINAL, MUTATED)
+    assert len(json.loads(record.read_text(encoding="utf-8"))["files"]) == 1
+
+    assert module._recover(record) is True
+
+    assert target.read_bytes() == ORIGINAL
+    assert not record.exists()
+    assert list(scratch.iterdir()) == []
+    assert "recovered data.txt from an interrupted mutation" in capsys.readouterr().out
 
 
 # Startup recovery runs before the baseline, and a mutation still records itself.

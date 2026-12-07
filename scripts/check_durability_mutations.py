@@ -31,7 +31,12 @@ it: a bite, a survivor, a wrong-reason failure, and the ``SIGTERM`` handler. A
 run checks for the record before the cache sweep and the baseline. The record
 is untrusted input, so each entry must name a relative path to a regular file
 owned by this user with a single link, and must resolve inside this checkout,
-or the run refuses the record and leaves the file and the record untouched.
+or the run refuses the record and leaves the file and the record untouched. A
+record must carry at least one entry: an empty ``files`` list is refused, not
+treated as a completed recovery, and a ``files`` value that is not a list at all
+is refused by that check instead of iterating to nothing. An empty mapping would
+otherwise skip the loop, remove the record and return as if the restore had
+happened, leaving the target mutated with no record left to say so.
 
 A ``SIGKILL`` inside that write, before its ``os.replace``, leaves a
 ``durability-recovery-*.json.<random>`` sibling from ``tempfile.mkstemp`` in the
@@ -420,13 +425,33 @@ def _recover(record_path: Path) -> bool:
     try:
         payload = json.loads(raw)
         root = payload["root"]
+        files = payload["files"]
+    except (KeyError, TypeError, ValueError) as error:
+        raise HarnessError(
+            f"the recovery record {record_path} is unreadable ({error}); "
+            "inspect it by hand"
+        )
+    # The entries are parsed only from a real list, so a mapping, a string or a
+    # number is refused here rather than iterating to nothing in the loop below.
+    if not isinstance(files, list):
+        raise HarnessError(
+            f"the recovery record {record_path} is unreadable "
+            f"(files is a {type(files).__name__}, not a list of entries); "
+            "inspect it by hand"
+        )
+    if not files:
+        raise HarnessError(
+            f"the recovery record {record_path} is unreadable (it contains no "
+            "entries); inspect it by hand"
+        )
+    try:
         entries = [
             (
                 Path(entry["path"]),
                 base64.b64decode(entry["original"]),
                 base64.b64decode(entry["mutated"]),
             )
-            for entry in payload["files"]
+            for entry in files
         ]
     except (KeyError, TypeError, ValueError) as error:
         raise HarnessError(
