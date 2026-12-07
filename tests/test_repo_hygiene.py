@@ -14665,10 +14665,9 @@ def pin_problems(
         if any(id(node) in unproven_rows for node in swallowed_rows):
             problems.append(
                 f"{decomposition_path}: {owner.name}'s projection_rows assert is "
-                f"inside a context whose builtin manager a visible store on or "
-                f"rebind of the builtins namespace may have rewritten, so it "
-                f"cannot be proven not to catch the failure and cannot pin the "
-                f"row"
+                f"inside a context whose builtin manager a mention of the "
+                f"builtins namespace may have rewritten, so it cannot be proven "
+                f"not to catch the failure and cannot pin the row"
             )
         elif swallowed_rows:
             problems.append(
@@ -16499,9 +16498,9 @@ def test_pin_tables_distinguish_their_cases():
     # the same way as a store.
     builtins_rows_message = (
         "decomposition_fixture.py: test_rows's projection_rows assert is inside "
-        "a context whose builtin manager a visible store on or rebind of the "
-        "builtins namespace may have rewritten, so it cannot be proven not to "
-        "catch the failure and cannot pin the row"
+        "a context whose builtin manager a mention of the builtins namespace "
+        "may have rewritten, so it cannot be proven not to catch the failure "
+        "and cannot pin the row"
     )
     for source in (
         OWNER_BUILTINS_ATTR_LITERAL_ROWS_SOURCE,
