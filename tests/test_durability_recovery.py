@@ -7,14 +7,23 @@ non-atomic writer left one, to clear the record when the file already holds the
 original, and to refuse when a person edited the file in between. Those branches
 used to have no merged fixture, so deleting any one of them left every check
 green. The nodes also pin the startup caller that turns a refusal into exit 2
-before the baseline, the record's own trust checks, that the record lands on
-disk before the mutation does, the staged write that keeps a kill from leaving a
-prefix in the target, the mode node whose write assertion pins the stage chmod
-while its restore assertion is only a behaviour check, both restore sites
-staging their own write under the two interrupt nodes, the startup sweep of
-stage siblings, and the writer refusing a symlinked or hardlinked target with
+before the baseline, the ordinary path where no record exists at all, four
+malformed records that are refused and left in place, the record's own trust
+checks, that the record lands on disk before the mutation does, the run
+installing its termination handler, the mutation arming the active path and
+original bytes that handler restores, the staged write that keeps a kill from
+leaving a prefix in the target, the mode node whose write assertion pins the
+stage chmod while its restore assertion is only a behaviour check, both restore
+sites staging their own write under the two interrupt nodes, the startup sweep
+of stage siblings, and the writer refusing a symlinked or hardlinked target with
 exit 2 before it stages anything, so a deletion at any of those seams fails a
 node instead of surviving.
+
+Two branches stay unrecorded. The record and the mutation target each require a
+regular file owned by this user with a single link, and a fixture running as
+this user cannot make another user own a file, so no node can show that
+deleting either ``status.st_uid != os.getuid()`` term changes an outcome. Both
+ownership terms are recorded as limits instead of being pinned.
 
 This module loads the harness by path, the way the docs-contract check loads the
 counts tool, and points its ``REPO_ROOT`` and temp directory at each test's
@@ -135,6 +144,36 @@ def test_record_holds_the_root_path_and_both_byte_strings(tmp_path, monkeypatch)
     assert base64.b64decode(entry["original"]) == ORIGINAL
     assert base64.b64decode(entry["mutated"]) == MUTATED
     assert sorted(path.name for path in scratch.iterdir()) == [record.name]
+
+
+# The ordinary path, where an earlier run left no record at all.
+
+
+@POSIX_ONLY
+def test_no_record_returns_true_and_touches_nothing(tmp_path, monkeypatch, capsys):
+    module = _load_harness()
+    root, scratch = _isolate(module, tmp_path, monkeypatch)
+    target = root / "data.txt"
+    target.write_bytes(ORIGINAL)
+    # A read-only target makes a stray rewrite raise instead of passing a byte
+    # comparison, and an unrelated temporary stands in for any other file a
+    # recover could touch.
+    target.chmod(0o444)
+    bystander = scratch / "durability-recovery-other.json"
+    bystander.write_bytes(UNTOUCHED)
+    record = module._record_path()
+    assert not record.exists()
+    before = (target.stat().st_ino, target.stat().st_mtime_ns)
+
+    assert module._recover(record) is True
+
+    assert capsys.readouterr().out == ""
+    assert not record.exists()
+    assert target.read_bytes() == ORIGINAL
+    assert stat.S_IMODE(target.stat().st_mode) == 0o444
+    assert (target.stat().st_ino, target.stat().st_mtime_ns) == before
+    assert bystander.read_bytes() == UNTOUCHED
+    assert sorted(path.name for path in scratch.iterdir()) == [bystander.name]
 
 
 # The three branches a startup run can take.
@@ -348,6 +387,51 @@ def test_a_record_naming_another_root_is_refused(tmp_path, monkeypatch):
     assert record.read_bytes() == record_before
 
 
+# A malformed record is refused and left for a person to inspect.
+
+MALFORMED_CASES = ("truncated", "missing-files", "path-not-a-string", "entry-not-an-object")
+
+
+@POSIX_ONLY
+@pytest.mark.parametrize("case", MALFORMED_CASES)
+def test_a_malformed_record_is_refused_and_left_in_place(
+    case, tmp_path, monkeypatch
+):
+    module = _load_harness()
+    root, scratch = _isolate(module, tmp_path, monkeypatch)
+    target = root / "data.txt"
+    target.write_bytes(MUTATED)
+    entry = {
+        "path": "data.txt",
+        "original": base64.b64encode(ORIGINAL).decode("ascii"),
+        "mutated": base64.b64encode(MUTATED).decode("ascii"),
+    }
+    if case == "truncated":
+        # Cut the closing brackets off a complete record, so the text is not
+        # JSON at all.
+        text = json.dumps({"root": str(root), "files": [entry]}, sort_keys=True)[:-8]
+    elif case == "missing-files":
+        text = json.dumps({"root": str(root)}, sort_keys=True)
+    elif case == "path-not-a-string":
+        text = json.dumps(
+            {"root": str(root), "files": [entry | {"path": 7}]}, sort_keys=True
+        )
+    else:
+        text = json.dumps({"root": str(root), "files": [7]}, sort_keys=True)
+    record = module._record_path()
+    record.write_text(text + "\n", encoding="utf-8")
+    record_before = record.read_bytes()
+
+    with pytest.raises(module.HarnessError) as raised:
+        module._recover(record)
+
+    # The message names the payload, so a refusal from a later guard would not
+    # stand in for the branch this node pins.
+    assert "is unreadable" in str(raised.value)
+    assert target.read_bytes() == MUTATED
+    assert record.read_bytes() == record_before
+
+
 # Startup recovery runs before the baseline, and a mutation still records itself.
 
 
@@ -535,6 +619,92 @@ def test_a_planted_stage_temporary_is_swept_at_startup(
 
 
 # A termination signal restores the active mutation in the child itself.
+
+
+@POSIX_ONLY
+def test_main_installs_the_termination_handler(tmp_path, monkeypatch):
+    module = _load_harness()
+    root, scratch = _isolate(module, tmp_path, monkeypatch)
+    expectation = root / "fake_test.py"
+    expectation.write_text("assert fake_value == 1\n", encoding="utf-8")
+    (root / "scripts").mkdir()
+    monkeypatch.setattr(module, "TEST", Path("fake_test.py"))
+    # No mutation runs, so this node reads only the handler install on the way
+    # in and the clean exit that follows it.
+    monkeypatch.setattr(module, "MUTATIONS", ())
+    monkeypatch.setattr(
+        module,
+        "_run",
+        lambda interpreter, pycache: types.SimpleNamespace(
+            returncode=0, stdout="", stderr=""
+        ),
+    )
+    previous = signal.getsignal(signal.SIGTERM)
+    try:
+        assert module.main([]) == 0
+        assert signal.getsignal(signal.SIGTERM) is module._on_sigterm
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
+@POSIX_ONLY
+def test_the_mutation_arms_the_active_path_and_original(tmp_path, monkeypatch):
+    module = _load_harness()
+    root, scratch = _isolate(module, tmp_path, monkeypatch)
+    target = root / "fake.txt"
+    target.write_bytes(ORIGINAL)
+    expectation = root / "fake_test.py"
+    expectation.write_text("assert fake_value == 1\n", encoding="utf-8")
+    mutation = (
+        "test: the fake line changes",
+        Path("fake.txt"),
+        0,
+        "beta",
+        "gamma",
+        "assert fake_value == 1",
+    )
+    monkeypatch.setattr(module, "TEST", Path("fake_test.py"))
+    armed = []
+
+    def stub(interpreter, pycache):
+        # This runs with the mutation applied and before the restore, so it
+        # reads the active pair exactly as the signal handler would, without a
+        # kill.
+        record = module._ACTIVE_RECORD
+        armed.append(
+            (
+                module._ACTIVE_PATH,
+                module._ACTIVE_ORIGINAL,
+                record is not None and record.is_file(),
+                target.read_bytes(),
+            )
+        )
+        return types.SimpleNamespace(
+            returncode=1,
+            stdout="tests/test_docs_contract.py:1: AssertionError\n",
+            stderr="",
+        )
+
+    monkeypatch.setattr(module, "_run", stub)
+
+    result, expected_line = module._mutate(
+        mutation, sys.executable, scratch / "pycache"
+    )
+
+    assert result.returncode == 1
+    assert expected_line == 1
+    assert len(armed) == 1
+    path, original, record_exists, held = armed[0]
+    assert path == target
+    assert original == ORIGINAL
+    assert record_exists
+    assert held == MUTATED
+    # The mutation restores and disarms on the way out.
+    assert target.read_bytes() == ORIGINAL
+    assert module._ACTIVE_PATH is None
+    assert module._ACTIVE_ORIGINAL is None
+    assert module._ACTIVE_RECORD is None
+    assert not module._record_path().exists()
 
 
 @POSIX_ONLY
