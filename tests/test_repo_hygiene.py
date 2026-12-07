@@ -2161,7 +2161,8 @@ OWNER_BUILTINS_IMPORT_AS_MODULE_ROWS_SOURCE = (
     "builtins.open = contextlib.suppress\n" + OWNER_OPEN_PATH_CONTROL_SOURCE
 )
 # A definite catcher wins the diagnostics even when the same assert is also
-# inside a context whose bare builtin manager a mention may have rewritten.
+# inside a context whose builtin manager cannot be shown to be the builtin,
+# because the module mentions the builtins namespace.
 # The handler below catches the failure outright, so the report says the
 # context catches rather than that it cannot be proven not to.
 OWNER_BUILTINS_CATCHER_WITH_ROWS_SOURCE = (
@@ -2543,9 +2544,9 @@ OWNER_BUILTINS_SUPPRESS_AS_OPEN_ROWS_SOURCE = (
     )
 )
 # One owner, two rows asserts: a known suppressor catches the first outright
-# and the bare builtin manager of the second may have been rewritten. The
-# report carries both facts, catching first, and never labels the definite
-# catcher as unproven.
+# and the second's builtin manager cannot be shown to be the builtin because
+# the module mentions the builtins namespace. The report carries both facts,
+# catching first, and never labels the definite catcher as unproven.
 OWNER_BUILTINS_DEFINITE_AND_UNPROVEN_ROWS_SOURCE = (
     "import builtins\n"
     "import contextlib\n"
@@ -12635,8 +12636,9 @@ def _swallowed_asserts(
         # A definite catcher elsewhere in the module wins: when a try handler
         # or a known suppressor also swallows the assert, the report says the
         # context catches, which is the stronger and exact claim. The unproven
-        # sentence is kept only for an assert refused solely because a mention
-        # may have rewritten the bare builtin manager.
+        # sentence is kept only for an assert refused solely because the module
+        # mentions the builtins namespace, so the builtin manager cannot be
+        # shown to be the builtin.
         unproven.difference_update(definite)
     return swallowed
 
@@ -15327,9 +15329,10 @@ def pin_problems(
         if unproven_rows_present:
             problems.append(
                 f"{decomposition_path}: {owner.name}'s projection_rows assert is "
-                f"inside a context whose builtin manager a mention of the "
-                f"builtins namespace may have rewritten, so it cannot be proven "
-                f"not to catch the failure and cannot pin the row"
+                f"inside a context whose builtin manager cannot be shown to be "
+                f"the builtin, because the module mentions the builtins "
+                f"namespace, so it cannot be proven not to catch the failure and "
+                f"cannot pin the row"
             )
         elif not swallowed_rows and dynamic_rows:
             problems.append(
@@ -17149,17 +17152,17 @@ def test_pin_tables_distinguish_their_cases():
         )
         assert swallowed_rows == [swallowed_rows_message]
 
-    # A mention of the builtins namespace that may have rewritten `open` leaves
-    # the `open(path)` control unproven: the manager may not be the builtin, so
-    # the context cannot be shown not to catch. The refusal says that, not that
-    # the context catches, because the reader cannot know it does. Revision 4
-    # reads mentions, so a plain read, a call and an inert alias are refused
-    # the same way as a store.
+    # A mention of the builtins namespace leaves the `open(path)` control
+    # unproven: the manager cannot be shown to be the builtin, so the context
+    # cannot be shown not to catch. The refusal says that, not that the context
+    # catches, because the reader cannot know it does. Revision 4 reads
+    # mentions, so a plain read, a call and an inert alias are refused the same
+    # way as a store.
     builtins_rows_message = (
         "decomposition_fixture.py: test_rows's projection_rows assert is inside "
-        "a context whose builtin manager a mention of the builtins namespace "
-        "may have rewritten, so it cannot be proven not to catch the failure "
-        "and cannot pin the row"
+        "a context whose builtin manager cannot be shown to be the builtin, "
+        "because the module mentions the builtins namespace, so it cannot be "
+        "proven not to catch the failure and cannot pin the row"
     )
     for source in (
         OWNER_BUILTINS_ATTR_LITERAL_ROWS_SOURCE,
@@ -17305,7 +17308,7 @@ def test_pin_tables_distinguish_their_cases():
         swallowed_rows_message,
         builtins_rows_message,
     ]
-    assert "may have rewritten" not in definite_and_unproven[0]
+    assert "cannot be shown to be the builtin" not in definite_and_unproven[0]
     if hasattr(ast, "TryStar"):
         except_star_rows = pin_problems(
             VALID_SCALE_SOURCE,
