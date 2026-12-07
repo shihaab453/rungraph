@@ -1626,6 +1626,41 @@ OWNER_BUILTINS_LOCAL_STORE_ROWS_SOURCE = (
         1,
     )
 )
+# At import time the bare `__builtins__` name is the builtins dict, so an item
+# store through it rewrites `open` just like `builtins.open` does. Both
+# item-store shapes are read in any scope, with no import of the module.
+OWNER_BUILTINS_DUNDER_ITEM_ROWS_SOURCE = (
+    "import contextlib\n"
+    '__builtins__["open"] = contextlib.suppress\n'
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        '    assert head.counts["projection_rows"] == 8',
+        "    with open(ValueError):\n"
+        '        assert head.counts["projection_rows"] == 8',
+        1,
+    )
+)
+OWNER_BUILTINS_DUNDER_DICT_ITEM_ROWS_SOURCE = (
+    "import contextlib\n"
+    '__builtins__.__dict__["open"] = contextlib.suppress\n'
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        '    assert head.counts["projection_rows"] == 8',
+        "    with open(ValueError):\n"
+        '        assert head.counts["projection_rows"] == 8',
+        1,
+    )
+)
+# Reading the namespace through the bare name is not a store, so the builtin
+# `open` control stays known and the rows pin is accepted.
+OWNER_BUILTINS_DUNDER_READ_PATH_CONTROL_SOURCE = (
+    "path = 'f'\n"
+    'open_impl = __builtins__["open"]\n'
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        '    assert head.counts["projection_rows"] == 8',
+        '    with open(path):\n'
+        '        assert head.counts["projection_rows"] == 8',
+        1,
+    )
+)
 
 # A context spelled `suppress` on a holder, or a bare `suppress` rebound to a
 # factory, swallows the rows assert at runtime. The spelling alone does not
@@ -10666,7 +10701,10 @@ def _builtins_store_visible(tree: ast.AST) -> bool:
     `import builtins as b`, `builtins.__dict__["open"] = value`,
     `vars(builtins)["open"] = value`, `setattr(builtins, "open", value)` and
     the alias forms. It also accepts `d["open"] = value` after
-    `from builtins import __dict__ as d`. The walk covers every scope, so a
+    `from builtins import __dict__ as d`, and the bare `__builtins__` name that
+    needs no import: `__builtins__["open"] = value`,
+    `__builtins__.__dict__["open"] = value` and
+    `vars(__builtins__)["open"] = value`. The walk covers every scope, so a
     store inside a helper or a test body counts even when the store runs after
     the control.
 
@@ -10674,10 +10712,11 @@ def _builtins_store_visible(tree: ast.AST) -> bool:
     refuses every bare builtin control, because a `setattr` or item store can
     rewrite a name this reader cannot resolve. A store reached through
     `globals()["__builtins__"]`, `sys.modules["builtins"]`,
-    `importlib.import_module("builtins")`, `getattr(builtins, "__dict__")`,
-    `builtins.__dict__.update(...)` or `exec` is not read, so a module using
-    one of those routes still accepts a bare builtin control; avoiding the
-    store is the accepted rewrite.
+    `importlib.import_module("builtins")`, `getattr(builtins, "__dict__")`
+    item stores, `builtins.__dict__.update(...)`,
+    `vars(builtins).update(...)` or `exec` is not read, so a module using one
+    of those routes still accepts a bare builtin control; avoiding the store
+    is the accepted rewrite.
     """
     module_names: set[str] = {"builtins"}
     dict_names: set[str] = set()
@@ -10691,11 +10730,16 @@ def _builtins_store_visible(tree: ast.AST) -> bool:
                 if alias.name == "__dict__":
                     dict_names.add(alias.asname or "__dict__")
 
+    # The bare `__builtins__` name is the same namespace with no import: at
+    # import time it is the builtins dict, and in the main module it is the
+    # module, so both item-store shapes name the namespace.
+    namespace_names = module_names | {"__builtins__"}
+
     def names_namespace(node: ast.AST) -> bool:
         if isinstance(node, ast.Attribute) and node.attr == "__dict__":
             return (
                 isinstance(node.value, ast.Name)
-                and node.value.id in module_names
+                and node.value.id in namespace_names
             )
         if (
             isinstance(node, ast.Call)
@@ -10705,8 +10749,10 @@ def _builtins_store_visible(tree: ast.AST) -> bool:
             and not node.keywords
         ):
             target = node.args[0]
-            return isinstance(target, ast.Name) and target.id in module_names
-        return isinstance(node, ast.Name) and node.id in dict_names
+            return isinstance(target, ast.Name) and target.id in namespace_names
+        return isinstance(node, ast.Name) and (
+            node.id in dict_names or node.id == "__builtins__"
+        )
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Assign):
@@ -10782,12 +10828,16 @@ def _catcher_aliases(
     A store on the `builtins` module makes every bare builtin name unknown for
     the rest of the module. `builtins.open = contextlib.suppress`, the same
     store through an import alias, `builtins.__dict__["open"] = ...`,
-    `vars(builtins)["open"] = ...`, `setattr(builtins, "open", ...)` and a
-    `from builtins import __dict__ as d` item store are all read in any scope,
-    so a bare `open(...)` control is refused after one. The static guarantee is
-    only that no store shape the reader knows about was seen; a store through
-    `globals()["__builtins__"]`, `sys.modules["builtins"]` or `exec` is not
-    read. The accepted rewrite is to avoid storing on `builtins`.
+    `vars(builtins)["open"] = ...`, `setattr(builtins, "open", ...)`, a
+    `from builtins import __dict__ as d` item store and the bare
+    `__builtins__` namespace stores are all read in any scope, so a bare
+    `open(...)` control is refused after one. The static guarantee is only
+    that no store shape the reader knows about was seen; a store through
+    `globals()["__builtins__"]`, `sys.modules["builtins"]`,
+    `importlib.import_module("builtins")`, `getattr(builtins, "__dict__")`
+    item stores, `builtins.__dict__.update(...)`,
+    `vars(builtins).update(...)` or `exec` is not read. The accepted rewrite
+    is to avoid storing on `builtins`.
 
     The fail-closed costs and accepted residuals are named one per shape. A
     context factory called through an attribute, `with
@@ -15695,6 +15745,8 @@ def test_pin_tables_distinguish_their_cases():
         OWNER_BUILTINS_SETATTR_ALIAS_ROWS_SOURCE,
         OWNER_BUILTINS_FROM_DICT_ROWS_SOURCE,
         OWNER_BUILTINS_LOCAL_STORE_ROWS_SOURCE,
+        OWNER_BUILTINS_DUNDER_ITEM_ROWS_SOURCE,
+        OWNER_BUILTINS_DUNDER_DICT_ITEM_ROWS_SOURCE,
     ):
         swallowed_rows = pin_problems(
             VALID_SCALE_SOURCE,
@@ -15724,6 +15776,7 @@ def test_pin_tables_distinguish_their_cases():
         OWNER_SUPPRESS_ATTRIBUTE_VALUE_ERROR_CONTROL_SOURCE,
         OWNER_OPEN_CONTROL_SOURCE,
         OWNER_OPEN_PATH_CONTROL_SOURCE,
+        OWNER_BUILTINS_DUNDER_READ_PATH_CONTROL_SOURCE,
         OWNER_CONTEXTLIB_ALIAS_VALUE_ERROR_CONTROL_SOURCE,
         OWNER_PYTEST_ALIAS_VALUE_ERROR_CONTROL_SOURCE,
         OWNER_BARE_SUPPRESS_VALUE_ERROR_CONTROL_SOURCE,
