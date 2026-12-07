@@ -40,18 +40,31 @@ or the complete mutation in the target, never a prefix of the mutation in it. A
 kill during the staged write can leave that sibling behind, so a startup sweep
 removes only that exact name shape in the parents of the two mutation targets,
 reporting each removal and warning without stopping on a removal failure. Any
-other name survives. The restores use the same staged write.
+other name survives. The restores use the same staged write. That write reads
+the target's mode before staging and applies it to the sibling before the
+rename, so the replace keeps the permission bits, the execute bit included, and
+a ``0600`` target stays ``0600``. Two limits follow. The sweep does not probe
+the pid in the name, so a second run in the same checkout can remove a sibling
+a live run is about to rename in, and two concurrent runs already share one
+record path, so concurrent runs in one checkout are unsupported.
 
 If the file holds the mutated bytes, the run restores the original, reports
 ``recovered <path> from an interrupted mutation``, and removes the record. If it
-holds a proper prefix of the mutated bytes and not the original, the run
-recognizes its own half-finished write, restores the original, reports
-``recovered <path> from a partial interrupted write``, and removes the record.
-If it already holds the original, the run just removes the record. If it holds
-neither the original, the complete mutation, nor a prefix of the mutation, the
-file was edited after the kill, so the run warns that the file changed, exits 2,
-and leaves the file and the record untouched rather than overwrite a person's
-edit. ``DURABILITY_MUTATION_KILL_AFTER_WRITE`` is a test-only hook: when it is
+holds a proper prefix of the mutated bytes and not the original, the run treats
+it as a truncated mutation, restores the original, reports ``recovered <path>
+from a partial interrupted write``, and removes the record. Since the mutation
+and the restores are staged, this harness's own write leaves the original or the
+complete mutation, so that prefix branch is reachable only through a record an
+earlier revision's direct write left, an outside truncation, or a future
+non-atomic writer; it stays as defence in depth. If it already holds the
+original, the run just removes the record. If it holds none of the original, the
+complete mutation and a prefix of the mutation, the file was edited after the
+kill, so the run warns that the file changed, exits 2, and leaves the file and
+the record untouched rather than overwrite a person's edit. That guarantee is
+the narrowed one: an edit that is not a prefix of the mutated bytes is never
+overwritten, while a truncated edit that is a proper prefix of them, including
+the empty file, is restored like the harness's own partial write.
+``DURABILITY_MUTATION_KILL_AFTER_WRITE`` is a test-only hook: when it is
 set, the harness SIGKILLs itself right after replacing a mutation, which is how
 the recovery path is proven.
 
@@ -239,10 +252,21 @@ def _write_atomic(path: Path, data: bytes) -> None:
     complete new bytes. A kill during the sibling write leaves either the old
     target or a stage sibling that the next run's sweep removes. The sibling is
     removed on any error here, so a caught failure leaves nothing behind.
+
+    The sibling inherits the target's permission bits before the rename, because
+    the rename would otherwise swap in the mode the sibling was created with. A
+    ``0600`` target stays ``0600``, and the execute, read and write bits all
+    survive a mutation and a restore.
     """
     stage = path.with_name(_stage_name(path))
     try:
+        try:
+            mode = stat.S_IMODE(path.stat().st_mode)
+        except FileNotFoundError:
+            mode = None
         stage.write_bytes(data)
+        if mode is not None:
+            os.chmod(stage, mode)
         os.replace(stage, path)
     except BaseException:
         stage.unlink(missing_ok=True)
@@ -298,9 +322,12 @@ def _recover(record_path: Path) -> bool:
 
     Return True when there is nothing left to do, and False when the file
     changed after the interrupted run. The complete mutation and a proper
-    prefix of it (this harness's own half-finished staged write) are both
-    restored; a file with any other contents is never overwritten. The warning
-    names it, and the record stays in place for a person to inspect.
+    prefix of it are both restored. The prefix is normally a truncated write
+    from an earlier revision's direct write, an outside truncation or a future
+    non-atomic writer, because this harness's staged write leaves the original
+    or the complete mutation; the branch stays as defence in depth. A file that
+    is not the original and not a prefix of the mutation is never overwritten.
+    The warning names it, and the record stays in place for a person to inspect.
     """
     try:
         status = record_path.lstat()
@@ -382,8 +409,9 @@ def _recover(record_path: Path) -> bool:
         if current == mutated:
             pending.append((path, relative, original, False))
         elif current != original and mutated.startswith(current):
-            # A kill during this harness's own staged write leaves a proper
-            # prefix of the mutation, so restore it instead of blaming an edit.
+            # The staged write cannot leave a prefix, so this shape comes from
+            # an earlier revision's direct write, an outside truncation or a
+            # future non-atomic writer. Restore it instead of blaming an edit.
             pending.append((path, relative, original, True))
         elif current != original:
             print(
@@ -487,7 +515,8 @@ def _sweep_stage_temporaries() -> None:
     Only the parents of the two mutation targets are listed, and only a name
     that fullmatches this harness's exact stage shape is removed, so a near
     miss or any foreign file survives. A removal failure is reported and
-    skipped: a leftover sibling must not stop this run.
+    skipped: a leftover sibling must not stop this run. The pid in the name is
+    not probed, so a second run in the same checkout can remove a live sibling.
     """
     targets = (REPO_ROOT / TEST, REPO_ROOT / SOURCE)
     patterns = [_stage_name_pattern(target) for target in targets]

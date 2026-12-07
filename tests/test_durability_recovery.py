@@ -2,14 +2,16 @@
 
 The harness writes a record before every mutation, and a later run uses it to
 restore the file a kill left mutated, to restore a proper prefix of the mutation
-that its own staged write left half-finished, to clear the record when the file
-already holds the original, and to refuse when a person edited the file in
-between. Those branches used to have no merged fixture, so deleting any one of
-them left every check green. The nodes also pin the startup caller that turns a
-refusal into exit 2 before the baseline, the record's own trust checks, that the
-record lands on disk before the mutation does, the staged write that keeps a
-kill from leaving a prefix in the target, and the startup sweep of stage
-siblings, so a deletion at any of those seams fails a node instead of surviving.
+when a pre-change direct-write leg, an outside truncation or a future
+non-atomic writer left one, to clear the record when the file already holds the
+original, and to refuse when a person edited the file in between. Those branches
+used to have no merged fixture, so deleting any one of them left every check
+green. The nodes also pin the startup caller that turns a refusal into exit 2
+before the baseline, the record's own trust checks, that the record lands on
+disk before the mutation does, the staged write that keeps a kill from leaving a
+prefix in the target and that keeps the target's mode, and the startup sweep of
+stage siblings, so a deletion at any of those seams fails a node instead of
+surviving.
 
 This module loads the harness by path, the way the docs-contract check loads the
 counts tool, and points its ``REPO_ROOT`` and temp directory at each test's
@@ -182,7 +184,10 @@ def test_a_partial_prefix_of_the_mutated_bytes_is_restored(
     root, scratch = _isolate(module, tmp_path, monkeypatch)
     target = root / "pkg" / "thing.py"
     target.parent.mkdir()
-    # A kill during the write can leave any proper prefix, including empty.
+    # The staged write cannot leave a prefix in the target, so this shape now
+    # comes from a pre-change direct-write record, an outside truncation or a
+    # future non-atomic writer. The branch stays as defence in depth, and its
+    # restore covers every proper prefix, including the empty file.
     target.write_bytes(MUTATED[:4])
     record = _plant_record(module, "pkg/thing.py")
 
@@ -574,6 +579,39 @@ def test_sigterm_restores_the_active_mutation_and_exits_two(tmp_path):
         in result.stdout
     )
     assert "the handler returned instead of exiting" not in result.stdout
+
+
+# A staged write keeps the target's mode.
+
+
+@POSIX_ONLY
+def test_a_staged_write_and_a_restore_keep_the_target_mode(tmp_path, monkeypatch):
+    module = _load_harness()
+    root, scratch = _isolate(module, tmp_path, monkeypatch)
+    target = root / "pkg" / "thing.py"
+    target.parent.mkdir()
+    target.write_bytes(ORIGINAL)
+    target.chmod(0o600)
+
+    # A mutation write through the stage sibling must not swap in the mode the
+    # sibling was created with, which the default umask would widen.
+    module._write_atomic(target, MUTATED)
+
+    assert target.read_bytes() == MUTATED
+    assert stat.S_IMODE(target.stat().st_mode) == 0o600
+
+    record = _plant_record(module, "pkg/thing.py")
+    assert module._recover(record) is True
+
+    assert target.read_bytes() == ORIGINAL
+    assert stat.S_IMODE(target.stat().st_mode) == 0o600
+    assert not record.exists()
+
+    # The execute bit is part of the same mode and survives the same write.
+    target.chmod(0o751)
+    module._write_atomic(target, MUTATED)
+
+    assert stat.S_IMODE(target.stat().st_mode) == 0o751
 
 
 # A kill during the staged write leaves the target alone.

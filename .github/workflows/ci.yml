@@ -588,13 +588,15 @@ jobs:
   # system temp directory before each mutation. It also stages each mutation in
   # a sibling named for the target, the pid and a serial, then renames it onto
   # the target, so a kill leaves the complete original or the complete mutation
-  # rather than a prefix. The next local run restores the original bytes before
-  # it does anything else, restores a proper prefix of the mutation when it
-  # finds one, and sweeps only that exact stage-sibling shape beside the two
-  # mutation targets, reporting each removal. A file matching neither the
-  # original nor a complete mutation is refused rather than overwritten: undo
-  # the edit or reset the tree from git, then rerun. A CI run uses a throwaway
-  # checkout and is unaffected.
+  # rather than a prefix, and the sibling takes the target's mode so the rename
+  # keeps it. The next local run restores the original bytes before it does
+  # anything else, restores a proper prefix of the mutation when it finds one,
+  # and sweeps only that exact stage-sibling shape beside the two mutation
+  # targets, reporting each removal. A file matching neither the original nor a
+  # prefix of the complete mutation is refused rather than overwritten: undo
+  # the edit or reset the tree from git, then rerun. The sweep does not probe
+  # the pid, so two concurrent runs in one checkout are unsupported. A CI run
+  # uses a throwaway checkout and is unaffected.
   durability-mutations:
     name: durability mutations
     runs-on: ubuntu-latest
