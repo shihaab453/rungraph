@@ -2281,11 +2281,15 @@ OWNER_BUILTINS_LIKE_STRING_CONTROL_SOURCE = (
     "builtins_like_function(builtins_like=builtins_like)\n"
     + OWNER_OPEN_PATH_CONTROL_SOURCE
 )
-# A `.__module__` attribute is ordinary and is not a mention, and a
-# `sys.modules` key that is a string literal is left to the token rule, so
-# `sys.modules['json']` names no builtins namespace spelling.
+# A `.__module__` attribute is ordinary on a non-builtin object and is not a
+# mention, and a `sys.modules` key that is a string literal is left to the token
+# rule, so `sys.modules['json']` names no builtins namespace spelling. Revision 7
+# reads `print.__module__` narrowly, so the control object here is a class and a
+# call result, never a bare builtin name.
 OWNER_MODULE_DUNDER_CONTROL_SOURCE = (
-    "MODULE = print.__module__\n"
+    "class Holder:\n"
+    "    pass\n"
+    "MODULE = Holder.__module__\n"
     "OWNER = type(print).__module__\n" + OWNER_OPEN_PATH_CONTROL_SOURCE
 )
 OWNER_SYS_MODULES_STRING_KEY_CONTROL_SOURCE = (
@@ -2386,6 +2390,113 @@ OWNER_BUILTINS_SYS_ALIAS_MODULES_DYNAMIC_ROWS_SOURCE = (
     "import contextlib\n"
     "import sys as system\n"
     "system.modules[print.__module__].open = contextlib.suppress\n"
+    + OWNER_OPEN_PATH_CONTROL_SOURCE
+)
+
+# Revision 7 closes three routes the sixth round proved. The owner spellings
+# `__self__` and `__module__` are read as string tokens and as `match` class
+# keyword attributes, so `getattr`, `operator.attrgetter` and `case
+# object(__self__=m)` reach the module that owns or defines a builtin. Every
+# `sys.modules` use beyond a literal-key subscript is a mention, so a method
+# call, a `.get`, a mapping passed to `dict.get` or `operator.getitem`, and a
+# computed key all mark the namespace. The `print.__module__` route through
+# `__import__`, `importlib.import_module` and a `mock.patch` f-string does too.
+# Each shape below rewrites the namespace at runtime, so the `open(path)`
+# control stops being known and the rows assert is refused as unproven.
+OWNER_BUILTINS_GETATTR_SELF_STRING_ROWS_SOURCE = (
+    "import contextlib\n"
+    'getattr(object(), "__self__")\n' + OWNER_OPEN_PATH_CONTROL_SOURCE
+)
+OWNER_BUILTINS_ATTRGETTER_SELF_STRING_ROWS_SOURCE = (
+    "import contextlib\n"
+    "import operator\n"
+    'operator.attrgetter("__self__")(object())\n'
+    + OWNER_OPEN_PATH_CONTROL_SOURCE
+)
+OWNER_BUILTINS_MATCH_CLASS_SELF_KWD_ROWS_SOURCE = (
+    "import contextlib\n"
+    "match object():\n"
+    "    case object(__self__=m):\n"
+    "        pass\n" + OWNER_OPEN_PATH_CONTROL_SOURCE
+)
+OWNER_BUILTINS_GETATTR_MODULE_STRING_ROWS_SOURCE = (
+    "import contextlib\n"
+    'getattr(print, "__module__")\n' + OWNER_OPEN_PATH_CONTROL_SOURCE
+)
+OWNER_BUILTINS_ATTRGETTER_MODULE_STRING_ROWS_SOURCE = (
+    "import contextlib\n"
+    "import operator\n"
+    'operator.attrgetter("__module__")(print)\n'
+    + OWNER_OPEN_PATH_CONTROL_SOURCE
+)
+OWNER_BUILTINS_SYS_MODULES_GETITEM_METHOD_ROWS_SOURCE = (
+    "import contextlib\n"
+    "import sys\n"
+    "sys.modules.__getitem__('builtins')\n" + OWNER_OPEN_PATH_CONTROL_SOURCE
+)
+OWNER_BUILTINS_SYS_MODULES_SETDEFAULT_ROWS_SOURCE = (
+    "import contextlib\n"
+    "import sys\n"
+    "sys.modules.setdefault('builtins', None)\n" + OWNER_OPEN_PATH_CONTROL_SOURCE
+)
+OWNER_BUILTINS_SYS_MODULES_POP_ROWS_SOURCE = (
+    "import contextlib\n"
+    "import sys\n"
+    "sys.modules.pop('builtins', None)\n" + OWNER_OPEN_PATH_CONTROL_SOURCE
+)
+OWNER_BUILTINS_SYS_MODULES_ITEMS_ROWS_SOURCE = (
+    "import contextlib\n"
+    "import sys\n"
+    "sys.modules.items()\n" + OWNER_OPEN_PATH_CONTROL_SOURCE
+)
+OWNER_BUILTINS_DICT_GET_SYS_MODULES_ROWS_SOURCE = (
+    "import contextlib\n"
+    "import sys\n"
+    "dict.get(sys.modules, 'builtins')\n" + OWNER_OPEN_PATH_CONTROL_SOURCE
+)
+OWNER_BUILTINS_OPERATOR_GETITEM_SYS_MODULES_ROWS_SOURCE = (
+    "import contextlib\n"
+    "import operator\n"
+    "import sys\n"
+    "operator.getitem(sys.modules, 'builtins')\n"
+    + OWNER_OPEN_PATH_CONTROL_SOURCE
+)
+OWNER_BUILTINS_FROM_SYS_MODULES_GETITEM_METHOD_ROWS_SOURCE = (
+    "import contextlib\n"
+    "from sys import modules\n"
+    "modules.__getitem__('builtins')\n" + OWNER_OPEN_PATH_CONTROL_SOURCE
+)
+OWNER_BUILTINS_IMPORTLIB_MODULE_ATTR_ROWS_SOURCE = (
+    "import contextlib\n"
+    "import importlib\n"
+    "importlib.import_module(print.__module__)\n"
+    + OWNER_OPEN_PATH_CONTROL_SOURCE
+)
+OWNER_BUILTINS_DUNDER_IMPORT_MODULE_ATTR_ROWS_SOURCE = (
+    "import contextlib\n"
+    "__import__(print.__module__)\n" + OWNER_OPEN_PATH_CONTROL_SOURCE
+)
+OWNER_BUILTINS_MOCK_PATCH_FSTRING_MODULE_ROWS_SOURCE = (
+    "import contextlib\n"
+    "from unittest import mock\n"
+    'mock.patch(f"{print.__module__}.open")\n' + OWNER_OPEN_PATH_CONTROL_SOURCE
+)
+# The import alias is restricted to the namespace object. An imported builtin
+# such as `ValueError` or `open` is an ordinary value, so a `suppress(VE)`
+# context and a `with open(path):` control stay accepted, while the
+# `from builtins import __dict__ as d` refusal above still holds.
+OWNER_BUILTINS_FROM_VALUE_ERROR_ALIAS_CONTROL_SOURCE = (
+    "from builtins import ValueError as VE\n"
+    "import contextlib\n"
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        '    assert head.counts["projection_rows"] == 8',
+        "    with contextlib.suppress(VE):\n"
+        '        assert head.counts["projection_rows"] == 8',
+        1,
+    )
+)
+OWNER_BUILTINS_FROM_OPEN_NAME_CONTROL_SOURCE = (
+    "from builtins import open\n"
     + OWNER_OPEN_PATH_CONTROL_SOURCE
 )
 # The unproven sentence is only for an unshadowed bare builtin `open`. A local
@@ -10820,6 +10931,14 @@ def _module_scope_names(tree: ast.Module) -> tuple[frozenset[str], int | None]:
                         line = getattr(current, "lineno", 0)
                         if star_line is None or line < star_line:
                             star_line = line
+                    elif (
+                        current.level == 0
+                        and current.module == "builtins"
+                        and (alias.asname is None or alias.asname == alias.name)
+                    ):
+                        # `from builtins import open` binds the builtin itself,
+                        # so it does not shadow the name for an `open` control.
+                        continue
                     else:
                         names.add(alias.asname or alias.name)
             elif isinstance(current, ast.Name) and isinstance(
@@ -11553,8 +11672,19 @@ def _record_namedexpr_bindings(
 
 _NAMESPACE_NAME_LITERALS = frozenset({"builtins", "__builtins__"})
 _NAMESPACE_SPELLINGS = frozenset({"builtins", "__builtins__", "f_builtins"})
-_NAMESPACE_ATTRIBUTE_SPELLINGS = _NAMESPACE_SPELLINGS | {"__self__"}
-_NAMESPACE_STRING_TOKENS = frozenset({"builtins", "__builtins__", "f_builtins"})
+# `__self__` names the module that owns a bound builtin and `__module__` names
+# the module a builtin was defined in, so both are read as a spelling in a
+# string token and in a `match` class keyword attribute. As a plain attribute
+# they are read only after a bare builtin name, because `.__module__` on an
+# ordinary object is not a route to the builtins namespace.
+_NAMESPACE_OWNER_ATTRIBUTES = frozenset({"__self__", "__module__"})
+_NAMESPACE_ATTRIBUTE_SPELLINGS = _NAMESPACE_SPELLINGS
+_NAMESPACE_STRING_TOKENS = _NAMESPACE_SPELLINGS | _NAMESPACE_OWNER_ATTRIBUTES
+_NAMESPACE_IDENTIFIER_SPELLINGS = _NAMESPACE_SPELLINGS | _NAMESPACE_OWNER_ATTRIBUTES
+# `from builtins import X` binds the namespace object only for these two names.
+# Any other imported builtin, such as `ValueError`, `open` or `__import__`, is
+# an ordinary value and its name is never a namespace name.
+_NAMESPACE_IMPORT_NAMES = frozenset({"__dict__", "__builtins__"})
 _STRING_TOKEN_SEPARATORS = re.compile(r"[^A-Za-z0-9_]+")
 
 
@@ -11562,16 +11692,16 @@ def _namespace_string_mention(value: str) -> bool:
     """True when a string constant names the builtins namespace by a token.
 
     The string is split on every character that is not an identifier
-    character, and a token equal to `builtins`, `__builtins__` or `f_builtins`
-    makes it a mention. That reads a qualified or separated target such as
-    `"builtins.open"`, `"builtins.ValueError"`, `"builtins.__dict__"`,
-    `"builtins:__dict__"`, `"contextlib.__builtins__"` and
-    `"f_back.f_builtins"`, while a longer token such as `"builtins_like"`
-    stays benign. A plain substring check keeps the split off every string
-    that cannot carry a spelling.
+    character, and a token equal to `builtins`, `__builtins__`, `f_builtins`,
+    `__self__` or `__module__` makes it a mention. That reads a qualified or
+    separated target such as `"builtins.open"`, `"builtins.ValueError"`,
+    `"builtins.__dict__"`, `"builtins:__dict__"`, `"contextlib.__builtins__"`,
+    `"f_back.f_builtins"`, `"__self__"` and `"__module__"`, while a longer
+    token such as `"builtins_like"` stays benign. The split runs on every
+    string because the owner spellings carry no `builtins` substring to gate
+    on; an identifier field such as a `match` class keyword attribute is read
+    through the same split.
     """
-    if "builtins" not in value:
-        return False
     return any(
         token in _NAMESPACE_STRING_TOKENS
         for token in _STRING_TOKEN_SEPARATORS.split(value)
@@ -11583,8 +11713,10 @@ class _BuiltinsStores:
 
     A mention is any occurrence of a namespace spelling, `builtins`,
     `__builtins__` or `f_builtins`, in an identifier field the AST can carry,
-    any string constant whose identifier tokens include one of those spellings,
-    the attribute spelling `__self__`, and a dynamic `sys.modules` lookup. One
+    any string constant whose identifier tokens include one of those spellings
+    or an owner spelling, `__self__` or `__module__`, a `__self__` or
+    `__module__` attribute whose base is a bare unshadowed builtin name, and
+    any use of `sys.modules` other than a literal-key subscript. One
     mention is exempt: a direct, simple `Assign` or `AnnAssign` target shaped
     `<namespace>.<attr>`, `<namespace>.__dict__["<key>"]` or
     `<namespace>["<key>"]` with a literal attribute or key, and with no other
@@ -11616,33 +11748,48 @@ def _builtins_namespace_mentions(tree: ast.AST) -> _BuiltinsStores:
 
     The reader does not resolve expressions. It collects the namespace names
     first: the literals `builtins` and `__builtins__`, an `import builtins as
-    b` alias, and a `from builtins import ... as x` alias. A relative
-    `from .builtins import ...` names a module of this package, so a relative
-    import binds no namespace name. It also collects the `sys` names bound by
-    `import sys` or `import sys as system`, and the `modules` names bound by
-    `from sys import modules`, so a lookup through any of them can be read.
-    Then it walks the module and keys on the spelling anywhere the AST can
-    carry one: `Name.id`, `Attribute.attr`, both `alias.name` and
-    `alias.asname`, `keyword.arg`, a function, async function or class name, a
-    parameter name, an `except ... as` name, a `match` capture, star, rest or
-    class keyword-attribute name, a `global`/`nonlocal` declaration, any other
-    identifier field with a plain string `name`, and a string constant. The
-    spellings are `builtins`, `__builtins__` and `f_builtins`, the attribute
-    spelling `__self__` names the module that owns a bound builtin, and a
-    string constant is a mention when any of its identifier tokens is one of
-    the three spellings, so `"builtins.open"`, `"builtins.ValueError"`,
-    `"builtins.__dict__"`, `"builtins:__dict__"`,
-    `"contextlib.__builtins__"` and `"f_back.f_builtins"` all count while
-    `"builtins_like"` does not.
+    b` alias, and a `from builtins import __dict__ as x` alias. A
+    `from builtins import ...` import of anything else binds an ordinary value,
+    so `from builtins import ValueError as VE` leaves `VE` an ordinary name and
+    `suppress(VE)` accepted, while `from builtins import __dict__ as d` still
+    makes `d` a namespace name. A relative `from .builtins import ...` names a
+    module of this package, so a relative import binds no namespace name. It
+    also collects the `sys` names bound by `import sys` or `import sys as
+    system`, and the `modules` names bound by `from sys import modules`, so a
+    lookup through any of them can be read. Then it walks the module and keys
+    on the spelling anywhere the AST can carry one: `Name.id`, `Attribute.attr`,
+    both `alias.name` and `alias.asname`, `keyword.arg`, a function, async
+    function or class name, a parameter name, an `except ... as` name, a `match`
+    capture, star, rest or class keyword-attribute name, a `global`/`nonlocal`
+    declaration, any other identifier field with a plain string `name`, and a
+    string constant. The namespace spellings are `builtins`, `__builtins__` and
+    `f_builtins`; the owner spellings `__self__` and `__module__` name the
+    module that owns or defines a builtin, and a string constant is a mention
+    when any of its identifier tokens is one of the five, so
+    `"builtins.open"`, `"builtins.ValueError"`, `"builtins.__dict__"`,
+    `"builtins:__dict__"`, `"contextlib.__builtins__"`, `"f_back.f_builtins"`,
+    `"__self__"` and `"__module__"` all count while `"builtins_like"` does not.
 
-    A subscript or `.get(...)` call on `sys.modules`, or on a visible alias of
-    it, whose key is not a string literal is a mention too. The key may be a
-    computed name such as `print.__module__`, which is exactly the argument
+    A `__self__` or `__module__` attribute is read narrowly: the base must be a
+    bare `Name` the reader treats as the builtin of that name, meaning nothing
+    in the module binds the spelling and `hasattr(builtins, name)` is true. So
+    `print.__self__` and `print.__module__` are mentions, while
+    `type(print).__module__`, `Holder.__module__` and any other
+    `.__module__` on a non-builtin object stay accepted.
+
+    A `sys.modules` use, or a use of a visible alias such as `from sys import
+    modules`, is a mention unless it is a subscript with a literal string key.
+    That covers every method route, `sys.modules.__getitem__(key)`,
+    `sys.modules.setdefault(key)`, `sys.modules.pop(key)`, `sys.modules.items()`
+    and the `.get(...)` call; a call that receives `sys.modules` as an argument,
+    as `dict.get(sys.modules, key)` and `operator.getitem(sys.modules, key)`
+    do; and a call on it with a non-literal key. The key may be a computed name
+    such as `print.__module__`, which is exactly the argument
     `unittest.mock.patch` and `pytest.MonkeyPatch` receive, so
     `sys.modules[print.__module__].open = ...` marks the namespace without
-    spelling any of the three names. A string key is left to the token rule, so
-    `sys.modules["builtins"]` is already a mention and `sys.modules["json"]`
-    is not.
+    spelling any of the three namespace names. A literal key is left to the
+    token rule, so `sys.modules["builtins"]` is already a mention and
+    `sys.modules["json"]` is not.
 
     The rule keys on the spelling anywhere in the module, not on expression
     resolution, so a plain read or call still counts: `builtins.print("x")`, a
@@ -11673,14 +11820,18 @@ def _builtins_namespace_mentions(tree: ast.AST) -> _BuiltinsStores:
     `hasattr(builtins, name)`, is treated as untrusted wholesale. A local name,
     attribute, keyword or definition spelled like the namespace is read as one,
     and so is an ordinary module that happens to name a parameter `builtins`. A
-    `__self__` attribute of any object is read as the module that owns a bound
-    builtin, so a test that inspects a bound method's `.__self__` marks the whole
-    namespace. A dynamic `sys.modules` key of any kind is read as a possible
-    namespace lookup, so `sys.modules[name]` for an unrelated module marks it
-    too. A string constant that carries a spelling as one of its identifier
-    tokens is read as a mention, so a message such as `"builtins.open failed"`
-    does as well. A mention anywhere refuses a control anywhere, and the result
-    is order independent.
+    `__self__` or `__module__` attribute of a bare unshadowed builtin name is
+    read as the module that owns or defines that builtin, so `print.__self__`
+    and `print.__module__` mark the whole namespace, while the same attribute on
+    an ordinary object, `type(print).__module__` or `Holder.__module__`, is
+    accepted. Every `sys.modules` use other than a literal-key subscript is read
+    as a possible namespace lookup: `sys.modules[name]`, `sys.modules.get(name)`,
+    `sys.modules.items()`, `sys.modules.__getitem__(name)` and passing
+    `sys.modules` to a helper all mark it. A string constant that carries a
+    spelling as one of its identifier tokens is read as a mention, so a message
+    such as `"builtins.open failed"` and the owner spellings `"__self__"` and
+    `"__module__"` do as well. A mention anywhere refuses a control anywhere,
+    and the result is order independent.
 
     The reflection boundary is explicit and is not a completeness claim. The
     reader reads spellings and the two shapes above, not values. An object-graph
@@ -11697,6 +11848,24 @@ def _builtins_namespace_mentions(tree: ast.AST) -> _BuiltinsStores:
     import_aliases: set[int] = set()
     sys_names: set[str] = set()
     modules_names: set[str] = set()
+    # Every name any scope binds. An owner attribute is read only after a bare
+    # name no scope binds, so a local `print = ...` keeps `print.__module__`
+    # outside the builtin route.
+    bound_names: set[str] = set()
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            bound_names.add(node.id)
+        elif isinstance(node, ast.arg):
+            bound_names.add(node.arg)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            bound_names.add(node.name)
+        elif isinstance(node, ast.ExceptHandler) and node.name:
+            bound_names.add(node.name)
+        elif isinstance(node, (ast.MatchAs, ast.MatchStar)) and node.name:
+            bound_names.add(node.name)
+        elif isinstance(node, ast.MatchMapping) and node.rest:
+            bound_names.add(node.rest)
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -11706,20 +11875,31 @@ def _builtins_namespace_mentions(tree: ast.AST) -> _BuiltinsStores:
                     import_aliases.add(id(alias))
                 elif alias.name == "sys":
                     sys_names.add(alias.asname or alias.name)
+                bound_names.add(alias.asname or alias.name.split(".")[0])
         elif isinstance(node, ast.ImportFrom) and node.level == 0:
             if node.module == "builtins":
                 # `from .builtins import ...` names a module of this package,
                 # not the builtins module, so its level is not 0 and it binds
-                # nothing.
+                # nothing. Only the namespace object imports name the
+                # namespace; every other imported builtin is an ordinary value.
                 for alias in node.names:
                     if alias.name == "*":
                         continue
-                    namespace_names.add(alias.asname or alias.name)
                     import_aliases.add(id(alias))
+                    name = alias.asname or alias.name
+                    if alias.name in _NAMESPACE_IMPORT_NAMES:
+                        namespace_names.add(name)
+                    elif alias.asname is None or alias.asname == alias.name:
+                        # The name still carries the same builtin, so it does
+                        # not shadow the spelling for the owner rule.
+                        continue
+                    else:
+                        bound_names.add(name)
             elif node.module == "sys":
                 for alias in node.names:
                     if alias.name == "modules":
                         modules_names.add(alias.asname or alias.name)
+                    bound_names.add(alias.asname or alias.name)
 
     def is_sys_modules(expression: ast.AST) -> bool:
         """True when this expression is `sys.modules` or a bound alias of it."""
@@ -11730,10 +11910,40 @@ def _builtins_namespace_mentions(tree: ast.AST) -> _BuiltinsStores:
             )
         return isinstance(expression, ast.Name) and expression.id in modules_names
 
-    def is_dynamic_sys_modules_key(key: ast.AST | None) -> bool:
-        """True when a `sys.modules` key is not a string literal."""
+    # A literal-key subscript is the only accepted `sys.modules` use. Every
+    # other node that spells the mapping is a mention, so a method call,
+    # `.get(...)`, an attribute access and a mapping passed to a helper are all
+    # read without naming any method.
+    accepted_modules_subscripts: set[int] = set()
+    parent_of: dict[int, ast.AST] = {}
+    for node in ast.walk(tree):
+        for child in ast.iter_child_nodes(node):
+            parent_of[id(child)] = node
+        if (
+            isinstance(node, ast.Subscript)
+            and is_sys_modules(node.value)
+            and isinstance(node.slice, ast.Constant)
+            and isinstance(node.slice.value, str)
+        ):
+            accepted_modules_subscripts.add(id(node))
+
+    def is_sys_modules_use(expression: ast.AST) -> bool:
+        """True when `expression` uses `sys.modules` beyond a literal-key read."""
+        if not is_sys_modules(expression):
+            return False
+        holder = parent_of.get(id(expression))
         return not (
-            isinstance(key, ast.Constant) and isinstance(key.value, str)
+            isinstance(holder, ast.Subscript)
+            and holder.value is expression
+            and id(holder) in accepted_modules_subscripts
+        )
+
+    def is_builtin_base(expression: ast.AST) -> bool:
+        """True when a bare name still names the builtin it is spelled after."""
+        return (
+            isinstance(expression, ast.Name)
+            and expression.id not in bound_names
+            and hasattr(builtins, expression.id)
         )
 
     def literal_name(target: ast.AST) -> str | None:
@@ -11766,6 +11976,7 @@ def _builtins_namespace_mentions(tree: ast.AST) -> _BuiltinsStores:
     # binding, so the names that count for a name, parameter, handler, capture
     # or declaration position are the namespace names plus the bare spellings.
     mention_names = namespace_names | _NAMESPACE_SPELLINGS
+    identifier_names = mention_names | _NAMESPACE_OWNER_ATTRIBUTES
     for node in ast.walk(tree):
         if not isinstance(node, (ast.Assign, ast.AnnAssign)):
             continue
@@ -11786,6 +11997,8 @@ def _builtins_namespace_mentions(tree: ast.AST) -> _BuiltinsStores:
         """True when this node is a mention of the builtins namespace."""
         if id(node) in exempt:
             return False
+        if is_sys_modules_use(node):
+            return True
         if isinstance(node, ast.Name):
             return node.id in mention_names
         if isinstance(node, ast.Constant):
@@ -11793,46 +12006,38 @@ def _builtins_namespace_mentions(tree: ast.AST) -> _BuiltinsStores:
                 node.value
             )
         if isinstance(node, ast.Attribute):
-            return node.attr in _NAMESPACE_ATTRIBUTE_SPELLINGS
-        if isinstance(node, ast.Subscript):
-            return is_sys_modules(node.value) and is_dynamic_sys_modules_key(
-                node.slice
+            if node.attr in _NAMESPACE_ATTRIBUTE_SPELLINGS:
+                return True
+            return node.attr in _NAMESPACE_OWNER_ATTRIBUTES and is_builtin_base(
+                node.value
             )
-        if isinstance(node, ast.Call):
-            func = node.func
-            if (
-                isinstance(func, ast.Attribute)
-                and func.attr == "get"
-                and is_sys_modules(func.value)
-            ):
-                return is_dynamic_sys_modules_key(
-                    node.args[0] if node.args else None
-                )
-            return False
         if isinstance(node, ast.alias):
             return node.name in _NAMESPACE_SPELLINGS or (
                 node.asname is not None and node.asname in _NAMESPACE_SPELLINGS
             )
         if isinstance(node, ast.keyword):
-            return node.arg is not None and node.arg in _NAMESPACE_SPELLINGS
+            return (
+                node.arg is not None
+                and node.arg in _NAMESPACE_IDENTIFIER_SPELLINGS
+            )
         if isinstance(node, ast.arg):
-            return node.arg in mention_names
+            return node.arg in identifier_names
         if isinstance(node, ast.ExceptHandler):
-            return node.name in mention_names
+            return node.name in identifier_names
         if isinstance(node, (ast.MatchAs, ast.MatchStar)):
-            return node.name in mention_names
+            return node.name in identifier_names
         if isinstance(node, ast.MatchMapping):
-            return node.rest in mention_names
+            return node.rest in identifier_names
         if isinstance(node, ast.MatchClass):
-            return any(name in _NAMESPACE_SPELLINGS for name in node.kwd_attrs)
+            return any(_namespace_string_mention(name) for name in node.kwd_attrs)
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            return node.name in _NAMESPACE_SPELLINGS
+            return node.name in _NAMESPACE_IDENTIFIER_SPELLINGS
         if isinstance(node, (ast.Global, ast.Nonlocal)):
-            return any(name in mention_names for name in node.names)
+            return any(name in identifier_names for name in node.names)
         # Any other identifier field the AST exposes as a plain string name,
         # such as a `TypeVar`, `ParamSpec` or `TypeVarTuple` name.
         name = getattr(node, "name", None)
-        return isinstance(name, str) and name in _NAMESPACE_SPELLINGS
+        return isinstance(name, str) and name in _NAMESPACE_IDENTIFIER_SPELLINGS
 
     whole_namespace = any(is_mention(node) for node in ast.walk(tree))
     return _BuiltinsStores(names, whole_namespace)
@@ -11880,13 +12085,18 @@ def _catcher_aliases(
     The builtins namespace is read by mention, not by expression resolution.
     A mention is any occurrence of a namespace spelling (`builtins`,
     `__builtins__` or `f_builtins`) in an identifier field, a string constant
-    whose identifier tokens include one of them, the attribute spelling
-    `__self__`, or a `sys.modules` lookup whose key is not a string literal. So
-    a name, an attribute, a keyword, a definition or parameter name, an
-    `import builtins as b` alias, a `from builtins import ... as x` alias,
-    `globals()["__builtins__"]`, `sys._getframe().f_builtins`,
-    `"builtins.open"`, `print.__self__` and
-    `sys.modules[print.__module__]` all count. The single exemption is a
+    whose identifier tokens include one of those spellings or an owner spelling
+    (`__self__` or `__module__`), a `__self__` or `__module__` attribute whose
+    base is a bare unshadowed builtin name, or any `sys.modules` use other than
+    a literal-key subscript. So a name, an attribute, a keyword, a definition or
+    parameter name, an `import builtins as b` alias, a `from builtins import
+    __dict__ as d` alias, `globals()["__builtins__"]`,
+    `sys._getframe().f_builtins`, `"builtins.open"`, `"__self__"`,
+    `"__module__"`, `print.__self__`, `print.__module__`,
+    `getattr(x, "__self__")`, `sys.modules.get(print.__module__)` and
+    `dict.get(sys.modules, name)` all count. A `from builtins import ValueError
+    as VE` alias does not: only the namespace object import names the
+    namespace, so `suppress(VE)` stays accepted. The single exemption is a
     direct `Assign` or `AnnAssign` target shaped `<namespace>.<attr>`,
     `<namespace>.__dict__["<key>"]` or `<namespace>["<key>"]` with a literal
     attribute or key and no other spelling in that target, which marks that one
@@ -11908,9 +12118,9 @@ def _catcher_aliases(
     and a namespace rebound through a star import all stay unread. A local name
     that merely shares the spelling `builtins` is read as the namespace, a
     plain read or call such as `builtins.print("x")` marks the whole namespace,
-    and any `.__self__` or dynamic `sys.modules` key does too, which can each
-    cause a false refusal. The accepted rewrite is to avoid naming the
-    namespace.
+    and a `print.__self__` or `print.__module__` attribute and any `sys.modules`
+    use beyond a literal-key subscript do too, which can each cause a false
+    refusal. The accepted rewrite is to avoid naming the namespace.
 
     The fail-closed costs and accepted residuals are named one per shape. A
     context factory called through an attribute, `with
@@ -17060,6 +17270,21 @@ def test_pin_tables_distinguish_their_cases():
         OWNER_BUILTINS_SYS_MODULES_DYNAMIC_ROWS_SOURCE,
         OWNER_BUILTINS_SYS_MODULES_GET_DYNAMIC_ROWS_SOURCE,
         OWNER_BUILTINS_SYS_ALIAS_MODULES_DYNAMIC_ROWS_SOURCE,
+        OWNER_BUILTINS_GETATTR_SELF_STRING_ROWS_SOURCE,
+        OWNER_BUILTINS_ATTRGETTER_SELF_STRING_ROWS_SOURCE,
+        OWNER_BUILTINS_MATCH_CLASS_SELF_KWD_ROWS_SOURCE,
+        OWNER_BUILTINS_GETATTR_MODULE_STRING_ROWS_SOURCE,
+        OWNER_BUILTINS_ATTRGETTER_MODULE_STRING_ROWS_SOURCE,
+        OWNER_BUILTINS_SYS_MODULES_GETITEM_METHOD_ROWS_SOURCE,
+        OWNER_BUILTINS_SYS_MODULES_SETDEFAULT_ROWS_SOURCE,
+        OWNER_BUILTINS_SYS_MODULES_POP_ROWS_SOURCE,
+        OWNER_BUILTINS_SYS_MODULES_ITEMS_ROWS_SOURCE,
+        OWNER_BUILTINS_DICT_GET_SYS_MODULES_ROWS_SOURCE,
+        OWNER_BUILTINS_OPERATOR_GETITEM_SYS_MODULES_ROWS_SOURCE,
+        OWNER_BUILTINS_FROM_SYS_MODULES_GETITEM_METHOD_ROWS_SOURCE,
+        OWNER_BUILTINS_IMPORTLIB_MODULE_ATTR_ROWS_SOURCE,
+        OWNER_BUILTINS_DUNDER_IMPORT_MODULE_ATTR_ROWS_SOURCE,
+        OWNER_BUILTINS_MOCK_PATCH_FSTRING_MODULE_ROWS_SOURCE,
     ):
         builtins_rows = pin_problems(
             VALID_SCALE_SOURCE,
@@ -17107,6 +17332,8 @@ def test_pin_tables_distinguish_their_cases():
         OWNER_BUILTINS_LIKE_STRING_CONTROL_SOURCE,
         OWNER_MODULE_DUNDER_CONTROL_SOURCE,
         OWNER_SYS_MODULES_STRING_KEY_CONTROL_SOURCE,
+        OWNER_BUILTINS_FROM_VALUE_ERROR_ALIAS_CONTROL_SOURCE,
+        OWNER_BUILTINS_FROM_OPEN_NAME_CONTROL_SOURCE,
         OWNER_FOREIGN_STARRED_SETATTR_CONTROL_SOURCE,
         OWNER_RELATIVE_BUILTINS_IMPORT_CONTROL_SOURCE,
         OWNER_CONTEXTLIB_ALIAS_VALUE_ERROR_CONTROL_SOURCE,
