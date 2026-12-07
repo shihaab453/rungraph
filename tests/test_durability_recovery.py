@@ -17,7 +17,10 @@ when it is not a list at all with its type named in the message, the same
 refusal reaching exit 2 through ``main`` before the baseline, an unmapped
 ``OSError`` after a restore reaching exit 2 with its failure line, the
 expected-line resolver refusing a colliding table before any target is written,
-the same collision stopping ``main`` before the baseline, a real one-entry
+the same collision stopping ``main`` before the baseline, the pre-flight line
+staying authoritative when the baseline edits the expectation file, a FIFO
+target refused by the type check instead of a blocking read, a non-UTF8 target
+refused by name instead of a traceback, a real one-entry
 record still restoring, the record's own trust checks, that the record lands on
 disk before the mutation does, the run installing its termination handler, the
 mutation arming the active path and original bytes that handler restores, the
@@ -70,7 +73,9 @@ guard, not that the term alone refuses: because the patch
 stays active for the whole call, deleting either term still leaves the next
 ``st_uid`` guard to refuse the same run, so only the message changes. Only the
 write node has no next guard behind it, so deleting its term changes the
-outcome and fails that node.
+outcome and fails that node. The drift node compares the recomputed line with
+the pre-flight line, so an edit that leaves the expected assertion on the same
+line is not refused by it.
 
 This module loads the harness by path, the way the docs-contract check loads the
 counts tool, and points its ``REPO_ROOT`` and temp directory at each test's
@@ -988,7 +993,8 @@ def test_the_expected_lines_resolver_refuses_a_collision(tmp_path, monkeypatch):
     after an earlier mutation had already run, and a bite before it returned
     first and hid the pair. The resolver builds every mutated text in memory
     and refuses the pair before any target is written; deleting that refusal
-    returns a two-entry map here instead of raising.
+    returns a one-entry map here instead of raising, because both labels share
+    one line and the second overwrites the first.
     """
     module = _load_harness()
     root, scratch = _isolate(module, tmp_path, monkeypatch)
@@ -1091,6 +1097,190 @@ def test_a_colliding_table_stops_the_startup_before_the_baseline(
     )
     assert target.read_bytes() == ORIGINAL
     assert [p for p in root.iterdir() if p.name.endswith(module.STAGE_SUFFIX)] == []
+    assert list(scratch.iterdir()) == []
+
+
+# The pre-flight line stays authoritative, and the pre-flight target is checked
+# before it is read.
+
+DRIFT_MUTATION = (
+    "test: the fake line changes",
+    Path("fake.txt"),
+    0,
+    "alpha\nbeta",
+    "ALPHA\ngamma",
+    "assert fake_value == 1",
+)
+
+
+@POSIX_ONLY
+def test_a_line_that_drifts_after_preflight_is_refused(
+    tmp_path, monkeypatch, capsys
+):
+    """Pin the pre-flight line as the authoritative expectation for the bite.
+
+    ``main`` resolves every expected line before the baseline, then ``_mutate``
+    writes its target and only then runs the mutated test. This baseline stub
+    edits the expectation file as it returns, so a harness that re-reads its own
+    line after the write resolves line 2 and judges the bite against it. The
+    pre-flight map says line 1, so the mutation must refuse with a FAIL line and
+    exit 2 before the mutated test is run, restore the target, and leave no
+    record or stage sibling behind. Deleting the drift check lets the stub's
+    zero return print PASSES and exit 1, failing this node.
+    """
+    module = _load_harness()
+    root, scratch = _isolate(module, tmp_path, monkeypatch)
+    target = root / "fake.txt"
+    target.write_bytes(ORIGINAL)
+    expectation = root / "fake_test.py"
+    expectation.write_text("assert fake_value == 1\n", encoding="utf-8")
+    (root / "scripts").mkdir()
+    monkeypatch.setattr(module, "TEST", Path("fake_test.py"))
+    monkeypatch.setattr(module, "MUTATIONS", (DRIFT_MUTATION,))
+    calls = []
+
+    def stub(interpreter, pycache):
+        calls.append(1)
+        # The baseline runs after the pre-flight map is resolved. Moving the
+        # expected line here makes a post-write re-read resolve a later line.
+        expectation.write_text(
+            "# a line the pre-flight map never saw\nassert fake_value == 1\n",
+            encoding="utf-8",
+        )
+        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(module, "_run", stub)
+    previous = signal.getsignal(signal.SIGTERM)
+    try:
+        assert module.main([]) == 2
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+    output = capsys.readouterr()
+    assert output.err == ""
+    assert "FAIL: " in output.out
+    assert "the expected line drifted between preflight and the bite" in output.out
+    # Only the baseline ran: the drift is refused before any bite is judged.
+    assert len(calls) == 1
+    assert target.read_bytes() == ORIGINAL
+    assert list(scratch.iterdir()) == []
+    assert [p for p in root.iterdir() if p.name.endswith(module.STAGE_SUFFIX)] == []
+
+
+@POSIX_ONLY
+def test_a_fifo_target_is_refused_before_the_read_can_block(tmp_path):
+    """Pin the pre-flight target type check with a FIFO and a real timeout.
+
+    ``_mutated_bytes`` reads every target before the loop. Without the lstat
+    first, opening a FIFO for reading blocks until a writer appears, so this
+    node runs the refusal in a child with a subprocess timeout: with the check
+    the child prints a FAIL line naming the FIFO and exits 2, and without it the
+    child stays blocked and the timeout fails this node instead of hanging the
+    suite.
+    """
+    root = tmp_path / "repo"
+    scratch = tmp_path / "scratch"
+    root.mkdir()
+    scratch.mkdir()
+    os.mkfifo(root / "fake.txt")
+    (root / "fake_test.py").write_text("assert fake_value == 1\n", encoding="utf-8")
+    (root / "scripts").mkdir()
+    script = tmp_path / "fifo_child.py"
+    script.write_text(
+        textwrap.dedent(
+            f"""\
+            import importlib.util
+            import sys
+            import tempfile
+            from pathlib import Path
+
+            HARNESS = {str(DURABILITY)!r}
+            ROOT = {str(root)!r}
+            SCRATCH = {str(scratch)!r}
+
+            spec = importlib.util.spec_from_file_location("durability_fifo", HARNESS)
+            assert spec is not None and spec.loader is not None
+            harness = importlib.util.module_from_spec(spec)
+            sys.modules["durability_fifo"] = harness
+            spec.loader.exec_module(harness)
+            harness.REPO_ROOT = Path(ROOT)
+            harness.TEST = Path("fake_test.py")
+            harness.MUTATIONS = (
+                (
+                    "test: the fake line changes",
+                    Path("fake.txt"),
+                    0,
+                    "alpha\\nbeta",
+                    "ALPHA\\ngamma",
+                    "assert fake_value == 1",
+                ),
+            )
+            tempfile.tempdir = SCRATCH
+            raise SystemExit(harness.main([]))
+            """
+        ),
+        encoding="utf-8",
+    )
+    environment = os.environ | {
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "PYTHONPYCACHEPREFIX": str(scratch / "pycache"),
+    }
+    environment.pop("DURABILITY_MUTATION_KILL_AFTER_WRITE", None)
+
+    result = subprocess.run(
+        [sys.executable, str(script)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env=environment,
+        check=False,
+    )
+
+    output = result.stdout + result.stderr
+    assert result.returncode == 2, output
+    assert "FAIL: " in output
+    assert (
+        "the mutation target fake.txt is neither a regular file nor a symlink"
+        in output
+    )
+    assert stat.S_ISFIFO((root / "fake.txt").stat().st_mode)
+
+
+@POSIX_ONLY
+def test_a_non_utf8_target_is_refused_with_a_fail_line(tmp_path, monkeypatch, capsys):
+    """Pin the decode refusal, so an invalid target cannot escape as a traceback.
+
+    The target holds bytes that are not UTF-8, so the pre-flight read cannot
+    decode its anchor text. The refusal names the path and ``main`` reports it
+    as a FAIL line with exit 2, before the baseline or any mutation runs.
+    """
+    module = _load_harness()
+    root, scratch = _isolate(module, tmp_path, monkeypatch)
+    target = root / "fake.txt"
+    target.write_bytes(b"\xff\xfe not utf-8\n")
+    (root / "fake_test.py").write_text("assert fake_value == 1\n", encoding="utf-8")
+    (root / "scripts").mkdir()
+    monkeypatch.setattr(module, "TEST", Path("fake_test.py"))
+    monkeypatch.setattr(module, "MUTATIONS", (DRIFT_MUTATION,))
+    calls = []
+
+    def stub(interpreter, pycache):
+        calls.append(1)
+        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(module, "_run", stub)
+    previous = signal.getsignal(signal.SIGTERM)
+    try:
+        assert module.main([]) == 2
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+    output = capsys.readouterr()
+    assert output.err == ""
+    assert "FAIL: " in output.out
+    assert "the mutation target fake.txt is not valid UTF-8" in output.out
+    assert calls == []
+    assert target.read_bytes() == b"\xff\xfe not utf-8\n"
     assert list(scratch.iterdir()) == []
 
 
@@ -1305,7 +1495,7 @@ def test_the_mutation_arms_the_active_path_and_original(tmp_path, monkeypatch):
     monkeypatch.setattr(module, "_run", stub)
 
     result, expected_line = module._mutate(
-        mutation, sys.executable, scratch / "pycache"
+        mutation, sys.executable, scratch / "pycache", 1
     )
 
     assert result.returncode == 1
@@ -1623,7 +1813,7 @@ def test_a_kill_during_the_staged_write_leaves_the_original_intact(
     monkeypatch.setattr(Path, "write_bytes", interrupted_write)
 
     with pytest.raises(KeyboardInterrupt):
-        module._mutate(mutation, sys.executable, scratch / "pycache")
+        module._mutate(mutation, sys.executable, scratch / "pycache", 1)
 
     assert len(observed) == 1
     name, before = observed[0]
@@ -1692,7 +1882,7 @@ def test_a_real_kill_leaves_a_record_and_the_next_run_restores(
                 return write_bytes(self, data)
 
             Path.write_bytes = guarded_write
-            harness._mutate(MUTATION, sys.executable, Path(SCRATCH) / "pycache")
+            harness._mutate(MUTATION, sys.executable, Path(SCRATCH) / "pycache", 1)
             """
         ),
         encoding="utf-8",
