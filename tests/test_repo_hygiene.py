@@ -1662,6 +1662,182 @@ OWNER_BUILTINS_DUNDER_READ_PATH_CONTROL_SOURCE = (
     )
 )
 
+# The rule is per name. `builtins.print = printing` rewrites only `print`, so
+# the bare `open(path)` control in the same module stays known and the rows pin
+# is accepted. This is the `tests/scale_vectors.py` pattern.
+OWNER_BUILTINS_UNRELATED_STORE_CONTROL_SOURCE = (
+    "import builtins\n"
+    "def printing(*args, **kwargs):\n"
+    "    return None\n"
+    "builtins.print = printing\n" + OWNER_OPEN_PATH_CONTROL_SOURCE
+)
+# Some store shapes do name the builtin, through a target form or a call the
+# reader did not read before. Each one rewrites `open` at runtime, so the
+# `open(path)` control stops being known and the rows pin is refused as
+# unproven, not as a context that catches. The same prefixes are the cases the
+# blast radius used.
+OWNER_BUILTINS_TUPLE_TARGET_ROWS_SOURCE = (
+    "import builtins\n"
+    "import contextlib\n"
+    "builtins.open, = (contextlib.suppress,)\n"
+    + OWNER_OPEN_PATH_CONTROL_SOURCE
+)
+OWNER_BUILTINS_STARRED_TARGET_ROWS_SOURCE = (
+    "import builtins\n"
+    "import contextlib\n"
+    "*ignored, builtins.open = (None, contextlib.suppress)\n"
+    + OWNER_OPEN_PATH_CONTROL_SOURCE
+)
+OWNER_BUILTINS_FOR_TARGET_ROWS_SOURCE = (
+    "import builtins\n"
+    "import contextlib\n"
+    "for builtins.open in (contextlib.suppress,):\n"
+    "    pass\n"
+    + OWNER_OPEN_PATH_CONTROL_SOURCE
+)
+OWNER_BUILTINS_WITH_TARGET_ROWS_SOURCE = (
+    "import builtins\n"
+    "import contextlib\n"
+    "with contextlib.nullcontext(contextlib.suppress) as builtins.open:\n"
+    "    pass\n"
+    + OWNER_OPEN_PATH_CONTROL_SOURCE
+)
+OWNER_BUILTINS_SETATTR_STARRED_ROWS_SOURCE = (
+    "import builtins\n"
+    "import contextlib\n"
+    'setattr(*(builtins, "open", contextlib.suppress))\n'
+    + OWNER_OPEN_PATH_CONTROL_SOURCE
+)
+OWNER_BUILTINS_SETATTR_ARG_STARRED_ROWS_SOURCE = (
+    "import builtins\n"
+    "import contextlib\n"
+    'setattr(builtins, *("open", contextlib.suppress))\n'
+    + OWNER_OPEN_PATH_CONTROL_SOURCE
+)
+OWNER_BUILTINS_MODULE_SETATTR_ROWS_SOURCE = (
+    "import builtins\n"
+    "import contextlib\n"
+    'builtins.setattr(builtins, "open", contextlib.suppress)\n'
+    + OWNER_OPEN_PATH_CONTROL_SOURCE
+)
+OWNER_BUILTINS_DUNDER_SETATTR_ROWS_SOURCE = (
+    "import builtins\n"
+    "import contextlib\n"
+    'builtins.__setattr__("open", contextlib.suppress)\n'
+    + OWNER_OPEN_PATH_CONTROL_SOURCE
+)
+OWNER_BUILTINS_DICT_SETITEM_ROWS_SOURCE = (
+    "import builtins\n"
+    "import contextlib\n"
+    'builtins.__dict__.__setitem__("open", contextlib.suppress)\n'
+    + OWNER_OPEN_PATH_CONTROL_SOURCE
+)
+OWNER_BUILTINS_DICT_SETITEM_NAME_ROWS_SOURCE = (
+    "import builtins\n"
+    "import contextlib\n"
+    'name = "open"\n'
+    "builtins.__dict__.__setitem__(name, contextlib.suppress)\n"
+    + OWNER_OPEN_PATH_CONTROL_SOURCE
+)
+OWNER_BUILTINS_DICT_DUNDER_SETITEM_ROWS_SOURCE = (
+    "import contextlib\n"
+    'dict.__setitem__(__builtins__, "open", contextlib.suppress)\n'
+    + OWNER_OPEN_PATH_CONTROL_SOURCE
+)
+OWNER_BUILTINS_DICT_DUNDER_UPDATE_ROWS_SOURCE = (
+    "import contextlib\n"
+    'dict.update(__builtins__, {"open": contextlib.suppress})\n'
+    + OWNER_OPEN_PATH_CONTROL_SOURCE
+)
+OWNER_BUILTINS_DICT_UPDATE_ROWS_SOURCE = (
+    "import builtins\n"
+    "import contextlib\n"
+    'builtins.__dict__.update({"open": contextlib.suppress})\n'
+    + OWNER_OPEN_PATH_CONTROL_SOURCE
+)
+OWNER_BUILTINS_VARS_UPDATE_ROWS_SOURCE = (
+    "import builtins\n"
+    "import contextlib\n"
+    'vars(builtins).update({"open": contextlib.suppress})\n'
+    + OWNER_OPEN_PATH_CONTROL_SOURCE
+)
+OWNER_BUILTINS_MODULE_UPDATE_ROWS_SOURCE = (
+    "import builtins\n"
+    "import contextlib\n"
+    'builtins.update({"open": contextlib.suppress})\n'
+    + OWNER_OPEN_PATH_CONTROL_SOURCE
+)
+OWNER_BUILTINS_DUNDER_UPDATE_ROWS_SOURCE = (
+    "import contextlib\n"
+    '__builtins__.update({"open": contextlib.suppress})\n'
+    + OWNER_OPEN_PATH_CONTROL_SOURCE
+)
+OWNER_BUILTINS_DUNDER_IOR_ROWS_SOURCE = (
+    "import contextlib\n"
+    '__builtins__ |= {"open": contextlib.suppress}\n'
+    + OWNER_OPEN_PATH_CONTROL_SOURCE
+)
+OWNER_BUILTINS_ALIAS_ASSIGN_ATTR_ROWS_SOURCE = (
+    "import builtins\n"
+    "import contextlib\n"
+    "b = builtins\n"
+    "b.open = contextlib.suppress\n" + OWNER_OPEN_PATH_CONTROL_SOURCE
+)
+OWNER_BUILTINS_ALIAS_ITEM_ROWS_SOURCE = (
+    "import contextlib\n"
+    "d = __builtins__\n"
+    'd["open"] = contextlib.suppress\n' + OWNER_OPEN_PATH_CONTROL_SOURCE
+)
+OWNER_BUILTINS_DICT_ALIAS_ITEM_ROWS_SOURCE = (
+    "import builtins\n"
+    "import contextlib\n"
+    "d = builtins.__dict__\n"
+    'd["open"] = contextlib.suppress\n' + OWNER_OPEN_PATH_CONTROL_SOURCE
+)
+OWNER_BUILTINS_IMPORT_CALL_ROWS_SOURCE = (
+    "import contextlib\n"
+    '__import__("builtins").open = contextlib.suppress\n'
+    + OWNER_OPEN_PATH_CONTROL_SOURCE
+)
+OWNER_BUILTINS_NAME_REBIND_ROWS_SOURCE = (
+    "builtins = object()\n" + OWNER_OPEN_PATH_CONTROL_SOURCE
+)
+OWNER_BUILTINS_DUNDER_REBIND_ROWS_SOURCE = (
+    "__builtins__ = {}\n" + OWNER_OPEN_PATH_CONTROL_SOURCE
+)
+# `from .builtins import ...` names a module of this package, not the builtins
+# module, so its item store marks nothing unknown and the control is accepted.
+OWNER_RELATIVE_BUILTINS_IMPORT_CONTROL_SOURCE = (
+    "from .builtins import __dict__ as d\n"
+    "import contextlib\n"
+    'd["open"] = contextlib.suppress\n' + OWNER_OPEN_PATH_CONTROL_SOURCE
+)
+# A rewritten builtin exception name is not a known non-catcher any more, so a
+# `ValueError` handler that now names `AssertionError` is a catcher.
+OWNER_BUILTINS_EXCEPTION_NAME_TRY_ROWS_SOURCE = (
+    "import builtins\n"
+    "builtins.ValueError = AssertionError\n"
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        '    assert head.counts["projection_rows"] == 8',
+        "    try:\n"
+        '        assert head.counts["projection_rows"] == 8\n'
+        "    except ValueError:\n"
+        "        pass",
+        1,
+    )
+)
+OWNER_BUILTINS_EXCEPTION_NAME_SUPPRESS_ROWS_SOURCE = (
+    "import builtins\n"
+    "import contextlib\n"
+    "builtins.ValueError = AssertionError\n"
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        '    assert head.counts["projection_rows"] == 8',
+        "    with contextlib.suppress(ValueError):\n"
+        '        assert head.counts["projection_rows"] == 8',
+        1,
+    )
+)
+
 # A context spelled `suppress` on a holder, or a bare `suppress` rebound to a
 # factory, swallows the rows assert at runtime. The spelling alone does not
 # prove the call is `contextlib` or `pytest`, so both are not known and the
@@ -9656,27 +9832,43 @@ NON_ASSERTION_EXCEPTIONS = frozenset(
 )
 
 
-def _catches_assertion_error(node: ast.AST | None) -> bool:
+def _catches_assertion_error(
+    node: ast.AST | None,
+    builtins_stores: _BuiltinsStores | None = None,
+) -> bool:
     """True when a handler type may catch an `AssertionError`.
 
     A bare handler, `AssertionError`, a base exception class or a tuple that
-    names one catches it. A known unrelated type such as `ValueError` does not.
-    An alias or custom class this guard cannot resolve is assumed to catch it,
-    because treating a swallowing handler as a live pin is the unsafe direction;
-    the cost is a false rejection for an unknown class that cannot catch an
-    assert. A subscript such as `ERRORS[0]`, a call such as `pick(0)`, a
-    conditional such as `(A if X else B)` and any other expression this guard
-    cannot classify are assumed to catch it too: the value may be
-    `AssertionError`, and refusing an unreadable handler costs only a false
-    rejection.
+    names one catches it. A known unrelated type such as `ValueError` does not,
+    unless a visible store on the `builtins` namespace may have rewritten that
+    name, as `builtins.ValueError = AssertionError` does, because then the
+    spelled non-catcher is unknown. An alias or custom class this guard cannot
+    resolve is assumed to catch it, because treating a swallowing handler as a
+    live pin is the unsafe direction; the cost is a false rejection for an
+    unknown class that cannot catch an assert. A subscript such as `ERRORS[0]`,
+    a call such as `pick(0)`, a conditional such as `(A if X else B)` and any
+    other expression this guard cannot classify are assumed to catch it too:
+    the value may be `AssertionError`, and refusing an unreadable handler costs
+    only a false rejection.
     """
     if node is None:
         return True
     if isinstance(node, ast.Tuple):
-        return any(_catches_assertion_error(element) for element in node.elts)
+        return any(
+            _catches_assertion_error(element, builtins_stores)
+            for element in node.elts
+        )
     if isinstance(node, ast.Name):
+        if builtins_stores is not None and builtins_stores.invalidates(
+            node.id
+        ):
+            return True
         return node.id not in NON_ASSERTION_EXCEPTIONS
     if isinstance(node, ast.Attribute):
+        if builtins_stores is not None and builtins_stores.invalidates(
+            node.attr
+        ):
+            return True
         return node.attr not in NON_ASSERTION_EXCEPTIONS
     return True
 
@@ -9741,7 +9933,7 @@ class _CatcherAliases:
         local_suppressor_events: dict[str, list[tuple[int, bool]]] | None = None,
         module_module_events: dict[str, list[tuple[int, bool]]] | None = None,
         local_module_events: dict[str, list[tuple[int, bool]]] | None = None,
-        builtins_rewritten: bool = False,
+        builtins_stores: _BuiltinsStores | None = None,
     ) -> None:
         self._module = module
         self._local = local if local is not None else {}
@@ -9778,7 +9970,24 @@ class _CatcherAliases:
         self._local_module_events = (
             local_module_events if local_module_events is not None else {}
         )
-        self._builtins_rewritten = builtins_rewritten
+        self._builtins = (
+            builtins_stores
+            if builtins_stores is not None
+            else _BuiltinsStores()
+        )
+
+    def builtin_invalidated(self, name: str) -> bool:
+        """True when a visible store may have rewritten this builtin name.
+
+        An unrelated store leaves every other name known, so
+        `builtins.print = printing` does not disturb an `open` control.
+        """
+        return self._builtins.invalidates(name)
+
+    @property
+    def builtins_stores(self) -> _BuiltinsStores:
+        """The builtin names the module's visible stores may have rewritten."""
+        return self._builtins
 
     def bound(self, name: str) -> bool:
         """True when the name has any local or module binding."""
@@ -9796,18 +10005,20 @@ class _CatcherAliases:
         a name this reader cannot resolve, because a star import can bind it.
         An unresolved argument in such a call fails closed. A builtin name is
         safe only when no module or local form binds it, the module has no
-        star import, and no visible store on `builtins` was seen; otherwise a
-        builtin can be shadowed by a suppressor, so it is a possible one. An
-        unshadowed builtin keeps `open(...)` and `mock.patch(...)` as controls.
-        An attribute or computed call target may be a suppressor too; a known
-        non-catcher argument still accepts.
+        star import, and no visible store on the `builtins` namespace may have
+        rewritten that name; otherwise a builtin can be shadowed by a
+        suppressor, so it is a possible one. The rule is per name, so an
+        unrelated store such as `builtins.print = ...` leaves `open(...)` a
+        control. An unshadowed builtin keeps `open(...)` and `mock.patch(...)`
+        as controls. An attribute or computed call target may be a suppressor
+        too; a known non-catcher argument still accepts.
         """
         if isinstance(func, ast.Attribute):
             return True
         if not isinstance(func, ast.Name):
             return True
         name = func.id
-        if self._builtins_rewritten and hasattr(builtins, name):
+        if self._builtins.invalidates(name):
             return True
         if name in {"suppress", "raises"}:
             return True
@@ -10542,12 +10753,16 @@ def _record_catcher_import(
     aliases: dict[str, list[tuple[int, bool | None]]],
     builtins_names: set[str],
     line: int,
+    builtins_stores: _BuiltinsStores,
 ) -> None:
     """Record the catcher aliases and builtins module aliases one import binds.
 
     A non-builtins import that rebinds a name already carrying a catcher
     classification is recorded as unknown, because the imported value cannot be
-    read here and the earlier classification must not survive.
+    read here and the earlier classification must not survive. A builtins
+    import of a non-catcher is recorded as unknown when a visible store may
+    have rewritten that name, so an earlier `AssertionError` store does not
+    leave `suppress(ValueError)` looking safe.
     """
     if isinstance(node, ast.Import):
         for alias in node.names:
@@ -10569,7 +10784,8 @@ def _record_catcher_import(
         if alias.name in ASSERTION_ERROR_NAMES:
             _append_catcher_binding(aliases, name, line, True)
         elif alias.name in NON_ASSERTION_EXCEPTIONS:
-            _append_catcher_binding(aliases, name, line, False)
+            value = None if builtins_stores.invalidates(alias.name) else False
+            _append_catcher_binding(aliases, name, line, value)
 
 
 def _catcher_alias_value(
@@ -10578,10 +10794,18 @@ def _catcher_alias_value(
     builtins_names: set[str],
     line: int,
 ) -> bool | None:
-    """True or False when an expression names a class this guard can classify."""
+    """True or False when an expression names a class this guard can classify.
+
+    A builtin non-catcher name is unknown instead when a visible store on the
+    `builtins` namespace may have rewritten it, so `ERR = ValueError` after
+    `builtins.ValueError = AssertionError` does not leave `suppress(ERR)`
+    looking safe.
+    """
     if isinstance(node, ast.Name):
         if aliases.bound(node.id):
             return aliases.resolve(node.id, line)
+        if aliases.builtin_invalidated(node.id):
+            return None
         if node.id in ASSERTION_ERROR_NAMES:
             return True
         if node.id in NON_ASSERTION_EXCEPTIONS:
@@ -10592,6 +10816,8 @@ def _catcher_alias_value(
         and isinstance(node.value, ast.Name)
         and node.value.id in builtins_names
     ):
+        if aliases.builtin_invalidated(node.attr):
+            return None
         if node.attr in ASSERTION_ERROR_NAMES:
             return True
         if node.attr in NON_ASSERTION_EXCEPTIONS:
@@ -10691,56 +10917,111 @@ def _record_namedexpr_bindings(
         stack.extend(ast.iter_child_nodes(node))
 
 
-def _builtins_store_visible(tree: ast.AST) -> bool:
-    """True when any scope stores to the `builtins` module or its namespace.
+_NAMESPACE_MUTATORS = frozenset(
+    {"update", "setdefault", "pop", "popitem", "clear", "__delitem__"}
+)
 
-    A store on `builtins` can rewrite any builtin name, so one visible store
-    makes every bare builtin name unknown for the rest of the module. The
-    reader accepts the shapes that name the module directly or through an
-    import alias: `builtins.open = value`, `b.open = value` after
-    `import builtins as b`, `builtins.__dict__["open"] = value`,
-    `vars(builtins)["open"] = value`, `setattr(builtins, "open", value)` and
-    the alias forms. It also accepts `d["open"] = value` after
-    `from builtins import __dict__ as d`, and the bare `__builtins__` name that
-    needs no import: `__builtins__["open"] = value`,
-    `__builtins__.__dict__["open"] = value` and
-    `vars(__builtins__)["open"] = value`. The walk covers every scope, so a
-    store inside a helper or a test body counts even when the store runs after
-    the control.
 
-    The rule is deliberately wider than the store: any store on the module
-    refuses every bare builtin control, because a `setattr` or item store can
-    rewrite a name this reader cannot resolve. A store reached through
-    `globals()["__builtins__"]`, `sys.modules["builtins"]`,
-    `importlib.import_module("builtins")`, `getattr(builtins, "__dict__")`
-    item stores, `builtins.__dict__.update(...)`,
-    `vars(builtins).update(...)` or `exec` is not read, so a module using one
-    of those routes still accepts a bare builtin control; avoiding the store
-    is the accepted rewrite.
+class _BuiltinsStores:
+    """The builtin names a visible store may have rewritten, and the fallback.
+
+    `names` holds each name a store reads as a literal key, so an unrelated
+    store such as `builtins.print = printing` marks only `print` and leaves
+    `open` a known control. The whole-namespace flag is set when a store names
+    no readable key, as `builtins.__dict__.update(...)`, `setattr(builtins,
+    *args)` and a bare `builtins = ...` rebind do, and then every builtin name
+    is unknown.
     """
-    module_names: set[str] = {"builtins"}
-    dict_names: set[str] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                if alias.name == "builtins":
-                    module_names.add(alias.asname or "builtins")
-        elif isinstance(node, ast.ImportFrom) and node.module == "builtins":
-            for alias in node.names:
-                if alias.name == "__dict__":
-                    dict_names.add(alias.asname or "__dict__")
 
-    # The bare `__builtins__` name is the same namespace with no import: at
-    # import time it is the builtins dict, and in the main module it is the
-    # module, so both item-store shapes name the namespace.
-    namespace_names = module_names | {"__builtins__"}
+    def __init__(
+        self,
+        names: set[str] | frozenset[str] | None = None,
+        whole_namespace: bool = False,
+    ) -> None:
+        self.names = frozenset(names) if names is not None else frozenset()
+        self.whole_namespace = whole_namespace
+
+    def invalidates(self, name: str) -> bool:
+        """True when a visible store may have rewritten this builtin name."""
+        return self.whole_namespace or name in self.names
+
+
+def _builtins_store_visible(tree: ast.AST) -> _BuiltinsStores:
+    """The builtin names a visible store may have rewritten, in any scope.
+
+    The rule is per name. A store whose key is readable marks that one name
+    unknown, so an unrelated store such as `builtins.print = printing` leaves
+    `with open(path):` a known control, while `builtins.open =
+    contextlib.suppress` refuses it. A store whose key is not a string literal
+    marks the whole namespace unknown, because it may have rewritten any
+    builtin.
+
+    The reader reads every target form that binds a name: a plain, annotated or
+    augmented assignment, a tuple, list or starred target, a `for` target, a
+    `with ... as` target, a walrus target and a `del` target. It reads the
+    module directly, through `import builtins as b`, through an assignment
+    alias (`b = builtins`, `d = __builtins__`, `e = builtins.__dict__` and
+    chains of those), and through `__import__("builtins")`. The item and call
+    shapes it reads are:
+
+    - a literal key store on the namespace mapping:
+      `builtins.__dict__["open"] = value`, `vars(builtins)["open"] = value`,
+      `__builtins__["open"] = value`, `d["open"] = value` after `from builtins
+      import __dict__ as d` at import level 0, `setattr(builtins, "open",
+      value)`, `builtins.setattr(builtins, "open", value)`,
+      `builtins.__setattr__("open", value)`,
+      `builtins.__dict__.__setitem__("open", value)` and
+      `dict.__setitem__(__builtins__, "open", value)`;
+    - a whole-namespace store: `builtins.__dict__.update(...)`,
+      `vars(builtins).update(...)`, `builtins.update(...)`,
+      `__builtins__.update(...)`, another namespace mutator,
+      `dict.update(__builtins__, {...})`, `builtins.__dict__ = {...}`,
+      `__builtins__ |= {...}`, `setattr(builtins, *args)`, `setattr(builtins,
+      name, value)` with a non-literal name, a subscript key that is not a
+      string literal, `builtins.__dict__.__setitem__(name, value)` with a
+      non-literal key, and a bare `builtins = value` or `__builtins__ = value`
+      rebind.
+
+    The walk covers every scope, so a store inside an uncalled helper or after
+    the control counts. The rule is order independent on purpose: there is no
+    dataflow pass, so a store anywhere in the module refuses the control.
+
+    The unread routes are named limits. A store reached through `exec`,
+    `globals()["__builtins__"]`, `sys.modules["builtins"]`,
+    `importlib.import_module("builtins")`, `getattr(builtins, "__dict__")` with
+    a computed attribute name, an aliased `setattr`, or a store made by a call
+    this scan cannot follow (a helper in another module) leaves a bare builtin
+    control accepted. A local name or parameter that merely shares the spelling
+    `builtins` or `__builtins__` is read as the module, which can cause a false
+    refusal but never a new accept. An item store through
+    `__builtins__.__dict__` or `vars(__builtins__)` can only take effect in the
+    `__main__` module, where `__builtins__` is the module; in an imported test
+    module it raises at import, so the fail-closed read is kept for the
+    `__main__` shape.
+    """
+    module_names: set[str] = {"builtins", "__builtins__"}
+    dict_names: set[str] = set()
+
+    def names_module(node: ast.AST) -> bool:
+        """True when the expression is the builtins module or its import."""
+        if isinstance(node, ast.Name):
+            return node.id in module_names
+        return (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "__import__"
+            and len(node.args) == 1
+            and not node.keywords
+            and isinstance(node.args[0], ast.Constant)
+            and node.args[0].value == "builtins"
+        )
 
     def names_namespace(node: ast.AST) -> bool:
+        """True when the expression is the builtins namespace mapping."""
+        if isinstance(node, ast.Name):
+            return node.id in dict_names or node.id == "__builtins__"
         if isinstance(node, ast.Attribute) and node.attr == "__dict__":
-            return (
-                isinstance(node.value, ast.Name)
-                and node.value.id in namespace_names
-            )
+            return names_module(node.value)
         if (
             isinstance(node, ast.Call)
             and isinstance(node.func, ast.Name)
@@ -10748,42 +11029,155 @@ def _builtins_store_visible(tree: ast.AST) -> bool:
             and len(node.args) == 1
             and not node.keywords
         ):
-            target = node.args[0]
-            return isinstance(target, ast.Name) and target.id in namespace_names
-        return isinstance(node, ast.Name) and (
-            node.id in dict_names or node.id == "__builtins__"
+            return isinstance(node.args[0], ast.Name) and (
+                node.args[0].id == "__builtins__"
+                or node.args[0].id in module_names
+            )
+        return False
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "builtins":
+                    module_names.add(alias.asname or alias.name)
+        elif (
+            isinstance(node, ast.ImportFrom)
+            and node.module == "builtins"
+            and not node.level
+        ):
+            # `from .builtins import ...` names a module of this package, not
+            # the builtins module, so it marks nothing unknown.
+            for alias in node.names:
+                if alias.name == "__dict__":
+                    dict_names.add(alias.asname or alias.name)
+
+    assignments: list[tuple[list[ast.AST], ast.AST]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            assignments.append((list(node.targets), node.value))
+        elif isinstance(node, ast.AnnAssign) and node.value is not None:
+            assignments.append(([node.target], node.value))
+        elif isinstance(node, ast.NamedExpr):
+            assignments.append(([node.target], node.value))
+
+    changed = True
+    while changed:
+        changed = False
+        for targets, value in assignments:
+            is_module = names_module(value)
+            is_namespace = names_namespace(value)
+            if not is_module and not is_namespace:
+                continue
+            for target in targets:
+                if not isinstance(target, ast.Name):
+                    continue
+                if is_module and target.id not in module_names:
+                    module_names.add(target.id)
+                    changed = True
+                if is_namespace and target.id not in dict_names:
+                    dict_names.add(target.id)
+                    changed = True
+
+    names: set[str] = set()
+    whole_namespace = False
+
+    def record_key(key: ast.AST | None) -> None:
+        nonlocal whole_namespace
+        if isinstance(key, ast.Constant) and isinstance(key.value, str):
+            names.add(key.value)
+        else:
+            whole_namespace = True
+
+    def record_target(target: ast.AST) -> None:
+        nonlocal whole_namespace
+        if isinstance(target, (ast.Tuple, ast.List)):
+            for element in target.elts:
+                record_target(element)
+            return
+        if isinstance(target, ast.Starred):
+            record_target(target.value)
+            return
+        if isinstance(target, ast.Name):
+            if target.id in {"builtins", "__builtins__"}:
+                whole_namespace = True
+            return
+        if isinstance(target, ast.Attribute):
+            if names_module(target.value):
+                if target.attr == "__dict__":
+                    whole_namespace = True
+                else:
+                    names.add(target.attr)
+            elif names_namespace(target):
+                whole_namespace = True
+            return
+        if isinstance(target, ast.Subscript) and names_namespace(target.value):
+            record_key(target.slice)
+
+    def record_call(call: ast.Call) -> None:
+        nonlocal whole_namespace
+        func = call.func
+        starred = any(
+            isinstance(argument, ast.Starred) for argument in call.args
         )
+        if isinstance(func, ast.Name) and func.id == "setattr":
+            if starred:
+                # `setattr(*args)` may name the builtins namespace.
+                whole_namespace = True
+            elif call.args and names_module(call.args[0]):
+                record_key(call.args[1] if len(call.args) > 1 else None)
+            return
+        if not isinstance(func, ast.Attribute):
+            return
+        if func.attr == "setattr" and names_module(func.value):
+            if starred or (call.args and names_module(call.args[0])):
+                record_key(call.args[1] if len(call.args) > 1 else None)
+            return
+        if func.attr == "__setattr__" and names_module(func.value):
+            record_key(call.args[0] if call.args else None)
+            return
+        if func.attr == "__setitem__" and names_namespace(func.value):
+            record_key(call.args[0] if call.args else None)
+            return
+        if (
+            isinstance(func.value, ast.Name)
+            and func.value.id == "dict"
+            and call.args
+            and names_namespace(call.args[0])
+        ):
+            # `dict.__setitem__(__builtins__, key, value)` and the other dict
+            # mutators called on the namespace mapping.
+            if func.attr == "__setitem__":
+                record_key(call.args[1] if len(call.args) > 1 else None)
+            elif func.attr in _NAMESPACE_MUTATORS:
+                whole_namespace = True
+            return
+        if func.attr in _NAMESPACE_MUTATORS and (
+            names_namespace(func.value) or names_module(func.value)
+        ):
+            whole_namespace = True
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Assign):
-            targets: list[ast.AST] = list(node.targets)
-        elif isinstance(node, (ast.AnnAssign, ast.AugAssign)):
-            targets = [node.target]
+            for target in node.targets:
+                record_target(target)
+        elif isinstance(
+            node, (ast.AnnAssign, ast.AugAssign, ast.For, ast.AsyncFor)
+        ):
+            record_target(node.target)
+        elif isinstance(node, ast.comprehension):
+            record_target(node.target)
+        elif isinstance(node, (ast.With, ast.AsyncWith)):
+            for item in node.items:
+                if item.optional_vars is not None:
+                    record_target(item.optional_vars)
+        elif isinstance(node, ast.NamedExpr):
+            record_target(node.target)
         elif isinstance(node, ast.Delete):
-            targets = list(node.targets)
+            for target in node.targets:
+                record_target(target)
         elif isinstance(node, ast.Call):
-            func = node.func
-            if (
-                isinstance(func, ast.Name)
-                and func.id == "setattr"
-                and node.args
-                and isinstance(node.args[0], ast.Name)
-                and node.args[0].id in module_names
-            ):
-                return True
-            continue
-        else:
-            continue
-        for target in targets:
-            if (
-                isinstance(target, ast.Attribute)
-                and isinstance(target.value, ast.Name)
-                and target.value.id in module_names
-            ):
-                return True
-            if isinstance(target, ast.Subscript) and names_namespace(target.value):
-                return True
-    return False
+            record_call(node)
+    return _BuiltinsStores(names, whole_namespace)
 
 
 def _catcher_aliases(
@@ -10825,19 +11219,31 @@ def _catcher_aliases(
     module is not a suppressor module. A star import does not invalidate a
     later explicit binding.
 
-    A store on the `builtins` module makes every bare builtin name unknown for
-    the rest of the module. `builtins.open = contextlib.suppress`, the same
-    store through an import alias, `builtins.__dict__["open"] = ...`,
-    `vars(builtins)["open"] = ...`, `setattr(builtins, "open", ...)`, a
-    `from builtins import __dict__ as d` item store and the bare
-    `__builtins__` namespace stores are all read in any scope, so a bare
-    `open(...)` control is refused after one. The static guarantee is only
-    that no store shape the reader knows about was seen; a store through
-    `globals()["__builtins__"]`, `sys.modules["builtins"]`,
-    `importlib.import_module("builtins")`, `getattr(builtins, "__dict__")`
-    item stores, `builtins.__dict__.update(...)`,
-    `vars(builtins).update(...)` or `exec` is not read. The accepted rewrite
-    is to avoid storing on `builtins`.
+    A store on the `builtins` namespace marks the name it names unknown, and a
+    store whose key cannot be read marks the whole namespace unknown, so a bare
+    builtin name stops being trusted everywhere this guard trusts one: as a
+    bare call target used as a control (`with open(...)`), as a `suppress` or
+    `raises` argument (`suppress(ValueError)`), as a handled exception name
+    (`except ValueError:`) and as the value of a catcher alias
+    (`ERR = ValueError`). The rule is per name: `builtins.print = printing`
+    marks only `print`, so an `open` control elsewhere in that module stays
+    accepted. `builtins.open = contextlib.suppress`, the same store through an
+    import alias, `builtins.__dict__["open"] = ...`, `vars(builtins)["open"] =
+    ...`, `setattr(builtins, "open", ...)`, a `from builtins import __dict__ as
+    d` item store and the bare `__builtins__` namespace stores are all read in
+    any scope. The static guarantee is only that no store shape the reader
+    knows about was seen: a store through `exec`, a call the scan cannot
+    resolve as the namespace (`sys.modules["builtins"]`,
+    `importlib.import_module(...)`, `getattr(builtins, "__dict__")` with a
+    computed attribute name, an aliased `setattr`), or a store made by a call
+    this scan cannot follow (a helper in another module) is not read. An item
+    store through `__builtins__.__dict__` or
+    `vars(__builtins__)` can only take effect in the `__main__` module, where
+    `__builtins__` is the module; in an imported test module it raises at
+    import, so the fail-closed read is kept for `__main__`. A local name that
+    merely shares the spelling `builtins` is read as the module, which can
+    cause a false refusal. The accepted rewrite is to avoid storing on
+    `builtins`.
 
     The fail-closed costs and accepted residuals are named one per shape. A
     context factory called through an attribute, `with
@@ -10875,7 +11281,7 @@ def _catcher_aliases(
     """
     statements = tree.body if isinstance(tree, ast.Module) else []
     module_scope_nodes = _own_scope_nodes(tree) if statements else []
-    builtins_rewritten = _builtins_store_visible(tree)
+    builtins_stores = _builtins_store_visible(tree)
     module_suppressors = _suppressor_alias_names(
         _suppressor_alias_nodes([tree])
     )
@@ -10913,14 +11319,18 @@ def _catcher_aliases(
         star_line=star_line,
         module_suppressor_events=module_suppressor_events,
         module_module_events=module_module_events,
-        builtins_rewritten=builtins_rewritten,
+        builtins_stores=builtins_stores,
     )
     for statement in sorted(
         statements, key=lambda node: (node.lineno, node.col_offset)
     ):
         if isinstance(statement, (ast.Import, ast.ImportFrom)):
             _record_catcher_import(
-                statement, module_bindings, builtins_names, statement.lineno or 0
+                statement,
+                module_bindings,
+                builtins_names,
+                statement.lineno or 0,
+                builtins_stores,
             )
         elif isinstance(statement, (ast.Assign, ast.AnnAssign)):
             _record_catcher_assignment(
@@ -10993,12 +11403,16 @@ def _catcher_aliases(
         module_module_events=module_module_events,
         local_suppressor_events=local_suppressor_events,
         local_module_events=local_module_events,
-        builtins_rewritten=builtins_rewritten,
+        builtins_stores=builtins_stores,
     )
     for node in local_nodes:
         if isinstance(node, (ast.Import, ast.ImportFrom)):
             _record_catcher_import(
-                node, local_bindings, local_builtins, node.lineno or 0
+                node,
+                local_bindings,
+                local_builtins,
+                node.lineno or 0,
+                builtins_stores,
             )
         else:
             _record_catcher_assignment(
@@ -11083,7 +11497,9 @@ def _context_catches_assertion_error(
     their `builtins.` spellings) do. A name bound to one of those classes by a
     module or function alias, including a `from builtins import ... as ...`
     import, is a catcher too, while an alias of `ValueError` stays a
-    non-catcher. An alias is resolved at the `suppress` or `raises` call's line,
+    non-catcher unless a visible store on the `builtins` namespace may have
+    rewritten that name, which makes it unknown and so a catcher. An alias is
+    resolved at the `suppress` or `raises` call's line,
     so a rebind after the call does not change the answer; a rebind to an
     unclassifiable value is unknown. An unresolved name passed to a `suppress`
     or `raises` call is also assumed to catch it, because it may be an alias
@@ -11117,12 +11533,16 @@ def _context_catches_assertion_error(
             if value is not None:
                 return value
             return unknown_is_catcher
+        if aliases is not None and aliases.builtin_invalidated(node.id):
+            return True
         if node.id in ASSERTION_ERROR_NAMES:
             return True
         if node.id in NON_ASSERTION_EXCEPTIONS:
             return False
         return unknown_is_catcher
     if isinstance(node, ast.Attribute):
+        if aliases is not None and aliases.builtin_invalidated(node.attr):
+            return True
         return node.attr not in NON_ASSERTION_EXCEPTIONS
     if isinstance(node, (ast.Constant, ast.JoinedStr)):
         return False
@@ -11163,10 +11583,11 @@ def _sync_context_may_swallow(
 
     A sync context is safe only in two cases: a call to an unshadowed builtin
     `open`, or a known `suppress` or `raises` call whose arguments are known
-    non-catchers. A visible store on `builtins` in any scope makes every bare
-    builtin name unknown, so `open` is no longer a known control and the
-    context is refused. A known call is a bare name bound to one of those
-    suppressors
+    non-catchers. A visible store on the `builtins` namespace that names the
+    call target, or marks the whole namespace unknown, leaves `open` no longer
+    a known control, so the context is refused. An unrelated store such as
+    `builtins.print = ...` leaves `with open(path):` accepted. A known call is
+    a bare name bound to one of those suppressors
     in effect at the call, or `contextlib`/`pytest` (or a tracked import alias)
     with the attribute spelled `suppress` or `raises`. Another base such as
     `holder.suppress`, a rebound bare name, an alias of either, a name reached
@@ -11192,8 +11613,30 @@ def _sync_context_may_swallow(
     return True
 
 
+def _invalidated_builtin_context(
+    node: ast.AST, aliases: _CatcherAliases | None
+) -> bool:
+    """True when a `with` item names a builtin a visible store may rewrite.
+
+    `open(...)` is a control only while `open` is the known builtin, so a store
+    on the `builtins` namespace that names it leaves the context unproven: the
+    runtime manager may not be the builtin at all. The refusal for that case
+    states that the context cannot be proven not to catch, not that it catches.
+    """
+    if aliases is None or not isinstance(node, ast.Call):
+        return False
+    func = node.func
+    return (
+        isinstance(func, ast.Name)
+        and hasattr(builtins, func.id)
+        and aliases.builtin_invalidated(func.id)
+    )
+
+
 def _swallowed_asserts(
-    function: ast.AST, aliases: _CatcherAliases | None = None
+    function: ast.AST,
+    aliases: _CatcherAliases | None = None,
+    unproven: set[int] | None = None,
 ) -> set[int]:
     """The ids of asserts whose failure a handler or `suppress` context catches.
 
@@ -11210,14 +11653,15 @@ def _swallowed_asserts(
 
     A sync `with` is safe only in two cases: a call to an unshadowed builtin
     `open`, or a known `suppress` or `raises` call whose arguments are known
-    non-catchers. A visible store on `builtins` in any scope makes every bare
-    builtin name unknown, so `open` stops being a control and the context is
-    refused. A bare name counts only when it is bound to a suppressor in
-    effect at the call, and an attribute only when its base resolves to
-    `contextlib` or `pytest` (or a tracked import alias); `holder.suppress`, a
-    rebound bare `suppress` and an alias of either are refused. A star import
-    after the last binding, a guarded import and a foreign import are unknown
-    too. Every other item is a possible
+    non-catchers. A builtin name a visible store on the `builtins` namespace
+    may have rewritten is no longer a known control, so `open` stops being one
+    and the context is refused. The rule is per name, so `builtins.print =
+    ...` leaves an `open` control accepted. A bare name counts only when it is
+    bound to a suppressor in effect at the call, and an attribute only when
+    its base resolves to `contextlib` or `pytest` (or a tracked import alias);
+    `holder.suppress`, a rebound bare `suppress` and an alias of either are
+    refused. A star import after the last binding, a guarded import and a
+    foreign import are unknown too. Every other item is a possible
     catcher: a bare name, a zero-argument call, an attribute, a subscript, a
     conditional, a call to a possible suppressor whose argument does not decide
     the exit behavior, and any other expression. That refuses a benign
@@ -11227,6 +11671,15 @@ def _swallowed_asserts(
     rows assert. `with contextlib.suppress(ValueError):` and
     `with open(path):` stay pins.
 
+    A handled exception name and a suppress or raises argument are read the
+    same way: a store that may have rewritten the builtin name makes it
+    unknown, so `builtins.ValueError = AssertionError` refuses
+    `suppress(ValueError)` and `except ValueError:`, while an unrelated store
+    leaves them accepted. When `unproven` is given, it receives the asserts
+    refused only because a store may have rewritten the context's builtin call
+    target, which is the case a caller reports as unproven rather than as
+    catching.
+
     A runtime rebind of the module name through `global` in a called helper, a
     `globals()` item store or a `setattr` on the module is not read, so the
     static import binding remains in effect for this guard and the `with` stays
@@ -11234,13 +11687,15 @@ def _swallowed_asserts(
     module alias such as `c = contextlib` is the accepted rewrite.
     """
     swallowed: set[int] = set()
+    stores = aliases.builtins_stores if aliases is not None else None
     try_types: tuple[type[ast.AST], ...] = (ast.Try,)
     if hasattr(ast, "TryStar"):
         try_types = (ast.Try, ast.TryStar)
     for node in ast.walk(function):
         if isinstance(node, try_types):
             if not any(
-                _catches_assertion_error(handler.type) for handler in node.handlers
+                _catches_assertion_error(handler.type, stores)
+                for handler in node.handlers
             ):
                 continue
             for statement in node.body:
@@ -11249,19 +11704,30 @@ def _swallowed_asserts(
                     for inner in ast.walk(statement)
                     if isinstance(inner, ast.Assert)
                 )
-        elif isinstance(node, (ast.With, ast.AsyncWith)) and (
-            isinstance(node, ast.AsyncWith)
-            or any(
-                _sync_context_may_swallow(item.context_expr, aliases)
-                for item in node.items
-            )
-        ):
-            for statement in node.body:
-                swallowed.update(
-                    id(inner)
-                    for inner in ast.walk(statement)
-                    if isinstance(inner, ast.Assert)
+        elif isinstance(node, (ast.With, ast.AsyncWith)):
+            unproven_context = False
+            if isinstance(node, ast.With):
+                items = list(node.items)
+                may_swallow = [
+                    _sync_context_may_swallow(item.context_expr, aliases)
+                    for item in items
+                ]
+                if not any(may_swallow):
+                    continue
+                unproven_context = all(
+                    _invalidated_builtin_context(item.context_expr, aliases)
+                    for item, swallows in zip(items, may_swallow)
+                    if swallows
                 )
+            inner_asserts = {
+                id(inner)
+                for statement in node.body
+                for inner in ast.walk(statement)
+                if isinstance(inner, ast.Assert)
+            }
+            if unproven_context and unproven is not None:
+                unproven.update(inner_asserts)
+            swallowed.update(inner_asserts)
     return swallowed
 
 
@@ -13907,11 +14373,15 @@ def pin_problems(
                 owner, rows_receiver, calls_position, rows_position
             )
 
+        unproven_rows: set[int] = set()
+        swallowed_ids = _swallowed_asserts(
+            owner, owner_catcher_aliases, unproven_rows
+        )
         swallowed_rows = [
             node
             for node in ast.walk(owner)
             if isinstance(node, ast.Assert)
-            and id(node) in _swallowed_asserts(owner, owner_catcher_aliases)
+            and id(node) in swallowed_ids
             and rows_pin(node)
         ]
         # Only an assert still on the reachable path can be a guarded pin. An
@@ -13928,7 +14398,14 @@ def pin_problems(
             if id(node) in reachable_rows
             and rows_pin(node)
         ]
-        if swallowed_rows:
+        if any(id(node) in unproven_rows for node in swallowed_rows):
+            problems.append(
+                f"{decomposition_path}: {owner.name}'s projection_rows assert is "
+                f"inside a context whose builtin manager a visible store on the "
+                f"builtins namespace may have rewritten, so it cannot be proven "
+                f"not to catch the failure and cannot pin the row"
+            )
+        elif swallowed_rows:
             problems.append(
                 f"{decomposition_path}: {owner.name}'s projection_rows assert is "
                 f"inside a handler or suppress context that catches its failure, so "
@@ -15735,6 +16212,28 @@ def test_pin_tables_distinguish_their_cases():
         OWNER_STAR_AFTER_KNOWN_MODULE_ALIAS_ROWS_SOURCE,
         OWNER_GUARDED_IMPORT_REBOUND_FACTORY_ROWS_SOURCE,
         OWNER_FOREIGN_IMPORT_SUPPRESS_ROWS_SOURCE,
+        OWNER_BUILTINS_EXCEPTION_NAME_TRY_ROWS_SOURCE,
+        OWNER_BUILTINS_EXCEPTION_NAME_SUPPRESS_ROWS_SOURCE,
+    ):
+        swallowed_rows = pin_problems(
+            VALID_SCALE_SOURCE,
+            "scale_fixture.py",
+            source,
+            "decomposition_fixture.py",
+        )
+        assert swallowed_rows == [swallowed_rows_message]
+
+    # A visible store on the builtins namespace that names `open` leaves the
+    # `open(path)` control unproven: the manager may not be the builtin, so the
+    # context cannot be shown not to catch. The refusal says that, not that the
+    # context catches, because the reader cannot know it does.
+    builtins_rows_message = (
+        "decomposition_fixture.py: test_rows's projection_rows assert is inside "
+        "a context whose builtin manager a visible store on the builtins "
+        "namespace may have rewritten, so it cannot be proven not to catch the "
+        "failure and cannot pin the row"
+    )
+    for source in (
         OWNER_BUILTINS_ATTR_LITERAL_ROWS_SOURCE,
         OWNER_BUILTINS_ATTR_NAME_ROWS_SOURCE,
         OWNER_BUILTINS_ATTR_TUPLE_ROWS_SOURCE,
@@ -15747,14 +16246,37 @@ def test_pin_tables_distinguish_their_cases():
         OWNER_BUILTINS_LOCAL_STORE_ROWS_SOURCE,
         OWNER_BUILTINS_DUNDER_ITEM_ROWS_SOURCE,
         OWNER_BUILTINS_DUNDER_DICT_ITEM_ROWS_SOURCE,
+        OWNER_BUILTINS_TUPLE_TARGET_ROWS_SOURCE,
+        OWNER_BUILTINS_STARRED_TARGET_ROWS_SOURCE,
+        OWNER_BUILTINS_FOR_TARGET_ROWS_SOURCE,
+        OWNER_BUILTINS_WITH_TARGET_ROWS_SOURCE,
+        OWNER_BUILTINS_SETATTR_STARRED_ROWS_SOURCE,
+        OWNER_BUILTINS_SETATTR_ARG_STARRED_ROWS_SOURCE,
+        OWNER_BUILTINS_MODULE_SETATTR_ROWS_SOURCE,
+        OWNER_BUILTINS_DUNDER_SETATTR_ROWS_SOURCE,
+        OWNER_BUILTINS_DICT_SETITEM_ROWS_SOURCE,
+        OWNER_BUILTINS_DICT_SETITEM_NAME_ROWS_SOURCE,
+        OWNER_BUILTINS_DICT_DUNDER_SETITEM_ROWS_SOURCE,
+        OWNER_BUILTINS_DICT_DUNDER_UPDATE_ROWS_SOURCE,
+        OWNER_BUILTINS_DICT_UPDATE_ROWS_SOURCE,
+        OWNER_BUILTINS_VARS_UPDATE_ROWS_SOURCE,
+        OWNER_BUILTINS_MODULE_UPDATE_ROWS_SOURCE,
+        OWNER_BUILTINS_DUNDER_UPDATE_ROWS_SOURCE,
+        OWNER_BUILTINS_DUNDER_IOR_ROWS_SOURCE,
+        OWNER_BUILTINS_ALIAS_ASSIGN_ATTR_ROWS_SOURCE,
+        OWNER_BUILTINS_ALIAS_ITEM_ROWS_SOURCE,
+        OWNER_BUILTINS_DICT_ALIAS_ITEM_ROWS_SOURCE,
+        OWNER_BUILTINS_IMPORT_CALL_ROWS_SOURCE,
+        OWNER_BUILTINS_NAME_REBIND_ROWS_SOURCE,
+        OWNER_BUILTINS_DUNDER_REBIND_ROWS_SOURCE,
     ):
-        swallowed_rows = pin_problems(
+        builtins_rows = pin_problems(
             VALID_SCALE_SOURCE,
             "scale_fixture.py",
             source,
             "decomposition_fixture.py",
         )
-        assert swallowed_rows == [swallowed_rows_message]
+        assert builtins_rows == [builtins_rows_message]
     if hasattr(ast, "TryStar"):
         except_star_rows = pin_problems(
             VALID_SCALE_SOURCE,
@@ -15777,6 +16299,8 @@ def test_pin_tables_distinguish_their_cases():
         OWNER_OPEN_CONTROL_SOURCE,
         OWNER_OPEN_PATH_CONTROL_SOURCE,
         OWNER_BUILTINS_DUNDER_READ_PATH_CONTROL_SOURCE,
+        OWNER_BUILTINS_UNRELATED_STORE_CONTROL_SOURCE,
+        OWNER_RELATIVE_BUILTINS_IMPORT_CONTROL_SOURCE,
         OWNER_CONTEXTLIB_ALIAS_VALUE_ERROR_CONTROL_SOURCE,
         OWNER_PYTEST_ALIAS_VALUE_ERROR_CONTROL_SOURCE,
         OWNER_BARE_SUPPRESS_VALUE_ERROR_CONTROL_SOURCE,
