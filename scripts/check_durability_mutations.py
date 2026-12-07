@@ -50,10 +50,23 @@ reporting each removal and warning without stopping on a removal failure. Any
 other name survives. The restores use the same staged write. That write reads
 the target's mode before staging and applies it to the sibling before the
 rename, so the replace keeps the permission bits, the execute bit included, and
-a ``0600`` target stays ``0600``. Two limits follow. The sweep does not probe
-the pid in the name, so a second run in the same checkout can remove a sibling
-a live run is about to rename in, and two concurrent runs already share one
-record path, so concurrent runs in one checkout are unsupported.
+a ``0600`` target stays ``0600``.
+
+The writer refuses a target it must not rewrite. Before staging, it applies the
+rule ``_recover`` already applies to a recorded path: the target must be a
+regular file, owned by this user, with a single link. A symlinked target used
+to be followed by the old direct write and is now refused with a ``FAIL:`` line
+naming the path and exit 2 before anything is written, and a hardlinked target
+is refused the same way instead of having the pair broken, so a linked checkout
+never has its link swapped for a regular file, and a foreign-owned or multiply
+linked target is never rewritten. The record is written before the mutation, so
+a refused write removes it again: the target was never touched, and the next
+run has nothing to restore and nothing to refuse a second time.
+
+Two limits follow. The sweep does not probe the pid in the name, so a second run
+in the same checkout can remove a sibling a live run is about to rename in, and
+two concurrent runs already share one record path, so concurrent runs in one
+checkout are unsupported.
 
 If the file holds the mutated bytes, the run restores the original, reports
 ``recovered <path> from an interrupted mutation``, and removes the record. If it
@@ -251,6 +264,35 @@ def _stage_name(path: Path) -> str:
     return f".{path.name}.{os.getpid()}-{next(_STAGE_SERIAL)}{STAGE_SUFFIX}"
 
 
+def _require_mutation_target(path: Path) -> int:
+    """Require ``path`` to be a write-safe target, and return its mode bits.
+
+    The rule matches ``_recover``'s per-entry check. A target that is missing,
+    not a regular file, owned by another user or written under more than one
+    name is refused, because the staged replace would detach the link or leave
+    somebody else's file rewritten. The message names the path and asks for a
+    person to look at it.
+    """
+    try:
+        status = path.lstat()
+    except OSError as error:
+        raise HarnessError(
+            f"the mutation target {path} cannot be inspected: {error}; "
+            "inspect it by hand"
+        ) from error
+    if (
+        not stat.S_ISREG(status.st_mode)
+        or status.st_uid != os.getuid()
+        or status.st_nlink != 1
+    ):
+        raise HarnessError(
+            f"the mutation target {path} is not a regular file owned by this "
+            "user with a single link, so writing it would replace the link or "
+            "another name; inspect it by hand"
+        )
+    return stat.S_IMODE(status.st_mode)
+
+
 def _write_atomic(path: Path, data: bytes) -> None:
     """Write ``data`` to ``path`` through a complete sibling and a rename.
 
@@ -260,20 +302,21 @@ def _write_atomic(path: Path, data: bytes) -> None:
     target or a stage sibling that the next run's sweep removes. The sibling is
     removed on any error here, so a caught failure leaves nothing behind.
 
+    The target is checked before anything is staged, the same way ``_recover``
+    checks a recorded path: it must be a regular file owned by this user with a
+    single link, or this raises instead of replacing the link with a regular
+    file or breaking a hardlinked pair.
+
     The sibling inherits the target's permission bits before the rename, because
     the rename would otherwise swap in the mode the sibling was created with. A
     ``0600`` target stays ``0600``, and the execute, read and write bits all
     survive a mutation and a restore.
     """
+    mode = _require_mutation_target(path)
     stage = path.with_name(_stage_name(path))
     try:
-        try:
-            mode = stat.S_IMODE(path.stat().st_mode)
-        except FileNotFoundError:
-            mode = None
         stage.write_bytes(data)
-        if mode is not None:
-            os.chmod(stage, mode)
+        os.chmod(stage, mode)
         os.replace(stage, path)
     except BaseException:
         stage.unlink(missing_ok=True)
@@ -624,7 +667,15 @@ def _mutate(
         _ACTIVE_PATH, _ACTIVE_ORIGINAL = path, original
         # Stage the complete mutation in a sibling and rename it in, so a kill
         # can only leave the original or the complete mutation in the target.
-        _write_atomic(path, written)
+        try:
+            _write_atomic(path, written)
+        except BaseException:
+            # A staged write is all or nothing, so a refusal or a failed stage
+            # leaves the target untouched and the record with nothing to
+            # restore. Remove it here, or the next run would restore nothing
+            # and then refuse the same target again.
+            _clear_active()
+            raise
         if path.read_bytes() != written:
             raise HarnessError(f"{label}: {relative} did not take the mutation")
         if os.environ.get(KILL_AFTER_WRITE):

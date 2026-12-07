@@ -10,8 +10,9 @@ green. The nodes also pin the startup caller that turns a refusal into exit 2
 before the baseline, the record's own trust checks, that the record lands on
 disk before the mutation does, the staged write that keeps a kill from leaving a
 prefix in the target and that keeps the target's mode, both restore sites staging
-their own write, and the startup sweep of stage siblings, so a deletion at any of
-those seams fails a node instead of surviving.
+their own write, the startup sweep of stage siblings, and the writer refusing a
+symlinked or hardlinked target with exit 2 before it stages anything, so a
+deletion at any of those seams fails a node instead of surviving.
 
 This module loads the harness by path, the way the docs-contract check loads the
 counts tool, and points its ``REPO_ROOT`` and temp directory at each test's
@@ -673,6 +674,76 @@ def test_a_kill_during_the_active_restore_leaves_the_mutation_and_state(
     ] == []
 
 
+# A linked target is refused before the record or the target is written.
+
+LINK_CASES = ("symlink", "hardlink")
+
+
+@POSIX_ONLY
+@pytest.mark.parametrize("case", LINK_CASES)
+def test_a_linked_target_is_refused_with_exit_two(case, tmp_path, monkeypatch, capsys):
+    module = _load_harness()
+    root, scratch = _isolate(module, tmp_path, monkeypatch)
+    referent = root / "real_source.py"
+    referent.write_bytes(ORIGINAL)
+    if case == "symlink":
+        target = root / "fake_test.py"
+        target.symlink_to("real_source.py")
+    else:
+        target = root / "fake_test.py"
+        os.link(referent, target)
+    calls = []
+
+    def stub(interpreter, pycache):
+        calls.append(1)
+        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(module, "_run", stub)
+    monkeypatch.setattr(module, "TEST", Path("fake_test.py"))
+    monkeypatch.setattr(
+        module,
+        "MUTATIONS",
+        (
+            (
+                "test: the fake line changes",
+                Path("fake_test.py"),
+                0,
+                "beta",
+                "gamma",
+                "assert fake_value == 1",
+            ),
+        ),
+    )
+    previous = signal.getsignal(signal.SIGTERM)
+    try:
+        assert module.main([]) == 2
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+    output = capsys.readouterr().out
+    assert (
+        f"FAIL: the mutation target {target} is not a regular file owned by "
+        "this user with a single link" in output
+    )
+    # The refusal happens on the first mutation, so only the baseline ran and
+    # the referent and the link are byte-identical and untied.
+    assert len(calls) == 1
+    assert referent.read_bytes() == ORIGINAL
+    assert target.read_bytes() == ORIGINAL
+    if case == "symlink":
+        assert target.is_symlink()
+        assert target.resolve() == referent.resolve()
+    else:
+        assert referent.stat().st_nlink == 2
+        assert target.stat().st_nlink == 2
+    assert [
+        path for path in root.iterdir() if path.name.endswith(module.STAGE_SUFFIX)
+    ] == []
+    # The record is written before the target, so a refused write removes it:
+    # nothing was mutated and the next run must not refuse a stale record.
+    assert list(scratch.iterdir()) == []
+
+
 # A staged write keeps the target's mode.
 
 
@@ -704,6 +775,15 @@ def test_a_staged_write_and_a_restore_keep_the_target_mode(tmp_path, monkeypatch
     module._write_atomic(target, MUTATED)
 
     assert stat.S_IMODE(target.stat().st_mode) == 0o751
+
+    # The restore carries the bits too, so the execute bit is pinned through a
+    # restore and not only through a mutation write.
+    record = _plant_record(module, "pkg/thing.py")
+    assert module._recover(record) is True
+
+    assert target.read_bytes() == ORIGINAL
+    assert stat.S_IMODE(target.stat().st_mode) == 0o751
+    assert not record.exists()
 
 
 # A kill during the staged write leaves the target alone.
