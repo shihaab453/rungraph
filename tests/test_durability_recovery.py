@@ -63,6 +63,11 @@ def _isolate(module, tmp_path, monkeypatch):
     scratch.mkdir()
     monkeypatch.setattr(module, "REPO_ROOT", root)
     monkeypatch.setattr(module.tempfile, "tempdir", str(scratch))
+    # The kill hook is in-tree and a developer may have it exported to probe
+    # recovery by hand. The startup node reaches ``_mutate``, so an inherited
+    # hook would SIGKILL this whole pytest process; the nodes that need a kill
+    # deliver one explicitly instead.
+    monkeypatch.delenv("DURABILITY_MUTATION_KILL_AFTER_WRITE", raising=False)
     return root, scratch
 
 
