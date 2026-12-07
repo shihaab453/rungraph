@@ -31,15 +31,29 @@ it: a bite, a survivor, a wrong-reason failure, and the ``SIGTERM`` handler. A
 run checks for the record before the cache sweep and the baseline. The record
 is untrusted input, so each entry must name a relative path to a regular file
 owned by this user with a single link, and must resolve inside this checkout,
-or the run refuses the record and leaves the file and the record untouched. If
-the file still holds the mutated bytes, the run restores the original, reports
+or the run refuses the record and leaves the file and the record untouched.
+
+The mutation is staged as well. The complete mutated bytes land in a sibling
+named ``.<target>.<pid>-<serial>.durability-stage.tmp`` and are renamed onto
+the target with ``os.replace``, so a kill leaves either the complete original
+or the complete mutation in the target, never a prefix of the mutation in it. A
+kill during the staged write can leave that sibling behind, so a startup sweep
+removes only that exact name shape in the parents of the two mutation targets,
+reporting each removal and warning without stopping on a removal failure. Any
+other name survives. The restores use the same staged write.
+
+If the file holds the mutated bytes, the run restores the original, reports
 ``recovered <path> from an interrupted mutation``, and removes the record. If it
-already holds the original, the run just removes the record. If it holds
-neither, the file was edited after the kill, so the run warns that the file
-changed, exits 2, and leaves the file and the record untouched rather than
-overwrite a person's edit. ``DURABILITY_MUTATION_KILL_AFTER_WRITE`` is a
-test-only hook: when it is set, the harness SIGKILLs itself right after writing
-a mutation, which is how the recovery path is proven.
+holds a proper prefix of the mutated bytes and not the original, the run
+recognizes its own half-finished write, restores the original, reports
+``recovered <path> from a partial interrupted write``, and removes the record.
+If it already holds the original, the run just removes the record. If it holds
+neither the original, the complete mutation, nor a prefix of the mutation, the
+file was edited after the kill, so the run warns that the file changed, exits 2,
+and leaves the file and the record untouched rather than overwrite a person's
+edit. ``DURABILITY_MUTATION_KILL_AFTER_WRITE`` is a test-only hook: when it is
+set, the harness SIGKILLs itself right after replacing a mutation, which is how
+the recovery path is proven.
 
 Six of the nine mutations expect ``assert len(before) == expected_before``,
 because they all break the same shared assertion. The exact-line check pins that
@@ -53,6 +67,7 @@ from __future__ import annotations
 import argparse
 import base64
 import hashlib
+import itertools
 import json
 import os
 import re
@@ -75,6 +90,7 @@ FOCUSED_TEST = (
 TIMEOUT = 180
 CACHE_PREFIX = "durability-pycache-"
 RECORD_PREFIX = "durability-recovery-"
+STAGE_SUFFIX = ".durability-stage.tmp"
 KILL_AFTER_WRITE = "DURABILITY_MUTATION_KILL_AFTER_WRITE"
 ASSERTION = re.compile(
     r"^tests/test_docs_contract\.py:(\d+): AssertionError$", re.MULTILINE
@@ -203,6 +219,36 @@ def _fsync_directory(path: Path) -> None:
         os.close(descriptor)
 
 
+_STAGE_SERIAL = itertools.count()
+
+
+def _stage_name(path: Path) -> str:
+    """Return this process's stage sibling name for ``path``.
+
+    The serial keeps two writes in one process apart, and the pid lets a later
+    run tell its own siblings from another run's.
+    """
+    return f".{path.name}.{os.getpid()}-{next(_STAGE_SERIAL)}{STAGE_SUFFIX}"
+
+
+def _write_atomic(path: Path, data: bytes) -> None:
+    """Write ``data`` to ``path`` through a complete sibling and a rename.
+
+    ``os.replace`` swaps the sibling in with one atomic step, so a kill before
+    it leaves the target exactly as it was, and a kill after it leaves the
+    complete new bytes. A kill during the sibling write leaves either the old
+    target or a stage sibling that the next run's sweep removes. The sibling is
+    removed on any error here, so a caught failure leaves nothing behind.
+    """
+    stage = path.with_name(_stage_name(path))
+    try:
+        stage.write_bytes(data)
+        os.replace(stage, path)
+    except BaseException:
+        stage.unlink(missing_ok=True)
+        raise
+
+
 def _write_record(
     record_path: Path, relative: Path, original: bytes, mutated: bytes
 ) -> None:
@@ -251,8 +297,10 @@ def _recover(record_path: Path) -> bool:
     """Restore a mutation a ``SIGKILL`` left behind, before any other work.
 
     Return True when there is nothing left to do, and False when the file
-    changed after the interrupted run. A changed file is never overwritten: the
-    warning names it, and the record stays in place for a person to inspect.
+    changed after the interrupted run. The complete mutation and a proper
+    prefix of it (this harness's own half-finished staged write) are both
+    restored; a file with any other contents is never overwritten. The warning
+    names it, and the record stays in place for a person to inspect.
     """
     try:
         status = record_path.lstat()
@@ -332,24 +380,31 @@ def _recover(record_path: Path) -> bool:
         except OSError as error:
             raise HarnessError(f"cannot read {relative} for recovery: {error}")
         if current == mutated:
-            pending.append((path, relative, original))
+            pending.append((path, relative, original, False))
+        elif current != original and mutated.startswith(current):
+            # A kill during this harness's own staged write leaves a proper
+            # prefix of the mutation, so restore it instead of blaming an edit.
+            pending.append((path, relative, original, True))
         elif current != original:
             print(
                 f"warning: {path} changed after the interrupted run, so it "
-                "matches neither the original nor the mutated bytes"
+                "matches neither the original nor a complete mutation"
             )
             print(
                 f"warning: restoring nothing and leaving the record {record_path} "
                 "in place; undo the edit or reset the file from git, then rerun"
             )
             return False
-    for path, relative, original in pending:
-        path.write_bytes(original)
+    for path, relative, original, partial in pending:
+        _write_atomic(path, original)
         if path.read_bytes() != original:
             raise HarnessError(
                 f"could not restore {relative} from the recovery record"
             )
-        print(f"recovered {relative} from an interrupted mutation")
+        if partial:
+            print(f"recovered {relative} from a partial interrupted write")
+        else:
+            print(f"recovered {relative} from an interrupted mutation")
     _remove_record(record_path)
     return True
 
@@ -370,7 +425,7 @@ def _restore_active() -> Path | None:
     path, original = _ACTIVE_PATH, _ACTIVE_ORIGINAL
     if path is None or original is None:
         return None
-    path.write_bytes(original)
+    _write_atomic(path, original)
     _clear_active()
     return path
 
@@ -417,6 +472,48 @@ def _sweep_cache_dirs() -> None:
             print(f"warning: cannot remove stale cache directory {entry}: {error}")
         else:
             print(f"removed stale cache directory {entry}")
+
+
+def _stage_name_pattern(path: Path) -> re.Pattern[str]:
+    """Return the exact stage-sibling name shape for ``path``."""
+    return re.compile(
+        rf"^\.{re.escape(path.name)}\.[0-9]+-[0-9]+{re.escape(STAGE_SUFFIX)}$"
+    )
+
+
+def _sweep_stage_temporaries() -> None:
+    """Remove stage siblings a killed earlier write left beside the targets.
+
+    Only the parents of the two mutation targets are listed, and only a name
+    that fullmatches this harness's exact stage shape is removed, so a near
+    miss or any foreign file survives. A removal failure is reported and
+    skipped: a leftover sibling must not stop this run.
+    """
+    targets = (REPO_ROOT / TEST, REPO_ROOT / SOURCE)
+    patterns = [_stage_name_pattern(target) for target in targets]
+    parents: list[Path] = []
+    for target in targets:
+        if target.parent not in parents:
+            parents.append(target.parent)
+    for parent in parents:
+        try:
+            entries = sorted(parent.iterdir())
+        except OSError as error:
+            print(f"warning: cannot list {parent}: {error}")
+            continue
+        for entry in entries:
+            if not any(pattern.fullmatch(entry.name) for pattern in patterns):
+                continue
+            try:
+                if not entry.is_file() or entry.is_symlink():
+                    continue
+                entry.unlink()
+            except OSError as error:
+                print(
+                    f"warning: cannot remove stale stage temporary {entry}: {error}"
+                )
+            else:
+                print(f"removed stale stage temporary {entry}")
 
 
 def _expected_line(path: Path, snippet: str) -> int:
@@ -483,11 +580,13 @@ def _mutate(
     _ACTIVE_RECORD = record_path
     try:
         _ACTIVE_PATH, _ACTIVE_ORIGINAL = path, original
-        path.write_bytes(written)
+        # Stage the complete mutation in a sibling and rename it in, so a kill
+        # can only leave the original or the complete mutation in the target.
+        _write_atomic(path, written)
         if path.read_bytes() != written:
             raise HarnessError(f"{label}: {relative} did not take the mutation")
         if os.environ.get(KILL_AFTER_WRITE):
-            # Test-only hook: a SIGKILL cannot run the restore above, so this
+            # Test-only hook: a SIGKILL cannot run the restore below, so this
             # proves the next run recovers from the record. Crashes by design.
             os.kill(os.getpid(), signal.SIGKILL)
         # The expected line is read from the mutated text, so a mutation that
@@ -495,7 +594,7 @@ def _mutate(
         expected_line = _expected_line(REPO_ROOT / TEST, expected)
         return _run(interpreter, pycache), expected_line
     finally:
-        path.write_bytes(original)
+        _write_atomic(path, original)
         _clear_active()
         if path.read_bytes() != original:
             raise HarnessError(f"{label}: could not restore {relative} byte for byte")
@@ -516,6 +615,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"FAIL: {error}")
         return 2
     _sweep_cache_dirs()
+    _sweep_stage_temporaries()
     pycache = Path(tempfile.mkdtemp(prefix=CACHE_PREFIX))
     try:
         baseline = _run(arguments.pytest, pycache)
