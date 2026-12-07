@@ -14,19 +14,24 @@ a write to stderr fails the inode, root-listing or stderr check, four malformed
 records that are refused and left in place, a record that carries no entries
 refused rather than read as a completed recovery, its ``files`` value rejected
 when it is not a list at all with its type named in the message, the same
-refusal reaching exit 2 through ``main`` before the baseline, a real one-entry
+refusal reaching exit 2 through ``main`` before the baseline, an unmapped
+``OSError`` after a restore reaching exit 2 with its failure line, the
+expected-line resolver refusing a colliding table before any target is written,
+the same collision stopping ``main`` before the baseline, a real one-entry
 record still restoring, the record's own trust checks, that the record lands on
 disk before the mutation does, the run installing its termination handler, the
 mutation arming the active path and original bytes that handler restores, the
-staged write that keeps a kill from leaving a prefix in the target, the mode
-node whose write assertion pins the stage chmod while its restore assertion is
-only a behaviour check, both restore sites staging their own write under the two
-interrupt nodes, the startup sweep of stage siblings, each parent swept only
-with its own target's name shape so a cross-pattern bystander survives, the
-writer refusing a symlinked or hardlinked target with exit 2 before it stages
-anything, and the record's own uid check, the recovery entry's uid check and the
-writer's own uid check, each reached by patching ``os.getuid`` on the loaded
-module, so a deletion at any of those seams fails a node instead of surviving.
+staged write that keeps a kill from leaving a prefix in the target, a partial
+prefix of the mutation restored while a prefix of the original alone is refused
+as a changed file, the mode node whose write assertion pins the stage chmod
+while its restore assertion is only a behaviour check, both restore sites
+staging their own write under the two interrupt nodes, the startup sweep of
+stage siblings, each parent swept only with its own target's name shape so a
+cross-pattern bystander survives, the writer refusing a symlinked or hardlinked
+target with exit 2 before it stages anything, and the record's own uid check,
+the recovery entry's uid check and the writer's own uid check, each reached by
+patching ``os.getuid`` on the loaded module, so a deletion at any of those seams
+fails a node instead of surviving.
 
 The harness has three ``status.st_uid != os.getuid()`` terms: the write path's
 target check in ``_require_mutation_target``, the recovery record's own check
@@ -100,7 +105,10 @@ POSIX_ONLY = pytest.mark.skipif(
 )
 
 ORIGINAL = b"alpha\nbeta\n"
-MUTATED = b"alpha\ngamma\n"
+# The mutation diverges in its first byte, so no proper prefix of the original
+# is also a prefix of the mutation, and the partial-write branch's direction is
+# pinned: a prefix of the original alone must be refused as an edit.
+MUTATED = b"ALPHA\ngamma\n"
 EDITED = b"alpha\ndelta\n"
 UNTOUCHED = b"bytes the record must not touch\n"
 CONTAINMENT_CASES = ("parent-escape", "absolute", "symlink", "hardlink", "fifo", "null-byte")
@@ -343,6 +351,36 @@ def test_a_partial_prefix_of_the_mutated_bytes_is_restored(
     assert list(scratch.iterdir()) == []
     assert "recovered pkg/thing.py from a partial interrupted write" in output
     assert "changed after the interrupted run" not in output
+
+
+@POSIX_ONLY
+def test_a_prefix_of_the_original_only_is_refused_as_changed(
+    tmp_path, monkeypatch, capsys
+):
+    """Pin the direction of the partial-write branch.
+
+    ``MUTATED`` diverges from ``ORIGINAL`` in its first byte, so this prefix
+    belongs to the original alone and is not a prefix of the mutation. The run
+    must refuse it as an edit, leave the target and the record untouched and
+    restore nothing. A predicate that asked whether the original starts with
+    the current bytes would restore this file and fail the node instead.
+    """
+    module = _load_harness()
+    root, scratch = _isolate(module, tmp_path, monkeypatch)
+    target = root / "pkg" / "thing.py"
+    target.parent.mkdir()
+    target.write_bytes(ORIGINAL[:4])
+    record = _plant_record(module, "pkg/thing.py")
+    record_before = record.read_bytes()
+
+    assert module._recover(record) is False
+
+    output = capsys.readouterr().out
+    assert target.read_bytes() == ORIGINAL[:4]
+    assert record.read_bytes() == record_before
+    assert f"warning: {target} changed after the interrupted run" in output
+    assert "matches neither the original nor a complete mutation" in output
+    assert "recovered" not in output
 
 
 # The entry rules that keep a record from naming anything outside the tree.
@@ -645,12 +683,14 @@ def test_a_record_without_entries_is_refused_and_left_in_place(
     ``pending`` stayed empty, the record was removed and the call returned True,
     so the target stayed mutated and the record that named it was gone. An empty
     mapping did the same by iterating to nothing, and a bare string raised only
-    by accident, when indexing a character failed. A number did not raise at
-    all. Each case now raises, and the target and the record are left byte for
-    byte as the test wrote them. The message is pinned per case with the type
-    name, so a refusal from the later root or containment guards cannot stand in
-    for the entry-count guard, and the wording is pinned as well: the type is
-    named once, so a number reads ``files is int`` and not ``files is a int``.
+    by accident, when indexing a character failed. A number raised only by
+    accident too, when iterating it failed, so before the guard its refusal was
+    a different check's accident rather than this one. Each case now raises, and
+    the target and the record are left byte for byte as the test wrote them. The
+    message is pinned per case with the type name, so a refusal from the later
+    root or containment guards cannot stand in for the entry-count guard, and
+    the wording is pinned as well: the type is named once, so a number reads
+    ``files is int`` and not ``files is a int``.
     """
     module = _load_harness()
     root, scratch = _isolate(module, tmp_path, monkeypatch)
@@ -744,8 +784,8 @@ def test_startup_recovery_runs_before_the_baseline(
                 "test: the fake line changes",
                 Path("fake.txt"),
                 0,
-                "beta",
-                "gamma",
+                "alpha\nbeta",
+                "ALPHA\ngamma",
                 "assert fake_value == 1",
             ),
         ),
@@ -799,8 +839,8 @@ def test_a_changed_file_stops_the_startup_before_the_baseline(
                 "test: the fake line changes",
                 Path("fake.txt"),
                 0,
-                "beta",
-                "gamma",
+                "alpha\nbeta",
+                "ALPHA\ngamma",
                 "assert fake_value == 1",
             ),
         ),
@@ -872,8 +912,8 @@ def test_an_unreadable_record_stops_the_startup_before_the_baseline(
                 "test: the fake line changes",
                 Path("fake.txt"),
                 0,
-                "beta",
-                "gamma",
+                "alpha\nbeta",
+                "ALPHA\ngamma",
                 "assert fake_value == 1",
             ),
         ),
@@ -892,6 +932,166 @@ def test_an_unreadable_record_stops_the_startup_before_the_baseline(
     assert target.read_bytes() == MUTATED
     assert record.read_bytes() == record_before
     assert list(scratch.iterdir()) == [record]
+
+
+@POSIX_ONLY
+def test_an_oserror_after_the_restore_stops_the_startup(
+    tmp_path, monkeypatch, capsys
+):
+    """Pin the ``OSError`` half of ``main``'s startup catch.
+
+    ``_recover`` can restore every file and then fail on the record's own
+    removal: ``unlink`` and the directory fsync raise ``OSError``, not
+    ``HarnessError``. ``main`` catches both, so the run reports a FAIL line and
+    exits 2 instead of letting a traceback escape. Dropping ``OSError`` from
+    that catch fails this node at the ``main`` call. The failure is injected
+    after the restore, so the target holds the original and the record is left
+    for a person to remove.
+    """
+    module = _load_harness()
+    root, scratch = _isolate(module, tmp_path, monkeypatch)
+    target = root / "data.txt"
+    target.write_bytes(MUTATED)
+    record = _plant_record(module, "data.txt")
+    (root / "scripts").mkdir()
+    calls = []
+
+    def stub(interpreter, pycache):
+        calls.append(1)
+        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    def broken_remove(path):
+        raise OSError("the record directory cannot be fsynced")
+
+    monkeypatch.setattr(module, "_run", stub)
+    monkeypatch.setattr(module, "_remove_record", broken_remove)
+    previous = signal.getsignal(signal.SIGTERM)
+    try:
+        assert module.main([]) == 2
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+    output = capsys.readouterr()
+    assert calls == []
+    assert output.err == ""
+    assert "recovered data.txt from an interrupted mutation" in output.out
+    assert "FAIL: the record directory cannot be fsynced" in output.out
+    assert target.read_bytes() == ORIGINAL
+    assert record.is_file()
+
+
+@POSIX_ONLY
+def test_the_expected_lines_resolver_refuses_a_collision(tmp_path, monkeypatch):
+    """Pin the resolver that refuses two mutations on one expected line.
+
+    The collision check used to live inside the loop, so it could only fire
+    after an earlier mutation had already run, and a bite before it returned
+    first and hid the pair. The resolver builds every mutated text in memory
+    and refuses the pair before any target is written; deleting that refusal
+    returns a two-entry map here instead of raising.
+    """
+    module = _load_harness()
+    root, scratch = _isolate(module, tmp_path, monkeypatch)
+    (root / "fake.txt").write_bytes(ORIGINAL)
+    (root / "fake_test.py").write_text(
+        "assert fake_value == 1\n", encoding="utf-8"
+    )
+    monkeypatch.setattr(module, "TEST", Path("fake_test.py"))
+    table = (
+        (
+            "test: the first fake line",
+            Path("fake.txt"),
+            0,
+            "alpha\nbeta",
+            "ALPHA\ngamma",
+            "assert fake_value == 1",
+        ),
+        (
+            "test: the second fake line",
+            Path("fake.txt"),
+            0,
+            "alpha\nbeta",
+            "ALPHA\ngamma",
+            "assert fake_value == 1",
+        ),
+    )
+
+    with pytest.raises(module.HarnessError) as raised:
+        module._resolve_expected_lines(table)
+
+    message = str(raised.value)
+    assert "both resolve to the expected line fake_test.py:1" in message
+    assert "test: the first fake line" in message
+    assert "test: the second fake line" in message
+    assert "must not share one expected line" in message
+
+
+@POSIX_ONLY
+def test_a_colliding_table_stops_the_startup_before_the_baseline(
+    tmp_path, monkeypatch, capsys
+):
+    """Pin the resolver's refusal through ``main``, before any write or run.
+
+    The table collides on one expected line, so ``main`` must report the two
+    labels and the line, then exit 2 without calling ``_run`` at all: no
+    baseline and no mutation. The target still holds the original bytes and
+    leaves no stage sibling, and the scratch directory stays empty because the
+    refusal lands before the cache directory is created. Deleting the resolver's
+    collision check lets the baseline and the first mutation run, failing the
+    call count and the exit code.
+    """
+    module = _load_harness()
+    root, scratch = _isolate(module, tmp_path, monkeypatch)
+    target = root / "fake.txt"
+    target.write_bytes(ORIGINAL)
+    (root / "fake_test.py").write_text(
+        "assert fake_value == 1\n", encoding="utf-8"
+    )
+    (root / "scripts").mkdir()
+    table = (
+        (
+            "test: the first fake line",
+            Path("fake.txt"),
+            0,
+            "alpha\nbeta",
+            "ALPHA\ngamma",
+            "assert fake_value == 1",
+        ),
+        (
+            "test: the second fake line",
+            Path("fake.txt"),
+            0,
+            "alpha\nbeta",
+            "ALPHA\ngamma",
+            "assert fake_value == 1",
+        ),
+    )
+    calls = []
+
+    def stub(interpreter, pycache):
+        calls.append(1)
+        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(module, "_run", stub)
+    monkeypatch.setattr(module, "TEST", Path("fake_test.py"))
+    monkeypatch.setattr(module, "MUTATIONS", table)
+    previous = signal.getsignal(signal.SIGTERM)
+    try:
+        assert module.main([]) == 2
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+    output = capsys.readouterr()
+    assert calls == []
+    assert output.err == ""
+    assert "FAIL: " in output.out
+    assert (
+        "test: the second fake line and test: the first fake line both resolve "
+        "to the expected line fake_test.py:1" in output.out
+    )
+    assert target.read_bytes() == ORIGINAL
+    assert [p for p in root.iterdir() if p.name.endswith(module.STAGE_SUFFIX)] == []
+    assert list(scratch.iterdir()) == []
 
 
 @POSIX_ONLY
@@ -936,8 +1136,8 @@ def test_a_planted_stage_temporary_is_swept_at_startup(
                 "test: the fake line changes",
                 Path("fake.txt"),
                 0,
-                "beta",
-                "gamma",
+                "alpha\nbeta",
+                "ALPHA\ngamma",
                 "assert fake_value == 1",
             ),
         ),
@@ -1010,8 +1210,8 @@ def test_a_cross_pattern_bystander_survives_the_sweep(
                 "test: the fake line changes",
                 Path("fake.txt"),
                 0,
-                "beta",
-                "gamma",
+                "alpha\nbeta",
+                "ALPHA\ngamma",
                 "assert fake_value == 1",
             ),
         ),
@@ -1076,8 +1276,8 @@ def test_the_mutation_arms_the_active_path_and_original(tmp_path, monkeypatch):
         "test: the fake line changes",
         Path("fake.txt"),
         0,
-        "beta",
-        "gamma",
+        "alpha\nbeta",
+        "ALPHA\ngamma",
         "assert fake_value == 1",
     )
     monkeypatch.setattr(module, "TEST", Path("fake_test.py"))
@@ -1289,6 +1489,9 @@ def test_a_linked_target_is_refused_with_exit_two(case, tmp_path, monkeypatch, c
 
     monkeypatch.setattr(module, "_run", stub)
     monkeypatch.setattr(module, "TEST", Path("fake_test.py"))
+    # This target is the stand-in test file, so the expected line only has to
+    # resolve once in the mutated text: the writer refuses the linked target
+    # before any run can report a bite.
     monkeypatch.setattr(
         module,
         "MUTATIONS",
@@ -1297,9 +1500,9 @@ def test_a_linked_target_is_refused_with_exit_two(case, tmp_path, monkeypatch, c
                 "test: the fake line changes",
                 Path("fake_test.py"),
                 0,
-                "beta",
+                "alpha\nbeta",
+                "ALPHA\ngamma",
                 "gamma",
-                "assert fake_value == 1",
             ),
         ),
     )
@@ -1400,8 +1603,8 @@ def test_a_kill_during_the_staged_write_leaves_the_original_intact(
         "test: the fake line changes",
         Path("fake.txt"),
         0,
-        "beta",
-        "gamma",
+        "alpha\nbeta",
+        "ALPHA\ngamma",
         "assert fake_value == 1",
     )
     observed = []
@@ -1464,7 +1667,7 @@ def test_a_real_kill_leaves_a_record_and_the_next_run_restores(
                 Path("data.txt"),
                 0,
                 "alpha\\nbeta\\n",
-                "alpha\\ngamma\\n",
+                "ALPHA\\ngamma\\n",
                 "assert fake_value == 1",
             )
 

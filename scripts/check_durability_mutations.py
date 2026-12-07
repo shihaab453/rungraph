@@ -100,7 +100,11 @@ kill, so the run warns that the file changed, exits 2, and leaves the file and
 the record untouched rather than overwrite a person's edit. That guarantee is
 the narrowed one: an edit that is not a prefix of the mutated bytes is never
 overwritten, while a truncated edit that is a proper prefix of them, including
-the empty file, is restored like the harness's own partial write.
+the empty file, is restored like the harness's own partial write. The direction
+is the mutation's own: a proper prefix of the original bytes alone is not a
+prefix of the mutation, so it is refused as an edit. The fixture's mutated bytes
+diverge from the original in their first byte, so a predicate that asked whether
+the original starts with the current bytes cannot pass that case.
 ``DURABILITY_MUTATION_KILL_AFTER_WRITE`` is a test-only hook: when it is
 set, the harness SIGKILLs itself right after replacing a mutation, which is how
 the recovery path is proven.
@@ -114,10 +118,13 @@ expectation, and the observed count catches the deferred directory fsync. Two
 mutations read the same assertion: the lexical earlier side and the zero
 expectation both leave the last page's expected count at zero in this fixture,
 so no assertion separates them, and only their reported line numbers differ,
-because the collapsed expectation block shifts that line. A run refuses two
-mutations that resolve to one expected line, because one assertion cannot prove
-two separate bites: it names both labels and the line, then exits 2. The test's
-own fixture cases pin the staging error branches.
+because the collapsed expectation block shifts that line. A run resolves every
+mutation's expected line from the mutated text held in memory before the loop,
+before any target is written and before the baseline, and refuses two mutations
+that resolve to one expected line, because one assertion cannot prove two
+separate bites: it names both labels and the line, then exits 2 before any
+mutation runs, so an earlier bite cannot return first and hide the collision.
+The test's own fixture cases pin the staging error branches.
 """
 
 from __future__ import annotations
@@ -613,16 +620,17 @@ def _stage_name_pattern(path: Path) -> re.Pattern[str]:
 def _sweep_stage_temporaries() -> None:
     """Remove stage siblings a killed earlier write left beside the targets.
 
-    The sweep reads the parents of the two mutation page targets, the test
-    module and the counts source, and no other directory. Each of those parents
-    is listed once, and only with the name shapes of the targets that parent
+    The sweep reads the parents of the two mutation targets, the test module
+    and the counts source, and no other directory. Each of those parents is
+    listed once, and only with the name shapes of the targets that parent
     holds, so a bystander in one target's parent whose name matches the other
     target's shape survives: only a target's own sibling can be a leftover
-    write of this harness. A future third mutation target needs its parent
-    added to this sweep, since its files are not visited now. A near miss or
-    any foreign file survives too. A removal failure is reported and skipped: a
-    leftover sibling must not stop this run. The pid in the name is not probed,
-    so a second run in the same checkout can remove a live sibling.
+    write of this harness. A future third mutation target must be added to the
+    target tuple this sweep reads, even if its parent is already visited,
+    because the name shape comes from the target. A near miss or any foreign
+    file survives too. A removal failure is reported and skipped: a leftover
+    sibling must not stop this run. The pid in the name is not probed, so a
+    second run in the same checkout can remove a live sibling.
     """
     per_parent: dict[Path, list[re.Pattern[str]]] = {}
     for target in (REPO_ROOT / TEST, REPO_ROOT / SOURCE):
@@ -648,22 +656,73 @@ def _sweep_stage_temporaries() -> None:
                 print(f"removed stale stage temporary {entry}")
 
 
-def _expected_line(path: Path, snippet: str) -> int:
-    """Return the one line in ``path`` whose stripped text is ``snippet``."""
+def _line_in_text(text: str, snippet: str, name: str) -> int:
+    """Return the one line in ``text`` whose stripped text is ``snippet``."""
     needle = snippet.strip()
     matches = [
         number
-        for number, line in enumerate(
-            path.read_text(encoding="utf-8").splitlines(), 1
-        )
+        for number, line in enumerate(text.splitlines(), 1)
         if line.strip() == needle
     ]
     if len(matches) != 1:
         raise HarnessError(
-            f"expected assertion occurs {len(matches)} times in {path.name}, "
+            f"expected assertion occurs {len(matches)} times in {name}, "
             "expected 1"
         )
     return matches[0]
+
+
+def _expected_line(path: Path, snippet: str) -> int:
+    """Return the one line in ``path`` whose stripped text is ``snippet``."""
+    return _line_in_text(path.read_text(encoding="utf-8"), snippet, path.name)
+
+
+def _mutated_bytes(mutation) -> tuple[bytes, bytes]:
+    """Return one mutation's original bytes and the bytes it would write.
+
+    The anchor is located and replaced the way the run replaces it, so a caller
+    reads the same text a mutation would put on disk without writing anything.
+    """
+    label, relative, indent, old_text, new_text, _ = mutation
+    original = (REPO_ROOT / relative).read_bytes()
+    text = original.decode("utf-8")
+    old, new = _block(old_text, indent), _block(new_text, indent)
+    occurrences = text.count(old)
+    if occurrences != 1:
+        raise HarnessError(
+            f"{label}: anchor occurs {occurrences} times in {relative}, expected 1"
+        )
+    updated = text.replace(old, new, 1)
+    if updated == text:
+        raise HarnessError(f"{label}: replacement did not change {relative}")
+    return original, updated.encode("utf-8")
+
+
+def _resolve_expected_lines(mutations) -> dict[int, str]:
+    """Resolve every mutation's expected line before any target is written.
+
+    Each mutation's file text is built in memory, so the line is read without
+    touching a target, and the map is complete before the loop starts. Two
+    mutations that resolve to one line are refused here, before the baseline
+    and before any write, so an earlier mutation's bite cannot return first and
+    hide the collision.
+    """
+    test_text = (REPO_ROOT / TEST).read_text(encoding="utf-8")
+    resolved: dict[int, str] = {}
+    for mutation in mutations:
+        label, relative, _, _, _, expected = mutation
+        _, written = _mutated_bytes(mutation)
+        text = written.decode("utf-8") if relative == TEST else test_text
+        line = _line_in_text(text, expected, TEST.name)
+        earlier = resolved.get(line)
+        if earlier is not None:
+            raise HarnessError(
+                f"{label} and {earlier} both resolve to the expected line "
+                f"{TEST.as_posix()}:{line}; two mutations must not "
+                "share one expected line"
+            )
+        resolved[line] = label
+    return resolved
 
 
 def _run(interpreter: str, pycache: Path) -> subprocess.CompletedProcess[str]:
@@ -690,25 +749,12 @@ def _run(interpreter: str, pycache: Path) -> subprocess.CompletedProcess[str]:
 
 
 def _mutate(
-    mutation, interpreter: str, pycache: Path, seen_lines: dict[int, str] | None = None
+    mutation, interpreter: str, pycache: Path
 ) -> tuple[subprocess.CompletedProcess[str], int]:
-    if seen_lines is None:
-        seen_lines = {}
-    label, relative, indent, old_text, new_text, expected = mutation
+    label, relative, _, _, _, expected = mutation
     path = REPO_ROOT / relative
-    original = path.read_bytes()
-    text = original.decode("utf-8")
-    old, new = _block(old_text, indent), _block(new_text, indent)
-    occurrences = text.count(old)
-    if occurrences != 1:
-        raise HarnessError(
-            f"{label}: anchor occurs {occurrences} times in {relative}, expected 1"
-        )
-    updated = text.replace(old, new, 1)
-    if updated == text:
-        raise HarnessError(f"{label}: replacement did not change {relative}")
+    original, written = _mutated_bytes(mutation)
     global _ACTIVE_PATH, _ACTIVE_ORIGINAL, _ACTIVE_RECORD
-    written = updated.encode("utf-8")
     record_path = _record_path()
     _write_record(record_path, relative, original, written)
     _ACTIVE_RECORD = record_path
@@ -733,16 +779,7 @@ def _mutate(
             os.kill(os.getpid(), signal.SIGKILL)
         # The expected line is read from the mutated text, so a mutation that
         # changes the test file's line count must report the shifted line.
-        expected_line = _expected_line(REPO_ROOT / TEST, expected)
-        earlier = seen_lines.get(expected_line)
-        if earlier is not None:
-            raise HarnessError(
-                f"{label} and {earlier} both resolve to the expected line "
-                f"{TEST.as_posix()}:{expected_line}; two mutations must not "
-                "share one expected line"
-            )
-        seen_lines[expected_line] = label
-        return _run(interpreter, pycache), expected_line
+        return _run(interpreter, pycache), _expected_line(REPO_ROOT / TEST, expected)
     finally:
         _write_atomic(path, original)
         _clear_active()
@@ -766,6 +803,14 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     _sweep_cache_dirs()
     _sweep_stage_temporaries()
+    try:
+        # A collision has to be refused before the loop, not inside it, or an
+        # earlier mutation's bite can return first and hide it, and the second
+        # colliding target would already have been written.
+        _resolve_expected_lines(MUTATIONS)
+    except (HarnessError, OSError) as error:
+        print(f"FAIL: {error}")
+        return 2
     pycache = Path(tempfile.mkdtemp(prefix=CACHE_PREFIX))
     try:
         baseline = _run(arguments.pytest, pycache)
@@ -775,10 +820,9 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         print("baseline: green")
         try:
-            seen_lines: dict[int, str] = {}
             for mutation in MUTATIONS:
                 result, expected_line = _mutate(
-                    mutation, arguments.pytest, pycache, seen_lines
+                    mutation, arguments.pytest, pycache
                 )
                 if result.returncode == 0:
                     print(f"{mutation[0]}: PASSES")
