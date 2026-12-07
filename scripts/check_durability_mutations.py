@@ -50,23 +50,32 @@ reporting each removal and warning without stopping on a removal failure. Any
 other name survives. The restores use the same staged write. That write reads
 the target's mode before staging and applies it to the sibling before the
 rename, so the replace keeps the permission bits, the execute bit included, and
-a ``0600`` target stays ``0600``.
+a ``0600`` target stays ``0600``. One node pins that mode through a mutation
+write; its restore assertion is only a behaviour check, because both writes
+share the one stage chmod and a ``_recover`` reverted to a direct write would
+keep the mode too. The two interrupt nodes, one on each restore site, carry the
+pin that a restore stages its own write.
 
 The writer refuses a target it must not rewrite. Before staging, it applies the
 rule ``_recover`` already applies to a recorded path: the target must be a
 regular file, owned by this user, with a single link. A symlinked target used
 to be followed by the old direct write and is now refused with a ``FAIL:`` line
 naming the path and exit 2 before anything is written, and a hardlinked target
-is refused the same way instead of having the pair broken, so a linked checkout
-never has its link swapped for a regular file, and a foreign-owned or multiply
-linked target is never rewritten. The record is written before the mutation, so
-a refused write removes it again: the target was never touched, and the next
-run has nothing to restore and nothing to refuse a second time.
+is refused the same way instead of having the pair broken, so a target that is
+already linked when the check runs is refused instead of silently having its
+link swapped for a regular file, and a foreign-owned or multiply linked target
+is never rewritten. The record is written before the mutation, so a refused
+write removes it again: the target was never touched, and the next run has
+nothing to restore and nothing to refuse a second time.
 
-Two limits follow. The sweep does not probe the pid in the name, so a second run
-in the same checkout can remove a sibling a live run is about to rename in, and
-two concurrent runs already share one record path, so concurrent runs in one
-checkout are unsupported.
+Three limits follow. The sweep does not probe the pid in the name, so a second
+run in the same checkout can remove a sibling a live run is about to rename in,
+and two concurrent runs already share one record path, so concurrent runs in one
+checkout are unsupported. The target check and the rename are separate steps,
+so the linked-target guarantee is narrowed rather than absolute: a target
+swapped to a symlink, or linked again, after the check and before the
+``os.replace`` still has its link swapped or its pair broken, because only the
+state the check read is refused.
 
 If the file holds the mutated bytes, the run restores the original, reports
 ``recovered <path> from an interrupted mutation``, and removes the record. If it

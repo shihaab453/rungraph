@@ -9,10 +9,12 @@ used to have no merged fixture, so deleting any one of them left every check
 green. The nodes also pin the startup caller that turns a refusal into exit 2
 before the baseline, the record's own trust checks, that the record lands on
 disk before the mutation does, the staged write that keeps a kill from leaving a
-prefix in the target and that keeps the target's mode, both restore sites staging
-their own write, the startup sweep of stage siblings, and the writer refusing a
-symlinked or hardlinked target with exit 2 before it stages anything, so a
-deletion at any of those seams fails a node instead of surviving.
+prefix in the target, the mode node whose write assertion pins the stage chmod
+while its restore assertion is only a behaviour check, both restore sites
+staging their own write under the two interrupt nodes, the startup sweep of
+stage siblings, and the writer refusing a symlinked or hardlinked target with
+exit 2 before it stages anything, so a deletion at any of those seams fails a
+node instead of surviving.
 
 This module loads the harness by path, the way the docs-contract check loads the
 counts tool, and points its ``REPO_ROOT`` and temp directory at each test's
@@ -756,8 +758,10 @@ def test_a_staged_write_and_a_restore_keep_the_target_mode(tmp_path, monkeypatch
     target.write_bytes(ORIGINAL)
     target.chmod(0o600)
 
-    # A mutation write through the stage sibling must not swap in the mode the
-    # sibling was created with, which the default umask would widen.
+    # This node is the mode pin. A mutation write through the stage sibling
+    # must not swap in the mode the sibling was created with, which the default
+    # umask would widen, and removing the stage chmod in ``_write_atomic``
+    # fails the next assertion.
     module._write_atomic(target, MUTATED)
 
     assert target.read_bytes() == MUTATED
@@ -766,18 +770,23 @@ def test_a_staged_write_and_a_restore_keep_the_target_mode(tmp_path, monkeypatch
     record = _plant_record(module, "pkg/thing.py")
     assert module._recover(record) is True
 
+    # This restore assertion is a behaviour check only: a restore keeps the
+    # target's mode. It does not pin the restore's staging, because the two
+    # writes share the one stage chmod and a ``_recover`` reverted to a direct
+    # write keeps the mode as well. The two interrupt nodes carry that pin.
     assert target.read_bytes() == ORIGINAL
     assert stat.S_IMODE(target.stat().st_mode) == 0o600
     assert not record.exists()
 
-    # The execute bit is part of the same mode and survives the same write.
+    # The execute bit is part of the same mode and survives the same write, so
+    # this second write is also a mode pin.
     target.chmod(0o751)
     module._write_atomic(target, MUTATED)
 
     assert stat.S_IMODE(target.stat().st_mode) == 0o751
 
-    # The restore carries the bits too, so the execute bit is pinned through a
-    # restore and not only through a mutation write.
+    # The execute bit survives a restore too, but this assertion is again a
+    # behaviour check: the restore-staging pin stays with the interrupt nodes.
     record = _plant_record(module, "pkg/thing.py")
     assert module._recover(record) is True
 
