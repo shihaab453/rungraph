@@ -9,12 +9,13 @@ into exit 2 before the baseline, the record's own trust checks, and that the
 record lands on disk before the mutation does, so a deletion at any of those
 seams fails a node instead of surviving.
 
-This module loads the harness by path, the way the row 13 check loads the
+This module loads the harness by path, the way the docs-contract check loads the
 counts tool, and points its ``REPO_ROOT`` and temp directory at each test's
 ``tmp_path``, so the real tree and the real system temp are never touched. It
 is POSIX only because the record keeps the single-link regular-file entry rule
-and the last node delivers a real ``SIGKILL`` to a child, which Windows cannot
-do; the reference collection is POSIX and the qualification record states that.
+and the last nodes deliver a real ``SIGTERM`` and ``SIGKILL`` to a child, which
+Windows cannot do; the reference collection is POSIX and the qualification
+record states that.
 """
 
 from __future__ import annotations
@@ -409,6 +410,79 @@ def test_a_changed_file_stops_the_startup_before_the_baseline(
         f"warning: restoring nothing and leaving the record {record} in place"
         in output
     )
+
+
+# A termination signal restores the active mutation in the child itself.
+
+
+@POSIX_ONLY
+def test_sigterm_restores_the_active_mutation_and_exits_two(tmp_path):
+    root = tmp_path / "repo"
+    scratch = tmp_path / "scratch"
+    root.mkdir()
+    scratch.mkdir()
+    target = root / "data.txt"
+    target.write_bytes(MUTATED)
+    script = tmp_path / "sigterm_child.py"
+    script.write_text(
+        textwrap.dedent(
+            f"""\
+            import importlib.util
+            import os
+            import signal
+            import sys
+            import tempfile
+            from pathlib import Path
+
+            HARNESS = {str(DURABILITY)!r}
+            ROOT = {str(root)!r}
+            SCRATCH = {str(scratch)!r}
+            ORIGINAL = {ORIGINAL!r}
+            MUTATED = {MUTATED!r}
+
+            spec = importlib.util.spec_from_file_location("durability_child", HARNESS)
+            assert spec is not None and spec.loader is not None
+            harness = importlib.util.module_from_spec(spec)
+            sys.modules["durability_child"] = harness
+            spec.loader.exec_module(harness)
+            harness.REPO_ROOT = Path(ROOT)
+            tempfile.tempdir = SCRATCH
+            target = Path(ROOT) / "data.txt"
+            assert target.read_bytes() == MUTATED, "the child starts mid-mutation"
+            record = harness._record_path()
+            harness._write_record(record, Path("data.txt"), ORIGINAL, MUTATED)
+            # The active pair is set by hand instead of by ``_mutate``, whose
+            # ``finally`` restores the file on any exit and would hide a
+            # handler that no longer restores.
+            harness._ACTIVE_RECORD = record
+            harness._ACTIVE_PATH = target
+            harness._ACTIVE_ORIGINAL = ORIGINAL
+            signal.signal(signal.SIGTERM, harness._on_sigterm)
+            os.kill(os.getpid(), signal.SIGTERM)
+            print("the handler returned instead of exiting")
+            """
+        ),
+        encoding="utf-8",
+    )
+    environment = os.environ | {"PYTHONDONTWRITEBYTECODE": "1"}
+
+    result = subprocess.run(
+        [sys.executable, str(script)],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        env=environment,
+        check=False,
+    )
+
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert target.read_bytes() == ORIGINAL
+    assert list(scratch.iterdir()) == []
+    assert (
+        f"FAIL: terminated during a mutation; restored {target} byte for byte"
+        in result.stdout
+    )
+    assert "the handler returned instead of exiting" not in result.stdout
 
 
 # A real kill, then the next run restores.
