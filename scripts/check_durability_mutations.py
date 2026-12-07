@@ -106,8 +106,10 @@ expectation, and the observed count catches the deferred directory fsync. Two
 mutations read the same assertion: the lexical earlier side and the zero
 expectation both leave the last page's expected count at zero in this fixture,
 so no assertion separates them, and only their reported line numbers differ,
-because the collapsed expectation block shifts that line. The test's own
-fixture cases pin the staging error branches.
+because the collapsed expectation block shifts that line. A run refuses two
+mutations that resolve to one expected line, because one assertion cannot prove
+two separate bites: it names both labels and the line, then exits 2. The test's
+own fixture cases pin the staging error branches.
 """
 
 from __future__ import annotations
@@ -658,8 +660,10 @@ def _run(interpreter: str, pycache: Path) -> subprocess.CompletedProcess[str]:
 
 
 def _mutate(
-    mutation, interpreter: str, pycache: Path
+    mutation, interpreter: str, pycache: Path, seen_lines: dict[int, str] | None = None
 ) -> tuple[subprocess.CompletedProcess[str], int]:
+    if seen_lines is None:
+        seen_lines = {}
     label, relative, indent, old_text, new_text, expected = mutation
     path = REPO_ROOT / relative
     original = path.read_bytes()
@@ -700,6 +704,14 @@ def _mutate(
         # The expected line is read from the mutated text, so a mutation that
         # changes the test file's line count must report the shifted line.
         expected_line = _expected_line(REPO_ROOT / TEST, expected)
+        earlier = seen_lines.get(expected_line)
+        if earlier is not None:
+            raise HarnessError(
+                f"{label} and {earlier} both resolve to the expected line "
+                f"{TEST.as_posix()}:{expected_line}; two mutations must not "
+                "share one expected line"
+            )
+        seen_lines[expected_line] = label
         return _run(interpreter, pycache), expected_line
     finally:
         _write_atomic(path, original)
@@ -733,8 +745,11 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         print("baseline: green")
         try:
+            seen_lines: dict[int, str] = {}
             for mutation in MUTATIONS:
-                result, expected_line = _mutate(mutation, arguments.pytest, pycache)
+                result, expected_line = _mutate(
+                    mutation, arguments.pytest, pycache, seen_lines
+                )
                 if result.returncode == 0:
                     print(f"{mutation[0]}: PASSES")
                     print(_tail(result))
