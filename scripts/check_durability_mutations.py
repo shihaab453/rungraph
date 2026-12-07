@@ -613,13 +613,16 @@ def _stage_name_pattern(path: Path) -> re.Pattern[str]:
 def _sweep_stage_temporaries() -> None:
     """Remove stage siblings a killed earlier write left beside the targets.
 
-    Each target's parent is listed once, and only with the name shapes of the
-    targets that parent holds, so a bystander in one target's parent whose name
-    matches the other target's shape survives: only a target's own sibling can
-    be a leftover write of this harness. A near miss or any foreign file
-    survives too. A removal failure is reported and skipped: a leftover sibling
-    must not stop this run. The pid in the name is not probed, so a second run
-    in the same checkout can remove a live sibling.
+    The sweep reads the parents of the two mutation page targets, the test
+    module and the counts source, and no other directory. Each of those parents
+    is listed once, and only with the name shapes of the targets that parent
+    holds, so a bystander in one target's parent whose name matches the other
+    target's shape survives: only a target's own sibling can be a leftover
+    write of this harness. A future third mutation target needs its parent
+    added to this sweep, since its files are not visited now. A near miss or
+    any foreign file survives too. A removal failure is reported and skipped: a
+    leftover sibling must not stop this run. The pid in the name is not probed,
+    so a second run in the same checkout can remove a live sibling.
     """
     per_parent: dict[Path, list[re.Pattern[str]]] = {}
     for target in (REPO_ROOT / TEST, REPO_ROOT / SOURCE):

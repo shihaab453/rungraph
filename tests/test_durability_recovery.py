@@ -836,7 +836,9 @@ def test_an_unreadable_record_stops_the_startup_before_the_baseline(
     refuses. ``_run`` is stubbed and records every call, so a refusal that ran
     the baseline or a mutation would fail this node, and the fixture is stubbed
     too so a deleted refusal mutates only this test's scratch file. The record
-    and the target are left byte for byte for a person to inspect.
+    and the target are left byte for byte for a person to inspect. The refusal
+    must also write nothing to stderr, so a caught error that printed a
+    traceback and still returned 2 would fail this node.
     """
     module = _load_harness()
     root, scratch = _isolate(module, tmp_path, monkeypatch)
@@ -882,10 +884,11 @@ def test_an_unreadable_record_stops_the_startup_before_the_baseline(
     finally:
         signal.signal(signal.SIGTERM, previous)
 
-    output = capsys.readouterr().out
+    output = capsys.readouterr()
     assert calls == []
-    assert f"FAIL: the recovery record {record} is unreadable" in output
-    assert "it contains no entries" in output
+    assert output.err == ""
+    assert f"FAIL: the recovery record {record} is unreadable" in output.out
+    assert "it contains no entries" in output.out
     assert target.read_bytes() == MUTATED
     assert record.read_bytes() == record_before
     assert list(scratch.iterdir()) == [record]
