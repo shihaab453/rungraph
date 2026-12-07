@@ -7,14 +7,58 @@ non-atomic writer left one, to clear the record when the file already holds the
 original, and to refuse when a person edited the file in between. Those branches
 used to have no merged fixture, so deleting any one of them left every check
 green. The nodes also pin the startup caller that turns a refusal into exit 2
-before the baseline, the record's own trust checks, that the record lands on
-disk before the mutation does, the staged write that keeps a kill from leaving a
-prefix in the target, the mode node whose write assertion pins the stage chmod
-while its restore assertion is only a behaviour check, both restore sites
-staging their own write under the two interrupt nodes, the startup sweep of
-stage siblings, and the writer refusing a symlinked or hardlinked target with
-exit 2 before it stages anything, so a deletion at any of those seams fails a
-node instead of surviving.
+before the baseline, the ordinary path where no record exists at all, checked
+against a read-only target and a read-only bystander: ``0o444`` blocks a direct
+in-place rewrite at the OS, and a staged replacement, a new file in the root or
+a write to stderr fails the inode, root-listing or stderr check, four malformed
+records that are refused and left in place, the record's own trust checks, that
+the record lands on disk before the mutation does, the run installing its
+termination handler, the mutation arming the active path and original bytes that
+handler restores, the staged write that keeps a kill from leaving a prefix in
+the target, the mode node whose write assertion pins the stage chmod while its
+restore assertion is only a behaviour check, both restore sites staging their
+own write under the two interrupt nodes, the startup sweep of stage siblings,
+the writer refusing a symlinked or hardlinked target with exit 2 before it
+stages anything, and the record's own uid check, the recovery entry's uid check
+and the writer's own uid check, each reached by patching ``os.getuid`` on the
+loaded module, so a deletion at any of those seams fails a node instead of
+surviving.
+
+The harness has three ``status.st_uid != os.getuid()`` terms: the write path's
+target check in ``_require_mutation_target``, the recovery record's own check
+and the per-entry check inside recovery. It reads ``os.getuid()`` when each
+check runs, so a node can patch it on the loaded module and present a target, a
+record or a tree another user owns. The record node patches it for the whole
+call, so both the record and the target look foreign; deleting the record term
+leaves the per-entry term to refuse the same call. The entry node lets the
+record pass its own check and then makes the tree look foreign; deleting the
+entry term leaves the writer's target term to refuse the restore. Each of those
+nodes therefore pins its guard's distinct refusal message, and the target and
+the record stay untouched in every one of those runs. The write node patches it
+for a direct ``_write_atomic`` call and pins the writer's own message, with the
+target bytes unchanged and no stage sibling or record left behind; deleting the
+write term lets the staged write replace the target, so that node fails. The
+record itself is never checked for a single link; the mutation target and every
+recorded entry are, and the linked-target and refused-entry nodes pin those link
+terms.
+
+Four limits remain. The handler node reads ``signal.getsignal`` after ``main``
+returns, so no node shows that the install precedes the first ``_recover`` call
+or the baseline, only that it happened before ``main`` returned. The active node
+stubs ``_run``, so no node shows that ``_mutate`` arms ``_ACTIVE_PATH`` and
+``_ACTIVE_ORIGINAL`` before ``_write_atomic`` rather than after it: moving the
+arm after the staged write leaves a window where a ``SIGTERM`` finds no active
+mutation, and every node stays green. And the no-record node's read-only barrier
+falls away for a run as root, and a same-inode, same-byte rewrite is not always
+visible: the inode check catches a replacement, the mode check catches a rewrite
+that had to lift the read-only mode and left it widened, and the mtime check
+catches it only where the filesystem moves the timestamp, which two writes
+inside one clock tick do not. The record and entry nodes pin the distinct
+message of their own guard, not that the term alone refuses: because the patch
+stays active for the whole call, deleting either term still leaves the next
+``st_uid`` guard to refuse the same run, so only the message changes. Only the
+write node has no next guard behind it, so deleting its term changes the
+outcome and fails that node.
 
 This module loads the harness by path, the way the docs-contract check loads the
 counts tool, and points its ``REPO_ROOT`` and temp directory at each test's
@@ -137,6 +181,68 @@ def test_record_holds_the_root_path_and_both_byte_strings(tmp_path, monkeypatch)
     assert sorted(path.name for path in scratch.iterdir()) == [record.name]
 
 
+# The ordinary path, where an earlier run left no record at all.
+
+
+@POSIX_ONLY
+def test_no_record_returns_true_and_touches_nothing(tmp_path, monkeypatch, capsys):
+    """A recovery with no record must touch nothing at all.
+
+    The target and the bystander are read-only, which blocks a direct in-place
+    rewrite at the OS; a staged replacement still succeeds at the OS despite the
+    read-only mode, so only the inode assertion catches it. Their inode, mtime
+    and mode are pinned as well: a replacement swaps the inode, a rewrite that
+    lifts the read-only mode and leaves it widened fails the mode check, and a
+    same-byte rewrite that puts the mode back still fails the mtime check where
+    the filesystem moves the timestamp. The root listing and the captured stderr
+    catch a new file in the root and a diagnostic write. A run as root needs no
+    mode lift, so the barrier does not stand in for those checks there.
+    """
+    module = _load_harness()
+    root, scratch = _isolate(module, tmp_path, monkeypatch)
+    target = root / "data.txt"
+    target.write_bytes(ORIGINAL)
+    target.chmod(0o444)
+    # An unrelated temporary stands in for any other file a recovery could
+    # touch, and it is read-only for the same reason as the target.
+    bystander = scratch / "durability-recovery-other.json"
+    bystander.write_bytes(UNTOUCHED)
+    bystander.chmod(0o444)
+    record = module._record_path()
+    assert not record.exists()
+    target_before = (
+        target.stat().st_ino,
+        target.stat().st_mtime_ns,
+        stat.S_IMODE(target.stat().st_mode),
+    )
+    bystander_before = (
+        bystander.stat().st_ino,
+        bystander.stat().st_mtime_ns,
+        stat.S_IMODE(bystander.stat().st_mode),
+    )
+
+    assert module._recover(record) is True
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == ""
+    assert not record.exists()
+    assert target.read_bytes() == ORIGINAL
+    assert (
+        target.stat().st_ino,
+        target.stat().st_mtime_ns,
+        stat.S_IMODE(target.stat().st_mode),
+    ) == target_before
+    assert bystander.read_bytes() == UNTOUCHED
+    assert (
+        bystander.stat().st_ino,
+        bystander.stat().st_mtime_ns,
+        stat.S_IMODE(bystander.stat().st_mode),
+    ) == bystander_before
+    assert sorted(root.iterdir()) == [target]
+    assert sorted(scratch.iterdir()) == [bystander]
+
+
 # The three branches a startup run can take.
 
 
@@ -163,8 +269,9 @@ def test_an_original_file_only_clears_the_record(tmp_path, monkeypatch, capsys):
     target = root / "pkg" / "thing.py"
     target.parent.mkdir()
     target.write_bytes(ORIGINAL)
-    # A read-only file makes a stray rewrite raise instead of silently passing
-    # the byte comparison, so this node pins that the file is left untouched.
+    # A read-only file makes a direct in-place rewrite raise instead of silently
+    # passing the byte comparison; a same-byte staged replacement would still
+    # pass this node, so the no-record node above carries the inode pin.
     target.chmod(0o444)
     record = _plant_record(module, "pkg/thing.py")
 
@@ -287,7 +394,124 @@ def test_a_refused_entry_leaves_the_target_and_the_record(
         assert (root / "real.txt").read_bytes() == UNTOUCHED
 
 
-# The record itself is untrusted, so a link or another root is refused.
+@POSIX_ONLY
+def test_a_target_owned_by_another_user_is_refused(tmp_path, monkeypatch):
+    """Pin the recovery entry's ``st_uid`` term.
+
+    The record check and the entry check read the same ``os.getuid()`` value,
+    so this node returns the real uid until the record itself has been read,
+    then another uid: the record is this user's and the file it names is not.
+    The patch stays active for the whole call, so deleting this term does not
+    restore the target: the writer's own ``st_uid`` term refuses the restore
+    instead, and the node fails on this guard's distinct message. The target
+    and the record stay untouched in either run.
+    """
+    module = _load_harness()
+    root, scratch = _isolate(module, tmp_path, monkeypatch)
+    target = root / "data.txt"
+    target.write_bytes(MUTATED)
+    record = _plant_record(module, "data.txt")
+    record_before = record.read_bytes()
+    real_uid = os.getuid()
+    other_uid = real_uid + 1
+    forged = {"active": False}
+    monkeypatch.setattr(
+        module.os, "getuid", lambda: other_uid if forged["active"] else real_uid
+    )
+    real_read = Path.read_bytes
+
+    def switching_read(self):
+        data = real_read(self)
+        if Path(self) == record:
+            # The record has passed its own trust check before this read, so
+            # the tree can look foreign from here without the record doing so.
+            forged["active"] = True
+        return data
+
+    monkeypatch.setattr(Path, "read_bytes", switching_read)
+
+    with pytest.raises(module.HarnessError) as raised:
+        module._recover(record)
+
+    assert (
+        f"the recovery record {record} names data.txt, which is not a regular "
+        "file owned by this user with a single link" in str(raised.value)
+    )
+    assert target.read_bytes() == MUTATED
+    assert record.read_bytes() == record_before
+    assert record.is_file()
+
+
+# The record itself is untrusted, so its owner, a link or another root is
+# refused.
+
+
+@POSIX_ONLY
+def test_a_record_owned_by_another_user_is_refused(tmp_path, monkeypatch):
+    """Pin the record's own ``st_uid`` term.
+
+    The harness reads ``os.getuid()`` when it checks the record, so this node
+    patches it on the loaded module and presents a record another user owns.
+    The patch stays active for the whole call, so both the record and the
+    target look foreign; deleting this term does not remove the record or
+    restore the target, because the per-entry ``st_uid`` term refuses the same
+    call instead. The node fails on the record's distinct message, and the
+    target and the record stay untouched in either run.
+    """
+    module = _load_harness()
+    root, scratch = _isolate(module, tmp_path, monkeypatch)
+    target = root / "data.txt"
+    target.write_bytes(MUTATED)
+    record = _plant_record(module, "data.txt")
+    record_before = record.read_bytes()
+    other_uid = os.getuid() + 1
+    monkeypatch.setattr(module.os, "getuid", lambda: other_uid)
+
+    with pytest.raises(module.HarnessError) as raised:
+        module._recover(record)
+
+    assert (
+        f"the recovery record {record} is not a regular file owned by this user"
+        in str(raised.value)
+    )
+    assert target.read_bytes() == MUTATED
+    assert record.read_bytes() == record_before
+    assert record.is_file()
+
+
+# The writer refuses a target another user owns before it stages anything.
+
+
+@POSIX_ONLY
+def test_a_write_target_owned_by_another_user_is_refused(tmp_path, monkeypatch):
+    """Pin the writer's ``st_uid`` term.
+
+    ``_require_mutation_target`` reads ``os.getuid()`` when it runs, so this
+    node patches it on the loaded module and calls the writer on a regular
+    target. With the term the refusal comes before anything is staged, so the
+    target keeps its bytes and the root gains no stage sibling or record.
+    Deleting the term removes the refusal and lets the staged write replace the
+    target, so the node fails at ``pytest.raises`` and never reaches the byte
+    and listing asserts. Those asserts sit after the refusal and guard the
+    state whenever it is present.
+    """
+    module = _load_harness()
+    root, scratch = _isolate(module, tmp_path, monkeypatch)
+    target = root / "data.txt"
+    target.write_bytes(ORIGINAL)
+    other_uid = os.getuid() + 1
+    monkeypatch.setattr(module.os, "getuid", lambda: other_uid)
+
+    with pytest.raises(module.HarnessError) as raised:
+        module._write_atomic(target, MUTATED)
+
+    assert (
+        f"the mutation target {target} is not a regular file owned by this "
+        "user with a single link" in str(raised.value)
+    )
+    assert target.read_bytes() == ORIGINAL
+    assert sorted(root.iterdir()) == [target]
+    assert list(scratch.iterdir()) == []
 
 
 @POSIX_ONLY
@@ -344,6 +568,51 @@ def test_a_record_naming_another_root_is_refused(tmp_path, monkeypatch):
         module._recover(record)
 
     assert f"names {other}, not {root}" in str(raised.value)
+    assert target.read_bytes() == MUTATED
+    assert record.read_bytes() == record_before
+
+
+# A malformed record is refused and left for a person to inspect.
+
+MALFORMED_CASES = ("truncated", "missing-files", "path-not-a-string", "entry-not-an-object")
+
+
+@POSIX_ONLY
+@pytest.mark.parametrize("case", MALFORMED_CASES)
+def test_a_malformed_record_is_refused_and_left_in_place(
+    case, tmp_path, monkeypatch
+):
+    module = _load_harness()
+    root, scratch = _isolate(module, tmp_path, monkeypatch)
+    target = root / "data.txt"
+    target.write_bytes(MUTATED)
+    entry = {
+        "path": "data.txt",
+        "original": base64.b64encode(ORIGINAL).decode("ascii"),
+        "mutated": base64.b64encode(MUTATED).decode("ascii"),
+    }
+    if case == "truncated":
+        # Cut the closing brackets off a complete record, so the text is not
+        # JSON at all.
+        text = json.dumps({"root": str(root), "files": [entry]}, sort_keys=True)[:-8]
+    elif case == "missing-files":
+        text = json.dumps({"root": str(root)}, sort_keys=True)
+    elif case == "path-not-a-string":
+        text = json.dumps(
+            {"root": str(root), "files": [entry | {"path": 7}]}, sort_keys=True
+        )
+    else:
+        text = json.dumps({"root": str(root), "files": [7]}, sort_keys=True)
+    record = module._record_path()
+    record.write_text(text + "\n", encoding="utf-8")
+    record_before = record.read_bytes()
+
+    with pytest.raises(module.HarnessError) as raised:
+        module._recover(record)
+
+    # The message names the payload, so a refusal from a later guard would not
+    # stand in for the branch this node pins.
+    assert "is unreadable" in str(raised.value)
     assert target.read_bytes() == MUTATED
     assert record.read_bytes() == record_before
 
@@ -535,6 +804,92 @@ def test_a_planted_stage_temporary_is_swept_at_startup(
 
 
 # A termination signal restores the active mutation in the child itself.
+
+
+@POSIX_ONLY
+def test_main_installs_the_termination_handler(tmp_path, monkeypatch):
+    module = _load_harness()
+    root, scratch = _isolate(module, tmp_path, monkeypatch)
+    expectation = root / "fake_test.py"
+    expectation.write_text("assert fake_value == 1\n", encoding="utf-8")
+    (root / "scripts").mkdir()
+    monkeypatch.setattr(module, "TEST", Path("fake_test.py"))
+    # No mutation runs, so this node reads only the handler install, asserted
+    # after main returns, and the clean exit that follows it.
+    monkeypatch.setattr(module, "MUTATIONS", ())
+    monkeypatch.setattr(
+        module,
+        "_run",
+        lambda interpreter, pycache: types.SimpleNamespace(
+            returncode=0, stdout="", stderr=""
+        ),
+    )
+    previous = signal.getsignal(signal.SIGTERM)
+    try:
+        assert module.main([]) == 0
+        assert signal.getsignal(signal.SIGTERM) is module._on_sigterm
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
+@POSIX_ONLY
+def test_the_mutation_arms_the_active_path_and_original(tmp_path, monkeypatch):
+    module = _load_harness()
+    root, scratch = _isolate(module, tmp_path, monkeypatch)
+    target = root / "fake.txt"
+    target.write_bytes(ORIGINAL)
+    expectation = root / "fake_test.py"
+    expectation.write_text("assert fake_value == 1\n", encoding="utf-8")
+    mutation = (
+        "test: the fake line changes",
+        Path("fake.txt"),
+        0,
+        "beta",
+        "gamma",
+        "assert fake_value == 1",
+    )
+    monkeypatch.setattr(module, "TEST", Path("fake_test.py"))
+    armed = []
+
+    def stub(interpreter, pycache):
+        # This runs with the mutation applied and before the restore, so it
+        # reads the active pair exactly as the signal handler would, without a
+        # kill.
+        record = module._ACTIVE_RECORD
+        armed.append(
+            (
+                module._ACTIVE_PATH,
+                module._ACTIVE_ORIGINAL,
+                record is not None and record.is_file(),
+                target.read_bytes(),
+            )
+        )
+        return types.SimpleNamespace(
+            returncode=1,
+            stdout="tests/test_docs_contract.py:1: AssertionError\n",
+            stderr="",
+        )
+
+    monkeypatch.setattr(module, "_run", stub)
+
+    result, expected_line = module._mutate(
+        mutation, sys.executable, scratch / "pycache"
+    )
+
+    assert result.returncode == 1
+    assert expected_line == 1
+    assert len(armed) == 1
+    path, original, record_exists, held = armed[0]
+    assert path == target
+    assert original == ORIGINAL
+    assert record_exists
+    assert held == MUTATED
+    # The mutation restores and disarms on the way out.
+    assert target.read_bytes() == ORIGINAL
+    assert module._ACTIVE_PATH is None
+    assert module._ACTIVE_ORIGINAL is None
+    assert module._ACTIVE_RECORD is None
+    assert not module._record_path().exists()
 
 
 @POSIX_ONLY
