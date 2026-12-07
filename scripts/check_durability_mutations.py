@@ -130,8 +130,8 @@ because the collapsed expectation block shifts that line. A run resolves every
 mutation's expected line from the mutated text held in memory before the loop,
 before any target is written and before the baseline, and refuses two mutations
 that resolve to one expected line, because one assertion cannot prove two
-separate bites: it names both labels and the line, then exits 2 before any
-mutation runs, so an earlier bite cannot return first and hide the collision.
+separate bites: it names both labels and the line, then exits 2, so the
+collision is refused before any mutation runs and no earlier result can hide it.
 That resolved line is authoritative for the bite: after the mutated text is
 written, the harness recomputes the line from the written file and refuses with
 a ``FAIL:`` and exit 2 when it differs from the pre-flight value, before the
@@ -743,8 +743,8 @@ def _resolve_expected_lines(mutations) -> dict[int, str]:
     Each mutation's file text is built in memory, so the line is read without
     touching a target, and the map is complete before the loop starts. Two
     mutations that resolve to one line are refused here, before the baseline
-    and before any write, so an earlier mutation's bite cannot return first and
-    hide the collision.
+    and before any write, so no mutation runs before the collision is refused
+    and no earlier result can hide it.
     """
     test_text = (REPO_ROOT / TEST).read_text(encoding="utf-8")
     resolved: dict[int, str] = {}
@@ -855,9 +855,9 @@ def main(argv: list[str] | None = None) -> int:
     _sweep_cache_dirs()
     _sweep_stage_temporaries()
     try:
-        # A collision has to be refused before the loop, not inside it, or an
-        # earlier mutation's bite can return first and hide it, and the second
-        # colliding target would already have been written.
+        # The pre-flight resolves every expected line before the loop, so a
+        # collision is refused before any mutation runs and no earlier result
+        # can hide it, and no colliding target is ever written.
         resolved = _resolve_expected_lines(MUTATIONS)
     except (HarnessError, OSError) as error:
         print(f"FAIL: {error}")
