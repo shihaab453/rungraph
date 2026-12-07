@@ -490,8 +490,10 @@ def test_a_write_target_owned_by_another_user_is_refused(tmp_path, monkeypatch):
     node patches it on the loaded module and calls the writer on a regular
     target. With the term the refusal comes before anything is staged, so the
     target keeps its bytes and the root gains no stage sibling or record.
-    Deleting the term lets the staged write replace the target, so the node
-    fails on the missing refusal and on the changed bytes.
+    Deleting the term removes the refusal and lets the staged write replace the
+    target, so the node fails at ``pytest.raises`` and never reaches the byte
+    and listing asserts. Those asserts sit after the refusal and guard the
+    state whenever it is present.
     """
     module = _load_harness()
     root, scratch = _isolate(module, tmp_path, monkeypatch)
