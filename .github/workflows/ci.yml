@@ -583,10 +583,12 @@ jobs:
   # bypass the ruleset when merging a pull request. This workflow does not
   # claim the job is required.
   #
-  # The harness restores every caught failure, including SIGTERM, but a SIGKILL
-  # cannot run its restore, so a killed local run leaves the mutated file in
-  # the working tree. After an interrupted local run, reset the tree from git
-  # before continuing; a CI run uses a throwaway checkout and is unaffected.
+  # The harness restores every caught failure, including SIGTERM. A SIGKILL
+  # cannot run its restore, so the harness writes a recovery record to the
+  # system temp directory before each mutation, and the next local run restores
+  # the original bytes before it does anything else. A file edited after the
+  # kill is refused rather than overwritten: undo the edit or reset the tree
+  # from git, then rerun. A CI run uses a throwaway checkout and is unaffected.
   durability-mutations:
     name: durability mutations
     runs-on: ubuntu-latest
