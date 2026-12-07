@@ -4,7 +4,10 @@ The harness writes a record before every mutation, and a later run uses it to
 restore the file a kill left mutated, to clear the record when the file already
 holds the original, and to refuse when a person edited the file in between.
 Those branches used to have no merged fixture, so deleting any one of them left
-every check green.
+every check green. The nodes also pin the startup caller that turns a refusal
+into exit 2 before the baseline, the record's own trust checks, and that the
+record lands on disk before the mutation does, so a deletion at any of those
+seams fails a node instead of surviving.
 
 This module loads the harness by path, the way the row 13 check loads the
 counts tool, and points its ``REPO_ROOT`` and temp directory at each test's
@@ -24,6 +27,7 @@ import signal
 import stat
 import subprocess
 import sys
+import textwrap
 import types
 from pathlib import Path
 
@@ -122,17 +126,22 @@ def test_a_mutated_file_is_restored_and_the_record_removed(tmp_path, monkeypatch
 
 
 @POSIX_ONLY
-def test_an_original_file_only_clears_the_record(tmp_path, monkeypatch):
+def test_an_original_file_only_clears_the_record(tmp_path, monkeypatch, capsys):
     module = _load_harness()
     root, scratch = _isolate(module, tmp_path, monkeypatch)
     target = root / "pkg" / "thing.py"
     target.parent.mkdir()
     target.write_bytes(ORIGINAL)
+    # A read-only file makes a stray rewrite raise instead of silently passing
+    # the byte comparison, so this node pins that the file is left untouched.
+    target.chmod(0o444)
     record = _plant_record(module, "pkg/thing.py")
 
     assert module._recover(record) is True
 
+    assert capsys.readouterr().out == ""
     assert target.read_bytes() == ORIGINAL
+    assert stat.S_IMODE(target.stat().st_mode) == 0o444
     assert not record.exists()
     assert list(scratch.iterdir()) == []
 
@@ -173,13 +182,18 @@ def test_a_refused_entry_leaves_the_target_and_the_record(
     root, scratch = _isolate(module, tmp_path, monkeypatch)
     outside = tmp_path / "outside.txt"
     outside.write_bytes(UNTOUCHED)
+    inside = root / "inside.txt"
+    inside.write_bytes(UNTOUCHED)
     target = None
     if case == "parent-escape":
         relative = Path("../outside.txt")
         target = outside
     elif case == "absolute":
-        relative = outside
-        target = outside
+        # The target exists inside the root, so only the absolute-path guard
+        # can refuse it. An outside target would also trip the later resolve
+        # check, which is how a deleted guard used to survive.
+        relative = inside
+        target = inside
     elif case == "symlink":
         target = root / "real.txt"
         target.write_bytes(UNTOUCHED)
@@ -199,9 +213,14 @@ def test_a_refused_entry_leaves_the_target_and_the_record(
     record = _plant_record(module, relative)
     record_before = record.read_bytes()
 
-    with pytest.raises(module.HarnessError):
+    with pytest.raises(module.HarnessError) as raised:
         module._recover(record)
 
+    if case == "absolute":
+        assert (
+            f"names {relative}, which is not a relative regular path"
+            in str(raised.value)
+        )
     assert record.read_bytes() == record_before
     if case == "fifo":
         assert stat.S_ISFIFO(target.lstat().st_mode)
@@ -209,6 +228,67 @@ def test_a_refused_entry_leaves_the_target_and_the_record(
         assert target.read_bytes() == UNTOUCHED
     if case == "hardlink":
         assert (root / "real.txt").read_bytes() == UNTOUCHED
+
+
+# The record itself is untrusted, so a link or another root is refused.
+
+
+@POSIX_ONLY
+def test_a_symlinked_record_is_refused(tmp_path, monkeypatch):
+    module = _load_harness()
+    root, scratch = _isolate(module, tmp_path, monkeypatch)
+    target = root / "data.txt"
+    target.write_bytes(UNTOUCHED)
+    payload = tmp_path / "payload.json"
+    module._write_record(payload, Path("data.txt"), ORIGINAL, MUTATED)
+    payload_before = payload.read_bytes()
+    record = module._record_path()
+    record.symlink_to(payload)
+
+    with pytest.raises(module.HarnessError) as raised:
+        module._recover(record)
+
+    assert "is not a regular file owned by this user" in str(raised.value)
+    assert target.read_bytes() == UNTOUCHED
+    assert record.is_symlink()
+    assert record.resolve() == payload.resolve()
+    assert payload.read_bytes() == payload_before
+
+
+@POSIX_ONLY
+def test_a_record_naming_another_root_is_refused(tmp_path, monkeypatch):
+    module = _load_harness()
+    root, scratch = _isolate(module, tmp_path, monkeypatch)
+    target = root / "data.txt"
+    target.write_bytes(MUTATED)
+    other = tmp_path / "elsewhere"
+    other.mkdir()
+    record = module._record_path()
+    record.write_text(
+        json.dumps(
+            {
+                "root": str(other),
+                "files": [
+                    {
+                        "path": "data.txt",
+                        "original": base64.b64encode(ORIGINAL).decode("ascii"),
+                        "mutated": base64.b64encode(MUTATED).decode("ascii"),
+                    }
+                ],
+            },
+            sort_keys=True,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    record_before = record.read_bytes()
+
+    with pytest.raises(module.HarnessError) as raised:
+        module._recover(record)
+
+    assert f"names {other}, not {root}" in str(raised.value)
+    assert target.read_bytes() == MUTATED
+    assert record.read_bytes() == record_before
 
 
 # Startup recovery runs before the baseline, and a mutation still records itself.
@@ -280,6 +360,57 @@ def test_startup_recovery_runs_before_the_baseline(
     assert not module._record_path().exists()
 
 
+@POSIX_ONLY
+def test_a_changed_file_stops_the_startup_before_the_baseline(
+    tmp_path, monkeypatch, capsys
+):
+    module = _load_harness()
+    root, scratch = _isolate(module, tmp_path, monkeypatch)
+    target = root / "fake.txt"
+    target.write_bytes(EDITED)
+    expectation = root / "fake_test.py"
+    expectation.write_text("assert fake_value == 1\n", encoding="utf-8")
+    record = _plant_record(module, "fake.txt")
+    record_before = record.read_bytes()
+    calls = []
+
+    def stub(interpreter, pycache):
+        calls.append((interpreter, pycache))
+        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(module, "_run", stub)
+    monkeypatch.setattr(module, "TEST", Path("fake_test.py"))
+    monkeypatch.setattr(
+        module,
+        "MUTATIONS",
+        (
+            (
+                "test: the fake line changes",
+                Path("fake.txt"),
+                0,
+                "beta",
+                "gamma",
+                "assert fake_value == 1",
+            ),
+        ),
+    )
+    previous = signal.getsignal(signal.SIGTERM)
+    try:
+        assert module.main([]) == 2
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+    output = capsys.readouterr().out
+    assert calls == []
+    assert target.read_bytes() == EDITED
+    assert record.read_bytes() == record_before
+    assert f"warning: {target} changed after the interrupted run" in output
+    assert (
+        f"warning: restoring nothing and leaving the record {record} in place"
+        in output
+    )
+
+
 # A real kill, then the next run restores.
 
 
@@ -291,32 +422,60 @@ def test_a_real_kill_leaves_a_record_and_the_next_run_restores(
     root, scratch = _isolate(module, tmp_path, monkeypatch)
     target = root / "data.txt"
     target.write_bytes(ORIGINAL)
+    expectation = root / "fake_test.py"
+    expectation.write_text("assert fake_value == 1\n", encoding="utf-8")
     script = tmp_path / "kill_child.py"
     script.write_text(
-        "import importlib.util, os, signal, sys, tempfile\n"
-        "from pathlib import Path\n"
-        f"HARNESS = {str(DURABILITY)!r}\n"
-        f"ROOT = {str(root)!r}\n"
-        f"SCRATCH = {str(scratch)!r}\n"
-        f"ORIGINAL = {ORIGINAL!r}\n"
-        f"MUTATED = {MUTATED!r}\n"
-        "spec = importlib.util.spec_from_file_location('durability_child', HARNESS)\n"
-        "assert spec is not None and spec.loader is not None\n"
-        "harness = importlib.util.module_from_spec(spec)\n"
-        "sys.modules['durability_child'] = harness\n"
-        "spec.loader.exec_module(harness)\n"
-        "harness.REPO_ROOT = Path(ROOT)\n"
-        "tempfile.tempdir = SCRATCH\n"
-        "harness._write_record(\n"
-        "    harness._record_path(), Path('data.txt'), ORIGINAL, MUTATED\n"
-        ")\n"
-        "(Path(ROOT) / 'data.txt').write_bytes(MUTATED)\n"
-        "os.kill(os.getpid(), signal.SIGKILL)\n",
+        textwrap.dedent(
+            f"""\
+            import importlib.util
+            import sys
+            import tempfile
+            from pathlib import Path
+
+            HARNESS = {str(DURABILITY)!r}
+            ROOT = {str(root)!r}
+            SCRATCH = {str(scratch)!r}
+            MUTATION = (
+                "test: the fake line changes",
+                Path("data.txt"),
+                0,
+                "alpha\\nbeta\\n",
+                "alpha\\ngamma\\n",
+                "assert fake_value == 1",
+            )
+
+            spec = importlib.util.spec_from_file_location("durability_child", HARNESS)
+            assert spec is not None and spec.loader is not None
+            harness = importlib.util.module_from_spec(spec)
+            sys.modules["durability_child"] = harness
+            spec.loader.exec_module(harness)
+            harness.REPO_ROOT = Path(ROOT)
+            harness.TEST = Path("fake_test.py")
+            tempfile.tempdir = SCRATCH
+            target = Path(ROOT) / "data.txt"
+            record = harness._record_path()
+            write_bytes = Path.write_bytes
+
+            def guarded_write(self, data):
+                if Path(self) == target:
+                    # The record has to be on disk before the mutation is, or
+                    # a kill at this point would leave nothing to restore.
+                    assert record.is_file(), "mutation written before the record"
+                return write_bytes(self, data)
+
+            Path.write_bytes = guarded_write
+            harness._mutate(MUTATION, sys.executable, Path(SCRATCH) / "pycache")
+            """
+        ),
         encoding="utf-8",
     )
     environment = os.environ | {
         "PYTHONDONTWRITEBYTECODE": "1",
         "PYTHONPYCACHEPREFIX": str(scratch / "pycache"),
+        # The hook makes the child SIGKILL itself inside ``_mutate``, after the
+        # record and the mutated bytes are on disk.
+        "DURABILITY_MUTATION_KILL_AFTER_WRITE": "1",
     }
 
     result = subprocess.run(
@@ -328,9 +487,17 @@ def test_a_real_kill_leaves_a_record_and_the_next_run_restores(
         check=False,
     )
 
-    assert result.returncode in (-signal.SIGKILL, 128 + signal.SIGKILL)
+    assert result.returncode in (-signal.SIGKILL, 128 + signal.SIGKILL), (
+        result.stdout + result.stderr
+    )
     record = module._record_path()
     assert record.is_file()
+    payload = json.loads(record.read_text(encoding="utf-8"))
+    assert payload["root"] == str(root)
+    entry = payload["files"][0]
+    assert entry["path"] == "data.txt"
+    assert base64.b64decode(entry["original"]) == ORIGINAL
+    assert base64.b64decode(entry["mutated"]) == MUTATED
     assert target.read_bytes() == MUTATED
 
     assert module._recover(record) is True
