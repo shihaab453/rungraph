@@ -864,6 +864,20 @@ def test_full_set_baseline_250_rows(scale_fixtures, variant, output_bytes, proje
     assert facts["output_sha256"] == "a"
 '''
 
+# A store on `builtins` can rewrite `open`, so a bare `open(...)` context is no
+# longer a known control even when its argument is not a catcher.
+SCALE_BUILTINS_STORE_TOTAL_SOURCE = (
+    "import builtins\n"
+    "import contextlib\n"
+    "builtins.open = contextlib.suppress\n"
+    + VALID_SCALE_SOURCE.replace(
+        '    assert facts["read_member_manifest"] == 750',
+        "    with open(ValueError):\n"
+        '        assert facts["read_member_manifest"] == 750',
+        1,
+    )
+)
+
 # A swallowed parse total cannot pin the parse count either.
 SWALLOWED_PARSE_TOTAL_SOURCE = '''
 @pytest.mark.parametrize(
@@ -1491,6 +1505,123 @@ OWNER_OPEN_PATH_CONTROL_SOURCE = (
     + VALID_DECOMPOSITION_SOURCE.replace(
         '    assert head.counts["projection_rows"] == 8',
         '    with open(path):\n'
+        '        assert head.counts["projection_rows"] == 8',
+        1,
+    )
+)
+
+# A store on `builtins` can rewrite any builtin name, so a bare `open(...)`
+# control is no longer known. Each accepted spelling of the store refuses the
+# rows assert even when the context argument is a non-catcher, because the
+# manager `open` names at runtime is unknown.
+OWNER_BUILTINS_ATTR_LITERAL_ROWS_SOURCE = (
+    "import builtins\n"
+    "import contextlib\n"
+    "builtins.open = contextlib.suppress\n"
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        '    assert head.counts["projection_rows"] == 8',
+        "    with open(AssertionError):\n"
+        '        assert head.counts["projection_rows"] == 8',
+        1,
+    )
+)
+OWNER_BUILTINS_ATTR_NAME_ROWS_SOURCE = (
+    "import builtins\n"
+    "import contextlib\n"
+    "ERR = ValueError\n"
+    "builtins.open = contextlib.suppress\n"
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        '    assert head.counts["projection_rows"] == 8',
+        "    with open(ERR):\n"
+        '        assert head.counts["projection_rows"] == 8',
+        1,
+    )
+)
+OWNER_BUILTINS_ATTR_TUPLE_ROWS_SOURCE = (
+    "import builtins\n"
+    "import contextlib\n"
+    "builtins.open = contextlib.suppress\n"
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        '    assert head.counts["projection_rows"] == 8',
+        "    ERR, = (AssertionError,)\n"
+        "    with open(ERR):\n"
+        '        assert head.counts["projection_rows"] == 8',
+        1,
+    )
+)
+OWNER_BUILTINS_ALIAS_ATTR_ROWS_SOURCE = (
+    "import builtins as b\n"
+    "import contextlib\n"
+    "b.open = contextlib.suppress\n"
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        '    assert head.counts["projection_rows"] == 8',
+        "    with open(ValueError):\n"
+        '        assert head.counts["projection_rows"] == 8',
+        1,
+    )
+)
+OWNER_BUILTINS_DICT_ITEM_ROWS_SOURCE = (
+    "import builtins\n"
+    "import contextlib\n"
+    'builtins.__dict__["open"] = contextlib.suppress\n'
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        '    assert head.counts["projection_rows"] == 8',
+        "    with open(ValueError):\n"
+        '        assert head.counts["projection_rows"] == 8',
+        1,
+    )
+)
+OWNER_BUILTINS_VARS_ITEM_ROWS_SOURCE = (
+    "import builtins\n"
+    "import contextlib\n"
+    'vars(builtins)["open"] = contextlib.suppress\n'
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        '    assert head.counts["projection_rows"] == 8',
+        "    with open(ValueError):\n"
+        '        assert head.counts["projection_rows"] == 8',
+        1,
+    )
+)
+OWNER_BUILTINS_SETATTR_ROWS_SOURCE = (
+    "import builtins\n"
+    "import contextlib\n"
+    'setattr(builtins, "open", contextlib.suppress)\n'
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        '    assert head.counts["projection_rows"] == 8',
+        "    with open(ValueError):\n"
+        '        assert head.counts["projection_rows"] == 8',
+        1,
+    )
+)
+OWNER_BUILTINS_SETATTR_ALIAS_ROWS_SOURCE = (
+    "import builtins as b\n"
+    "import contextlib\n"
+    'setattr(b, "open", contextlib.suppress)\n'
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        '    assert head.counts["projection_rows"] == 8',
+        "    with open(ValueError):\n"
+        '        assert head.counts["projection_rows"] == 8',
+        1,
+    )
+)
+OWNER_BUILTINS_FROM_DICT_ROWS_SOURCE = (
+    "from builtins import __dict__ as d\n"
+    "import contextlib\n"
+    'd["open"] = contextlib.suppress\n'
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        '    assert head.counts["projection_rows"] == 8',
+        "    with open(ValueError):\n"
+        '        assert head.counts["projection_rows"] == 8',
+        1,
+    )
+)
+OWNER_BUILTINS_LOCAL_STORE_ROWS_SOURCE = (
+    "import builtins\n"
+    "import contextlib\n"
+    + VALID_DECOMPOSITION_SOURCE.replace(
+        '    assert head.counts["projection_rows"] == 8',
+        "    builtins.open = contextlib.suppress\n"
+        "    with open(ValueError):\n"
         '        assert head.counts["projection_rows"] == 8',
         1,
     )
@@ -9575,6 +9706,7 @@ class _CatcherAliases:
         local_suppressor_events: dict[str, list[tuple[int, bool]]] | None = None,
         module_module_events: dict[str, list[tuple[int, bool]]] | None = None,
         local_module_events: dict[str, list[tuple[int, bool]]] | None = None,
+        builtins_rewritten: bool = False,
     ) -> None:
         self._module = module
         self._local = local if local is not None else {}
@@ -9611,6 +9743,7 @@ class _CatcherAliases:
         self._local_module_events = (
             local_module_events if local_module_events is not None else {}
         )
+        self._builtins_rewritten = builtins_rewritten
 
     def bound(self, name: str) -> bool:
         """True when the name has any local or module binding."""
@@ -9627,17 +9760,20 @@ class _CatcherAliases:
         parameter, an import or a local store, may be a suppressor, and so may
         a name this reader cannot resolve, because a star import can bind it.
         An unresolved argument in such a call fails closed. A builtin name is
-        safe only when no module or local form binds it and the module has no
-        star import; otherwise a builtin can be shadowed by a suppressor, so it
-        is a possible one. An unshadowed builtin keeps `open(...)` and
-        `mock.patch(...)` as controls. An attribute or computed call target may
-        be a suppressor too; a known non-catcher argument still accepts.
+        safe only when no module or local form binds it, the module has no
+        star import, and no visible store on `builtins` was seen; otherwise a
+        builtin can be shadowed by a suppressor, so it is a possible one. An
+        unshadowed builtin keeps `open(...)` and `mock.patch(...)` as controls.
+        An attribute or computed call target may be a suppressor too; a known
+        non-catcher argument still accepts.
         """
         if isinstance(func, ast.Attribute):
             return True
         if not isinstance(func, ast.Name):
             return True
         name = func.id
+        if self._builtins_rewritten and hasattr(builtins, name):
+            return True
         if name in {"suppress", "raises"}:
             return True
         if name in self._local_suppressors or name in self._local_unknown:
@@ -10520,6 +10656,90 @@ def _record_namedexpr_bindings(
         stack.extend(ast.iter_child_nodes(node))
 
 
+def _builtins_store_visible(tree: ast.AST) -> bool:
+    """True when any scope stores to the `builtins` module or its namespace.
+
+    A store on `builtins` can rewrite any builtin name, so one visible store
+    makes every bare builtin name unknown for the rest of the module. The
+    reader accepts the shapes that name the module directly or through an
+    import alias: `builtins.open = value`, `b.open = value` after
+    `import builtins as b`, `builtins.__dict__["open"] = value`,
+    `vars(builtins)["open"] = value`, `setattr(builtins, "open", value)` and
+    the alias forms. It also accepts `d["open"] = value` after
+    `from builtins import __dict__ as d`. The walk covers every scope, so a
+    store inside a helper or a test body counts even when the store runs after
+    the control.
+
+    The rule is deliberately wider than the store: any store on the module
+    refuses every bare builtin control, because a `setattr` or item store can
+    rewrite a name this reader cannot resolve. A store reached through
+    `globals()["__builtins__"]`, `sys.modules["builtins"]`,
+    `importlib.import_module("builtins")`, `getattr(builtins, "__dict__")`,
+    `builtins.__dict__.update(...)` or `exec` is not read, so a module using
+    one of those routes still accepts a bare builtin control; avoiding the
+    store is the accepted rewrite.
+    """
+    module_names: set[str] = {"builtins"}
+    dict_names: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "builtins":
+                    module_names.add(alias.asname or "builtins")
+        elif isinstance(node, ast.ImportFrom) and node.module == "builtins":
+            for alias in node.names:
+                if alias.name == "__dict__":
+                    dict_names.add(alias.asname or "__dict__")
+
+    def names_namespace(node: ast.AST) -> bool:
+        if isinstance(node, ast.Attribute) and node.attr == "__dict__":
+            return (
+                isinstance(node.value, ast.Name)
+                and node.value.id in module_names
+            )
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "vars"
+            and len(node.args) == 1
+            and not node.keywords
+        ):
+            target = node.args[0]
+            return isinstance(target, ast.Name) and target.id in module_names
+        return isinstance(node, ast.Name) and node.id in dict_names
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            targets: list[ast.AST] = list(node.targets)
+        elif isinstance(node, (ast.AnnAssign, ast.AugAssign)):
+            targets = [node.target]
+        elif isinstance(node, ast.Delete):
+            targets = list(node.targets)
+        elif isinstance(node, ast.Call):
+            func = node.func
+            if (
+                isinstance(func, ast.Name)
+                and func.id == "setattr"
+                and node.args
+                and isinstance(node.args[0], ast.Name)
+                and node.args[0].id in module_names
+            ):
+                return True
+            continue
+        else:
+            continue
+        for target in targets:
+            if (
+                isinstance(target, ast.Attribute)
+                and isinstance(target.value, ast.Name)
+                and target.value.id in module_names
+            ):
+                return True
+            if isinstance(target, ast.Subscript) and names_namespace(target.value):
+                return True
+    return False
+
+
 def _catcher_aliases(
     tree: ast.AST,
     function: ast.FunctionDef | ast.AsyncFunctionDef | None = None,
@@ -10559,10 +10779,15 @@ def _catcher_aliases(
     module is not a suppressor module. A star import does not invalidate a
     later explicit binding.
 
-    Two limits remain in the classification itself. An attribute store such as
-    `builtins.open = contextlib.suppress` is not read, so an unshadowed builtin
-    call target is not treated as a suppressor; the probe pairs it with a
-    missed tuple target, and closing the tuple target is the substantive fix.
+    A store on the `builtins` module makes every bare builtin name unknown for
+    the rest of the module. `builtins.open = contextlib.suppress`, the same
+    store through an import alias, `builtins.__dict__["open"] = ...`,
+    `vars(builtins)["open"] = ...`, `setattr(builtins, "open", ...)` and a
+    `from builtins import __dict__ as d` item store are all read in any scope,
+    so a bare `open(...)` control is refused after one. The static guarantee is
+    only that no store shape the reader knows about was seen; a store through
+    `globals()["__builtins__"]`, `sys.modules["builtins"]` or `exec` is not
+    read. The accepted rewrite is to avoid storing on `builtins`.
 
     The fail-closed costs and accepted residuals are named one per shape. A
     context factory called through an attribute, `with
@@ -10600,6 +10825,7 @@ def _catcher_aliases(
     """
     statements = tree.body if isinstance(tree, ast.Module) else []
     module_scope_nodes = _own_scope_nodes(tree) if statements else []
+    builtins_rewritten = _builtins_store_visible(tree)
     module_suppressors = _suppressor_alias_names(
         _suppressor_alias_nodes([tree])
     )
@@ -10637,6 +10863,7 @@ def _catcher_aliases(
         star_line=star_line,
         module_suppressor_events=module_suppressor_events,
         module_module_events=module_module_events,
+        builtins_rewritten=builtins_rewritten,
     )
     for statement in sorted(
         statements, key=lambda node: (node.lineno, node.col_offset)
@@ -10716,6 +10943,7 @@ def _catcher_aliases(
         module_module_events=module_module_events,
         local_suppressor_events=local_suppressor_events,
         local_module_events=local_module_events,
+        builtins_rewritten=builtins_rewritten,
     )
     for node in local_nodes:
         if isinstance(node, (ast.Import, ast.ImportFrom)):
@@ -10885,7 +11113,10 @@ def _sync_context_may_swallow(
 
     A sync context is safe only in two cases: a call to an unshadowed builtin
     `open`, or a known `suppress` or `raises` call whose arguments are known
-    non-catchers. A known call is a bare name bound to one of those suppressors
+    non-catchers. A visible store on `builtins` in any scope makes every bare
+    builtin name unknown, so `open` is no longer a known control and the
+    context is refused. A known call is a bare name bound to one of those
+    suppressors
     in effect at the call, or `contextlib`/`pytest` (or a tracked import alias)
     with the attribute spelled `suppress` or `raises`. Another base such as
     `holder.suppress`, a rebound bare name, an alias of either, a name reached
@@ -10929,7 +11160,9 @@ def _swallowed_asserts(
 
     A sync `with` is safe only in two cases: a call to an unshadowed builtin
     `open`, or a known `suppress` or `raises` call whose arguments are known
-    non-catchers. A bare name counts only when it is bound to a suppressor in
+    non-catchers. A visible store on `builtins` in any scope makes every bare
+    builtin name unknown, so `open` stops being a control and the context is
+    refused. A bare name counts only when it is bound to a suppressor in
     effect at the call, and an attribute only when its base resolves to
     `contextlib` or `pytest` (or a tracked import alias); `holder.suppress`, a
     rebound bare `suppress` and an alias of either are refused. A star import
@@ -15452,6 +15685,16 @@ def test_pin_tables_distinguish_their_cases():
         OWNER_STAR_AFTER_KNOWN_MODULE_ALIAS_ROWS_SOURCE,
         OWNER_GUARDED_IMPORT_REBOUND_FACTORY_ROWS_SOURCE,
         OWNER_FOREIGN_IMPORT_SUPPRESS_ROWS_SOURCE,
+        OWNER_BUILTINS_ATTR_LITERAL_ROWS_SOURCE,
+        OWNER_BUILTINS_ATTR_NAME_ROWS_SOURCE,
+        OWNER_BUILTINS_ATTR_TUPLE_ROWS_SOURCE,
+        OWNER_BUILTINS_ALIAS_ATTR_ROWS_SOURCE,
+        OWNER_BUILTINS_DICT_ITEM_ROWS_SOURCE,
+        OWNER_BUILTINS_VARS_ITEM_ROWS_SOURCE,
+        OWNER_BUILTINS_SETATTR_ROWS_SOURCE,
+        OWNER_BUILTINS_SETATTR_ALIAS_ROWS_SOURCE,
+        OWNER_BUILTINS_FROM_DICT_ROWS_SOURCE,
+        OWNER_BUILTINS_LOCAL_STORE_ROWS_SOURCE,
     ):
         swallowed_rows = pin_problems(
             VALID_SCALE_SOURCE,
@@ -15536,6 +15779,7 @@ def test_pin_tables_distinguish_their_cases():
     for source in (
         SWALLOWED_READ_TOTAL_SOURCE,
         SWALLOWED_READ_TOTAL_SUPPRESS_SOURCE,
+        SCALE_BUILTINS_STORE_TOTAL_SOURCE,
         SCALE_MODULE_ALIAS_SUPPRESS_TOTAL_SOURCE,
         SCALE_MODULE_ALIAS_LATE_CATCHER_TOTAL_SOURCE,
         SCALE_RENAMED_SUPPRESSOR_IMPORTED_CATCHER_TOTAL_SOURCE,
