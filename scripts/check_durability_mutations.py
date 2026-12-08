@@ -87,9 +87,14 @@ leaves a non-regular or symlinked exact-shape name alone, so a planted symlink
 reaches that refusal instead of being silently removed, and a hardlink planted
 after the sweep reaches it too. The stage is fsynced and ``fchmod``ed through its
 descriptor before it is closed and renamed, so the target's mode is in place
-before the rename, and the close runs once: a close error unlinks the stage and
-re-raises, never retrying, because a failed close may already have released the
-number for another open in this process to reuse.
+before the rename, and the close runs once. A close error unlinks the stage and
+re-raises without a second call, because a failed close may already have
+released the number for another open in this process to reuse. An interrupt is
+not a failed close: it can land on the call before the call runs, so a flag set
+before it would claim a close that never happened and leave the descriptor open.
+The cleanup probes the number with ``fstat`` instead, so the close in it runs
+only while the number is still open, and a close that returned or failed is
+never repeated.
 
 The restore is the default at a mutation site, not a consequence of the write
 returning. A ``KeyboardInterrupt`` delivered just after ``os.replace`` returns is
@@ -100,6 +105,16 @@ to recover them. Now only ``StageExistsError`` sets ``refused`` and skips the
 restore; every other exit, including an asynchronous one, restores, and the
 record is removed only after the restore or the refusal. If the restore itself
 cannot run, the record stays for the next run.
+
+The signal handler restores through that same writer, so its restore can be
+refused too. A refusal raised there used to escape the handler and surface at the
+next bytecode boundary, which inside the mutation write's own refusal scope read
+as the initial create's refusal: the restore was skipped and the record cleared
+while the target may still have held the mutated bytes. The handler now catches
+the refusal itself, prints that the restore was refused and the record stays, and
+exits 2. The refusal scope at the mutation site still covers the mutation create
+only, so a refusal raised by the ``finally`` restore propagates before
+``_clear_active`` and leaves the record for the next run.
 
 The writer refuses a target it must not rewrite. Before staging, it applies the
 rule ``_recover`` already applies to a recorded path: the target must be a
@@ -135,7 +150,7 @@ raw byte reads, because a truncated write can cut a multi-byte character and
 that prefix must still be recognised and restored rather than refused for not
 decoding.
 
-Eight limits follow. The sweep does not probe the pid in the name, so a second
+Nine limits follow. The sweep does not probe the pid in the name, so a second
 run in the same checkout can remove a sibling a live run is about to rename in.
 Two concurrent runs already share one record path, so concurrent runs in one
 checkout are unsupported, and when the sweep leaves a live sibling in place the
@@ -155,7 +170,12 @@ replace makes the target that link, with no byte reaching the outside file, and
 the restore then refuses the linked target. ``O_EXCL`` alone already refuses a
 name that exists, so ``O_NOFOLLOW`` is defence in depth and no node
 distinguishes it, because the exclusive create fails before a link at that name
-could be followed. And the fsync precedes the ``fchmod``, so a machine crash in
+could be followed. The ``fstat`` probe that decides whether an interrupted
+close still owns its number answers openness, not ownership: this single-threaded
+harness opens nothing between the interrupted close and the probe, so an open
+number is the stage's, but a thread that opened a descriptor in that window would
+have it closed instead, and no node makes that window. And the fsync precedes the
+``fchmod``, so a machine crash in
 that window can leave the replaced target at ``0600``; a ``SIGKILL`` does not,
 because the ``fchmod`` has already reached the file before the rename.
 
@@ -433,6 +453,25 @@ def _require_mutation_target(path: Path) -> int:
     return stat.S_IMODE(status.st_mode)
 
 
+def _descriptor_is_open(descriptor: int) -> bool:
+    """Return True while ``descriptor`` still names an open file here.
+
+    ``os.fstat`` on a number that was closed, or never opened, raises
+    ``EBADF``, which is the one signal that a close can no longer be retried
+    safely. Any other failure is treated as closed as well: the number may
+    already belong to another open, so closing it again could close a
+    descriptor this process still needs. The probe answers whether the number
+    is open, not who owns it; the cleanup that calls it opens nothing between
+    the interrupted close and the probe, so in this single-threaded harness an
+    open number is still the stage's own.
+    """
+    try:
+        os.fstat(descriptor)
+    except OSError:
+        return False
+    return True
+
+
 def _fill_stage(stage: Path, descriptor: int, data: bytes) -> None:
     """Write every byte of ``data`` into ``descriptor``.
 
@@ -477,13 +516,15 @@ def _write_atomic(path: Path, data: bytes) -> None:
 
     The close runs once, inside the guarded block, and a failure from it unlinks
     the stage before the error is re-raised: a close error used to escape every
-    handler and leave one stage file beside the target. It is never retried. A
-    failed ``close()`` may already have released the descriptor number, so a
-    second call can close a descriptor another open in this process has since
-    reused; the one call is the only safe count. A flag records that the close
-    was attempted, so an error from the fill, the fsync or the ``fchmod`` still
-    closes this process's own descriptor once, while an error from the close
-    itself does not close anything again.
+    handler and leave one stage file beside the target. A failed ``close()`` is
+    never retried, because it may already have released the descriptor number,
+    so a second call can close a descriptor another open in this process has
+    since reused. An interrupt is not a failed close: it can land on the call
+    without the call running, so a flag set before the call would claim a close
+    that never happened. The cleanup probes the number with ``fstat`` instead,
+    closes the descriptor once only while it is still open, and never repeats a
+    close that returned or failed. An error from the fill, the fsync or the
+    ``fchmod`` leaves the number open and is closed the same way.
     """
     mode = _require_mutation_target(path)
     stage = path.with_name(_stage_name(path))
@@ -498,20 +539,28 @@ def _write_atomic(path: Path, data: bytes) -> None:
             f"the stage path {stage} already exists, so a file or link is "
             "already there; inspect it by hand instead of overwriting it"
         ) from error
-    close_attempted = False
+    close_failed = False
     try:
         _fill_stage(stage, descriptor, data)
         os.fsync(descriptor)
         os.fchmod(descriptor, mode)
-        close_attempted = True
-        os.close(descriptor)
+        try:
+            os.close(descriptor)
+        except OSError:
+            # The call ran and failed. A failed close may already have
+            # released the number, so this is the only attempt: a retry could
+            # close a descriptor another open in this process has since reused.
+            close_failed = True
+            raise
     except BaseException:
         # The stage goes first, so no exit from this block leaves the sibling
-        # behind. The close is attempted here only when it was never reached:
-        # after a failed close the number may already be free for another open,
-        # so a retry could close a descriptor this process still needs.
+        # behind. An interrupt can land on the close itself, before the call
+        # runs, so a flag set before the call would claim a close that never
+        # happened and the descriptor would stay open. The probe answers what
+        # that flag cannot, so the close runs here only when the number is
+        # still open, and a close that returned or failed is never repeated.
         stage.unlink(missing_ok=True)
-        if not close_attempted:
+        if not close_failed and _descriptor_is_open(descriptor):
             try:
                 os.close(descriptor)
             except OSError:
@@ -743,11 +792,27 @@ def _restore_active() -> Path | None:
 
 
 def _on_sigterm(signum: int, frame: object) -> None:
-    path = _restore_active()
-    if path is None:
+    path, record = _ACTIVE_PATH, _ACTIVE_RECORD
+    try:
+        restored = _restore_active()
+    except StageExistsError as error:
+        # The handler restores through the same writer as a mutation site, so
+        # a plant at the stage name can refuse its restore too. Left to escape,
+        # that refusal surfaces at the next bytecode boundary, which inside the
+        # mutation write's own refusal scope reads as the initial create's
+        # refusal: the restore is skipped and the record cleared while the
+        # target may still hold the mutated bytes. The refusal stops here, the
+        # record stays for the next run, and the exit code is still 2.
+        print(
+            f"warning: the restore of {path} was refused, so the target may "
+            f"still hold the mutated bytes and the record {record} stays for "
+            f"the next run; {error}"
+        )
+        raise SystemExit(2) from None
+    if restored is None:
         print("FAIL: terminated with no active mutation")
     else:
-        print(f"FAIL: terminated during a mutation; restored {path} byte for byte")
+        print(f"FAIL: terminated during a mutation; restored {restored} byte for byte")
     raise SystemExit(2)
 
 
@@ -1092,11 +1157,14 @@ def _mutate(
             try:
                 _write_atomic(path, original)
             except HarnessError as error:
-                # A plant at the restore stage, or a target swapped for a link
-                # after the write, leaves the target holding bytes this run did
-                # not put back, so the failure line has to say so instead of
-                # claiming the entry is untouched. The record stays, because
-                # the next run restores from it.
+                # This includes the stage create's own refusal: a plant at the
+                # restore stage raises it here, and the refusal scope at the
+                # mutation site covers the mutation create only, so it never
+                # turns this one into a skipped restore. The raise leaves the
+                # finally before ``_clear_active``, so the record stays for the
+                # next run, which restores from it. The failure line has to say
+                # the target may still be mutated instead of claiming the entry
+                # is untouched.
                 raise HarnessError(
                     f"{label}: the restore of {relative} was refused, so the "
                     "target may still hold the mutated bytes and the record "
