@@ -85,16 +85,19 @@ referent must be a regular file as well, so a link to a FIFO or a dangling link
 is refused by name instead of blocking on the referent read. The mutation
 sources, the pre-flight resolution of the assertion file and the post-write
 drift read of it all go through it, so the assertion file is guarded exactly as
-the sources are, and the writer's own post-write comparisons do too. A symlink
-to a regular file passes those checks and keeps the writer guard's later
-refusal, which runs before anything is staged. The recovery path alone keeps
+the sources are, and the writer's own post-write comparisons do too. Those
+writer comparisons are defence in depth and no node pins them: no fixture
+plants a FIFO or invalid UTF-8 between the write and the comparison, so only
+the sources and the two assertion-file reads are pinned. A symlink to a
+regular file passes those checks and keeps the writer guard's later refusal,
+which runs before anything is staged. The recovery path alone keeps
 raw byte reads, because a truncated write can cut a multi-byte character and
 that prefix must still be recognised and restored rather than refused for not
 decoding.
 
 Four limits follow. The sweep does not probe the pid in the name, so a second
-run in the same checkout can remove a sibling a live run is about to rename in,
-and two concurrent runs already share one record path, so concurrent runs in one
+run in the same checkout can remove a sibling a live run is about to rename in.
+Two concurrent runs already share one record path, so concurrent runs in one
 checkout are unsupported. The target check and the rename are separate steps,
 so the linked-target guarantee is narrowed rather than absolute: a target
 swapped to a symlink, or linked again, after the check and before the
@@ -138,18 +141,27 @@ expectation both leave the last page's expected count at zero in this fixture,
 so no assertion separates them, and only their reported line numbers differ,
 because the collapsed expectation block shifts that line. A run resolves every
 mutation's expected line from the mutated text held in memory before the loop,
-before any target is written and before the baseline, and refuses two mutations
-that resolve to one expected line, because one assertion cannot prove two
-separate bites: it names both labels and the line, then exits 2, so the
+before the loop writes any target and before the baseline, and refuses two
+mutations that resolve to one expected line, because one assertion cannot prove
+two separate bites: it names both labels and the line, then exits 2, so the
 collision is refused before any mutation runs and no earlier result can hide it.
 That resolved line is authoritative for the bite: after the mutated text is
 written, the harness recomputes the line from the written file through the same
 guarded reader and refuses with a ``FAIL:`` and exit 2 when it differs from the
 pre-flight value, before the mutated test is run, so a test file edited between
 the pre-flight check and the bite cannot move the line the bite is judged
-against. A refusal at either read of the assertion file leaves the run in the
-same state as any other post-write failure: the mutated source is restored byte
-for byte, and no stage sibling or record is left behind.
+against. A refusal at the drift read leaves the run in the same state as any
+other post-write failure: the harness writes the original bytes back, leaving no
+stage sibling, and then attempts to remove the record. When that restore write
+succeeds, the removal is attempted: a failed unlink warns and can leave the
+record in place for a person to inspect, and a failed sync of the record's
+directory prints the same warning after the record is already gone. When the
+restore write itself fails, the removal is skipped and the record stays for the
+next run's recovery, and the restore failure line replaces the drift message.
+The pre-flight read is not part of a mutation: it refuses before this run starts
+a new mutation or creates a new record, so there is nothing new to restore and
+nothing new to remove, though the startup recovery that runs first may already
+have restored a previous mutation.
 The test's own fixture cases pin the staging error branches.
 """
 
