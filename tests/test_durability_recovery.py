@@ -19,7 +19,9 @@ refusal reaching exit 2 through ``main`` before the baseline, an unmapped
 expected-line resolver refusing a colliding table before any target is written,
 the same collision stopping ``main`` before the baseline, the pre-flight line
 staying authoritative when the baseline edits the expectation file, a FIFO
-target refused by the type check instead of a blocking read, a non-UTF8 target
+target refused by the type check instead of a blocking read, a symlink to a FIFO
+refused as the assertion file or as a mutation source at the referent check
+before the baseline, a non-UTF8 target
 refused by name instead of a traceback, a FIFO assertion file refused by the
 same guarded reader before the baseline, an invalid-UTF8 assertion file refused
 at the drift read with the mutated target restored, a real one-entry
@@ -99,6 +101,7 @@ import stat
 import subprocess
 import sys
 import textwrap
+import time
 import types
 from pathlib import Path
 
@@ -1368,6 +1371,131 @@ def test_a_fifo_assertion_file_is_refused_before_the_read_can_block(tmp_path):
     )
     assert stat.S_ISFIFO((root / "fake_test.py").stat().st_mode)
     assert (root / "fake.txt").read_bytes() == ORIGINAL
+    assert list(scratch.iterdir()) == []
+
+
+LINK_FIFO_CASES = ("assertion-file", "source-target")
+# The child opens the link's referent, which blocks when that referent is a
+# FIFO. The timeout only turns that block into a failing node instead of a hung
+# suite, and the elapsed bound below is what proves the refusal is prompt.
+LINK_FIFO_TIMEOUT_SECONDS = 20
+LINK_FIFO_PROMPT_SECONDS = 10
+
+
+@POSIX_ONLY
+@pytest.mark.parametrize("case", LINK_FIFO_CASES)
+def test_a_symlink_to_a_fifo_is_refused_before_the_read_can_block(case, tmp_path):
+    """Pin the referent check of the shared reader with a link to a FIFO.
+
+    A symlink passes the ``lstat`` type check, but the bytes are read through
+    the link, so a link whose referent is a FIFO still blocked the run forever.
+    The reader follows the link with ``stat`` and refuses a referent that is not
+    a regular file, naming the target. This node runs ``main`` in a child:
+    without that referent check the child blocks on the open and the subprocess
+    timeout fails this node instead of hanging the suite, and with it the child
+    prints a FAIL line and exits 2 well inside the timeout. The assertion file
+    reaches the reader at pre-flight and a mutation source reaches it from
+    ``_mutated_bytes``, so both entry points are pinned. The link and the FIFO
+    stay exactly as they were, no stage sibling appears and the scratch
+    directory stays empty, so the refusal lands before the cache directory and
+    the baseline.
+    """
+    module = _load_harness()
+    root = tmp_path / "repo"
+    scratch = tmp_path / "scratch"
+    root.mkdir()
+    scratch.mkdir()
+    pipe = root / "pipe"
+    os.mkfifo(pipe)
+    (root / "fake.txt").write_bytes(ORIGINAL)
+    test_file = root / "fake_test.py"
+    test_file.write_text("assert fake_value == 1\n", encoding="utf-8")
+    (root / "scripts").mkdir()
+    target_name = "fake_test.py" if case == "assertion-file" else "fake.txt"
+    link = root / target_name
+    # Replace the stand-in with a link to the FIFO, so the referent, not the
+    # link itself, is what the reader must refuse to open.
+    link.unlink()
+    link.symlink_to("pipe")
+    script = tmp_path / "fifo_link_child.py"
+    script.write_text(
+        textwrap.dedent(
+            f"""\
+            import importlib.util
+            import sys
+            import tempfile
+            from pathlib import Path
+
+            HARNESS = {str(DURABILITY)!r}
+            ROOT = {str(root)!r}
+            SCRATCH = {str(scratch)!r}
+
+            spec = importlib.util.spec_from_file_location(
+                "durability_fifo_link", HARNESS
+            )
+            assert spec is not None and spec.loader is not None
+            harness = importlib.util.module_from_spec(spec)
+            sys.modules["durability_fifo_link"] = harness
+            spec.loader.exec_module(harness)
+            harness.REPO_ROOT = Path(ROOT)
+            harness.TEST = Path("fake_test.py")
+            harness.MUTATIONS = (
+                (
+                    "test: the fake line changes",
+                    Path("fake.txt"),
+                    0,
+                    "alpha\\nbeta",
+                    "ALPHA\\ngamma",
+                    "assert fake_value == 1",
+                ),
+            )
+            tempfile.tempdir = SCRATCH
+            raise SystemExit(harness.main([]))
+            """
+        ),
+        encoding="utf-8",
+    )
+    environment = os.environ | {
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "PYTHONPYCACHEPREFIX": str(scratch / "pycache"),
+    }
+    environment.pop("DURABILITY_MUTATION_KILL_AFTER_WRITE", None)
+
+    started = time.monotonic()
+    result = subprocess.run(
+        [sys.executable, str(script)],
+        capture_output=True,
+        text=True,
+        timeout=LINK_FIFO_TIMEOUT_SECONDS,
+        env=environment,
+        check=False,
+    )
+    elapsed = time.monotonic() - started
+
+    output = result.stdout + result.stderr
+    assert result.returncode == 2, output
+    assert "FAIL: " in output
+    role = "assertion file" if case == "assertion-file" else "mutation target"
+    assert (
+        f"the {role} {target_name} resolves to a FIFO and is not a regular file"
+        in output
+    )
+    assert "inspect it by hand" in output
+    assert elapsed < LINK_FIFO_PROMPT_SECONDS, (
+        f"the refusal took {elapsed:.1f}s; it should be prompt"
+    )
+    # The link and its referent are untouched: the link still points at the
+    # FIFO and the FIFO is still a FIFO.
+    assert link.is_symlink()
+    assert os.readlink(link) == "pipe"
+    assert stat.S_ISFIFO(pipe.stat().st_mode)
+    if case == "assertion-file":
+        assert (root / "fake.txt").read_bytes() == ORIGINAL
+    else:
+        assert test_file.read_bytes() == b"assert fake_value == 1\n"
+    assert [
+        path for path in root.iterdir() if path.name.endswith(module.STAGE_SUFFIX)
+    ] == []
     assert list(scratch.iterdir()) == []
 
 

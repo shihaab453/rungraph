@@ -80,14 +80,17 @@ Every read that interprets a target as text shares one guarded reader. It
 checks the target's type first, so a target that is neither a regular file nor
 a symlink, a FIFO for example, is refused by name instead of blocking the read,
 and it refuses a target that does not decode as UTF-8 by name instead of
-letting the decode escape as a traceback. The mutation sources, the pre-flight
-resolution of the assertion file and the post-write drift read of it all go
-through it, so the assertion file is guarded exactly as the sources are, and
-the writer's own post-write comparisons do too. A symlink passes that check and
-keeps the writer guard's later refusal, which runs before anything is staged.
-The recovery path alone keeps raw byte reads, because a truncated write can cut
-a multi-byte character and that prefix must still be recognised and restored
-rather than refused for not decoding.
+letting the decode escape as a traceback. A symlink is followed, and its
+referent must be a regular file as well, so a link to a FIFO or a dangling link
+is refused by name instead of blocking on the referent read. The mutation
+sources, the pre-flight resolution of the assertion file and the post-write
+drift read of it all go through it, so the assertion file is guarded exactly as
+the sources are, and the writer's own post-write comparisons do too. A symlink
+to a regular file passes those checks and keeps the writer guard's later
+refusal, which runs before anything is staged. The recovery path alone keeps
+raw byte reads, because a truncated write can cut a multi-byte character and
+that prefix must still be recognised and restored rather than refused for not
+decoding.
 
 Four limits follow. The sweep does not probe the pid in the name, so a second
 run in the same checkout can remove a sibling a live run is about to rename in,
@@ -679,6 +682,20 @@ def _sweep_stage_temporaries() -> None:
                 print(f"removed stale stage temporary {entry}")
 
 
+def _kind_label(status: os.stat_result) -> str:
+    """Return a short name for a target's file type, for a refusal message."""
+    for predicate, name in (
+        (stat.S_ISFIFO, "a FIFO"),
+        (stat.S_ISDIR, "a directory"),
+        (stat.S_ISCHR, "a character device"),
+        (stat.S_ISBLK, "a block device"),
+        (stat.S_ISSOCK, "a socket"),
+    ):
+        if predicate(status.st_mode):
+            return name
+    return "a special file"
+
+
 def _read_target_text(
     path: Path,
     relative: Path,
@@ -692,12 +709,15 @@ def _read_target_text(
     post-write drift read of it, and the writer's own post-write comparisons.
     The path is ``lstat``ed before it is opened, so a target that is neither a
     regular file nor a symlink, such as a FIFO, is refused by name instead of
-    blocking the read. The bytes are then read once and decoded as UTF-8, and a
-    target that does not decode is refused by name instead of escaping as a
-    ``UnicodeDecodeError`` traceback. The decoded text encodes back to the same
-    bytes, so a caller that needs the original bytes, such as the recovery
-    record, gets them exactly. A symlink passes the type check and keeps the
-    writer guard's later refusal, which runs before anything is staged.
+    blocking the read. A symlink is then followed with ``stat`` and its referent
+    must be a regular file too, so a link to a FIFO or a dangling link is
+    refused by name instead of blocking on the referent read. The bytes are then
+    read once and decoded as UTF-8, and a target that does not decode is refused
+    by name instead of escaping as a ``UnicodeDecodeError`` traceback. The
+    decoded text encodes back to the same bytes, so a caller that needs the
+    original bytes, such as the recovery record, gets them exactly. A symlink to
+    a regular file passes both checks and keeps the writer guard's later
+    refusal, which runs before anything is staged.
 
     The recovery path keeps its own raw byte reads. Its restore recognises a
     truncated prefix of the mutated bytes, and a cut through a multi-byte
@@ -716,6 +736,20 @@ def _read_target_text(
             f"{prefix}the {role} {relative} is neither a regular file nor a "
             "symlink, so reading it could block or never end; inspect it by hand"
         )
+    if stat.S_ISLNK(status.st_mode):
+        try:
+            referent = path.stat()
+        except OSError as error:
+            raise HarnessError(
+                f"{prefix}the {role} {relative} cannot be resolved through its "
+                f"link: {error}; inspect it by hand"
+            ) from error
+        if not stat.S_ISREG(referent.st_mode):
+            raise HarnessError(
+                f"{prefix}the {role} {relative} resolves to "
+                f"{_kind_label(referent)} and is not a regular file; "
+                "inspect it by hand"
+            )
     original = path.read_bytes()
     try:
         return original.decode("utf-8")
