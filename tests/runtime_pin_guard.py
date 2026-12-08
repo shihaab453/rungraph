@@ -556,6 +556,13 @@ def _thread_start_wrapper(state: _PhaseState):
 
     def wrapper(thread, *args, **kwargs):
         global _TAMPER_TOTAL
+        with _LOCK:
+            existing_owner = _THREAD_OWNERS.get(thread)
+            existing_phase = _THREAD_PHASE.get(thread)
+        if existing_owner is not None or existing_phase is not None:
+            # The thread already ran or is pending. A retry will raise and must
+            # not change its binding or purge evidence it already produced.
+            return _ORIGINAL_THREAD_START(thread, *args, **kwargs)
         starter = threading.current_thread()
         previous = state.previous_thread
         if starter is threading.main_thread():
@@ -587,8 +594,12 @@ def _thread_start_wrapper(state: _PhaseState):
                     _UNOWNED_THREADS.add(thread)
                 else:
                     _UNOWNED_THREADS.discard(thread)
+                dropped = 0
                 for key, events in list(_EVENTS.items()):
-                    kept = [event for event in events if event.thread is not thread]
+                    kept = [
+                        event for event in events if event.thread is not thread
+                    ]
+                    dropped += len(events) - len(kept)
                     if len(kept) != len(events):
                         if kept:
                             _EVENTS[key] = kept
@@ -599,12 +610,17 @@ def _thread_start_wrapper(state: _PhaseState):
                         entry for entry in tampers if entry[0] is not thread
                     ]
                     removed = len(tampers) - len(kept_tampers)
+                    dropped += removed
                     if removed:
                         _TAMPER_TOTAL -= removed
                         if kept_tampers:
                             _TAMPER[key] = kept_tampers
                         else:
                             _TAMPER.pop(key, None)
+                if dropped and state.nodeid is not None:
+                    _UNPROVEN.setdefault(state.nodeid, []).append(
+                        "event from a thread whose start failed"
+                    )
             raise
 
     return wrapper

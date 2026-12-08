@@ -49,9 +49,12 @@ change (git status: M tests/conftest.py). Arm b is clean. diff -ru
 --exclude=.git shows only that block; .git differs per worktree by
 design. Both arms deselect tests/test_runtime_pin_guard.py. Pairs
 alternate: pair 1 untraced then traced, pair 2 traced then untraced,
-and so on. This record was added to the b5c7e3dd commit after the runs,
-so the branch head differs from the measured commit by this docstring
-only.
+and so on. Suite and scale rows were measured at b5c7e3dd; the
+decomposition row was re-measured at 3fc30f7e after the start-failure
+purge. The record and its meta-test were added after those runs, and the
+qualification counts were refreshed to 8,401 collected and 8,165
+selected. The branch head differs from the measured commits by this
+record, its meta-test, the purge refinement and the refreshed counts.
 
 Commands, run from the arm root with the Python 3.14 venv interpreter:
 - decomposition: -m pytest -q -p no:cacheprovider
@@ -93,11 +96,10 @@ suite 7927 passed / 170 skipped / 236 deselected, scale 5/0. No pair voided.
 Share M/S: wall 13.53%, CPU 13.99%. Derived ceiling
 2/share: wall 14.78%, CPU 14.29%, beside the retained 13%.
 The module medians -1.15% wall and -0.91% CPU are under both.
-Addendum: the suite and scale rows were measured at b5c7e3dd. The
-decomposition row was re-measured at 3fc30f7e after the start-failure
-purge. That changed path is a start-failure branch outside the traced hot
-loop. This record was amended into 3fc30f7e after the runs, so the branch
-head differs by this addendum and the record meta-test only.
+Addendum: the changed path in the purge refinement is a start-failure
+branch outside the traced hot loop; no new timing run was made for it.
+The suite and scale rows above were measured at b5c7e3dd, and the
+decomposition row at 3fc30f7e.
 Ordering note: the earlier recorded table ran untraced first in every
 pair. The direction of that confound is not established, so the
 alternating schedule is the required method.
@@ -775,6 +777,101 @@ def test_swallow_inside_a_failed_start_is_purged(tmp_path):
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert "L9 runtime pin guard: swallowed AssertionError" not in proc.stdout
     assert "swallowed AssertionError: 0" in proc.stdout
+    assert "unproven:" in proc.stdout
+    assert "unproven: 0" not in proc.stdout
+
+
+SAME_NODE_SWALLOW_SOURCE = SWALLOW + '''
+def _worker():
+    _swallow("same-node")
+
+
+def test_swallow_then_retry():
+    thread = threading.Thread(target=_worker)
+    thread.start()
+    thread.join()
+    with pytest.raises(RuntimeError):
+        thread.start()
+    assert True
+'''
+
+
+def test_same_node_swallow_survives_a_failed_retry(tmp_path):
+    pin = ["test_plant.py::test_swallow_then_retry"]
+    proc = _run_tree(tmp_path, pin, SAME_NODE_SWALLOW_SOURCE)
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert "swallowed AssertionError: 1" in proc.stdout
+
+
+SAME_NODE_TAMPER_SOURCE = '''
+def _worker():
+    sys.settrace(None)
+
+
+def test_tamper_then_retry():
+    thread = threading.Thread(target=_worker)
+    thread.start()
+    thread.join()
+    with pytest.raises(RuntimeError):
+        thread.start()
+    assert True
+'''
+
+
+def test_same_node_tamper_survives_a_failed_retry(tmp_path):
+    pin = ["test_plant.py::test_tamper_then_retry"]
+    proc = _run_tree(tmp_path, pin, SAME_NODE_TAMPER_SOURCE)
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert "tamper: 1" in proc.stdout
+    assert "trace integrity: tampered" in proc.stdout
+
+
+COLLISION_SOURCE = SWALLOW + '''
+gate = threading.Event()
+done = threading.Event()
+old = None
+
+
+class BlockingStarted(threading.Event):
+    def is_set(self):
+        gate.set()
+        done.wait(5)
+        return super().is_set()
+
+
+def _old_worker():
+    gate.wait(5)
+    _swallow("collision")
+    done.set()
+
+
+def test_start_old():
+    global old
+    old = threading.Thread(target=_old_worker)
+    old.start()
+
+
+def test_failed_unowned_start():
+    new = threading.Thread(target=lambda: None)
+    blocking = BlockingStarted()
+    blocking.set()
+    new._started = blocking
+    with pytest.raises(RuntimeError):
+        new.start()
+    old.join(5)
+    assert True
+'''
+
+
+def test_collision_during_a_failed_unowned_start_is_unproven(tmp_path):
+    pin = [
+        "test_plant.py::test_start_old",
+        "test_plant.py::test_failed_unowned_start",
+    ]
+    proc = _run_tree(tmp_path, pin, COLLISION_SOURCE)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "swallowed AssertionError: 0" in proc.stdout
+    assert "tamper: 0" in proc.stdout
     assert "unproven:" in proc.stdout
     assert "unproven: 0" not in proc.stdout
 
@@ -1702,3 +1799,14 @@ def test_measurement_record_matches_its_runs():
     assert pair_medians[("decomposition", "CPU")] < 13.0
     assert pair_medians[("decomposition", "wall")] < ceiling_wall
     assert pair_medians[("decomposition", "CPU")] < ceiling_cpu
+    prose = re.search(
+        r"The module medians ([+-]?\d+\.\d+)% wall and "
+        r"([+-]?\d+\.\d+)% CPU are under both\.",
+        text,
+    )
+    assert prose is not None
+    prose_wall, prose_cpu = (float(value) for value in prose.groups())
+    assert abs(prose_wall - pair_medians[("decomposition", "wall")]) <= 0.05
+    assert abs(prose_cpu - pair_medians[("decomposition", "CPU")]) <= 0.05
+    assert prose_wall < 13.0 and prose_wall < ceiling_wall
+    assert prose_cpu < 13.0 and prose_cpu < ceiling_cpu
