@@ -58,28 +58,29 @@ record itself is never checked for a single link; the mutation target and every
 recorded entry are, and the linked-target and refused-entry nodes pin those link
 terms.
 
-Four limits remain. The handler node reads ``signal.getsignal`` after ``main``
-returns, so no node shows that the install precedes the first ``_recover`` call
-or the baseline, only that it happened before ``main`` returned. The active node
-stubs ``_run``, so no node shows that ``_mutate`` arms ``_ACTIVE_PATH`` and
-``_ACTIVE_ORIGINAL`` before ``_write_atomic`` rather than after it: moving the
-arm after the staged write leaves a window where a ``SIGTERM`` finds no active
-mutation, and every node stays green. And the no-record node's read-only barrier
-falls away for a run as root, and a same-inode, same-byte rewrite is not always
-visible: the inode check catches a replacement, the mode check catches a rewrite
-that had to lift the read-only mode and left it widened, and the mtime check
-catches it only where the filesystem moves the timestamp, which two writes
-inside one clock tick do not. The clear-only node pins the inode and mtime of
-its own target around the call, so a same-byte staged replacement of a target
-that already holds the original fails there even though the bytes and the mode
-are unchanged. The record and entry nodes pin the distinct message of their own
-guard, not that the term alone refuses: because the patch
-stays active for the whole call, deleting either term still leaves the next
-``st_uid`` guard to refuse the same run, so only the message changes. Only the
-write node has no next guard behind it, so deleting its term changes the
-outcome and fails that node. The drift node compares the recomputed line with
-the pre-flight line, so an edit that leaves the expected assertion on the same
-line is not refused by it.
+Five limits remain. First, the handler node reads ``signal.getsignal`` after
+``main`` returns, so no node shows that the install precedes the first
+``_recover`` call or the baseline, only that it happened before ``main``
+returned. Second, the active node stubs ``_run``, so no node shows that
+``_mutate`` arms ``_ACTIVE_PATH`` and ``_ACTIVE_ORIGINAL`` before
+``_write_atomic`` rather than after it: moving the arm after the staged write
+leaves a window where a ``SIGTERM`` finds no active mutation, and every node
+stays green. Third, the no-record node's read-only barrier falls away for a run
+as root, and a same-inode, same-byte rewrite is not always visible: the inode
+check catches a replacement, the mode check catches a rewrite that had to lift
+the read-only mode and left it widened, and the mtime check catches it only
+where the filesystem moves the timestamp, which two writes inside one clock
+tick do not. The clear-only node pins the inode and mtime of its own target
+around the call, so a same-byte staged replacement of a target that already
+holds the original fails there even though the bytes and the mode are
+unchanged. Fourth, the record and entry nodes pin the distinct message of their
+own guard, not that the term alone refuses: because the patch stays active for
+the whole call, deleting either term still leaves the next ``st_uid`` guard to
+refuse the same run, so only the message changes. Only the write node has no
+next guard behind it, so deleting its term changes the outcome and fails that
+node. Fifth, the drift node compares the recomputed line with the pre-flight
+line, so an edit that leaves the expected assertion on the same line is not
+refused by it.
 
 This module loads the harness by path, the way the docs-contract check loads the
 counts tool, and points its ``REPO_ROOT`` and temp directory at each test's
@@ -994,12 +995,13 @@ def test_an_oserror_after_the_restore_stops_the_startup(
 def test_the_expected_lines_resolver_refuses_a_collision(tmp_path, monkeypatch):
     """Pin the resolver that refuses two mutations on one expected line.
 
-    The collision check used to live inside the loop, so it could only fire
-    after an earlier mutation had already run, and a bite before it returned
-    first and hid the pair. The resolver builds every mutated text in memory
-    and refuses the pair before any target is written; deleting that refusal
-    returns a one-entry map here instead of raising, because both labels share
-    one line and the second overwrites the first.
+    The collision check used to live inside the loop, so it could only run
+    after the earlier mutation had already executed: a survivor or a
+    wrong-reason failure returned before a later collision was seen, and only a
+    successful bite continued the loop. The resolver builds every mutated text
+    in memory and refuses the pair before any target is written; deleting that
+    refusal returns a one-entry map here instead of raising, because both
+    labels share one line and the second overwrites the first.
     """
     module = _load_harness()
     root, scratch = _isolate(module, tmp_path, monkeypatch)

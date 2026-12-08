@@ -85,9 +85,12 @@ referent must be a regular file as well, so a link to a FIFO or a dangling link
 is refused by name instead of blocking on the referent read. The mutation
 sources, the pre-flight resolution of the assertion file and the post-write
 drift read of it all go through it, so the assertion file is guarded exactly as
-the sources are, and the writer's own post-write comparisons do too. A symlink
-to a regular file passes those checks and keeps the writer guard's later
-refusal, which runs before anything is staged. The recovery path alone keeps
+the sources are, and the writer's own post-write comparisons do too. Those
+writer comparisons are defence in depth and no node pins them: no fixture
+plants a FIFO or invalid UTF-8 between the write and the comparison, so only
+the sources and the two assertion-file reads are pinned. A symlink to a
+regular file passes those checks and keeps the writer guard's later refusal,
+which runs before anything is staged. The recovery path alone keeps
 raw byte reads, because a truncated write can cut a multi-byte character and
 that prefix must still be recognised and restored rather than refused for not
 decoding.
@@ -147,9 +150,11 @@ written, the harness recomputes the line from the written file through the same
 guarded reader and refuses with a ``FAIL:`` and exit 2 when it differs from the
 pre-flight value, before the mutated test is run, so a test file edited between
 the pre-flight check and the bite cannot move the line the bite is judged
-against. A refusal at either read of the assertion file leaves the run in the
-same state as any other post-write failure: the mutated source is restored byte
-for byte, and no stage sibling or record is left behind.
+against. A refusal at the drift read leaves the run in the same state as any
+other post-write failure: the mutated source is restored byte for byte, and no
+stage sibling or record is left behind. The pre-flight read is not post-write:
+it refuses before any target is written and before this run creates a record,
+so there is nothing to restore and nothing to remove.
 The test's own fixture cases pin the staging error branches.
 """
 
