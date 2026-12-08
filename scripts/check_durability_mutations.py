@@ -147,19 +147,24 @@ before the loop writes any target and before the baseline, and refuses two
 mutations that resolve to one expected line, because one assertion cannot prove
 two separate bites: it names both labels and the line, then exits 2, so the
 collision is refused before any mutation runs and no earlier result can hide it.
-That resolved line is authoritative for the bite: after the mutated text is
-written, the harness recomputes the line from the written file through the same
-guarded reader and refuses with a ``FAIL:`` and exit 2 when it differs from the
-pre-flight value, before the mutated test is run, so a test file edited between
-the pre-flight check and the bite cannot move the line the bite is judged
-against. A refusal at the drift read leaves the run in the same state as any
-other post-write failure: the harness writes the original bytes back, leaving no
-stage sibling, and then attempts to remove the record. When that restore write
-succeeds, the removal is attempted: a failed unlink warns and can leave the
-record in place for a person to inspect, and a failed sync of the record's
-directory prints the same warning after the record is already gone. When the
-restore write itself fails, the removal is skipped and the record stays for the
-next run's recovery, and the restore failure line replaces the drift message.
+The run also refuses two mutations that name the same expected assertion text,
+even when their texts would put it on different lines, because a reordered
+table can give one assertion to two rows and the line check alone would pass
+it: it names both labels and the shared text, then exits 2 before the baseline
+or any write. That resolved line is authoritative for the bite: after the
+mutated text is written, the harness recomputes the line from the written file
+through the same guarded reader and refuses with a ``FAIL:`` and exit 2 when it
+differs from the pre-flight value, before the mutated test is run, so a test
+file edited between the pre-flight check and the bite cannot move the line the
+bite is judged against. A refusal at the drift read leaves the run in the same
+state as any other post-write failure: the harness writes the original bytes
+back, leaving no stage sibling, and then attempts to remove the record. When
+that restore write succeeds, the removal is attempted: a failed unlink warns
+and can leave the record in place for a person to inspect, and a failed sync
+of the record's directory prints the same warning after the record is already
+gone. When the restore write itself fails, the removal is skipped and the
+record stays for the next run's recovery, and the restore failure line
+replaces the drift message.
 The pre-flight read is not part of a mutation: it refuses before this run starts
 a new mutation or creates a new record, so there is nothing new to restore and
 nothing new to remove, though the startup recovery that runs first may already
@@ -835,10 +840,15 @@ def _resolve_expected_lines(mutations) -> dict[int, str]:
     file that does not decode is refused with a ``FAIL:`` line and exit 2 before
     the baseline. Two mutations that resolve to one line are refused here, before
     the baseline and before any write, so no mutation runs before the collision
-    is refused and no earlier result can hide it.
+    is refused and no earlier result can hide it. Two mutations that name the
+    same expected assertion text are refused the same way, even when the
+    assertion would sit on different lines in their separate texts: one
+    assertion cannot prove two separate bites, and a reordered table can put the
+    same text on two different lines, which the line check alone would pass.
     """
     test_text = _read_target_text(REPO_ROOT / TEST, TEST, role="assertion file")
     resolved: dict[int, str] = {}
+    named: dict[str, str] = {}
     for mutation in mutations:
         label, relative, _, _, _, expected = mutation
         _, written = _mutated_bytes(mutation)
@@ -851,7 +861,15 @@ def _resolve_expected_lines(mutations) -> dict[int, str]:
                 f"{TEST.as_posix()}:{line}; two mutations must not "
                 "share one expected line"
             )
+        shared = named.get(expected.strip())
+        if shared is not None:
+            raise HarnessError(
+                f"{label} and {shared} both name the expected assertion "
+                f"{expected.strip()!r}; two mutations must not share one "
+                "expected assertion"
+            )
         resolved[line] = label
+        named[expected.strip()] = label
     return resolved
 
 
