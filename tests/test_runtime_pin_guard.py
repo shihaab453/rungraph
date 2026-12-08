@@ -1,0 +1,665 @@
+"""Red and green tests for the runtime swallowed-pin guard.
+
+Each test that plants a node writes a throwaway tree under ``tmp_path`` and
+runs a child pytest through ``sys.executable``. The child imports
+``runtime_pin_guard`` from this checkout's ``tests`` directory, points its trace
+root at the throwaway tree and registers it from a generated conftest. The
+green arm of a pair removes that conftest.
+
+The live registry has no exemptions, so the exemption and stale paths run only
+here, on planted nodes.
+"""
+
+from __future__ import annotations
+
+import ast
+import os
+import subprocess
+import sys
+import textwrap
+from pathlib import Path
+
+import pytest
+
+REPO = Path(__file__).resolve().parents[1]
+TESTS = REPO / "tests"
+DECOMPOSITION = TESTS / "test_full_set_decomposition.py"
+SCALE_MEMORY = TESTS / "test_scale_memory.py"
+FOCUSED = "tests/test_repo_hygiene.py::test_pin_tables_distinguish_their_cases"
+
+if str(TESTS) not in sys.path:
+    sys.path.insert(0, str(TESTS))
+
+import runtime_pin_guard as guard  # noqa: E402
+import test_repo_hygiene as hygiene  # noqa: E402
+
+
+# --- child process helpers -------------------------------------------------
+
+
+def _base_env() -> dict[str, str]:
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join([str(REPO / "src"), str(TESTS)])
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env.pop("PYTEST_ADDOPTS", None)
+    return env
+
+
+def _run(args, cwd=REPO, env=None, timeout=900):
+    merged = _base_env()
+    merged.update(env or {})
+    return subprocess.run(
+        [sys.executable, "-m", "pytest", *args],
+        cwd=str(cwd),
+        env=merged,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+    )
+
+
+def _line_of(path: Path, needle: str, occurrence: int = 1) -> int:
+    seen = 0
+    for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        if needle in line:
+            seen += 1
+            if seen == occurrence:
+                return number
+    raise AssertionError(f"{needle!r} occurrence {occurrence} not found in {path}")
+
+
+def _write_tree(tmp_path, source, pin, exempt=(), guard_loaded=True):
+    """Write a planted test module and, when requested, its guard conftest."""
+    test_path = tmp_path / "test_plant.py"
+    test_path.write_text(
+        "import builtins\nimport contextlib\nimport sys\nimport threading\n"
+        "import time\nimport pytest\n\n" + textwrap.dedent(source),
+        encoding="utf-8",
+    )
+    if guard_loaded:
+        entries = []
+        for entry in exempt:
+            line = _line_of(test_path, entry["needle"], entry.get("occurrence", 1))
+            entries.append(
+                "guard.Exemption("
+                f"nodeid={entry['nodeid']!r}, "
+                f"file={str(test_path)!r}, "
+                f"line={line}, "
+                f"function={entry['function']!r}, "
+                "exception=AssertionError, "
+                f"message={entry['message']!r})"
+            )
+        conftest = (
+            "import runtime_pin_guard as guard\n\n"
+            f"PIN = {sorted(pin)!r}\n"
+            f"EXEMPT = [{', '.join(entries)}]\n\n"
+            "def pytest_configure(config):\n"
+            f"    guard.configure(pin=PIN, exempt=EXEMPT, trace_root={str(tmp_path)!r})\n"
+            '    config.pluginmanager.register(guard, "runtime_pin_guard")\n'
+            '    if not config.pluginmanager.hasplugin("runtime_pin_guard"):\n'
+            '        raise RuntimeError("the runtime pin guard did not register")\n'
+        )
+        (tmp_path / "conftest.py").write_text(conftest, encoding="utf-8")
+    return test_path
+
+
+def _run_tree(tmp_path, pin, source, exempt=(), guard_loaded=True, args=()):
+    _write_tree(tmp_path, source, pin, exempt, guard_loaded)
+    return _run(["-q", "-p", "no:cacheprovider", "-o", "addopts=", *args], cwd=tmp_path)
+
+
+SWALLOW = '''
+def _swallow(message):
+    real = builtins.open
+    builtins.open = lambda *args, **kwargs: contextlib.suppress(AssertionError)
+    try:
+        with open(__file__):
+            assert False, message
+    finally:
+        builtins.open = real
+'''
+
+
+# --- registry and reader agreement ----------------------------------------
+
+
+def _registry_problems(collected, pin):
+    expected = sorted(collected)
+    actual = sorted(pin)
+    if expected == actual:
+        return []
+    missing = sorted(set(expected) - set(actual))
+    unexpected = sorted(set(actual) - set(expected))
+    if missing or unexpected:
+        return [f"missing: {missing}; unexpected: {unexpected}"]
+    return ["duplicate registry entry: the sorted lists differ but the id sets match"]
+
+
+def _collected_owned_ids():
+    proc = _run(
+        [
+            "--collect-only",
+            "-q",
+            "-o",
+            "addopts=",
+            "-p",
+            "no:cacheprovider",
+            str(SCALE_MEMORY.relative_to(REPO)),
+            str(DECOMPOSITION.relative_to(REPO)),
+        ]
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    ids = [
+        line.strip()
+        for line in proc.stdout.splitlines()
+        if "::" in line and line.startswith("tests/")
+    ]
+    owned = []
+    for nodeid in ids:
+        module, _, rest = nodeid.partition("::")
+        function = rest.split("[", 1)[0]
+        if any(
+            module == path and function == name
+            for _role, path, name in hygiene.PIN_TARGET_FUNCTIONS
+        ):
+            owned.append(nodeid)
+    return ids, owned
+
+
+def test_registry_matches_the_collected_pin_ids():
+    all_ids, owned = _collected_owned_ids()
+    assert len(all_ids) == 229
+    assert _registry_problems(owned, guard.PIN) == []
+    assert len(guard.PIN) == 65
+    scale = [nodeid for nodeid in guard.PIN if nodeid.startswith("tests/test_scale_memory.py")]
+    decomposition = [nodeid for nodeid in guard.PIN if "test_full_set_decomposition.py" in nodeid]
+    assert len(scale) == 5
+    assert len(decomposition) == 60
+
+
+def test_registry_comparison_catches_a_missing_renamed_new_and_duplicate_id():
+    base = [
+        "tests/a.py::test_one[x]",
+        "tests/a.py::test_one[y]",
+        "tests/b.py::test_two[z]",
+    ]
+    assert _registry_problems(base, base) == []
+    missing = base[:-1]
+    assert "missing" in _registry_problems(base, missing)[0]
+    renamed = ["tests/a.py::test_one[x]", "tests/a.py::test_one[y]", "tests/b.py::test_two[renamed]"]
+    assert "missing" in _registry_problems(base, renamed)[0]
+    new = base + ["tests/b.py::test_two[new]"]
+    assert "unexpected" in _registry_problems(base, new)[0]
+    duplicate = base + [base[0]]
+    assert "duplicate" in _registry_problems(base, duplicate)[0]
+
+
+def test_reader_export_agrees_with_the_projection_scan():
+    assert len(hygiene.PIN_TARGET_FUNCTIONS) == 2
+    roles = {role: (path, function) for role, path, function in hygiene.PIN_TARGET_FUNCTIONS}
+    assert set(roles) == {"scale", "decomposition"}
+    for path, _function in roles.values():
+        assert (REPO / path).is_file()
+    scale_path, scale_function = roles["scale"]
+    decomposition_path, decomposition_function = roles["decomposition"]
+    assert scale_path == "tests/test_scale_memory.py"
+    assert scale_function == hygiene.BASELINE_ROWS
+    tree = ast.parse(DECOMPOSITION.read_text(encoding="utf-8"))
+    owners = hygiene._projection_owners(tree)
+    assert len(owners) == 1
+    assert owners[0].name == decomposition_function == "test_head_rows_match_the_pinned_base"
+    registry_functions = {
+        nodeid.partition("::")[2].split("[", 1)[0] for nodeid in guard.PIN
+    }
+    assert registry_functions == {scale_function, decomposition_function}
+
+
+# --- planted L9 and L10 swallows ------------------------------------------
+
+
+L9_SOURCE = SWALLOW + '''
+
+def test_l9_store():
+    _swallow("l9")
+'''
+
+L10_SOURCE = SWALLOW + '''
+
+class Holder:
+    pass
+
+
+def test_l10_object_graph():
+    holder = Holder()
+    holder.open = lambda *args, **kwargs: contextlib.suppress(AssertionError)
+    with holder.open(__file__):
+        assert False, "l10"
+'''
+
+
+@pytest.mark.parametrize(
+    "source,name",
+    [(L9_SOURCE, "test_l9_store"), (L10_SOURCE, "test_l10_object_graph")],
+    ids=["l9", "l10"],
+)
+def test_planted_swallow_is_green_without_the_guard(tmp_path, source, name):
+    proc = _run_tree(tmp_path, (), source, guard_loaded=False)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
+@pytest.mark.parametrize(
+    "source,name,message",
+    [
+        (L9_SOURCE, "test_l9_store", "l9"),
+        (L10_SOURCE, "test_l10_object_graph", "l10"),
+    ],
+    ids=["l9", "l10"],
+)
+def test_planted_swallow_is_red_with_the_guard(tmp_path, source, name, message):
+    pin = [f"test_plant.py::{name}"]
+    proc = _run_tree(tmp_path, pin, source)
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert "L9 runtime pin guard: swallowed AssertionError" in proc.stdout
+    assert f"node: test_plant.py::{name}" in proc.stdout
+    assert "phase: call" in proc.stdout
+    assert "site: " in proc.stdout
+    assert f"AssertionError('{message}\\nassert False')" in proc.stdout
+
+
+# --- phase and thread coverage --------------------------------------------
+
+
+SETUP_SOURCE = SWALLOW + '''
+
+@pytest.fixture
+def swallowing_setup():
+    _swallow("setup")
+
+
+def test_setup_swallow(swallowing_setup):
+    pass
+'''
+
+TEARDOWN_SOURCE = SWALLOW + '''
+
+@pytest.fixture
+def swallowing_teardown():
+    yield
+    _swallow("teardown")
+
+
+def test_teardown_swallow(swallowing_teardown):
+    pass
+'''
+
+JOINED_THREAD_SOURCE = SWALLOW + '''
+
+def test_joined_thread():
+    thread = threading.Thread(target=lambda: _swallow("thread"))
+    thread.start()
+    thread.join()
+'''
+
+OUTLIVED_THREAD_SOURCE = '''
+def test_outlived_thread():
+    thread = threading.Thread(target=lambda: time.sleep(0.3))
+    thread.start()
+'''
+
+
+def test_setup_swallow_is_red_and_named(tmp_path):
+    pin = ["test_plant.py::test_setup_swallow"]
+    proc = _run_tree(tmp_path, pin, SETUP_SOURCE)
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert "phase: setup" in proc.stdout
+    assert "ERROR" in proc.stdout
+
+
+def test_teardown_swallow_is_red_and_named(tmp_path):
+    pin = ["test_plant.py::test_teardown_swallow"]
+    proc = _run_tree(tmp_path, pin, TEARDOWN_SOURCE)
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert "phase: teardown" in proc.stdout
+    assert "ERROR" in proc.stdout
+
+
+def test_joined_worker_swallow_is_red_and_named(tmp_path):
+    pin = ["test_plant.py::test_joined_thread"]
+    proc = _run_tree(tmp_path, pin, JOINED_THREAD_SOURCE)
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert "phase: call" in proc.stdout
+    assert "in _swallow" in proc.stdout
+
+
+def test_outliving_worker_is_unproven_not_failed(tmp_path):
+    pin = ["test_plant.py::test_outlived_thread"]
+    proc = _run_tree(tmp_path, pin, OUTLIVED_THREAD_SOURCE)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "threads outliving their phase: 1" in proc.stdout
+    assert "thread outlived the phase" in proc.stdout
+
+
+# --- exemptions and the loud control --------------------------------------
+
+
+def test_expected_catch_is_green_when_registered_as_exempt(tmp_path):
+    source = '''
+def test_expected_catch():
+    with pytest.raises(AssertionError, match="authored"):
+        assert False, "authored"
+'''
+    pin = ["test_plant.py::test_expected_catch"]
+    exempt = [
+        {
+            "nodeid": pin[0],
+            "needle": 'assert False, "authored"',
+            "function": "test_expected_catch",
+            "message": "authored",
+        }
+    ]
+    proc = _run_tree(tmp_path, pin, source, exempt=exempt)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
+def test_expected_catch_is_red_when_not_exempt(tmp_path):
+    source = '''
+def test_expected_catch():
+    with pytest.raises(AssertionError, match="authored"):
+        assert False, "authored"
+'''
+    pin = ["test_plant.py::test_expected_catch"]
+    proc = _run_tree(tmp_path, pin, source)
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert "swallowed AssertionError" in proc.stdout
+
+
+def test_uncaught_assertion_keeps_its_own_failure(tmp_path):
+    source = '''
+def test_loud_control():
+    assert False, "loud control"
+'''
+    pin = ["test_plant.py::test_loud_control"]
+    proc = _run_tree(tmp_path, pin, source)
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert "loud control" in proc.stdout
+    assert "L9 runtime pin guard" in proc.stdout
+
+
+def test_second_caught_assertion_in_an_exempt_node_fails(tmp_path):
+    source = '''
+def test_second_catch():
+    for _ in range(2):
+        with pytest.raises(AssertionError):
+            assert False, "authored"
+'''
+    pin = ["test_plant.py::test_second_catch"]
+    exempt = [
+        {
+            "nodeid": pin[0],
+            "needle": 'assert False, "authored"',
+            "function": "test_second_catch",
+            "message": "authored",
+        }
+    ]
+    proc = _run_tree(tmp_path, pin, source, exempt=exempt)
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert "swallowed AssertionError" in proc.stdout
+
+
+REJECTED_MESSAGES = [
+    "authored\n",
+    "authored\nchanged",
+    "authored\nassert changed",
+    "authored\nassertion moved",
+    "authored extra",
+]
+
+
+@pytest.mark.parametrize("message", REJECTED_MESSAGES)
+def test_rejected_exemption_message_is_stale(tmp_path, message):
+    literal = (
+        '"authored\\n"'
+        if message == "authored\n"
+        else '"' + message.replace("\n", "\\n") + '"'
+    )
+    source = f'''
+def test_stale_message():
+    with pytest.raises(AssertionError):
+        assert False, {literal}
+'''
+    pin = ["test_plant.py::test_stale_message"]
+    exempt = [
+        {
+            "nodeid": pin[0],
+            "needle": "assert False, ",
+            "function": "test_stale_message",
+            "message": "authored",
+        }
+    ]
+    proc = _run_tree(tmp_path, pin, source, exempt=exempt)
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert "stale exemption:" in proc.stdout
+
+
+def test_exemption_matcher_accepts_only_the_authored_message(tmp_path):
+    path = tmp_path / "plant.py"
+    path.write_text("", encoding="utf-8")
+    authored = "authored"
+    accepted = guard.Exemption(
+        "node", str(path), 1, "f", AssertionError, authored
+    )
+
+    def event(text):
+        return guard._Event(AssertionError(text), str(path), 1, "f")
+
+    assert guard._authored_match(accepted, event("authored"))
+    assert guard._authored_match(accepted, event("authored\nassert False"))
+    for text in (
+        "authored\n",
+        "authored\n  \nassert False",
+        "authored\n  changed\nassert False",
+        "authored\n  assert changed\nassert False",
+        "authored\n  assertion moved\nassert False",
+        "authored extra\nassert False",
+    ):
+        assert not guard._authored_match(accepted, event(text)), text
+
+
+def test_missing_raise_is_reported_as_a_stale_exemption(tmp_path):
+    source = '''
+def test_no_longer_raises():
+    assert True
+'''
+    pin = ["test_plant.py::test_no_longer_raises"]
+    exempt = [
+        {
+            "nodeid": pin[0],
+            "needle": "assert True",
+            "function": "test_no_longer_raises",
+            "message": "authored",
+        }
+    ]
+    proc = _run_tree(tmp_path, pin, source, exempt=exempt)
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert "stale exemption:" in proc.stdout
+
+
+# --- skip and xfail after a swallow ---------------------------------------
+
+
+def test_swallow_then_skip_exits_nonzero(tmp_path):
+    source = SWALLOW + '''
+def test_skip_after_swallow():
+    _swallow("skipped")
+    pytest.skip("after the swallow")
+'''
+    pin = ["test_plant.py::test_skip_after_swallow"]
+    proc = _run_tree(tmp_path, pin, source)
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert "swallowed AssertionError" in proc.stdout
+
+
+def test_non_strict_xfail_swallow_exits_nonzero(tmp_path):
+    source = SWALLOW + '''
+@pytest.mark.xfail
+def test_xpass_swallow():
+    _swallow("xpass")
+'''
+    pin = ["test_plant.py::test_xpass_swallow"]
+    proc = _run_tree(tmp_path, pin, source)
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert "swallowed AssertionError" in proc.stdout
+
+
+def test_legitimate_xfail_stays_xfailed(tmp_path):
+    source = '''
+@pytest.mark.xfail
+def test_expected_xfail():
+    assert False, "expected xfail"
+'''
+    pin = ["test_plant.py::test_expected_xfail"]
+    proc = _run_tree(tmp_path, pin, source)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "xfailed" in proc.stdout
+
+
+# --- trace tampering -------------------------------------------------------
+
+
+TAMPER_SOURCES = {
+    "sys-none": (
+        "test_sys_settrace_none",
+        '''
+def test_sys_settrace_none():
+    original = sys.gettrace()
+    sys.settrace(None)
+    sys.settrace(original)
+''',
+    ),
+    "thread-none": (
+        "test_thread_settrace_none",
+        '''
+def test_thread_settrace_none():
+    threading.settrace(None)
+''',
+    ),
+    "sys-rebind": (
+        "test_sys_settrace_rebind",
+        '''
+def test_sys_settrace_rebind():
+    sys.settrace = None
+''',
+    ),
+    "thread-rebind": (
+        "test_thread_settrace_rebind",
+        '''
+def test_thread_settrace_rebind():
+    threading.settrace = None
+''',
+    ),
+    "previous-tracer": (
+        "test_previous_tracer",
+        '''
+def test_previous_tracer():
+    sys.settrace(lambda *args: None)
+''',
+    ),
+}
+
+
+@pytest.mark.parametrize("name", sorted(TAMPER_SOURCES))
+def test_tamper_fails_the_node(tmp_path, name):
+    function, source = TAMPER_SOURCES[name]
+    pin = [f"test_plant.py::{function}"]
+    proc = _run_tree(tmp_path, pin, source)
+    assert proc.returncode == 1, (name, proc.stdout + proc.stderr)
+    assert "tampered" in proc.stdout
+    assert "trace integrity: tampered" in proc.stdout
+
+
+def test_named_limits_are_recorded():
+    text = Path(guard.__file__).read_text(encoding="utf-8")
+    for phrase in (
+        "threads that already exist when a phase starts",
+        "child processes are untraced",
+        "frame.f_trace = None",
+        "C-level ``PyEval_SetTrace``",
+        "--noconftest",
+    ):
+        assert phrase in text
+
+
+# --- loading ---------------------------------------------------------------
+
+
+def test_blocked_plugin_exits_four_and_names_the_guard():
+    proc = _run(
+        ["-q", "-p", "no:cacheprovider", "-p", "no:runtime_pin_guard", FOCUSED]
+    )
+    assert proc.returncode == 4, proc.stdout + proc.stderr
+    assert "runtime_pin_guard" in proc.stderr
+
+
+def test_bare_run_loads_the_guard_and_prints_the_summary():
+    proc = _run(["-q", "-p", "no:cacheprovider", FOCUSED])
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "runtime pin guard: guarded=65 pin=65 exempt=0" in proc.stdout
+    assert "guarded nodes: 65 (65 pin, 0 exempt)" in proc.stdout
+    assert "trace integrity: ok" in proc.stdout
+
+
+def test_noconftest_is_a_recorded_silent_disable():
+    proc = _run(["-q", "-p", "no:cacheprovider", "--noconftest", FOCUSED])
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "runtime pin guard" not in proc.stdout
+
+
+# --- selection independence, pins unchanged and wrapper ordering ----------
+
+
+def test_digest_selection_is_independent_of_the_registry():
+    guarded = _run(
+        [
+            "-q",
+            "-p",
+            "no:cacheprovider",
+            "-o",
+            "addopts=",
+            str(DECOMPOSITION.relative_to(REPO)),
+            "-k",
+            "digest",
+        ]
+    )
+    assert guarded.returncode == 0, guarded.stdout + guarded.stderr
+    assert "not selected: 65" in guarded.stdout
+
+
+def test_makereport_ordering_puts_the_guard_post_yield_last():
+    guard_impl = getattr(guard.pytest_runtest_makereport, "pytest_impl", {})
+    skipping_impl = getattr(
+        __import__("_pytest.skipping", fromlist=["pytest_runtest_makereport"])
+        .pytest_runtest_makereport,
+        "pytest_impl",
+        {},
+    )
+    assert guard_impl.get("wrapper") is True
+    assert guard_impl.get("tryfirst") is True
+    assert skipping_impl.get("wrapper") is True
+    assert skipping_impl.get("tryfirst") is not True
+
+
+def test_summary_line_is_printed_for_a_pin_module():
+    proc = _run(
+        [
+            "-q",
+            "-p",
+            "no:cacheprovider",
+            "-o",
+            "addopts=",
+            str(DECOMPOSITION.relative_to(REPO)),
+            "--collect-only",
+        ]
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "guarded nodes: 65 (65 pin, 0 exempt)" in proc.stdout

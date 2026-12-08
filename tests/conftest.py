@@ -142,6 +142,15 @@ def native_test(func):
 
 def pytest_configure(config):
     config.addinivalue_line("markers", "native: native directory scanner evidence")
+    import runtime_pin_guard
+
+    if not config.pluginmanager.hasplugin("runtime_pin_guard"):
+        config.pluginmanager.register(runtime_pin_guard, "runtime_pin_guard")
+    if not config.pluginmanager.hasplugin("runtime_pin_guard"):
+        raise pytest.UsageError(
+            "the runtime pin guard plugin (runtime_pin_guard) is required but "
+            "was blocked or failed to register"
+        )
 
 
 @pytest.fixture(autouse=True)

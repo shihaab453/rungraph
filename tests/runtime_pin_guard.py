@@ -1,0 +1,649 @@
+"""Runtime swallowed-pin guard for the row 8 pin nodes.
+
+This is a test-only pytest plugin. It records ``AssertionError`` exception
+events raised while a registered pin node runs and fails a node whose assertion
+was swallowed. It reads the exact 65 collected node ids of the two row 8 pin
+functions and nothing else, and it changes no product behavior.
+
+The static reader in ``tests/test_repo_hygiene.py`` owns what can be decided
+from source: reachability, never-raises pins, catcher shapes and pins that no
+fixture executes. This hook owns whether an executed guarded fixture actually
+swallowed an ``AssertionError``. The two duties are complementary; neither
+closes the other.
+
+Limits are recorded with the design and are not closed here:
+
+* threads that already exist when a phase starts, thread pools created earlier
+  and child processes are untraced;
+* a thread alive at phase end is reported ``thread outlived the phase`` and its
+  node is unproven for that thread, not failed;
+* import-time and collection-time asserts run outside every phase;
+* a session-scoped fixture initialized by an unguarded item first leaves its
+  setup pin unproven;
+* the guard cannot prove a pin that never raises;
+* ``frame.f_trace = None`` and a C-level ``PyEval_SetTrace`` call are not
+  caught;
+* ``--noconftest`` and ``PYTEST_ADDOPTS=--noconftest`` skip the conftest, so
+  the guard is absent with no error. The meta-test's subprocess summary-line
+  assertion is the only enforcement until a CI log check is approved.
+
+The runtime rebind limit is the behavioral backstop for the static reader's
+binding analysis: a module name rebound at runtime through ``global``,
+``globals()`` or ``setattr`` is not read statically, and this hook is what
+catches a swallow that the rebound binding causes inside a guarded node.
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+import threading
+from dataclasses import dataclass, field
+
+import pytest
+
+# A guard frame must never be recorded against itself. The conftest is also
+# excluded because its only asserts are registration checks that run outside
+# every guarded phase.
+_GUARD_FILE = os.path.realpath(__file__)
+_TESTS_ROOT = os.path.dirname(_GUARD_FILE)
+_CONFTEST_FILE = os.path.join(_TESTS_ROOT, "conftest.py")
+
+# The trace root is a module global so the meta-test's planted trees can point
+# it at their own directory. The shipped value is the repository tests tree.
+TRACE_ROOT = _TESTS_ROOT
+
+# The exact 65 collected ids: 5 scale and 60 decomposition. The registry has no
+# exemptions. A marker is rejected because removing it would silently remove the
+# guard; an exact-id list is what the collection comparison can check.
+PIN = (
+    "tests/test_scale_memory.py::test_full_set_baseline_250_rows[identical]",
+    "tests/test_scale_memory.py::test_full_set_baseline_250_rows[changed]",
+    "tests/test_scale_memory.py::test_full_set_baseline_250_rows[re-keyed]",
+    "tests/test_scale_memory.py::test_full_set_baseline_250_rows[re-pathed]",
+    "tests/test_scale_memory.py::test_full_set_baseline_250_rows[baseline-missing]",
+    "tests/test_full_set_decomposition.py::test_head_rows_match_the_pinned_base[validate-text]",
+    "tests/test_full_set_decomposition.py::test_head_rows_match_the_pinned_base[validate-json]",
+    "tests/test_full_set_decomposition.py::test_head_rows_match_the_pinned_base[validate-strict]",
+    "tests/test_full_set_decomposition.py::test_head_rows_match_the_pinned_base[validate-directory]",
+    "tests/test_full_set_decomposition.py::test_head_rows_match_the_pinned_base[validate-strict-json]",
+    "tests/test_full_set_decomposition.py::test_head_rows_match_the_pinned_base[report-text]",
+    "tests/test_full_set_decomposition.py::test_head_rows_match_the_pinned_base[report-json]",
+    "tests/test_full_set_decomposition.py::test_head_rows_match_the_pinned_base[report-markdown]",
+    "tests/test_full_set_decomposition.py::test_head_rows_match_the_pinned_base[report-strict]",
+    "tests/test_full_set_decomposition.py::test_head_rows_match_the_pinned_base[report-directory]",
+    "tests/test_full_set_decomposition.py::test_head_rows_match_the_pinned_base[impact-resolving]",
+    "tests/test_full_set_decomposition.py::test_head_rows_match_the_pinned_base[impact-unresolved]",
+    "tests/test_full_set_decomposition.py::test_head_rows_match_the_pinned_base[graph-json]",
+    "tests/test_full_set_decomposition.py::test_head_rows_match_the_pinned_base[graph-dot]",
+    "tests/test_full_set_decomposition.py::test_head_rows_match_the_pinned_base[graph-json-fail]",
+    "tests/test_full_set_decomposition.py::test_head_rows_match_the_pinned_base[graph-dot-fail]",
+    "tests/test_full_set_decomposition.py::test_head_rows_match_the_pinned_base[graph-dot-detail]",
+    "tests/test_full_set_decomposition.py::test_head_rows_match_the_pinned_base[graph-json-detail]",
+    "tests/test_full_set_decomposition.py::test_head_rows_match_the_pinned_base[report-baseline-identical]",
+    "tests/test_full_set_decomposition.py::test_head_rows_match_the_pinned_base[report-baseline-changed]",
+    "tests/test_full_set_decomposition.py::test_head_rows_match_the_pinned_base[report-baseline-re-keyed]",
+    "tests/test_full_set_decomposition.py::test_head_rows_match_the_pinned_base[report-baseline-re-pathed]",
+    "tests/test_full_set_decomposition.py::test_head_rows_match_the_pinned_base[report-baseline-baseline-missing]",
+    "tests/test_full_set_decomposition.py::test_head_rows_match_the_pinned_base[report-baseline-identical-text]",
+    "tests/test_full_set_decomposition.py::test_head_rows_match_the_pinned_base[report-baseline-identical-markdown]",
+    "tests/test_full_set_decomposition.py::test_head_rows_match_the_pinned_base[report-baseline-identical-strict]",
+    "tests/test_full_set_decomposition.py::test_head_rows_match_the_pinned_base[report-baseline-edge-added]",
+    "tests/test_full_set_decomposition.py::test_head_rows_match_the_pinned_base[report-baseline-edge-removed]",
+    "tests/test_full_set_decomposition.py::test_head_rows_match_the_pinned_base[report-baseline-edge-target-invalid]",
+    "tests/test_full_set_decomposition.py::test_head_rows_match_the_pinned_base[report-baseline-edge-two-to-one]",
+    "tests/test_full_set_decomposition.py::test_head_rows_match_the_pinned_base[report-baseline-edge-reordered]",
+    "tests/test_full_set_decomposition.py::test_head_rows_match_the_pinned_base[report-baseline-edge-format-only]",
+    "tests/test_full_set_decomposition.py::test_head_rows_match_the_pinned_base[report-baseline-edge-metadata-change]",
+    "tests/test_full_set_decomposition.py::test_head_rows_match_the_pinned_base[report-baseline-edge-document-error]",
+    "tests/test_full_set_decomposition.py::test_head_rows_match_the_pinned_base[report-baseline-edge-absent]",
+    "tests/test_full_set_decomposition.py::test_head_rows_match_the_pinned_base[report-baseline-edge-baseline-missing]",
+    "tests/test_full_set_decomposition.py::test_head_rows_match_the_pinned_base[report-baseline-edge-four-object]",
+    "tests/test_full_set_decomposition.py::test_head_rows_match_the_pinned_base[claims-rich-validate]",
+    "tests/test_full_set_decomposition.py::test_head_rows_match_the_pinned_base[claims-rich-graph]",
+    "tests/test_full_set_decomposition.py::test_head_rows_match_the_pinned_base[claims-rich-dot]",
+    "tests/test_full_set_decomposition.py::test_head_rows_match_the_pinned_base[claims-rich-report]",
+    "tests/test_full_set_decomposition.py::test_head_rows_match_the_pinned_base[failed-duplicate-validate]",
+    "tests/test_full_set_decomposition.py::test_head_rows_match_the_pinned_base[failed-duplicate-report]",
+    "tests/test_full_set_decomposition.py::test_head_rows_match_the_pinned_base[failed-duplicate-graph]",
+    "tests/test_full_set_decomposition.py::test_head_rows_match_the_pinned_base[rich-object-graph]",
+    "tests/test_full_set_decomposition.py::test_head_rows_match_the_pinned_base[one-member-validate]",
+    "tests/test_full_set_decomposition.py::test_head_rows_match_the_pinned_base[empty-members]",
+    "tests/test_full_set_decomposition.py::test_head_rows_match_the_pinned_base[zero-byte-document]",
+    "tests/test_full_set_decomposition.py::test_head_rows_match_the_pinned_base[missing-manifest]",
+    "tests/test_full_set_decomposition.py::test_head_rows_match_the_pinned_base[author-patch-claim-write]",
+    "tests/test_full_set_decomposition.py::test_head_rows_match_the_pinned_base[author-patch-claim-dry]",
+    "tests/test_full_set_decomposition.py::test_head_rows_match_the_pinned_base[author-member-add-write]",
+    "tests/test_full_set_decomposition.py::test_head_rows_match_the_pinned_base[author-member-add-dry]",
+    "tests/test_full_set_decomposition.py::test_head_rows_match_the_pinned_base[author-claim-add-write]",
+    "tests/test_full_set_decomposition.py::test_head_rows_match_the_pinned_base[author-claim-add-dry]",
+    "tests/test_full_set_decomposition.py::test_head_rows_match_the_pinned_base[author-relationship-add-write]",
+    "tests/test_full_set_decomposition.py::test_head_rows_match_the_pinned_base[author-relationship-add-dry]",
+    "tests/test_full_set_decomposition.py::test_head_rows_match_the_pinned_base[author-bad-format]",
+    "tests/test_full_set_decomposition.py::test_head_rows_match_the_pinned_base[author-empty-operations]",
+    "tests/test_full_set_decomposition.py::test_head_rows_match_the_pinned_base[author-stale]",
+)
+
+@dataclass(frozen=True)
+class Exemption:
+    """One reviewed opt-out keyed by node, raise site and authored message."""
+
+    nodeid: str
+    file: str
+    line: int
+    function: str
+    exception: type[BaseException]
+    message: str
+
+
+# The shipped registry has no exemptions. The entries above are the only
+# intentional raise-and-catch shapes the reader knows about and they are outside
+# this 65-node scope, so excusing them would guard no pin.
+EXEMPT: tuple[Exemption, ...] = ()
+PIN_SET = frozenset(PIN)
+
+
+@dataclass(frozen=True)
+class _Event:
+    instance: BaseException
+    filename: str
+    lineno: int
+    function: str
+
+
+@dataclass
+class _PhaseState:
+    nodeid: str
+    phase: str
+    dispatcher: object
+    sys_wrapper: object
+    thread_wrapper: object
+    previous_main: object
+    previous_thread: object
+    saved_sys_settrace: object
+    saved_thread_settrace: object
+    before_threads: set = field(default_factory=set)
+
+
+_LOCK = threading.RLock()
+_EVENTS: dict[tuple[str, str], list[_Event]] = {}
+_TAMPER: dict[tuple[str, str], list[str]] = {}
+_OUTLIVED: dict[tuple[str, str], list[str]] = {}
+_KEEP: list[BaseException] = []
+_SEEN: set[int] = set()
+_CURRENT: dict[str, object] = {
+    "nodeid": None,
+    "phase": None,
+    "main_ident": None,
+    "previous_main": None,
+    "previous_thread": None,
+}
+_SELECTED: set[str] = set()
+_EXECUTED: set[str] = set()
+_CALLED: set[str] = set()
+_SKIPPED: set[str] = set()
+_UNPROVEN: dict[str, list[str]] = {}
+_EXCUSED_NODES: set[str] = set()
+_STALE: list[str] = []
+_SWALLOWED = 0
+_TAMPER_TOTAL = 0
+_ORIGINAL_SYS_SETTRACE = sys.settrace
+_ORIGINAL_THREAD_SETTRACE = threading.settrace
+
+
+def configure(pin=None, exempt=None, trace_root=None) -> None:
+    """Point the guard at a registry and trace root.
+
+    The shipped values are used when an argument is omitted. The meta-test's
+    planted subprocess trees call this before registering the plugin; the live
+    suite never calls it.
+    """
+    global PIN, EXEMPT, PIN_SET, TRACE_ROOT
+    if pin is not None:
+        PIN = tuple(pin)
+        PIN_SET = frozenset(PIN)
+    if exempt is not None:
+        EXEMPT = tuple(exempt)
+    if trace_root is not None:
+        TRACE_ROOT = os.path.realpath(os.fspath(trace_root))
+
+
+def _in_scope(filename: str) -> bool:
+    try:
+        resolved = os.path.realpath(filename)
+    except (OSError, TypeError):
+        return False
+    if resolved in (_GUARD_FILE, _CONFTEST_FILE):
+        return False
+    return resolved.startswith(TRACE_ROOT + os.sep)
+
+
+def _record_exception(frame, exc: BaseException) -> None:
+    current = _CURRENT
+    nodeid = current["nodeid"]
+    phase = current["phase"]
+    if nodeid is None:
+        return
+    instance_id = id(exc)
+    with _LOCK:
+        if instance_id in _SEEN:
+            return
+        _SEEN.add(instance_id)
+        _KEEP.append(exc)
+        event = _Event(
+            exc,
+            os.path.realpath(frame.f_code.co_filename),
+            frame.f_lineno,
+            frame.f_code.co_name,
+        )
+        _EVENTS.setdefault((str(nodeid), str(phase)), []).append(event)
+
+
+def _record_tamper(message: str) -> None:
+    global _TAMPER_TOTAL
+    current = _CURRENT
+    nodeid = current["nodeid"]
+    phase = current["phase"]
+    if nodeid is None:
+        return
+    with _LOCK:
+        _TAMPER.setdefault((str(nodeid), str(phase)), []).append(message)
+        _TAMPER_TOTAL += 1
+
+
+def _local(frame, event, arg):
+    if event == "exception":
+        exc_type = arg[0]
+        if isinstance(exc_type, type) and issubclass(exc_type, AssertionError):
+            _record_exception(frame, arg[1])
+    return _local
+
+
+def _chained(previous_local):
+    state = {"previous": previous_local}
+
+    def local(frame, event, arg):
+        if event == "exception":
+            exc_type = arg[0]
+            if isinstance(exc_type, type) and issubclass(exc_type, AssertionError):
+                _record_exception(frame, arg[1])
+        callback = state["previous"]
+        try:
+            result = callback(frame, event, arg)
+        except BaseException as exc:  # noqa: BLE001 - a chained tracer must not vanish
+            _record_tamper(
+                f"previous tracer raised {type(exc).__name__}: {exc}"
+            )
+            return local
+        if result is None:
+            return local
+        if not callable(result):
+            _record_tamper("previous tracer returned a non-callable local tracer")
+            return local
+        state["previous"] = result
+        return local
+
+    return local
+
+
+def _dispatcher(frame, event, arg):
+    if event != "call":
+        return None
+    if not _in_scope(frame.f_code.co_filename):
+        return None
+    current = _CURRENT
+    if current["nodeid"] is None:
+        return None
+    if threading.get_ident() == current["main_ident"]:
+        previous = current["previous_main"]
+    else:
+        previous = current["previous_thread"]
+    previous_local = None
+    if callable(previous):
+        try:
+            previous_local = previous(frame, "call", arg)
+        except BaseException as exc:  # noqa: BLE001
+            _record_tamper(
+                f"previous tracer raised {type(exc).__name__}: {exc}"
+            )
+            previous_local = None
+        if previous_local is not None and not callable(previous_local):
+            _record_tamper("previous tracer returned a non-callable local tracer")
+            previous_local = None
+    if previous_local is not None:
+        return _chained(previous_local)
+    try:
+        frame.f_trace_lines = False
+        frame.f_trace_opcodes = False
+    except (AttributeError, ValueError):
+        pass
+    return _local
+
+
+def _sys_settrace_wrapper(state: _PhaseState):
+    def wrapper(tracefunc=None):
+        if tracefunc is state.dispatcher:
+            return _ORIGINAL_SYS_SETTRACE(tracefunc)
+        _record_tamper(f"sys.settrace was called with {tracefunc!r}")
+        return None
+
+    return wrapper
+
+
+def _thread_settrace_wrapper(state: _PhaseState):
+    def wrapper(tracefunc=None):
+        _record_tamper(f"threading.settrace was called with {tracefunc!r}")
+        return None
+
+    return wrapper
+
+
+class _Phase:
+    def __init__(self, item, phase: str) -> None:
+        self.item = item
+        self.phase = phase
+        self.state: _PhaseState | None = None
+
+    def __enter__(self):
+        nodeid = self.item.nodeid
+        state = _PhaseState(
+            nodeid=nodeid,
+            phase=self.phase,
+            dispatcher=_dispatcher,
+            previous_main=sys.gettrace(),
+            previous_thread=threading.gettrace(),
+            saved_sys_settrace=sys.settrace,
+            saved_thread_settrace=threading.settrace,
+            sys_wrapper=None,
+            thread_wrapper=None,
+        )
+        state.sys_wrapper = _sys_settrace_wrapper(state)
+        state.thread_wrapper = _thread_settrace_wrapper(state)
+        _CURRENT["nodeid"] = nodeid
+        _CURRENT["phase"] = self.phase
+        _CURRENT["main_ident"] = threading.get_ident()
+        _CURRENT["previous_main"] = state.previous_main
+        _CURRENT["previous_thread"] = state.previous_thread
+        with _LOCK:
+            _EXECUTED.add(nodeid)
+            if self.phase == "call":
+                _CALLED.add(nodeid)
+        state.before_threads = set(threading.enumerate())
+        _ORIGINAL_THREAD_SETTRACE(_dispatcher)
+        _ORIGINAL_SYS_SETTRACE(_dispatcher)
+        sys.settrace = state.sys_wrapper
+        threading.settrace = state.thread_wrapper
+        self.state = state
+        return state
+
+    def __exit__(self, exc_type, exc, traceback):
+        state = self.state
+        if state is None:
+            return False
+        if sys.settrace is not state.sys_wrapper:
+            _record_tamper("the sys.settrace module attribute was rebound")
+        if threading.settrace is not state.thread_wrapper:
+            _record_tamper("the threading.settrace module attribute was rebound")
+        if sys.gettrace() is not state.dispatcher:
+            _record_tamper("the main thread tracer is not the guard dispatcher")
+        after_threads = set(threading.enumerate())
+        new_threads = after_threads - state.before_threads
+        if new_threads:
+            with _LOCK:
+                bucket = _OUTLIVED.setdefault((state.nodeid, state.phase), [])
+                for thread in new_threads:
+                    bucket.append(f"thread outlived the phase: {thread.name}")
+                _UNPROVEN.setdefault(state.nodeid, []).append(
+                    "thread outlived the phase"
+                )
+        sys.settrace = state.saved_sys_settrace
+        threading.settrace = state.saved_thread_settrace
+        _ORIGINAL_SYS_SETTRACE(state.previous_main)
+        _ORIGINAL_THREAD_SETTRACE(state.previous_thread)
+        _CURRENT["nodeid"] = None
+        _CURRENT["phase"] = None
+        _CURRENT["main_ident"] = None
+        _CURRENT["previous_main"] = None
+        _CURRENT["previous_thread"] = None
+        self.state = None
+        return False
+
+
+def _guarded(item) -> bool:
+    return item.nodeid in PIN_SET
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_setup(item):
+    if not _guarded(item):
+        return (yield)
+    with _Phase(item, "setup"):
+        return (yield)
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_call(item):
+    if not _guarded(item):
+        return (yield)
+    with _Phase(item, "call"):
+        return (yield)
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_teardown(item):
+    if not _guarded(item):
+        return (yield)
+    with _Phase(item, "teardown"):
+        return (yield)
+
+
+def _diagnostic(event: _Event, nodeid: str, phase: str) -> str:
+    return (
+        "L9 runtime pin guard: swallowed AssertionError\n"
+        f"node: {nodeid}\n"
+        f"phase: {phase}\n"
+        f"site: {event.filename}:{event.lineno} in {event.function}\n"
+        f"exception: {type(event.instance).__name__}({str(event.instance)!r})"
+    )
+
+
+def _tamper_diagnostic(messages: list[str], nodeid: str, phase: str) -> str:
+    details = "\n".join(f"tamper: {message}" for message in messages)
+    return (
+        "L9 runtime pin guard: the guarded trace was tampered with\n"
+        f"node: {nodeid}\n"
+        f"phase: {phase}\n"
+        f"{details}"
+    )
+
+
+def _authored_match(exemption: Exemption, event: _Event) -> bool:
+    """Exact match, or the authored message plus pytest's own explanation.
+
+    No whitespace is stripped anywhere. The two-space indent pytest writes on a
+    rewritten continuation line is the signal that separates it from pytest's
+    column-0 explanation, so stripping would delete the signal and accept a
+    changed author message.
+    """
+    if os.path.realpath(event.filename) != os.path.realpath(exemption.file):
+        return False
+    if event.lineno != exemption.line:
+        return False
+    if event.function != exemption.function:
+        return False
+    if type(event.instance) is not exemption.exception:
+        return False
+    text = str(event.instance)
+    authored = exemption.message
+    if text == authored:
+        return True
+    prefix = authored + "\n"
+    if not text.startswith(prefix):
+        return False
+    explanation = text[len(prefix):]
+    return explanation.startswith("assert ") or explanation.startswith("assertion")
+
+
+def _apply_exemptions(nodeid: str, events: list[_Event]) -> list[_Event]:
+    if not EXEMPT:
+        return events
+    remaining = list(events)
+    for exemption in EXEMPT:
+        if exemption.nodeid != nodeid:
+            continue
+        if nodeid in _EXCUSED_NODES:
+            continue
+        for index, event in enumerate(remaining):
+            if _authored_match(exemption, event):
+                del remaining[index]
+                _EXCUSED_NODES.add(nodeid)
+                break
+    return remaining
+
+
+def _mark_failed(report, item, text: str) -> None:
+    report.outcome = "failed"
+    report.longrepr = text
+    if hasattr(report, "wasxfail"):
+        item.session.testsfailed += 1
+        item.session.exitstatus = pytest.ExitCode.TESTS_FAILED
+
+
+def _append_evidence(report, text: str) -> None:
+    section = getattr(report, "sections", None)
+    if section is not None:
+        section.append(("runtime pin guard", text))
+    else:
+        report.longrepr = f"{report.longrepr}\n{text}"
+
+
+@pytest.hookimpl(wrapper=True, tryfirst=True)
+def pytest_runtest_makereport(item, call):
+    report = yield
+    nodeid = item.nodeid
+    with _LOCK:
+        events = _EVENTS.pop((nodeid, report.when), [])
+        tampers = _TAMPER.pop((nodeid, report.when), [])
+    if report.when == "setup" and report.skipped:
+        with _LOCK:
+            _SKIPPED.add(nodeid)
+    if not events and not tampers:
+        return report
+    global _SWALLOWED
+    if tampers:
+        diagnostic = _tamper_diagnostic(tampers, nodeid, report.when)
+        if report.failed:
+            _append_evidence(report, diagnostic)
+            return report
+        _mark_failed(report, item, diagnostic)
+        return report
+    remaining = _apply_exemptions(nodeid, events)
+    if not remaining:
+        return report
+    excinfo = call.excinfo
+    if report.skipped and hasattr(report, "wasxfail") and excinfo is not None:
+        expected = excinfo.value
+        if all(event.instance is expected for event in remaining):
+            return report
+    diagnostic = _diagnostic(remaining[0], nodeid, report.when)
+    if report.failed:
+        _append_evidence(report, diagnostic)
+        return report
+    _SWALLOWED += 1
+    _mark_failed(report, item, diagnostic)
+    return report
+
+
+def pytest_collection_finish(session):
+    global _SELECTED
+    with _LOCK:
+        _SELECTED = {item.nodeid for item in session.items} & PIN_SET
+
+
+def pytest_sessionfinish(session):
+    global _STALE
+    stale: list[str] = []
+    for exemption in EXEMPT:
+        if exemption.nodeid not in PIN_SET:
+            continue
+        if exemption.nodeid not in _SELECTED:
+            continue
+        if exemption.nodeid in _SKIPPED:
+            continue
+        if exemption.nodeid not in _EXECUTED:
+            continue
+        if exemption.nodeid in _EXCUSED_NODES:
+            continue
+        stale.append(
+            f"stale exemption: {exemption.nodeid} no longer raises "
+            f"{exemption.exception.__name__}({exemption.message!r}) at "
+            f"{exemption.file}:{exemption.line} in {exemption.function}"
+        )
+    if stale:
+        _STALE = stale
+        session.exitstatus = pytest.ExitCode.TESTS_FAILED
+
+
+def _counts() -> dict[str, int]:
+    with _LOCK:
+        selected = len(_SELECTED)
+        executed = len(_CALLED & PIN_SET)
+        skipped = len(_SKIPPED & PIN_SET)
+        not_selected = len(PIN_SET) - selected
+        tamper = _TAMPER_TOTAL
+        threads = sum(len(names) for names in _OUTLIVED.values())
+        unproven = len(_UNPROVEN)
+        exemptions = len(_EXCUSED_NODES)
+    return {
+        "guarded": len(PIN),
+        "pin": len(PIN),
+        "exempt": len(EXEMPT),
+        "selected": selected,
+        "executed": executed,
+        "not_selected": not_selected,
+        "skipped": skipped,
+        "swallowed": _SWALLOWED,
+        "tamper": tamper,
+        "threads": threads,
+        "exemptions": exemptions,
+        "unproven": unproven,
+    }
+
+
+def pytest_terminal_summary(terminalreporter, exitstatus, config):
+    counts = _counts()
+    integrity = "tampered" if counts["tamper"] or _STALE else "ok"
+    machine = (
+        "runtime pin guard: "
+        f"guarded={counts['guarded']} pin={counts['pin']} exempt={counts['exempt']} "
+        f"selected={counts['selected']} executed={counts['executed']} "
+        f"not_selected={counts['not_selected']} skipped={counts['skipped']} "
+        f"swallowed={counts['swallowed']} integrity={integrity} "
+        f"tamper={counts['tamper']} threads_outliving={counts['threads']} "
+        f"exemptions={counts['exemptions']} unproven={counts['unproven']}"
+    )
+    terminalreporter.write_sep("=", "runtime pin guard")
+    terminalreporter.write_line(machine)
+    terminalreporter.write_line(
+        f"guarded nodes: {counts['guarded']} ({counts['pin']} pin, "
+        f"{counts['exempt']} exempt)"
+    )
+    terminalreporter.write_line(
+        f"selected: {counts['selected']}, executed: {counts['executed']}, "
+        f"not selected: {counts['not_selected']}, skipped: {counts['skipped']}"
+    )
+    terminalreporter.write_line(
+        f"swallowed AssertionError: {counts['swallowed']}"
+    )
+    terminalreporter.write_line(f"trace integrity: {integrity}")
+    terminalreporter.write_line(f"tamper: {counts['tamper']}")
+    terminalreporter.write_line(
+        f"threads outliving their phase: {counts['threads']}"
+    )
+    terminalreporter.write_line(f"exemptions: {counts['exemptions']}")
+    terminalreporter.write_line(f"unproven: {counts['unproven']}")
+    for (nodeid, phase), names in sorted(_OUTLIVED.items()):
+        for name in names:
+            terminalreporter.write_line(f"{name} (node: {nodeid}, phase: {phase})")
+    for line in _STALE:
+        terminalreporter.write_line(line)

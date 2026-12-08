@@ -41,6 +41,19 @@ SCALE_PAGE = ROOT / "docs" / "scale-measurement.md"
 DECOMPOSITION = ROOT / "tests" / "test_full_set_decomposition.py"
 BASELINE_ROWS = "test_full_set_baseline_250_rows"
 
+# The two row 8 pin functions, exported so the runtime guard's meta-test can
+# compare the guard's registry and the static reader's targets in both
+# directions. The reader's checks do not consume this tuple; it is data for the
+# comparison, not a behavior change.
+PIN_TARGET_FUNCTIONS = (
+    ("scale", "tests/test_scale_memory.py", BASELINE_ROWS),
+    (
+        "decomposition",
+        "tests/test_full_set_decomposition.py",
+        "test_head_rows_match_the_pinned_base",
+    ),
+)
+
 # A visited citation is accounted for when the iteration records an outcome:
 # it was compared, filtered by a declared shape rule, excepted by the baseline,
 # or reported in `problems`. `seen` is not here: it counts entries, not
@@ -10559,10 +10572,9 @@ def _catcher_aliases(
     module is not a suppressor module. A star import does not invalidate a
     later explicit binding.
 
-    Two limits remain in the classification itself. An attribute store such as
+    One limit remains in the classification itself: an attribute store such as
     `builtins.open = contextlib.suppress` is not read, so an unshadowed builtin
-    call target is not treated as a suppressor; the probe pairs it with a
-    missed tuple target, and closing the tuple target is the substantive fix.
+    call target is not treated as a suppressor.
 
     The fail-closed costs and accepted residuals are named one per shape. A
     context factory called through an attribute, `with
@@ -10768,9 +10780,10 @@ def _known_suppressor_call(
     spelling alone does not prove the call cannot swallow. A runtime rebind of
     the module name through `global` in a called helper, a `globals()` item
     store or a `setattr` on the module is not read, so the static import
-    binding remains in effect here; avoiding the rebind of the module name or
-    binding a statically bound module alias such as `c = contextlib` is the
-    accepted rewrite. Unknown targets fail closed.
+    binding remains in effect for this static guard and the runtime hook is the
+    behavioral backstop; avoiding the rebind of the module name or binding a
+    statically bound module alias such as `c = contextlib` is the accepted
+    rewrite. Unknown targets fail closed.
     """
     if not isinstance(node, ast.Call):
         return False
@@ -10899,6 +10912,11 @@ def _sync_context_may_swallow(
     `with warnings.catch_warnings():`, `with nullcontext():`, `with obj.lock:`
     and `with mock.patch("f"):` around a real rows assert; the accepted rewrite
     is to open the manager outside the rows assert.
+
+    A runtime rebind of the module name through `global` in a called helper, a
+    `globals()` item store or a `setattr` on the module is not read, so the
+    static import binding remains in effect for this static guard and the
+    runtime hook is the behavioral backstop.
     """
     if isinstance(node, ast.Call):
         func = node.func
@@ -10946,9 +10964,10 @@ def _swallowed_asserts(
 
     A runtime rebind of the module name through `global` in a called helper, a
     `globals()` item store or a `setattr` on the module is not read, so the
-    static import binding remains in effect for this guard and the `with` stays
-    a pin; avoiding the rebind of the module name or binding a statically bound
-    module alias such as `c = contextlib` is the accepted rewrite.
+    static import binding remains in effect for this static guard and the
+    runtime hook is the behavioral backstop; avoiding the rebind of the module
+    name or binding a statically bound module alias such as `c = contextlib` is
+    the accepted rewrite.
     """
     swallowed: set[int] = set()
     try_types: tuple[type[ast.AST], ...] = (ast.Try,)
@@ -13325,6 +13344,10 @@ def pin_problems(
     alias of `AssertionError`, so a swallowed total, split literal or digest is
     not read. A scale total under a dynamic `if` or in a may-not-run loop body
     is not a pin either, because the scale reader accepts no presence guard.
+
+    L9 and L10 are runtime-covered by `tests/runtime_pin_guard.py` for the
+    guarded nodes that execute and unproven for skipped, deselected and
+    child-process code. This function remains the static check.
     """
     problems: list[str] = []
     scale_tree = ast.parse(scale_source, filename=scale_path)
@@ -13741,6 +13764,10 @@ def test_pin_tables_distinguish_their_cases():
     catches never fails the test, so the scale reader must not count it either:
     a swallowed total, split literal or digest is not a pin, while a handler
     that cannot catch `AssertionError` leaves the assert live.
+
+    This static check does not close L9 and L10. Those are runtime-covered by
+    `tests/runtime_pin_guard.py` for the guarded nodes that execute, and they
+    are unproven for skipped, deselected and child-process code.
     """
     problems = pin_problems(
         SCALE_MEMORY.read_text(encoding="utf-8"),
