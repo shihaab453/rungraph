@@ -96,8 +96,8 @@ that prefix must still be recognised and restored rather than refused for not
 decoding.
 
 Four limits follow. The sweep does not probe the pid in the name, so a second
-run in the same checkout can remove a sibling a live run is about to rename in,
-and two concurrent runs already share one record path, so concurrent runs in one
+run in the same checkout can remove a sibling a live run is about to rename in.
+Two concurrent runs already share one record path, so concurrent runs in one
 checkout are unsupported. The target check and the rename are separate steps,
 so the linked-target guarantee is narrowed rather than absolute: a target
 swapped to a symlink, or linked again, after the check and before the
@@ -141,9 +141,9 @@ expectation both leave the last page's expected count at zero in this fixture,
 so no assertion separates them, and only their reported line numbers differ,
 because the collapsed expectation block shifts that line. A run resolves every
 mutation's expected line from the mutated text held in memory before the loop,
-before any target is written and before the baseline, and refuses two mutations
-that resolve to one expected line, because one assertion cannot prove two
-separate bites: it names both labels and the line, then exits 2, so the
+before the loop writes any target and before the baseline, and refuses two
+mutations that resolve to one expected line, because one assertion cannot prove
+two separate bites: it names both labels and the line, then exits 2, so the
 collision is refused before any mutation runs and no earlier result can hide it.
 That resolved line is authoritative for the bite: after the mutated text is
 written, the harness recomputes the line from the written file through the same
@@ -151,10 +151,14 @@ guarded reader and refuses with a ``FAIL:`` and exit 2 when it differs from the
 pre-flight value, before the mutated test is run, so a test file edited between
 the pre-flight check and the bite cannot move the line the bite is judged
 against. A refusal at the drift read leaves the run in the same state as any
-other post-write failure: the mutated source is restored byte for byte, and no
-stage sibling or record is left behind. The pre-flight read is not post-write:
-it refuses before any target is written and before this run creates a record,
-so there is nothing to restore and nothing to remove.
+other post-write failure: the mutated source is restored byte for byte, leaving
+no stage sibling, and the record is removed. Both steps are attempted rather
+than guaranteed: a failed restore reports its failure line, and a failed removal
+warns and leaves the record in place for a person to inspect. The pre-flight
+read is not part of a mutation: it refuses before this run starts a new mutation
+or creates a new record, so there is nothing new to restore and nothing new to
+remove, though the startup recovery that runs first may already have restored a
+previous mutation.
 The test's own fixture cases pin the staging error branches.
 """
 
