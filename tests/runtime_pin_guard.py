@@ -192,6 +192,7 @@ _CURRENT: dict[str, object] = {
 # when the object is collected.
 _THREAD_OWNERS = weakref.WeakKeyDictionary()
 _THREAD_PHASE = weakref.WeakKeyDictionary()
+_THREAD_SEEN = weakref.WeakSet()
 _UNOWNED_THREADS = weakref.WeakSet()
 _SELECTED: set[str] = set()
 _EXECUTED: set[str] = set()
@@ -491,6 +492,8 @@ def _dispatcher(frame, event, arg):
             previous = None
         else:
             origin_node, origin_phase, previous = entry
+            with _LOCK:
+                _THREAD_SEEN.add(thread)
             if origin_node is None:
                 _UNOWNED_THREADS.add(thread)
             else:
@@ -582,16 +585,11 @@ def _thread_start_wrapper(state: _PhaseState):
             return _ORIGINAL_THREAD_START(thread, *args, **kwargs)
         except BaseException:
             with _LOCK:
-                started_flag = getattr(thread, "_started", None)
-                # Re-read the object after the raise. A successful overlapping
-                # start leaves the thread running, a real owner, or a set
-                # started flag. In any of those states the evidence belongs to
-                # the successful start, so keep the binding and every event.
-                succeeded = (
-                    thread.is_alive()
-                    or _THREAD_OWNERS.get(thread) is not None
-                    or (started_flag is not None and started_flag.is_set())
-                )
+                # Re-read the guard's own evidence after the raise. A thread
+                # object that the dispatcher has seen has produced at least one
+                # trace event, so it ran. A failed start that never got that
+                # far has no evidence and can be purged safely.
+                succeeded = thread in _THREAD_SEEN
             if succeeded:
                 raise
             with _LOCK:
