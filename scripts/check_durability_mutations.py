@@ -76,14 +76,32 @@ is never rewritten. The record is written before the mutation, so a refused
 write removes it again: the target was never touched, and the next run has
 nothing to restore and nothing to refuse a second time.
 
-Three limits follow. The sweep does not probe the pid in the name, so a second
+Every read that interprets a target as text shares one guarded reader. It
+checks the target's type first, so a target that is neither a regular file nor
+a symlink, a FIFO for example, is refused by name instead of blocking the read,
+and it refuses a target that does not decode as UTF-8 by name instead of
+letting the decode escape as a traceback. A symlink is followed, and its
+referent must be a regular file as well, so a link to a FIFO or a dangling link
+is refused by name instead of blocking on the referent read. The mutation
+sources, the pre-flight resolution of the assertion file and the post-write
+drift read of it all go through it, so the assertion file is guarded exactly as
+the sources are, and the writer's own post-write comparisons do too. A symlink
+to a regular file passes those checks and keeps the writer guard's later
+refusal, which runs before anything is staged. The recovery path alone keeps
+raw byte reads, because a truncated write can cut a multi-byte character and
+that prefix must still be recognised and restored rather than refused for not
+decoding.
+
+Four limits follow. The sweep does not probe the pid in the name, so a second
 run in the same checkout can remove a sibling a live run is about to rename in,
 and two concurrent runs already share one record path, so concurrent runs in one
 checkout are unsupported. The target check and the rename are separate steps,
 so the linked-target guarantee is narrowed rather than absolute: a target
 swapped to a symlink, or linked again, after the check and before the
 ``os.replace`` still has its link swapped or its pair broken, because only the
-state the check read is refused.
+state the check read is refused. The drift check compares line numbers only,
+so an edit between pre-flight and the bite that leaves the expected assertion
+on the same line is not refused.
 
 If the file holds the mutated bytes, the run restores the original, reports
 ``recovered <path> from an interrupted mutation``, and removes the record. If it
@@ -100,7 +118,11 @@ kill, so the run warns that the file changed, exits 2, and leaves the file and
 the record untouched rather than overwrite a person's edit. That guarantee is
 the narrowed one: an edit that is not a prefix of the mutated bytes is never
 overwritten, while a truncated edit that is a proper prefix of them, including
-the empty file, is restored like the harness's own partial write.
+the empty file, is restored like the harness's own partial write. The direction
+is the mutation's own: a proper prefix of the original bytes alone is not a
+prefix of the mutation, so it is refused as an edit. The fixture's mutated bytes
+diverge from the original in their first byte, so a predicate that asked whether
+the original starts with the current bytes cannot pass that case.
 ``DURABILITY_MUTATION_KILL_AFTER_WRITE`` is a test-only hook: when it is
 set, the harness SIGKILLs itself right after replacing a mutation, which is how
 the recovery path is proven.
@@ -114,10 +136,21 @@ expectation, and the observed count catches the deferred directory fsync. Two
 mutations read the same assertion: the lexical earlier side and the zero
 expectation both leave the last page's expected count at zero in this fixture,
 so no assertion separates them, and only their reported line numbers differ,
-because the collapsed expectation block shifts that line. A run refuses two
-mutations that resolve to one expected line, because one assertion cannot prove
-two separate bites: it names both labels and the line, then exits 2. The test's
-own fixture cases pin the staging error branches.
+because the collapsed expectation block shifts that line. A run resolves every
+mutation's expected line from the mutated text held in memory before the loop,
+before any target is written and before the baseline, and refuses two mutations
+that resolve to one expected line, because one assertion cannot prove two
+separate bites: it names both labels and the line, then exits 2, so the
+collision is refused before any mutation runs and no earlier result can hide it.
+That resolved line is authoritative for the bite: after the mutated text is
+written, the harness recomputes the line from the written file through the same
+guarded reader and refuses with a ``FAIL:`` and exit 2 when it differs from the
+pre-flight value, before the mutated test is run, so a test file edited between
+the pre-flight check and the bite cannot move the line the bite is judged
+against. A refusal at either read of the assertion file leaves the run in the
+same state as any other post-write failure: the mutated source is restored byte
+for byte, and no stage sibling or record is left behind.
+The test's own fixture cases pin the staging error branches.
 """
 
 from __future__ import annotations
@@ -613,16 +646,17 @@ def _stage_name_pattern(path: Path) -> re.Pattern[str]:
 def _sweep_stage_temporaries() -> None:
     """Remove stage siblings a killed earlier write left beside the targets.
 
-    The sweep reads the parents of the two mutation page targets, the test
-    module and the counts source, and no other directory. Each of those parents
-    is listed once, and only with the name shapes of the targets that parent
+    The sweep reads the parents of the two mutation targets, the test module
+    and the counts source, and no other directory. Each of those parents is
+    listed once, and only with the name shapes of the targets that parent
     holds, so a bystander in one target's parent whose name matches the other
     target's shape survives: only a target's own sibling can be a leftover
-    write of this harness. A future third mutation target needs its parent
-    added to this sweep, since its files are not visited now. A near miss or
-    any foreign file survives too. A removal failure is reported and skipped: a
-    leftover sibling must not stop this run. The pid in the name is not probed,
-    so a second run in the same checkout can remove a live sibling.
+    write of this harness. A future third mutation target must be added to the
+    target tuple this sweep reads, even if its parent is already visited,
+    because the name shape comes from the target. A near miss or any foreign
+    file survives too. A removal failure is reported and skipped: a leftover
+    sibling must not stop this run. The pid in the name is not probed, so a
+    second run in the same checkout can remove a live sibling.
     """
     per_parent: dict[Path, list[re.Pattern[str]]] = {}
     for target in (REPO_ROOT / TEST, REPO_ROOT / SOURCE):
@@ -648,22 +682,163 @@ def _sweep_stage_temporaries() -> None:
                 print(f"removed stale stage temporary {entry}")
 
 
-def _expected_line(path: Path, snippet: str) -> int:
-    """Return the one line in ``path`` whose stripped text is ``snippet``."""
+def _kind_label(status: os.stat_result) -> str:
+    """Return a short name for a target's file type, for a refusal message."""
+    for predicate, name in (
+        (stat.S_ISFIFO, "a FIFO"),
+        (stat.S_ISDIR, "a directory"),
+        (stat.S_ISCHR, "a character device"),
+        (stat.S_ISBLK, "a block device"),
+        (stat.S_ISSOCK, "a socket"),
+    ):
+        if predicate(status.st_mode):
+            return name
+    return "a special file"
+
+
+def _read_target_text(
+    path: Path,
+    relative: Path,
+    role: str = "mutation target",
+    label: str | None = None,
+) -> str:
+    """Return a target's text, refusing a read that could block or not decode.
+
+    Every read that interprets a target as text shares this one helper: the
+    mutation sources, the pre-flight resolution of the assertion file, the
+    post-write drift read of it, and the writer's own post-write comparisons.
+    The path is ``lstat``ed before it is opened, so a target that is neither a
+    regular file nor a symlink, such as a FIFO, is refused by name instead of
+    blocking the read. A symlink is then followed with ``stat`` and its referent
+    must be a regular file too, so a link to a FIFO or a dangling link is
+    refused by name instead of blocking on the referent read. The bytes are then
+    read once and decoded as UTF-8, and a target that does not decode is refused
+    by name instead of escaping as a ``UnicodeDecodeError`` traceback. The
+    decoded text encodes back to the same bytes, so a caller that needs the
+    original bytes, such as the recovery record, gets them exactly. A symlink to
+    a regular file passes both checks and keeps the writer guard's later
+    refusal, which runs before anything is staged.
+
+    The recovery path keeps its own raw byte reads. Its restore recognises a
+    truncated prefix of the mutated bytes, and a cut through a multi-byte
+    character is not valid UTF-8, so it must compare bytes rather than text.
+    """
+    prefix = f"{label}: " if label else ""
+    try:
+        status = path.lstat()
+    except OSError as error:
+        raise HarnessError(
+            f"{prefix}the {role} {relative} cannot be inspected: {error}; "
+            "inspect it by hand"
+        ) from error
+    if not stat.S_ISREG(status.st_mode) and not stat.S_ISLNK(status.st_mode):
+        raise HarnessError(
+            f"{prefix}the {role} {relative} is neither a regular file nor a "
+            "symlink, so reading it could block or never end; inspect it by hand"
+        )
+    if stat.S_ISLNK(status.st_mode):
+        try:
+            referent = path.stat()
+        except OSError as error:
+            raise HarnessError(
+                f"{prefix}the {role} {relative} cannot be resolved through its "
+                f"link: {error}; inspect it by hand"
+            ) from error
+        if not stat.S_ISREG(referent.st_mode):
+            raise HarnessError(
+                f"{prefix}the {role} {relative} resolves to "
+                f"{_kind_label(referent)} and is not a regular file; "
+                "inspect it by hand"
+            )
+    original = path.read_bytes()
+    try:
+        return original.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise HarnessError(
+            f"{prefix}the {role} {relative} is not valid UTF-8 ({error}); "
+            "inspect it by hand"
+        ) from error
+
+
+def _line_in_text(text: str, snippet: str, name: str) -> int:
+    """Return the one line in ``text`` whose stripped text is ``snippet``."""
     needle = snippet.strip()
     matches = [
         number
-        for number, line in enumerate(
-            path.read_text(encoding="utf-8").splitlines(), 1
-        )
+        for number, line in enumerate(text.splitlines(), 1)
         if line.strip() == needle
     ]
     if len(matches) != 1:
         raise HarnessError(
-            f"expected assertion occurs {len(matches)} times in {path.name}, "
+            f"expected assertion occurs {len(matches)} times in {name}, "
             "expected 1"
         )
     return matches[0]
+
+
+def _expected_line(relative: Path, snippet: str) -> int:
+    """Return the one line in ``relative`` whose stripped text is ``snippet``."""
+    return _line_in_text(
+        _read_target_text(REPO_ROOT / relative, relative, role="assertion file"),
+        snippet,
+        relative.name,
+    )
+
+
+def _mutated_bytes(mutation) -> tuple[bytes, bytes]:
+    """Return one mutation's original bytes and the bytes it would write.
+
+    The anchor is located and replaced the way the run replaces it, so a caller
+    reads the same text a mutation would put on disk without writing anything.
+    The target is read through ``_read_target_text``, so a FIFO is refused by
+    name instead of blocking and a target that does not decode as UTF-8 is
+    refused by name instead of escaping as a traceback. The decoded text
+    encodes back to the same bytes, so the original the caller gets for the
+    recovery record is exact.
+    """
+    label, relative, indent, old_text, new_text, _ = mutation
+    path = REPO_ROOT / relative
+    text = _read_target_text(path, relative, label=label)
+    original = text.encode("utf-8")
+    old, new = _block(old_text, indent), _block(new_text, indent)
+    occurrences = text.count(old)
+    if occurrences != 1:
+        raise HarnessError(
+            f"{label}: anchor occurs {occurrences} times in {relative}, expected 1"
+        )
+    updated = text.replace(old, new, 1)
+    if updated == text:
+        raise HarnessError(f"{label}: replacement did not change {relative}")
+    return original, updated.encode("utf-8")
+
+
+def _resolve_expected_lines(mutations) -> dict[int, str]:
+    """Resolve every mutation's expected line before any target is written.
+
+    Each mutation's file text is built in memory, so the line is read without
+    writing a target, and the map is complete before the loop starts. The
+    assertion file is read once here through the guarded reader, so a FIFO or a
+    file that does not decode is refused with a ``FAIL:`` line and exit 2 before
+    the baseline. Two mutations that resolve to one line are refused here, before
+    the baseline and before any write, so no mutation runs before the collision
+    is refused and no earlier result can hide it.
+    """
+    test_text = _read_target_text(REPO_ROOT / TEST, TEST, role="assertion file")
+    resolved: dict[int, str] = {}
+    for mutation in mutations:
+        label, relative, _, _, _, expected = mutation
+        _, written = _mutated_bytes(mutation)
+        text = written.decode("utf-8") if relative == TEST else test_text
+        line = _line_in_text(text, expected, TEST.name)
+        earlier = resolved.get(line)
+        if earlier is not None:
+            raise HarnessError(
+                f"{label} and {earlier} both resolve to the expected line "
+                f"{TEST.as_posix()}:{line}; two mutations must not "
+                "share one expected line"
+            )
+        resolved[line] = label
+    return resolved
 
 
 def _run(interpreter: str, pycache: Path) -> subprocess.CompletedProcess[str]:
@@ -690,25 +865,13 @@ def _run(interpreter: str, pycache: Path) -> subprocess.CompletedProcess[str]:
 
 
 def _mutate(
-    mutation, interpreter: str, pycache: Path, seen_lines: dict[int, str] | None = None
+    mutation, interpreter: str, pycache: Path, expected_line: int
 ) -> tuple[subprocess.CompletedProcess[str], int]:
-    if seen_lines is None:
-        seen_lines = {}
-    label, relative, indent, old_text, new_text, expected = mutation
+    label, relative, _, _, _, expected = mutation
     path = REPO_ROOT / relative
-    original = path.read_bytes()
-    text = original.decode("utf-8")
-    old, new = _block(old_text, indent), _block(new_text, indent)
-    occurrences = text.count(old)
-    if occurrences != 1:
-        raise HarnessError(
-            f"{label}: anchor occurs {occurrences} times in {relative}, expected 1"
-        )
-    updated = text.replace(old, new, 1)
-    if updated == text:
-        raise HarnessError(f"{label}: replacement did not change {relative}")
+    original, written = _mutated_bytes(mutation)
+    original_text, written_text = original.decode("utf-8"), written.decode("utf-8")
     global _ACTIVE_PATH, _ACTIVE_ORIGINAL, _ACTIVE_RECORD
-    written = updated.encode("utf-8")
     record_path = _record_path()
     _write_record(record_path, relative, original, written)
     _ACTIVE_RECORD = record_path
@@ -725,28 +888,31 @@ def _mutate(
             # and then refuse the same target again.
             _clear_active()
             raise
-        if path.read_bytes() != written:
+        if _read_target_text(path, relative, label=label) != written_text:
             raise HarnessError(f"{label}: {relative} did not take the mutation")
+        # The pre-flight line is the authoritative expectation. Recompute it
+        # from the mutated text now on disk and refuse a line that moved, so a
+        # target edited between the pre-flight check and this write cannot make
+        # the bite pass on a line the map never resolved.
+        actual_line = _expected_line(TEST, expected)
+        if actual_line != expected_line:
+            raise HarnessError(
+                f"{label}: the expected line drifted between preflight and the "
+                f"bite ({TEST.as_posix()}:{expected_line} became "
+                f"{TEST.as_posix()}:{actual_line}); refusing before the bite is "
+                "judged"
+            )
         if os.environ.get(KILL_AFTER_WRITE):
             # Test-only hook: a SIGKILL cannot run the restore below, so this
             # proves the next run recovers from the record. Crashes by design.
             os.kill(os.getpid(), signal.SIGKILL)
-        # The expected line is read from the mutated text, so a mutation that
-        # changes the test file's line count must report the shifted line.
-        expected_line = _expected_line(REPO_ROOT / TEST, expected)
-        earlier = seen_lines.get(expected_line)
-        if earlier is not None:
-            raise HarnessError(
-                f"{label} and {earlier} both resolve to the expected line "
-                f"{TEST.as_posix()}:{expected_line}; two mutations must not "
-                "share one expected line"
-            )
-        seen_lines[expected_line] = label
+        # The bite is judged against the pre-flight line, not a line re-read
+        # here, so the map stays authoritative even when the file moved.
         return _run(interpreter, pycache), expected_line
     finally:
         _write_atomic(path, original)
         _clear_active()
-        if path.read_bytes() != original:
+        if _read_target_text(path, relative, label=label) != original_text:
             raise HarnessError(f"{label}: could not restore {relative} byte for byte")
 
 
@@ -766,6 +932,15 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     _sweep_cache_dirs()
     _sweep_stage_temporaries()
+    try:
+        # The pre-flight resolves every expected line before the loop, so a
+        # collision is refused before any mutation runs and no earlier result
+        # can hide it, and no colliding target is ever written.
+        resolved = _resolve_expected_lines(MUTATIONS)
+    except (HarnessError, OSError) as error:
+        print(f"FAIL: {error}")
+        return 2
+    expected_lines = {label: line for line, label in resolved.items()}
     pycache = Path(tempfile.mkdtemp(prefix=CACHE_PREFIX))
     try:
         baseline = _run(arguments.pytest, pycache)
@@ -775,10 +950,12 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         print("baseline: green")
         try:
-            seen_lines: dict[int, str] = {}
             for mutation in MUTATIONS:
                 result, expected_line = _mutate(
-                    mutation, arguments.pytest, pycache, seen_lines
+                    mutation,
+                    arguments.pytest,
+                    pycache,
+                    expected_lines[mutation[0]],
                 )
                 if result.returncode == 0:
                     print(f"{mutation[0]}: PASSES")
