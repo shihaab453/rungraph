@@ -52,7 +52,7 @@ alternate: pair 1 untraced then traced, pair 2 traced then untraced,
 and so on. Suite and scale rows were measured at b5c7e3dd; the
 decomposition row was re-measured at 3fc30f7e after the start-failure
 purge. The record and its meta-test were added after those runs, and the
-qualification counts were refreshed to 8,401 collected and 8,165
+qualification counts were refreshed to 8,406 collected and 8,170
 selected. The branch head differs from the measured commits by this
 record, its meta-test, the purge refinement and the refreshed counts.
 
@@ -824,6 +824,101 @@ def test_same_node_tamper_survives_a_failed_retry(tmp_path):
     assert proc.returncode == 1, proc.stdout + proc.stderr
     assert "tamper: 1" in proc.stdout
     assert "trace integrity: tampered" in proc.stdout
+
+
+OVERLAPPING_SOURCE = SWALLOW + '''
+gate = threading.Event()
+done = threading.Event()
+first_result = {}
+
+
+class OverlapStarted(threading.Event):
+    def __init__(self):
+        super().__init__()
+        self.calls = 0
+
+    def is_set(self):
+        self.calls += 1
+        if self.calls == 1:
+            gate.set()
+            done.wait(5)
+            return True
+        return super().is_set()
+
+
+def _worker():
+    _swallow("overlap")
+
+
+def _first_start(thread):
+    try:
+        thread.start()
+    except BaseException as exc:
+        first_result["exc"] = exc
+
+
+def _second_start(thread):
+    thread.start()
+    thread.join()
+    done.set()
+
+
+def test_overlapping_starts():
+    thread = threading.Thread(target=_worker)
+    started = OverlapStarted()
+    thread._started = started
+    first = threading.Thread(target=_first_start, args=(thread,))
+    first.start()
+    gate.wait(5)
+    second = threading.Thread(target=_second_start, args=(thread,))
+    second.start()
+    first.join(5)
+    second.join(5)
+    assert "exc" in first_result
+    assert True
+'''
+
+
+def test_overlapping_starts_keep_the_successful_start_evidence(tmp_path):
+    pin = ["test_plant.py::test_overlapping_starts"]
+    proc = _run_tree(tmp_path, pin, OVERLAPPING_SOURCE)
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert "swallowed AssertionError: 1" in proc.stdout
+
+
+WAIT_RAISES_SOURCE = SWALLOW + '''
+gate = threading.Event()
+done = threading.Event()
+
+
+class WaitRaises(threading.Event):
+    def wait(self, timeout=None):
+        gate.set()
+        done.wait(5)
+        raise RuntimeError("wait exploded")
+
+
+def _worker():
+    gate.wait(5)
+    _swallow("wait-raise")
+    done.set()
+
+
+def test_start_that_fails_while_running():
+    thread = threading.Thread(target=_worker)
+    thread._started = WaitRaises()
+    with pytest.raises(RuntimeError):
+        thread.start()
+    thread.join(5)
+    assert True
+'''
+
+
+def test_start_that_fails_while_running_keeps_evidence(tmp_path):
+    pin = ["test_plant.py::test_start_that_fails_while_running"]
+    proc = _run_tree(tmp_path, pin, WAIT_RAISES_SOURCE)
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert "swallowed AssertionError: 1" in proc.stdout
 
 
 COLLISION_SOURCE = SWALLOW + '''
@@ -1810,3 +1905,14 @@ def test_measurement_record_matches_its_runs():
     assert abs(prose_cpu - pair_medians[("decomposition", "CPU")]) <= 0.05
     assert prose_wall < 13.0 and prose_wall < ceiling_wall
     assert prose_cpu < 13.0 and prose_cpu < ceiling_cpu
+    record_counts = re.search(
+        r"qualification counts were refreshed to ([\d,]+) collected and\s+"
+        r"([\d,]+)\s+selected",
+        text,
+    )
+    docs = (REPO / "docs" / "qualification.md").read_text(encoding="utf-8")
+    docs_counts = re.search(
+        r"([\d,]+) collected and\s+([\d,]+)\s+selected", docs
+    )
+    assert record_counts is not None and docs_counts is not None
+    assert record_counts.groups() == docs_counts.groups()

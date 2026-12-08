@@ -582,6 +582,19 @@ def _thread_start_wrapper(state: _PhaseState):
             return _ORIGINAL_THREAD_START(thread, *args, **kwargs)
         except BaseException:
             with _LOCK:
+                started_flag = getattr(thread, "_started", None)
+                # Re-read the object after the raise. A successful overlapping
+                # start leaves the thread running, a real owner, or a set
+                # started flag. In any of those states the evidence belongs to
+                # the successful start, so keep the binding and every event.
+                succeeded = (
+                    thread.is_alive()
+                    or _THREAD_OWNERS.get(thread) is not None
+                    or (started_flag is not None and started_flag.is_set())
+                )
+            if succeeded:
+                raise
+            with _LOCK:
                 if old_phase is _MISSING:
                     _THREAD_PHASE.pop(thread, None)
                 else:
