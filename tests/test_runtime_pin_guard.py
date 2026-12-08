@@ -8,6 +8,10 @@ green arm of a pair removes that conftest.
 
 The live registry has no exemptions, so the exemption and stale paths run only
 here, on planted nodes.
+
+The accepted paired-budget record is ``_MEASUREMENT_RECORD`` below. It is kept
+with the tests so the measured numbers live on the branch, not only in a
+report.
 """
 
 from __future__ import annotations
@@ -34,6 +38,64 @@ if str(TESTS) not in sys.path:
 
 import runtime_pin_guard as guard  # noqa: E402
 import test_repo_hygiene as hygiene  # noqa: E402
+
+_MEASUREMENT_RECORD = """\
+L9-B paired measurement at b5c7e3dd, Python 3.14.9, 2026-12-08.
+Arms: linked git worktrees l9b-wt-a and l9b-wt-b under the scratch root,
+both 22 characters and both HEAD b5c7e3dd. Arm a is untraced: only the
+tests/conftest.py guard-loading block is reverted, as an uncommitted
+change (git status: M tests/conftest.py). Arm b is clean. diff -ru
+--exclude=.git shows only that block; .git differs per worktree by
+design. Both arms deselect tests/test_runtime_pin_guard.py. Pairs
+alternate: pair 1 untraced then traced, pair 2 traced then untraced,
+and so on. This record was added to the b5c7e3dd commit after the runs,
+so the branch head differs from the measured commit by this docstring
+only.
+
+Commands, run from the arm root with the Python 3.14 venv interpreter:
+- decomposition: -m pytest -q -p no:cacheprovider
+  tests/test_full_set_decomposition.py::test_head_rows_match_the_pinned_base
+  --ignore=tests/test_runtime_pin_guard.py
+- suite: -m pytest -q -p no:cacheprovider
+  --ignore=tests/test_runtime_pin_guard.py
+- scale: -m pytest -q -p no:cacheprovider -m scale
+  tests/test_scale_memory.py::test_full_set_baseline_250_rows
+  --ignore=tests/test_runtime_pin_guard.py
+Each run used PYTHONPATH=src, GIT_CONFIG_GLOBAL=/dev/null, a private
+TMPDIR, and the three RUNEVIDENCE_DIFF_BASE* variables; the scale row
+added RUNEVIDENCE_SCALE_FULL_SET=1 and RUNEVIDENCE_SCALE_REQUIRED=1.
+
+Decomposition, nine pairs:
+  wall untraced [72.35, 73.03, 68.24, 72.98, 66.00, 66.10, 64.37, 62.77, 63.71]
+  wall traced   [80.50, 73.36, 82.70, 82.39, 67.35, 67.94, 64.13, 63.45, 64.64]
+  wall pair %   [11.26, 0.46, 21.19, 12.88, 2.05, 2.78, -0.37, 1.08, 1.46]; median +2.05%, ratio of medians +2.78%, untraced spread 10.26 s (15.52%)
+  CPU untraced  [71.44, 72.70, 68.14, 72.46, 65.86, 65.88, 64.28, 62.64, 63.54]
+  CPU traced    [80.36, 73.24, 81.50, 82.20, 66.26, 67.79, 64.04, 63.15, 64.54]
+  CPU pair %    [12.48, 0.74, 19.61, 13.45, 0.61, 2.91, -0.38, 0.81, 1.57]; median +1.57%, ratio of medians +2.91%, untraced spread 10.06 s (15.26%)
+Suite, five pairs:
+  wall untraced [498.19, 475.56, 518.32, 512.87, 515.74]
+  wall traced   [479.12, 493.88, 483.24, 501.06, 444.70]
+  wall pair %   [-3.83, 3.85, -6.77, -2.30, -13.77]; median -3.83%, ratio of medians -5.78%, untraced spread 42.75 s (8.34%)
+  CPU untraced  [476.27, 460.65, 499.07, 494.54, 486.94]
+  CPU traced    [461.23, 478.25, 470.25, 481.57, 426.26]
+  CPU pair %    [-3.16, 3.82, -5.77, -2.62, -12.46]; median -3.16%, ratio of medians -3.43%, untraced spread 38.41 s (7.89%)
+Scale, five pairs:
+  wall untraced [28.03, 27.78, 28.57, 27.93, 27.17]
+  wall traced   [29.23, 28.55, 28.06, 28.10, 28.05]
+  wall pair %   [4.29, 2.76, -1.78, 0.60, 3.21]; median +2.76%, ratio of medians +0.61%, untraced spread 1.39 s (4.99%)
+  CPU untraced  [27.98, 27.77, 28.46, 27.86, 27.17]
+  CPU traced    [29.16, 28.33, 27.86, 28.09, 28.02]
+  CPU pair %    [4.22, 2.01, -2.12, 0.82, 3.13]; median +2.01%, ratio of medians +0.82%, untraced spread 1.29 s (4.64%)
+
+Every run exited 0 and every pair matched counts: decomposition 60/0,
+suite 7927 passed / 170 skipped / 236 deselected, scale 5/0. No pair voided.
+Share M/S: wall 12.89%, CPU 13.53%. Derived ceiling
+2/share: wall 15.52%, CPU 14.78%, beside the retained 13%.
+The module medians +2.05% wall and +1.57% CPU are under both.
+Ordering note: the earlier recorded table ran untraced first in every
+pair. The direction of that confound is not established, so the
+alternating schedule is the required method.
+"""
 
 
 # --- child process helpers -------------------------------------------------
@@ -623,6 +685,131 @@ def test_child_of_outliving_worker_is_unproven_not_a_failure(tmp_path):
     assert "L9 runtime pin guard: swallowed AssertionError" not in proc.stdout
     assert "unproven:" in proc.stdout
     assert "unproven: 0" not in proc.stdout
+
+
+START_RAISES_SOURCE = SWALLOW + '''
+gate = threading.Event()
+worker = None
+
+
+def _worker():
+    gate.wait(5)
+    _swallow("late")
+
+
+def test_start_worker():
+    global worker
+    worker = threading.Thread(target=_worker)
+    worker.start()
+
+
+def test_start_again_raises():
+    with pytest.raises(RuntimeError):
+        worker.start()
+    gate.set()
+    worker.join(5)
+    assert True
+'''
+
+
+def test_start_that_raises_leaves_no_ownership(tmp_path):
+    pin = [
+        "test_plant.py::test_start_worker",
+        "test_plant.py::test_start_again_raises",
+    ]
+    proc = _run_tree(tmp_path, pin, START_RAISES_SOURCE)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "L9 runtime pin guard: swallowed AssertionError" not in proc.stdout
+    assert "unproven:" in proc.stdout
+    assert "unproven: 0" not in proc.stdout
+
+
+TRACERS = '''
+A = {"calls": []}
+B = {"calls": []}
+
+
+def a_tracer(frame, event, arg):
+    if event == "call":
+        A["calls"].append(frame.f_code.co_name)
+    return a_local
+
+
+def a_local(frame, event, arg):
+    return a_local
+
+
+def b_tracer(frame, event, arg):
+    if event == "call":
+        B["calls"].append(frame.f_code.co_name)
+    return b_local
+
+
+def b_local(frame, event, arg):
+    return b_local
+'''
+
+CHILD_TRACER_SOURCE = '''
+import tracers
+
+gate = threading.Event()
+done = threading.Event()
+worker = None
+
+
+def _child_call():
+    return 1
+
+
+def _child():
+    _child_call()
+    done.set()
+
+
+def _worker():
+    gate.wait(5)
+    thread = threading.Thread(target=_child)
+    thread.start()
+    thread.join()
+
+
+def test_start_worker():
+    global worker
+    worker = threading.Thread(target=_worker)
+    worker.start()
+
+
+def test_switch_tracer():
+    sys.settrace(tracers.b_tracer)
+    threading.settrace(tracers.b_tracer)
+
+
+def test_later_waits():
+    gate.set()
+    done.wait(5)
+    worker.join(5)
+    assert "_child_call" in tracers.B["calls"]
+    assert "_child_call" not in tracers.A["calls"]
+'''
+
+
+def test_child_uses_the_thread_tracer_installed_when_it_starts(tmp_path):
+    (tmp_path / "tracers.py").write_text(TRACERS, encoding="utf-8")
+    pin = [
+        "test_plant.py::test_start_worker",
+        "test_plant.py::test_later_waits",
+    ]
+    proc = _run_tree(
+        tmp_path,
+        pin,
+        CHILD_TRACER_SOURCE,
+        extra_conftest=(
+            "    import tracers\n"
+            "    sys.settrace(tracers.a_tracer)\n"
+            "    threading.settrace(tracers.a_tracer)\n"
+        ),
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
 
 
 # --- chained previous tracer ----------------------------------------------

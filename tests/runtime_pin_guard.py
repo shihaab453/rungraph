@@ -208,6 +208,7 @@ _ORIGINAL_SYS_SETTRACE = sys.settrace
 _ORIGINAL_THREAD_SETTRACE = threading.settrace
 _ORIGINAL_THREAD_START = threading.Thread.start
 _TRACE_BUSY = threading.local()
+_MISSING = object()
 
 
 def _scope_of(filename: str) -> bool:
@@ -548,26 +549,44 @@ def _thread_start_wrapper(state: _PhaseState):
     A child of the phase owner inherits the current phase. A child of another
     owned thread inherits that thread's phase, so an outliving worker's child
     belongs to the older node. A child of an unowned thread is bound as unowned,
-    and its events are unproven rather than blamed on the active node.
+    and its events are unproven rather than blamed on the active node. The
+    child's previous tracer is the global thread tracer installed when it
+    starts, not the one its starter saw.
     """
 
     def wrapper(thread, *args, **kwargs):
         starter = threading.current_thread()
-        starter_entry = _THREAD_PHASE.get(starter)
-        previous = (
-            starter_entry[2] if starter_entry is not None else state.previous_thread
-        )
+        previous = state.previous_thread
         if starter is threading.main_thread():
             origin = (state.nodeid, state.phase)
         else:
             origin = _THREAD_OWNERS.get(starter)
         with _LOCK:
+            old_phase = _THREAD_PHASE.get(thread, _MISSING)
+            old_owner = _THREAD_OWNERS.get(thread, _MISSING)
+            old_unowned = thread in _UNOWNED_THREADS
             if origin is None:
                 _UNOWNED_THREADS.add(thread)
                 _THREAD_PHASE[thread] = (None, None, previous)
             else:
                 _THREAD_PHASE[thread] = (origin[0], origin[1], previous)
-        return _ORIGINAL_THREAD_START(thread, *args, **kwargs)
+        try:
+            return _ORIGINAL_THREAD_START(thread, *args, **kwargs)
+        except BaseException:
+            with _LOCK:
+                if old_phase is _MISSING:
+                    _THREAD_PHASE.pop(thread, None)
+                else:
+                    _THREAD_PHASE[thread] = old_phase
+                if old_owner is _MISSING:
+                    _THREAD_OWNERS.pop(thread, None)
+                else:
+                    _THREAD_OWNERS[thread] = old_owner
+                if old_unowned:
+                    _UNOWNED_THREADS.add(thread)
+                else:
+                    _UNOWNED_THREADS.discard(thread)
+            raise
 
     return wrapper
 
