@@ -35,7 +35,9 @@ catches a swallow that the rebound binding causes inside a guarded node.
 
 from __future__ import annotations
 
+import functools
 import os
+import re
 import sys
 import threading
 from dataclasses import dataclass, field
@@ -136,11 +138,14 @@ class Exemption:
     message: str
 
 
-# The shipped registry has no exemptions. The entries above are the only
+# The shipped registry has no exemptions. The pin entries above are the only
 # intentional raise-and-catch shapes the reader knows about and they are outside
 # this 65-node scope, so excusing them would guard no pin.
 EXEMPT: tuple[Exemption, ...] = ()
 PIN_SET = frozenset(PIN)
+EXPECTED_PIN_COUNT = 65
+
+_NODE_ID = re.compile(r"^[^\s:]+\.py::[A-Za-z_]\w*(?:\[[^\]\s]*\])?$")
 
 
 @dataclass(frozen=True)
@@ -162,6 +167,8 @@ class _PhaseState:
     previous_thread: object
     saved_sys_settrace: object
     saved_thread_settrace: object
+    saved_thread_start: object = None
+    owner_ident: int = 0
     before_threads: set = field(default_factory=set)
 
 
@@ -175,30 +182,77 @@ _CURRENT: dict[str, object] = {
     "nodeid": None,
     "phase": None,
     "main_ident": None,
+    "owner_ident": None,
     "previous_main": None,
     "previous_thread": None,
 }
+_THREAD_OWNERS: dict[int, tuple[str, str]] = {}
 _SELECTED: set[str] = set()
 _EXECUTED: set[str] = set()
 _CALLED: set[str] = set()
 _SKIPPED: set[str] = set()
 _UNPROVEN: dict[str, list[str]] = {}
+_UNVERIFIED: list[str] = []
+_FIXTURE_OUTSIDE: list[str] = []
 _EXCUSED_NODES: set[str] = set()
 _STALE: list[str] = []
 _SWALLOWED = 0
 _TAMPER_TOTAL = 0
 _ORIGINAL_SYS_SETTRACE = sys.settrace
 _ORIGINAL_THREAD_SETTRACE = threading.settrace
+_ORIGINAL_THREAD_START = threading.Thread.start
 
 
-def configure(pin=None, exempt=None, trace_root=None) -> None:
+def _validate_registry(pin, exempt) -> None:
+    """Raise a usage error for a malformed registry.
+
+    Every id must be a string of node-id shape, the list must not repeat an id,
+    and it must hold the expected number of entries. A malformed registry is a
+    usage error, not a silent no-op, so the run exits 4 before any node runs.
+    """
+    if not isinstance(pin, (tuple, list)):
+        raise pytest.UsageError(
+            "runtime_pin_guard: the registry must be a tuple or list of node ids"
+        )
+    seen: set[str] = set()
+    for nodeid in pin:
+        if not isinstance(nodeid, str):
+            raise pytest.UsageError(
+                f"runtime_pin_guard: registry entry {nodeid!r} is not a string"
+            )
+        if _NODE_ID.match(nodeid) is None:
+            raise pytest.UsageError(
+                f"runtime_pin_guard: registry entry {nodeid!r} is not a collected "
+                "node id of the form path.py::test_name[param]"
+            )
+        if nodeid in seen:
+            raise pytest.UsageError(
+                f"runtime_pin_guard: registry entry {nodeid!r} is duplicated"
+            )
+        seen.add(nodeid)
+    if len(pin) != EXPECTED_PIN_COUNT:
+        raise pytest.UsageError(
+            f"runtime_pin_guard: the registry has {len(pin)} ids, expected "
+            f"{EXPECTED_PIN_COUNT}"
+        )
+    for exemption in exempt:
+        if not isinstance(exemption, Exemption):
+            raise pytest.UsageError(
+                "runtime_pin_guard: an exemption must be an Exemption instance"
+            )
+
+
+def configure(pin=None, exempt=None, trace_root=None, expected_count=None) -> None:
     """Point the guard at a registry and trace root.
 
     The shipped values are used when an argument is omitted. The meta-test's
     planted subprocess trees call this before registering the plugin; the live
-    suite never calls it.
+    suite never calls it. The registry is validated here so a malformed one is
+    a usage error before any node runs.
     """
-    global PIN, EXEMPT, PIN_SET, TRACE_ROOT
+    global PIN, EXEMPT, PIN_SET, TRACE_ROOT, EXPECTED_PIN_COUNT
+    if expected_count is not None:
+        EXPECTED_PIN_COUNT = int(expected_count)
     if pin is not None:
         PIN = tuple(pin)
         PIN_SET = frozenset(PIN)
@@ -206,8 +260,15 @@ def configure(pin=None, exempt=None, trace_root=None) -> None:
         EXEMPT = tuple(exempt)
     if trace_root is not None:
         TRACE_ROOT = os.path.realpath(os.fspath(trace_root))
+        _in_scope.cache_clear()
+    _validate_registry(PIN, EXEMPT)
 
 
+# The realpath decision is stable for a filename within a session, so it is
+# memoized: the dispatcher asks once per traced call frame, and the hot path
+# must not repeat a filesystem resolve. The cache is cleared when the trace
+# root is reconfigured.
+@functools.lru_cache(maxsize=None)
 def _in_scope(filename: str) -> bool:
     try:
         resolved = os.path.realpath(filename)
@@ -223,6 +284,16 @@ def _record_exception(frame, exc: BaseException) -> None:
     nodeid = current["nodeid"]
     phase = current["phase"]
     if nodeid is None:
+        return
+    ident = threading.get_ident()
+    owner = current["owner_ident"]
+    origin = _THREAD_OWNERS.get(ident)
+    if ident != owner and origin != (str(nodeid), str(phase)):
+        with _LOCK:
+            if origin is not None:
+                _UNPROVEN.setdefault(origin[0], []).append(
+                    "late AssertionError from a thread that outlived its phase"
+                )
         return
     instance_id = id(exc)
     with _LOCK:
@@ -286,30 +357,38 @@ def _chained(previous_local):
     return local
 
 
+def _chain_previous(previous, frame, event, arg):
+    """Call a previous tracer for one call event and return its local unchanged."""
+    try:
+        previous_local = previous(frame, event, arg)
+    except BaseException as exc:  # noqa: BLE001
+        _record_tamper(f"previous tracer raised {type(exc).__name__}: {exc}")
+        return None
+    if previous_local is None:
+        return None
+    if not callable(previous_local):
+        _record_tamper("previous tracer returned a non-callable local tracer")
+        return None
+    return previous_local
+
+
 def _dispatcher(frame, event, arg):
     if event != "call":
         return None
-    if not _in_scope(frame.f_code.co_filename):
-        return None
     current = _CURRENT
-    if current["nodeid"] is None:
-        return None
-    if threading.get_ident() == current["main_ident"]:
+    nodeid = current["nodeid"]
+    ident = threading.get_ident()
+    if ident == current["main_ident"]:
         previous = current["previous_main"]
     else:
         previous = current["previous_thread"]
+    if nodeid is None or not _in_scope(frame.f_code.co_filename):
+        if callable(previous):
+            return _chain_previous(previous, frame, event, arg)
+        return None
     previous_local = None
     if callable(previous):
-        try:
-            previous_local = previous(frame, "call", arg)
-        except BaseException as exc:  # noqa: BLE001
-            _record_tamper(
-                f"previous tracer raised {type(exc).__name__}: {exc}"
-            )
-            previous_local = None
-        if previous_local is not None and not callable(previous_local):
-            _record_tamper("previous tracer returned a non-callable local tracer")
-            previous_local = None
+        previous_local = _chain_previous(previous, frame, event, arg)
     if previous_local is not None:
         return _chained(previous_local)
     try:
@@ -338,6 +417,25 @@ def _thread_settrace_wrapper(state: _PhaseState):
     return wrapper
 
 
+def _thread_start_wrapper(state: _PhaseState):
+    """Bind a thread to the phase that starts it, before the thread runs.
+
+    ``threading.Thread.start`` is synchronous: when it returns, ``thread.ident``
+    is assigned. Recording that ident here avoids blaming a late first call on
+    whichever phase happens to be current when the worker is scheduled.
+    """
+
+    def wrapper(thread, *args, **kwargs):
+        result = _ORIGINAL_THREAD_START(thread, *args, **kwargs)
+        ident = thread.ident
+        if ident is not None:
+            with _LOCK:
+                _THREAD_OWNERS[ident] = (state.nodeid, state.phase)
+        return result
+
+    return wrapper
+
+
 class _Phase:
     def __init__(self, item, phase: str) -> None:
         self.item = item
@@ -354,14 +452,17 @@ class _Phase:
             previous_thread=threading.gettrace(),
             saved_sys_settrace=sys.settrace,
             saved_thread_settrace=threading.settrace,
+            saved_thread_start=threading.Thread.start,
             sys_wrapper=None,
             thread_wrapper=None,
         )
         state.sys_wrapper = _sys_settrace_wrapper(state)
         state.thread_wrapper = _thread_settrace_wrapper(state)
+        state.owner_ident = threading.get_ident()
         _CURRENT["nodeid"] = nodeid
         _CURRENT["phase"] = self.phase
         _CURRENT["main_ident"] = threading.get_ident()
+        _CURRENT["owner_ident"] = state.owner_ident
         _CURRENT["previous_main"] = state.previous_main
         _CURRENT["previous_thread"] = state.previous_thread
         with _LOCK:
@@ -373,6 +474,7 @@ class _Phase:
         _ORIGINAL_SYS_SETTRACE(_dispatcher)
         sys.settrace = state.sys_wrapper
         threading.settrace = state.thread_wrapper
+        threading.Thread.start = _thread_start_wrapper(state)
         self.state = state
         return state
 
@@ -398,11 +500,13 @@ class _Phase:
                 )
         sys.settrace = state.saved_sys_settrace
         threading.settrace = state.saved_thread_settrace
+        threading.Thread.start = state.saved_thread_start
         _ORIGINAL_SYS_SETTRACE(state.previous_main)
         _ORIGINAL_THREAD_SETTRACE(state.previous_thread)
         _CURRENT["nodeid"] = None
         _CURRENT["phase"] = None
         _CURRENT["main_ident"] = None
+        _CURRENT["owner_ident"] = None
         _CURRENT["previous_main"] = None
         _CURRENT["previous_thread"] = None
         self.state = None
@@ -411,6 +515,19 @@ class _Phase:
 
 def _guarded(item) -> bool:
     return item.nodeid in PIN_SET
+
+
+def pytest_fixture_setup(fixturedef, request):
+    """Record a session fixture that was initialized outside a guarded phase."""
+    if fixturedef.argname != "base_root":
+        return None
+    nodeid = getattr(request.node, "nodeid", "")
+    if _CURRENT["nodeid"] is None or nodeid not in PIN_SET:
+        with _LOCK:
+            _FIXTURE_OUTSIDE.append(
+                f"base_root initialized outside a guarded phase (node: {nodeid})"
+            )
+    return None
 
 
 @pytest.hookimpl(wrapper=True)
@@ -524,7 +641,7 @@ def pytest_runtest_makereport(item, call):
     with _LOCK:
         events = _EVENTS.pop((nodeid, report.when), [])
         tampers = _TAMPER.pop((nodeid, report.when), [])
-    if report.when == "setup" and report.skipped:
+    if report.skipped:
         with _LOCK:
             _SKIPPED.add(nodeid)
     if not events and not tampers:
@@ -561,14 +678,18 @@ def pytest_collection_finish(session):
 
 
 def pytest_sessionfinish(session):
-    global _STALE
+    global _STALE, _UNVERIFIED
     stale: list[str] = []
+    unverified: list[str] = []
     for exemption in EXEMPT:
         if exemption.nodeid not in PIN_SET:
             continue
         if exemption.nodeid not in _SELECTED:
             continue
         if exemption.nodeid in _SKIPPED:
+            unverified.append(
+                f"unverified exemption: {exemption.nodeid} was skipped"
+            )
             continue
         if exemption.nodeid not in _EXECUTED:
             continue
@@ -579,6 +700,7 @@ def pytest_sessionfinish(session):
             f"{exemption.exception.__name__}({exemption.message!r}) at "
             f"{exemption.file}:{exemption.line} in {exemption.function}"
         )
+    _UNVERIFIED = unverified
     if stale:
         _STALE = stale
         session.exitstatus = pytest.ExitCode.TESTS_FAILED
@@ -592,8 +714,9 @@ def _counts() -> dict[str, int]:
         not_selected = len(PIN_SET) - selected
         tamper = _TAMPER_TOTAL
         threads = sum(len(names) for names in _OUTLIVED.values())
-        unproven = len(_UNPROVEN)
+        unproven = len(_UNPROVEN) + len(_FIXTURE_OUTSIDE)
         exemptions = len(_EXCUSED_NODES)
+        unverified_count = len(_UNVERIFIED)
     return {
         "guarded": len(PIN),
         "pin": len(PIN),
@@ -606,6 +729,7 @@ def _counts() -> dict[str, int]:
         "tamper": tamper,
         "threads": threads,
         "exemptions": exemptions,
+        "unverified": unverified_count,
         "unproven": unproven,
     }
 
@@ -620,7 +744,8 @@ def pytest_terminal_summary(terminalreporter, exitstatus, config):
         f"not_selected={counts['not_selected']} skipped={counts['skipped']} "
         f"swallowed={counts['swallowed']} integrity={integrity} "
         f"tamper={counts['tamper']} threads_outliving={counts['threads']} "
-        f"exemptions={counts['exemptions']} unproven={counts['unproven']}"
+        f"exemptions={counts['exemptions']} unverified={counts['unverified']} "
+        f"unproven={counts['unproven']}"
     )
     terminalreporter.write_sep("=", "runtime pin guard")
     terminalreporter.write_line(machine)
@@ -641,9 +766,20 @@ def pytest_terminal_summary(terminalreporter, exitstatus, config):
         f"threads outliving their phase: {counts['threads']}"
     )
     terminalreporter.write_line(f"exemptions: {counts['exemptions']}")
+    terminalreporter.write_line(f"unverified exemptions: {counts['unverified']}")
     terminalreporter.write_line(f"unproven: {counts['unproven']}")
+    for line in _FIXTURE_OUTSIDE:
+        terminalreporter.write_line(line)
+    for line in _UNVERIFIED:
+        terminalreporter.write_line(line)
+    for nodeid, reasons in sorted(_UNPROVEN.items()):
+        for reason in reasons:
+            terminalreporter.write_line(f"unproven: {nodeid} ({reason})")
     for (nodeid, phase), names in sorted(_OUTLIVED.items()):
         for name in names:
             terminalreporter.write_line(f"{name} (node: {nodeid}, phase: {phase})")
     for line in _STALE:
         terminalreporter.write_line(line)
+
+
+_validate_registry(PIN, EXEMPT)

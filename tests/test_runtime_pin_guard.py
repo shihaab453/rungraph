@@ -69,7 +69,7 @@ def _line_of(path: Path, needle: str, occurrence: int = 1) -> int:
     raise AssertionError(f"{needle!r} occurrence {occurrence} not found in {path}")
 
 
-def _write_tree(tmp_path, source, pin, exempt=(), guard_loaded=True):
+def _write_tree(tmp_path, source, pin, exempt=(), guard_loaded=True, extra_conftest=""):
     """Write a planted test module and, when requested, its guard conftest."""
     test_path = tmp_path / "test_plant.py"
     test_path.write_text(
@@ -91,11 +91,14 @@ def _write_tree(tmp_path, source, pin, exempt=(), guard_loaded=True):
                 f"message={entry['message']!r})"
             )
         conftest = (
+            "import sys\n"
             "import runtime_pin_guard as guard\n\n"
             f"PIN = {sorted(pin)!r}\n"
             f"EXEMPT = [{', '.join(entries)}]\n\n"
             "def pytest_configure(config):\n"
-            f"    guard.configure(pin=PIN, exempt=EXEMPT, trace_root={str(tmp_path)!r})\n"
+            f"{extra_conftest}"
+            f"    guard.configure(pin=PIN, exempt=EXEMPT, trace_root={str(tmp_path)!r}, "
+            "expected_count=len(PIN))\n"
             '    config.pluginmanager.register(guard, "runtime_pin_guard")\n'
             '    if not config.pluginmanager.hasplugin("runtime_pin_guard"):\n'
             '        raise RuntimeError("the runtime pin guard did not register")\n'
@@ -104,8 +107,10 @@ def _write_tree(tmp_path, source, pin, exempt=(), guard_loaded=True):
     return test_path
 
 
-def _run_tree(tmp_path, pin, source, exempt=(), guard_loaded=True, args=()):
-    _write_tree(tmp_path, source, pin, exempt, guard_loaded)
+def _run_tree(
+    tmp_path, pin, source, exempt=(), guard_loaded=True, args=(), extra_conftest=""
+):
+    _write_tree(tmp_path, source, pin, exempt, guard_loaded, extra_conftest)
     return _run(["-q", "-p", "no:cacheprovider", "-o", "addopts=", *args], cwd=tmp_path)
 
 
@@ -237,11 +242,27 @@ def test_l10_object_graph():
         assert False, "l10"
 '''
 
+L10_BUILTINS_SOURCE = '''
+def test_l10_builtins_graph():
+    f = print
+    real = f.__self__.open
+    f.__self__.open = lambda *args, **kwargs: contextlib.suppress(AssertionError)
+    try:
+        with f.__self__.open(__file__):
+            assert False, "l10-builtins"
+    finally:
+        f.__self__.open = real
+'''
+
 
 @pytest.mark.parametrize(
     "source,name",
-    [(L9_SOURCE, "test_l9_store"), (L10_SOURCE, "test_l10_object_graph")],
-    ids=["l9", "l10"],
+    [
+        (L9_SOURCE, "test_l9_store"),
+        (L10_SOURCE, "test_l10_object_graph"),
+        (L10_BUILTINS_SOURCE, "test_l10_builtins_graph"),
+    ],
+    ids=["l9", "l10-holder", "l10-builtins"],
 )
 def test_planted_swallow_is_green_without_the_guard(tmp_path, source, name):
     proc = _run_tree(tmp_path, (), source, guard_loaded=False)
@@ -253,8 +274,9 @@ def test_planted_swallow_is_green_without_the_guard(tmp_path, source, name):
     [
         (L9_SOURCE, "test_l9_store", "l9"),
         (L10_SOURCE, "test_l10_object_graph", "l10"),
+        (L10_BUILTINS_SOURCE, "test_l10_builtins_graph", "l10-builtins"),
     ],
-    ids=["l9", "l10"],
+    ids=["l9", "l10-holder", "l10-builtins"],
 )
 def test_planted_swallow_is_red_with_the_guard(tmp_path, source, name, message):
     pin = [f"test_plant.py::{name}"]
@@ -338,6 +360,131 @@ def test_outliving_worker_is_unproven_not_failed(tmp_path):
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert "threads outliving their phase: 1" in proc.stdout
     assert "thread outlived the phase" in proc.stdout
+
+
+LATE_WORKER_SOURCE = '''
+gate = threading.Event()
+worker = None
+
+
+def _late_swallow():
+    gate.wait(5)
+    real = builtins.open
+    builtins.open = lambda *args, **kwargs: contextlib.suppress(AssertionError)
+    try:
+        with open(__file__):
+            assert False, "late"
+    finally:
+        builtins.open = real
+
+
+def test_start_worker():
+    global worker
+    worker = threading.Thread(target=_late_swallow)
+    worker.start()
+
+
+def test_other_node_is_not_blamed():
+    gate.set()
+    worker.join(5)
+    assert True
+'''
+
+
+def test_late_worker_event_is_unproven_for_its_own_node(tmp_path):
+    pin = [
+        "test_plant.py::test_start_worker",
+        "test_plant.py::test_other_node_is_not_blamed",
+    ]
+    proc = _run_tree(tmp_path, pin, LATE_WORKER_SOURCE)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "L9 runtime pin guard: swallowed AssertionError" not in proc.stdout
+    assert "ERROR" not in proc.stdout
+    assert "late AssertionError from a thread that outlived its phase" in proc.stdout
+    assert "test_start_worker" in proc.stdout
+
+
+# --- chained previous tracer ----------------------------------------------
+
+
+COUNTER = '''
+COUNTER = {"armed": False, "frames": []}
+
+
+def tracer(frame, event, arg):
+    return local
+
+
+def local(frame, event, arg):
+    if COUNTER["armed"]:
+        COUNTER["frames"].append(frame.f_code.co_filename)
+    return local
+'''
+
+CHAINED_SOURCE = '''
+import json
+import counter
+
+
+def test_chained_out_of_scope_frames():
+    counter.COUNTER["armed"] = True
+    counter.COUNTER["frames"].clear()
+    json.dumps({"a": [1, 2, 3]})
+    names = counter.COUNTER["frames"]
+    assert any("json" in name and name.endswith("encoder.py") for name in names)
+    assert any("test_plant.py" in name for name in names)
+'''
+
+RAISING_TRACER = '''
+RAISER = {"armed": False}
+
+
+def tracer(frame, event, arg):
+    if RAISER["armed"] and "json/" in frame.f_code.co_filename:
+        raise RuntimeError("previous tracer exploded")
+    return local
+
+
+def local(frame, event, arg):
+    return local
+'''
+
+RAISING_SOURCE = '''
+import json
+import raising
+
+
+def test_previous_tracer_raises():
+    raising.RAISER["armed"] = True
+    json.dumps({"a": 1})
+    assert True
+'''
+
+
+def test_previous_tracer_sees_out_of_scope_frames(tmp_path):
+    (tmp_path / "counter.py").write_text(COUNTER, encoding="utf-8")
+    pin = ["test_plant.py::test_chained_out_of_scope_frames"]
+    proc = _run_tree(
+        tmp_path,
+        pin,
+        CHAINED_SOURCE,
+        extra_conftest="    import counter\n    sys.settrace(counter.tracer)\n",
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
+def test_previous_tracer_that_raises_fails_the_node(tmp_path):
+    (tmp_path / "raising.py").write_text(RAISING_TRACER, encoding="utf-8")
+    pin = ["test_plant.py::test_previous_tracer_raises"]
+    proc = _run_tree(
+        tmp_path,
+        pin,
+        RAISING_SOURCE,
+        extra_conftest="    import raising\n    sys.settrace(raising.tracer)\n",
+    )
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert "tampered" in proc.stdout
+    assert "previous tracer raised RuntimeError" in proc.stdout
 
 
 # --- exemptions and the loud control --------------------------------------
@@ -588,6 +735,89 @@ def test_named_limits_are_recorded():
         "--noconftest",
     ):
         assert phrase in text
+
+
+# --- promised reports ------------------------------------------------------
+
+
+def test_base_root_initialized_outside_a_guarded_phase_is_named():
+    if not os.environ.get("RUNEVIDENCE_DIFF_BASE_FULL_SET"):
+        pytest.skip("RUNEVIDENCE_DIFF_BASE_FULL_SET is unset")
+    args = [
+        "-q",
+        "-p",
+        "no:cacheprovider",
+        "-o",
+        "addopts=",
+        "tests/test_full_set_decomposition.py::test_digest_mismatch_between_the_index_and_check",
+        "tests/test_full_set_decomposition.py::test_head_rows_match_the_pinned_base"
+        "[report-baseline-identical]",
+    ]
+    proc = _run(args)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "base_root initialized outside a guarded phase" in proc.stdout
+
+
+def test_skipped_exempt_node_is_reported_unverified(tmp_path):
+    source = '''
+def test_exempt_skip():
+    pytest.skip("skipped exemption")
+'''
+    pin = ["test_plant.py::test_exempt_skip"]
+    exempt = [
+        {
+            "nodeid": pin[0],
+            "needle": "pytest.skip",
+            "function": "test_exempt_skip",
+            "message": "authored",
+        }
+    ]
+    proc = _run_tree(tmp_path, pin, source, exempt=exempt)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "unverified exemption: test_plant.py::test_exempt_skip was skipped" in proc.stdout
+
+
+def _malformed_tree(tmp_path, pin_literal, expected_count, source=""):
+    (tmp_path / "test_plant.py").write_text(
+        source or "def test_placeholder():\n    assert True\n", encoding="utf-8"
+    )
+    conftest = (
+        "import runtime_pin_guard as guard\n\n"
+        f"PIN = {pin_literal}\n\n"
+        "def pytest_configure(config):\n"
+        f"    guard.configure(pin=PIN, exempt=[], trace_root={str(tmp_path)!r}, "
+        f"expected_count={expected_count})\n"
+        '    config.pluginmanager.register(guard, "runtime_pin_guard")\n'
+    )
+    (tmp_path / "conftest.py").write_text(conftest, encoding="utf-8")
+    return _run(["-q", "-p", "no:cacheprovider", "-o", "addopts="], cwd=tmp_path)
+
+
+@pytest.mark.parametrize(
+    "literal,expected",
+    [
+        ('["test_plant.py::test_a", "test_plant.py::test_a"]', 2),
+        ('["not a node id"]', 1),
+        ("[123]", 1),
+        ('["test_plant.py::test_a"]', 2),
+    ],
+    ids=["duplicate", "bad-shape", "not-a-string", "wrong-count"],
+)
+def test_malformed_registry_is_a_usage_error(tmp_path, literal, expected):
+    proc = _malformed_tree(tmp_path, literal, expected)
+    assert proc.returncode == 4, proc.stdout + proc.stderr
+    assert "runtime_pin_guard:" in proc.stdout + proc.stderr
+
+
+def test_call_phase_skip_is_counted_as_skipped(tmp_path):
+    source = '''
+def test_call_skip():
+    pytest.skip("inside call")
+'''
+    pin = ["test_plant.py::test_call_skip"]
+    proc = _run_tree(tmp_path, pin, source)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "selected: 1, executed: 1, not selected: 0, skipped: 1" in proc.stdout
 
 
 # --- loading ---------------------------------------------------------------
