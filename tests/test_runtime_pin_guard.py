@@ -557,14 +557,87 @@ def test_two_sequential_joined_workers_both_fail_every_run(tmp_path):
         assert "unproven: 0" in proc.stdout, (run, proc.stdout)
 
 
+HELPER_BOOTSTRAP_SOURCE = SWALLOW + '''
+def _bootstrap_inner():
+    return None
+
+
+def _worker():
+    _bootstrap_inner()
+    _swallow("helper")
+
+
+def test_helper_named_bootstrap():
+    thread = threading.Thread(target=_worker)
+    thread.start()
+    thread.join()
+'''
+
+
+def test_user_helper_named_bootstrap_does_not_prune_ownership(tmp_path):
+    pin = ["test_plant.py::test_helper_named_bootstrap"]
+    proc = _run_tree(tmp_path, pin, HELPER_BOOTSTRAP_SOURCE)
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert "swallowed AssertionError: 1" in proc.stdout
+
+
+CHILD_OF_OUTLIVING_SOURCE = SWALLOW + '''
+gate = threading.Event()
+child_done = threading.Event()
+worker = None
+
+
+def _child():
+    _swallow("child")
+    child_done.set()
+
+
+def _worker():
+    gate.wait(5)
+    thread = threading.Thread(target=_child)
+    thread.start()
+    thread.join()
+
+
+def test_start_worker():
+    global worker
+    worker = threading.Thread(target=_worker)
+    worker.start()
+
+
+def test_later_waits():
+    gate.set()
+    child_done.wait(5)
+    worker.join(5)
+    assert True
+'''
+
+
+def test_child_of_outliving_worker_is_unproven_not_a_failure(tmp_path):
+    pin = [
+        "test_plant.py::test_start_worker",
+        "test_plant.py::test_later_waits",
+    ]
+    proc = _run_tree(tmp_path, pin, CHILD_OF_OUTLIVING_SOURCE)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "L9 runtime pin guard: swallowed AssertionError" not in proc.stdout
+    assert "unproven:" in proc.stdout
+    assert "unproven: 0" not in proc.stdout
+
+
 # --- chained previous tracer ----------------------------------------------
 
 
 COUNTER = '''
-COUNTER = {"armed": False, "frames": []}
+COUNTER = {"armed": False, "frames": [], "calls": [], "noncalls": []}
 
 
 def tracer(frame, event, arg):
+    if COUNTER["armed"]:
+        if event == "call":
+            COUNTER["calls"].append(frame.f_code.co_name)
+        else:
+            COUNTER["noncalls"].append(event)
     return local
 
 
@@ -691,6 +764,70 @@ def test_previous_tracer_survives_a_worker_outliving_the_phase(tmp_path):
         tmp_path,
         pin,
         WORKER_CHAINED_SOURCE,
+        extra_conftest=(
+            "    import counter\n"
+            "    sys.settrace(counter.tracer)\n"
+            "    threading.settrace(counter.tracer)\n"
+        ),
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
+WORKER_CALLS_SOURCE = '''
+import counter
+
+gate = threading.Event()
+done = threading.Event()
+worker = None
+
+
+def _during_call():
+    return 1
+
+
+def _after_call():
+    return 2
+
+
+def _worker():
+    counter.COUNTER["armed"] = True
+    counter.COUNTER["calls"].clear()
+    counter.COUNTER["noncalls"].clear()
+    _during_call()
+    gate.wait(5)
+    _after_call()
+    counter.COUNTER["armed"] = False
+    done.set()
+
+
+def test_start_worker():
+    global worker
+    worker = threading.Thread(target=_worker)
+    worker.start()
+
+
+def test_worker_calls_reach_the_previous_tracer():
+    gate.set()
+    done.wait(5)
+    worker.join(5)
+    calls = list(counter.COUNTER["calls"])
+    noncalls = list(counter.COUNTER["noncalls"])
+    assert "_during_call" in calls
+    assert "_after_call" in calls
+    assert noncalls == []
+'''
+
+
+def test_previous_tracer_gets_worker_call_events_before_and_after_the_phase(tmp_path):
+    (tmp_path / "counter.py").write_text(COUNTER, encoding="utf-8")
+    pin = [
+        "test_plant.py::test_start_worker",
+        "test_plant.py::test_worker_calls_reach_the_previous_tracer",
+    ]
+    proc = _run_tree(
+        tmp_path,
+        pin,
+        WORKER_CALLS_SOURCE,
         extra_conftest=(
             "    import counter\n"
             "    sys.settrace(counter.tracer)\n"

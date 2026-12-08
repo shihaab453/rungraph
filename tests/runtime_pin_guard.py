@@ -192,7 +192,7 @@ _CURRENT: dict[str, object] = {
 # when the object is collected.
 _THREAD_OWNERS = weakref.WeakKeyDictionary()
 _THREAD_PHASE = weakref.WeakKeyDictionary()
-_PERSISTENT_TRACERS = weakref.WeakKeyDictionary()
+_UNOWNED_THREADS = weakref.WeakSet()
 _SELECTED: set[str] = set()
 _EXECUTED: set[str] = set()
 _CALLED: set[str] = set()
@@ -309,8 +309,11 @@ def _prune_threads() -> None:
             if thread.is_alive():
                 continue
             _THREAD_OWNERS.pop(thread, None)
-            _PERSISTENT_TRACERS.pop(thread, None)
             _THREAD_PHASE.pop(thread, None)
+            _UNOWNED_THREADS.discard(thread)
+        for thread in list(_THREAD_PHASE):
+            if not thread.is_alive():
+                _THREAD_PHASE.pop(thread, None)
 
 
 def _record_exception(frame, exc: BaseException) -> None:
@@ -319,6 +322,7 @@ def _record_exception(frame, exc: BaseException) -> None:
     phase = current["phase"]
     thread = threading.current_thread()
     origin = _THREAD_OWNERS.get(thread)
+    unowned = thread in _UNOWNED_THREADS
     is_main = thread is threading.main_thread()
     bound = is_main or origin == (str(nodeid), str(phase))
     if not bound:
@@ -332,6 +336,11 @@ def _record_exception(frame, exc: BaseException) -> None:
                 _UNPROVEN.setdefault(origin[0], []).append(
                     "late AssertionError from a thread that outlived its phase"
                 )
+            elif unowned:
+                if nodeid is not None:
+                    _UNPROVEN.setdefault(str(nodeid), []).append(
+                        "AssertionError from an unowned thread"
+                    )
             elif nodeid is not None:
                 _UNPROVEN.setdefault(str(nodeid), []).append(
                     "AssertionError from an untracked thread"
@@ -429,14 +438,15 @@ def _chain_previous(previous, frame, event, arg, thread):
     return previous_local
 
 
-def _make_worker_tracer(thread, previous):
-    """A worker's tracer that keeps the previous tracer for the thread's life.
+def _worker_frame_local(thread, previous_local):
+    """A per-frame worker tracer that chains the previous tracer's local.
 
-    Assertion recording is scoped by ownership in ``_record_exception``; the
-    chained tracer is not dropped when the phase ends, so a previous tracer
-    still sees the worker's later frames.
+    The previous *global* tracer is called by the dispatcher for every worker
+    call event, during the phase and after it closes. This local only receives
+    the later events of its own frame. Assertion recording is scoped by
+    ownership in ``_record_exception``.
     """
-    state = {"previous": previous}
+    state = {"previous": previous_local}
 
     def local(frame, event, arg):
         if event == "exception":
@@ -447,12 +457,6 @@ def _make_worker_tracer(thread, previous):
                 and _scope_of(frame.f_code.co_filename)
             ):
                 _record_exception(frame, arg[1])
-        if event == "return" and frame.f_code.co_name in ("_bootstrap_inner", "_bootstrap"):
-            with _LOCK:
-                _THREAD_OWNERS.pop(thread, None)
-                _PERSISTENT_TRACERS.pop(thread, None)
-                _THREAD_PHASE.pop(thread, None)
-            return None
         callback = state["previous"]
         if callable(callback):
             try:
@@ -481,21 +485,26 @@ def _dispatcher(frame, event, arg):
     current = _CURRENT
     thread = threading.current_thread()
     if thread is not threading.main_thread():
-        tracer = _PERSISTENT_TRACERS.get(thread)
-        if tracer is not None:
-            return tracer
         entry = _THREAD_PHASE.get(thread)
-        if entry is not None:
+        if entry is None:
+            previous = None
+        else:
             origin_node, origin_phase, previous = entry
-            with _LOCK:
-                _THREAD_OWNERS[thread] = (str(origin_node), str(origin_phase))
-            tracer = _make_worker_tracer(thread, previous)
-            _PERSISTENT_TRACERS[thread] = tracer
-            return tracer
-        previous = current["previous_thread"]
+            if origin_node is None:
+                _UNOWNED_THREADS.add(thread)
+            else:
+                with _LOCK:
+                    _THREAD_OWNERS[thread] = (str(origin_node), str(origin_phase))
+        previous_local = None
         if callable(previous):
-            return _chain_previous(previous, frame, event, arg, thread)
-        return None
+            previous_local = _chain_previous(previous, frame, event, arg, thread)
+        if previous_local is None:
+            try:
+                frame.f_trace_lines = False
+                frame.f_trace_opcodes = False
+            except (AttributeError, ValueError):
+                pass
+        return _worker_frame_local(thread, previous_local)
     nodeid = current["nodeid"]
     previous = current["previous_main"]
     if nodeid is None or not _scope_of(frame.f_code.co_filename):
@@ -534,21 +543,30 @@ def _thread_settrace_wrapper(state: _PhaseState):
 
 
 def _thread_start_wrapper(state: _PhaseState):
-    """Associate a thread with its starting phase before the thread runs.
+    """Associate a thread with the phase that owns its starter.
 
-    The entry is keyed by the Thread object, not its ident, so an early event
-    before ``start()`` returns is still attributed and a reused OS ident cannot
-    inherit an old owner. The dispatcher binds the object at the first trace
-    event in that thread.
+    A child of the phase owner inherits the current phase. A child of another
+    owned thread inherits that thread's phase, so an outliving worker's child
+    belongs to the older node. A child of an unowned thread is bound as unowned,
+    and its events are unproven rather than blamed on the active node.
     """
 
     def wrapper(thread, *args, **kwargs):
+        starter = threading.current_thread()
+        starter_entry = _THREAD_PHASE.get(starter)
+        previous = (
+            starter_entry[2] if starter_entry is not None else state.previous_thread
+        )
+        if starter is threading.main_thread():
+            origin = (state.nodeid, state.phase)
+        else:
+            origin = _THREAD_OWNERS.get(starter)
         with _LOCK:
-            _THREAD_PHASE[thread] = (
-                state.nodeid,
-                state.phase,
-                state.previous_thread,
-            )
+            if origin is None:
+                _UNOWNED_THREADS.add(thread)
+                _THREAD_PHASE[thread] = (None, None, previous)
+            else:
+                _THREAD_PHASE[thread] = (origin[0], origin[1], previous)
         return _ORIGINAL_THREAD_START(thread, *args, **kwargs)
 
     return wrapper
