@@ -673,9 +673,12 @@ def test_a_malformed_record_is_refused_and_left_in_place(
     with pytest.raises(module.HarnessError) as raised:
         module._recover(record)
 
-    # The message names the payload, so a refusal from a later guard would not
-    # stand in for the branch this node pins.
-    assert "is unreadable" in str(raised.value)
+    # The payload parse names the key it could not read, so the entry-count
+    # guard's "no entries" wording cannot stand in for the missing-files branch.
+    message = str(raised.value)
+    assert f"the recovery record {record} is unreadable" in message
+    if case == "missing-files":
+        assert "('files')" in message
     assert target.read_bytes() == MUTATED
     assert record.read_bytes() == record_before
 
@@ -834,7 +837,7 @@ def test_a_changed_file_stops_the_startup_before_the_baseline(
     target = root / "fake.txt"
     target.write_bytes(EDITED)
     expectation = root / "fake_test.py"
-    expectation.write_text("assert fake_value == 1\n", encoding="utf-8")
+    expectation.write_text("alpha\nbeta\n", encoding="utf-8")
     record = _plant_record(module, "fake.txt")
     record_before = record.read_bytes()
     calls = []
@@ -845,17 +848,18 @@ def test_a_changed_file_stops_the_startup_before_the_baseline(
 
     monkeypatch.setattr(module, "_run", stub)
     monkeypatch.setattr(module, "TEST", Path("fake_test.py"))
+    # Keep the snippet in the mutation's own target so the pre-flight finds it.
     monkeypatch.setattr(
         module,
         "MUTATIONS",
         (
             (
                 "test: the fake line changes",
-                Path("fake.txt"),
+                Path("fake_test.py"),
                 0,
                 "alpha\nbeta",
                 "ALPHA\ngamma",
-                "assert fake_value == 1",
+                "gamma",
             ),
         ),
     )
@@ -866,6 +870,9 @@ def test_a_changed_file_stops_the_startup_before_the_baseline(
         signal.signal(signal.SIGTERM, previous)
 
     output = capsys.readouterr().out
+    # A pre-flight refusal prints a FAIL line, so its absence shows the exit 2
+    # came from the changed file rather than from the fixture table.
+    assert "FAIL:" not in output
     assert calls == []
     assert target.read_bytes() == EDITED
     assert record.read_bytes() == record_before
