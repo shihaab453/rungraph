@@ -654,10 +654,13 @@ def _write_fixture_tree(root: Path) -> None:
 
 
 _SPLIT_PARENT_FIRST = Path("docs") / "qualification.md"
+_SPLIT_PARENT_DOCS_SIBLING = Path("docs") / "parallel-set.md"
 _SPLIT_PARENT_EXTRA_PAGE = Path("extra") / "full-set-decomposition-rfc.md"
 
 
-def _write_split_parent_fixture(root: Path) -> tuple[Path, ...]:
+def _write_split_parent_fixture(
+    root: Path, *, with_docs_sibling: bool = False
+) -> tuple[Path, ...]:
     """Extend the fixture so the page order is not the shared-parent count.
 
     The first page stays under ``docs/``. The full-set page moves to a sibling
@@ -669,6 +672,15 @@ def _write_split_parent_fixture(root: Path) -> tuple[Path, ...]:
     for one test only, so the earlier pages of the last page resolve to
     ``docs/`` and, through the link, ``extra/``; the earlier-share count is 0
     for the middle page and 1 for the last, not the page index or a constant.
+
+    ``with_docs_sibling`` adds one more ``docs/`` page, placed before the
+    ``extra/`` page, for the durability mutation test only. The first page with
+    a non-zero earlier share is then that page rather than the last one: the
+    zero expectation mutation fails there, while the lexical earlier side still
+    agrees there and departs only on the last page, because the symlinked
+    earlier page's lexical ``notes/`` parent is not ``extra/``. Every other
+    caller keeps the three-page order, so the kill and refresh semantics do not
+    move.
     """
     _write_fixture_tree(root)
     notes = root / "notes"
@@ -688,11 +700,17 @@ def _write_split_parent_fixture(root: Path) -> tuple[Path, ...]:
         scale_page.write_text(_FIXTURE_FULL_SET_PAGE, encoding="utf-8")
     else:
         scale_page.symlink_to(Path("..") / "extra" / "scale-measurement.md")
-    return (
+    pages: list[Path] = [
         _SPLIT_PARENT_FIRST,
         Path("notes") / "scale-measurement.md",
-        _SPLIT_PARENT_EXTRA_PAGE,
-    )
+    ]
+    if with_docs_sibling:
+        (root / _SPLIT_PARENT_DOCS_SIBLING).write_text(
+            _FIXTURE_FULL_SET_PAGE, encoding="utf-8"
+        )
+        pages.append(_SPLIT_PARENT_DOCS_SIBLING)
+    pages.append(_SPLIT_PARENT_EXTRA_PAGE)
+    return tuple(pages)
 
 
 def test_refresh_counts_generates_and_detects_drift_on_a_fixture_tree(tmp_path):
@@ -1410,13 +1428,17 @@ def test_a_successful_refresh_fsyncs_each_staged_file_and_its_parent(
     directory path is that page's parent.
 
     The fixture puts the first page in ``docs/``, the last page in ``extra/``,
-    and reaches the middle page through a ``notes/`` symlink into ``extra/``,
-    so the earlier pages of the last page resolve into ``docs/`` and ``extra/``
-    rather than ``notes/``. Counting the earlier pages that share the parent is
-    then 0 for the middle page and 1 for the last, not the page index or a
-    constant, and both sides of that compare resolve the full page path, so the
-    symlink counts as its target directory. Those counts are pinned per page
-    below, so a mutation that departs on one page is named on that page's line.
+    and reaches the next page through a ``notes/`` symlink into ``extra/``, so
+    the earlier pages of the last page resolve into ``docs/`` and ``extra/``
+    rather than ``notes/``. A fourth page, under ``docs/`` and before the last
+    page, shares the first page's parent. Counting the earlier pages that share
+    the parent is then 0 for the symlinked page, 1 for the ``docs/`` page and
+    1 for the last page, not the page index or a constant, and both sides of
+    that compare resolve the full page path, so the symlink counts as its target
+    directory. Those counts are pinned per page below, so a mutation that
+    departs on one page is named on that page's line: the zero expectation is
+    named on the ``docs/`` page, the first page with a non-zero count, and the
+    lexical earlier side agrees there and departs only on the last page.
 
     Two further roots pin the staging error branches. A failed exclusive create
     must keep its planted temporary and leave every page untouched, and a
@@ -1439,7 +1461,7 @@ def test_a_successful_refresh_fsyncs_each_staged_file_and_its_parent(
     reported.
     """
     module = _load_refresh_module()
-    pages = _write_split_parent_fixture(tmp_path)
+    pages = _write_split_parent_fixture(tmp_path, with_docs_sibling=True)
     monkeypatch.setattr(module, "COUNT_PAGES", pages)
     # A stale temporary in each resolved page parent must be swept, while the
     # same name outside those parents must survive. The planted pid is dead on
@@ -1610,16 +1632,18 @@ def test_a_successful_refresh_fsyncs_each_staged_file_and_its_parent(
         assert os.readlink(link) == str(Path("..") / "extra" / "scale-measurement.md")
         assert link.resolve().parent == (tmp_path / "extra").resolve()
         # The count each page expects is the fixture's, not the page index or a
-        # constant: no earlier page shares the first page's parent, none shares
-        # the middle page's, and the last page follows the symlinked middle page
-        # into extra/. Each page is pinned on its own line.
+        # constant: the symlinked page has no earlier page resolved into
+        # extra/, the docs/ page shares the first page's parent, and the last
+        # page follows the symlinked page into extra/. Each page is pinned on
+        # its own line.
         assert expected_counts[0] == 0
         assert expected_counts[1] == 0
         assert expected_counts[2] == 1
+        assert expected_counts[3] == 1
         # The run fsynced each parent at exactly that point and no later, so the
         # observed counts, which never come from the expectation above, are the
         # same fixture figures.
-        assert before_counts == [0, 0, 1]
+        assert before_counts == [0, 0, 1, 1]
     # Only the planted survivors and the out-of-parent exact-shape file remain;
     # no staged temporary leaked. The survivors are excluded here so a reverted
     # matcher fails on the user-file assertion below, not on this list.
@@ -1673,7 +1697,7 @@ def test_a_successful_refresh_fsyncs_each_staged_file_and_its_parent(
     # cleanup would unlink the file the create refused to overwrite.
     exclusive_root = tmp_path / "exclusive"
     exclusive_root.mkdir()
-    _write_split_parent_fixture(exclusive_root)
+    _write_split_parent_fixture(exclusive_root, with_docs_sibling=True)
     exclusive_before = _page_snapshot(exclusive_root, module)
     exclusive_page = (exclusive_root / pages[1]).resolve()
     planted = module._temporary_path(exclusive_page, 1)
@@ -1697,7 +1721,7 @@ def test_a_successful_refresh_fsyncs_each_staged_file_and_its_parent(
     # age rule decides, so the sweep still reaches the failing unlink.
     sweep_root = tmp_path / "sweep"
     sweep_root.mkdir()
-    _write_split_parent_fixture(sweep_root)
+    _write_split_parent_fixture(sweep_root, with_docs_sibling=True)
     sweep_before = _page_snapshot(sweep_root, module)
     sweep_page = (sweep_root / pages[0]).resolve()
     blocked_pid = _DEAD_PID if module.SIGNAL_ZERO_PROBE else os.getpid()

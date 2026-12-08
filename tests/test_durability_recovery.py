@@ -17,8 +17,11 @@ when it is not a list at all with its type named in the message, the same
 refusal reaching exit 2 through ``main`` before the baseline, an unmapped
 ``OSError`` after a restore reaching exit 2 with its failure line, the
 expected-line resolver refusing a colliding table before any target is written,
-the same collision stopping ``main`` before the baseline, the pre-flight line
-staying authoritative when the baseline edits the expectation file, a FIFO
+the same collision stopping ``main`` before the baseline, the resolver refusing
+two rows that name one expected assertion on different lines, the same duplicate
+text stopping ``main`` before the baseline while the real table still resolves,
+the pre-flight line staying authoritative when the baseline edits the
+expectation file, a FIFO
 target refused by the type check instead of a blocking read, a symlink to a FIFO
 refused as the assertion file or as a mutation source at the referent check
 before the baseline, a non-UTF8 target
@@ -1104,6 +1107,120 @@ def test_a_colliding_table_stops_the_startup_before_the_baseline(
     )
     assert target.read_bytes() == ORIGINAL
     assert [p for p in root.iterdir() if p.name.endswith(module.STAGE_SUFFIX)] == []
+    assert list(scratch.iterdir()) == []
+
+
+def _resolved_line(module, mutation):
+    """Resolve one mutation's expected line the way the pre-flight does."""
+    _, relative, _, _, _, expected = mutation
+    _, written = module._mutated_bytes(mutation)
+    if relative == module.TEST:
+        text = written.decode("utf-8")
+    else:
+        text = module._read_target_text(
+            module.REPO_ROOT / module.TEST, module.TEST, role="assertion file"
+        )
+    return module._line_in_text(text, expected, module.TEST.name)
+
+
+def _duplicate_text_table(module):
+    """Return the reordered table that names one assertion on two lines.
+
+    The source row keeps its own anchor and resolves the shared assertion in
+    the unmutated test file; the test row replaces the earlier-share block and
+    resolves the same text four lines earlier in its own mutated text. The
+    lines differ, so the line guard inserts both, and only the text check
+    refuses the pair.
+    """
+    by_label = {mutation[0]: mutation for mutation in module.MUTATIONS}
+    test_row = by_label["test: expected_before is zero"]
+    source_row = by_label["source: the display target replaces the resolved path"]
+    shared = "assert expected_counts[2] == 1"
+    return (source_row[:5] + (shared,), test_row[:5] + (shared,))
+
+
+@POSIX_ONLY
+def test_the_expected_lines_resolver_refuses_duplicate_assertion_text():
+    """Pin the assertion-identity refusal the line check alone cannot see.
+
+    The line guard compares resolved numbers, so a reordered table can name one
+    assertion twice and pass when the two texts put it on different lines. The
+    real table still resolves whole, one label per line. The reordered table
+    names ``assert expected_counts[2] == 1`` on both rows: the source row
+    resolves it in the unmutated test file and the test row four lines earlier
+    in its own mutated text. Those lines differ, so the line check would insert
+    both; the resolver must instead refuse on the shared text before any write.
+    """
+    module = _load_harness()
+    real = module._resolve_expected_lines(module.MUTATIONS)
+    assert len(real) == len(module.MUTATIONS) == 9
+    assert set(real.values()) == {mutation[0] for mutation in module.MUTATIONS}
+
+    table = _duplicate_text_table(module)
+    assert _resolved_line(module, table[0]) != _resolved_line(module, table[1])
+
+    with pytest.raises(module.HarnessError) as raised:
+        module._resolve_expected_lines(table)
+
+    message = str(raised.value)
+    assert "both name the expected assertion" in message
+    assert "assert expected_counts[2] == 1" in message
+    assert table[0][0] in message
+    assert table[1][0] in message
+    assert "must not share one expected assertion" in message
+
+
+@POSIX_ONLY
+def test_duplicate_assertion_text_stops_the_startup_before_the_baseline(
+    tmp_path, monkeypatch, capsys
+):
+    """Pin the assertion-identity refusal through ``main``, before any run.
+
+    The copied real test and source keep every anchor exact, so the reordered
+    table is the gate blocker itself: both rows name
+    ``assert expected_counts[2] == 1``, the source row resolves it at 1641 in
+    the unmutated test file and the test row at 1637 in its own mutated text.
+    ``main`` must refuse the shared text before creating the cache directory or
+    calling ``_run``, so no baseline and no mutation runs, both copies stay byte
+    for byte, and the scratch directory stays empty. Deleting the text refusal
+    lets the baseline run with a two-entry line map, failing the call count and
+    the exit code.
+    """
+    module = _load_harness()
+    root, scratch = _isolate(module, tmp_path, monkeypatch)
+    test_copy = root / module.TEST
+    source_copy = root / module.SOURCE
+    test_copy.parent.mkdir(parents=True)
+    source_copy.parent.mkdir(parents=True)
+    test_copy.write_bytes((ROOT / module.TEST).read_bytes())
+    source_copy.write_bytes((ROOT / module.SOURCE).read_bytes())
+    table = _duplicate_text_table(module)
+    calls = []
+
+    def stub(interpreter, pycache):
+        calls.append(1)
+        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(module, "_run", stub)
+    monkeypatch.setattr(module, "MUTATIONS", table)
+    previous = signal.getsignal(signal.SIGTERM)
+    try:
+        assert module.main([]) == 2
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+    output = capsys.readouterr()
+    assert calls == []
+    assert output.err == ""
+    assert "FAIL: " in output.out
+    assert "both name the expected assertion" in output.out
+    assert "assert expected_counts[2] == 1" in output.out
+    assert table[0][0] in output.out
+    assert table[1][0] in output.out
+    assert "must not share one expected assertion" in output.out
+    assert test_copy.read_bytes() == (ROOT / module.TEST).read_bytes()
+    assert source_copy.read_bytes() == (ROOT / module.SOURCE).read_bytes()
+    assert [p for p in root.rglob(f"*{module.STAGE_SUFFIX}")] == []
     assert list(scratch.iterdir()) == []
 
 
