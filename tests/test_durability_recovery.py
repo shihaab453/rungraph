@@ -40,9 +40,13 @@ stage siblings, each parent swept only with its own target's name shape so a
 cross-pattern bystander survives, the exclusive stage create refusing a symlink
 planted at the exact stage name with exit 2 while the outside file, the link and
 the target stay untouched, the same refusal for a hardlink planted after the
-sweep with both names still one untouched inode, an ordinary staged run
-completing with the target's mode preserved, the writer refusing a symlinked or
-hardlinked target with exit 2 before it stages anything, and the record's own
+sweep with both names still one untouched inode, a refused create leaving the
+target's inode, mtime and bytes exactly as they were because the restore is
+skipped when the mutation write never returned, a close error at the staged
+write unlinking the stage before it is re-raised with the target and its inode
+untouched, an ordinary staged run completing with the target's mode preserved,
+the writer refusing a symlinked or hardlinked target with exit 2 before it
+stages anything, and the record's own
 uid check,
 the recovery entry's uid check and the writer's own uid check, each reached by
 patching ``os.getuid`` on the loaded module, so a deletion at any of those seams
@@ -66,7 +70,7 @@ record itself is never checked for a single link; the mutation target and every
 recorded entry are, and the linked-target and refused-entry nodes pin those link
 terms.
 
-Five limits remain. First, the handler node reads ``signal.getsignal`` after
+Six limits remain. First, the handler node reads ``signal.getsignal`` after
 ``main`` returns, so no node shows that the install precedes the first
 ``_recover`` call or the baseline, only that it happened before ``main``
 returned. Second, the active node stubs ``_run``, so no node shows that
@@ -88,7 +92,10 @@ refuse the same run, so only the message changes. Only the write node has no
 next guard behind it, so deleting its term changes the outcome and fails that
 node. Fifth, the drift node compares the recomputed line with the pre-flight
 line, so an edit that leaves the expected assertion on the same line is not
-refused by it.
+refused by it. Sixth, no node plants a link at a restore stage, so the failure
+line a refused restore raises, and its statement that the target may still hold
+the mutated bytes with the record kept, is pinned by no node; the two
+stage-name nodes pin the mutation-site refusal, which never restored.
 
 This module loads the harness by path, the way the docs-contract check loads the
 counts tool, and points its ``REPO_ROOT`` and temp directory at each test's
@@ -2142,6 +2149,7 @@ def test_a_symlink_at_the_stage_name_is_refused_with_exit_two(
     root, scratch = _isolate(module, tmp_path, monkeypatch)
     target = root / "fake_test.py"
     target.write_bytes(ORIGINAL)
+    before = target.stat()
     outside = tmp_path / "outside.txt"
     outside.write_bytes(UNTOUCHED)
     monkeypatch.setattr(module, "_STAGE_SERIAL", itertools.count(7))
@@ -2188,6 +2196,12 @@ def test_a_symlink_at_the_stage_name_is_refused_with_exit_two(
     assert stage.resolve() == outside.resolve()
     assert f"FAIL: the stage path {stage} already exists" in output
     assert "a file or link is already there" in output
+    # The mutation write never returned, so nothing was restored: a restore
+    # here used to stage a fresh copy of the original and rename it onto the
+    # target, which kept the bytes but replaced the inode and the mtime.
+    after = target.stat()
+    assert after.st_ino == before.st_ino
+    assert after.st_mtime_ns == before.st_mtime_ns
     # Only the baseline ran: the refusal happens on the first mutation.
     assert len(calls) == 1
     # The record is written before the target is staged, so a refused stage
@@ -2209,12 +2223,14 @@ def test_a_hardlink_at_the_stage_name_is_refused_with_exit_two(
     reaches the create. This node plants the link in the baseline stub, after
     the sweep and before the mutation, which is the state a concurrent actor can
     produce. The create raises ``FileExistsError`` and the run refuses with exit
-    2, and both names still point at one untouched inode.
+    2, both names still point at one untouched inode, and the target keeps its
+    own inode and mtime because the refused create is never restored.
     """
     module = _load_harness()
     root, scratch = _isolate(module, tmp_path, monkeypatch)
     target = root / "fake_test.py"
     target.write_bytes(ORIGINAL)
+    before = target.stat()
     outside = tmp_path / "outside.txt"
     outside.write_bytes(UNTOUCHED)
     monkeypatch.setattr(module, "_STAGE_SERIAL", itertools.count(7))
@@ -2267,6 +2283,12 @@ def test_a_hardlink_at_the_stage_name_is_refused_with_exit_two(
     assert target.read_bytes() == ORIGINAL
     assert f"FAIL: the stage path {stage} already exists" in output
     assert "a file or link is already there" in output
+    # The mutation write never returned, so the restore is skipped and the
+    # target keeps its inode and mtime. The old unconditional restore staged a
+    # copy of the original over it, which kept the bytes and changed both.
+    after = target.stat()
+    assert after.st_ino == before.st_ino
+    assert after.st_mtime_ns == before.st_mtime_ns
     # Only the baseline ran: the plant and the refusal both happen before any
     # mutation could be reported.
     assert len(calls) == 1
@@ -2274,6 +2296,61 @@ def test_a_hardlink_at_the_stage_name_is_refused_with_exit_two(
     assert [
         path for path in root.iterdir() if path.name.endswith(module.STAGE_SUFFIX)
     ] == [stage]
+
+
+# A close error removes the stage before it is re-raised.
+
+
+@POSIX_ONLY
+def test_a_close_error_unlinks_the_stage_before_it_is_reraised(
+    tmp_path, monkeypatch
+):
+    """Pin that a close error cannot leave one stage sibling behind.
+
+    The close used to sit in a ``finally`` after the stage cleanup handlers, so
+    an error from ``os.close`` escaped them and left the complete stage sibling
+    beside the target. The close now runs inside the guarded block, so every
+    error after the exclusive create unlinks the stage and then re-raises. This
+    node fails the close once, through the descriptor the fill was given, and
+    lets the cleanup's own close reach the real call so the descriptor does not
+    leak.
+    """
+    module = _load_harness()
+    root, scratch = _isolate(module, tmp_path, monkeypatch)
+    target = root / "data.txt"
+    target.write_bytes(ORIGINAL)
+    before = target.stat()
+    opened = []
+    real_fill = module._fill_stage
+    real_close = os.close
+
+    def observed_fill(stage, descriptor, data):
+        opened.append(descriptor)
+        return real_fill(stage, descriptor, data)
+
+    def failing_close(descriptor):
+        if opened and descriptor == opened[0]:
+            opened.clear()
+            raise OSError("simulated close failure")
+        return real_close(descriptor)
+
+    monkeypatch.setattr(module, "_fill_stage", observed_fill)
+    monkeypatch.setattr(os, "close", failing_close)
+
+    with pytest.raises(OSError, match="simulated close failure"):
+        module._write_atomic(target, MUTATED)
+
+    # The stage is gone, so the target is exactly as it was: same bytes, same
+    # mode, same inode, same mtime, and no record was written by this call.
+    assert target.read_bytes() == ORIGINAL
+    after = target.stat()
+    assert stat.S_IMODE(after.st_mode) == stat.S_IMODE(before.st_mode)
+    assert after.st_ino == before.st_ino
+    assert after.st_mtime_ns == before.st_mtime_ns
+    assert [
+        path for path in root.iterdir() if path.name.endswith(module.STAGE_SUFFIX)
+    ] == []
+    assert list(scratch.iterdir()) == []
 
 
 @POSIX_ONLY
