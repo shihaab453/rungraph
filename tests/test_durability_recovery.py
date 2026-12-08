@@ -20,7 +20,9 @@ expected-line resolver refusing a colliding table before any target is written,
 the same collision stopping ``main`` before the baseline, the pre-flight line
 staying authoritative when the baseline edits the expectation file, a FIFO
 target refused by the type check instead of a blocking read, a non-UTF8 target
-refused by name instead of a traceback, a real one-entry
+refused by name instead of a traceback, a FIFO assertion file refused by the
+same guarded reader before the baseline, an invalid-UTF8 assertion file refused
+at the drift read with the mutated target restored, a real one-entry
 record still restoring, the record's own trust checks, that the record lands on
 disk before the mutation does, the run installing its termination handler, the
 mutation arming the active path and original bytes that handler restores, the
@@ -1100,8 +1102,8 @@ def test_a_colliding_table_stops_the_startup_before_the_baseline(
     assert list(scratch.iterdir()) == []
 
 
-# The pre-flight line stays authoritative, and the pre-flight target is checked
-# before it is read.
+# The pre-flight line stays authoritative, and every target read shares one
+# guarded reader, the assertion file included.
 
 DRIFT_MUTATION = (
     "test: the fake line changes",
@@ -1282,6 +1284,143 @@ def test_a_non_utf8_target_is_refused_with_a_fail_line(tmp_path, monkeypatch, ca
     assert calls == []
     assert target.read_bytes() == b"\xff\xfe not utf-8\n"
     assert list(scratch.iterdir()) == []
+
+
+@POSIX_ONLY
+def test_a_fifo_assertion_file_is_refused_before_the_read_can_block(tmp_path):
+    """Pin the guarded read of the assertion file itself at pre-flight.
+
+    ``_resolve_expected_lines`` reads the assertion file before the loop, and
+    that read used to bypass the type check the mutation sources get, so a FIFO
+    there blocked the run forever. The node runs ``main`` in a child with a
+    subprocess timeout: with the shared guard the child prints a FAIL line
+    naming the assertion file and exits 2 before the baseline, and without it
+    the child stays blocked and the timeout fails this node instead of hanging
+    the suite. The scratch directory stays empty, so the refusal lands before
+    the cache directory and the baseline.
+    """
+    root = tmp_path / "repo"
+    scratch = tmp_path / "scratch"
+    root.mkdir()
+    scratch.mkdir()
+    (root / "fake.txt").write_bytes(ORIGINAL)
+    os.mkfifo(root / "fake_test.py")
+    (root / "scripts").mkdir()
+    script = tmp_path / "fifo_assertion_child.py"
+    script.write_text(
+        textwrap.dedent(
+            f"""\
+            import importlib.util
+            import sys
+            import tempfile
+            from pathlib import Path
+
+            HARNESS = {str(DURABILITY)!r}
+            ROOT = {str(root)!r}
+            SCRATCH = {str(scratch)!r}
+
+            spec = importlib.util.spec_from_file_location(
+                "durability_fifo_assertion", HARNESS
+            )
+            assert spec is not None and spec.loader is not None
+            harness = importlib.util.module_from_spec(spec)
+            sys.modules["durability_fifo_assertion"] = harness
+            spec.loader.exec_module(harness)
+            harness.REPO_ROOT = Path(ROOT)
+            harness.TEST = Path("fake_test.py")
+            harness.MUTATIONS = (
+                (
+                    "test: the fake line changes",
+                    Path("fake.txt"),
+                    0,
+                    "alpha\\nbeta",
+                    "ALPHA\\ngamma",
+                    "assert fake_value == 1",
+                ),
+            )
+            tempfile.tempdir = SCRATCH
+            raise SystemExit(harness.main([]))
+            """
+        ),
+        encoding="utf-8",
+    )
+    environment = os.environ | {
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "PYTHONPYCACHEPREFIX": str(scratch / "pycache"),
+    }
+    environment.pop("DURABILITY_MUTATION_KILL_AFTER_WRITE", None)
+
+    result = subprocess.run(
+        [sys.executable, str(script)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env=environment,
+        check=False,
+    )
+
+    output = result.stdout + result.stderr
+    assert result.returncode == 2, output
+    assert "FAIL: " in output
+    assert (
+        "the assertion file fake_test.py is neither a regular file nor a symlink"
+        in output
+    )
+    assert stat.S_ISFIFO((root / "fake_test.py").stat().st_mode)
+    assert (root / "fake.txt").read_bytes() == ORIGINAL
+    assert list(scratch.iterdir()) == []
+
+
+@POSIX_ONLY
+def test_an_invalid_utf8_assertion_file_is_refused_and_the_target_restored(
+    tmp_path, monkeypatch, capsys
+):
+    """Pin the guarded read of the assertion file at the drift check.
+
+    The pre-flight read of the assertion file is valid UTF-8, so the map
+    resolves. The baseline stub then rewrites the assertion file with bytes
+    that do not decode, which is the state the drift read finds after the
+    mutated source is already on disk. That read used to raise a
+    ``UnicodeDecodeError`` traceback; with the shared guard it prints a FAIL
+    line and exits 2, and ``_mutate``'s own failure path restores the mutated
+    target, so the source is byte for byte as it was and no stage sibling or
+    record is left behind.
+    """
+    module = _load_harness()
+    root, scratch = _isolate(module, tmp_path, monkeypatch)
+    target = root / "fake.txt"
+    target.write_bytes(ORIGINAL)
+    expectation = root / "fake_test.py"
+    expectation.write_text("assert fake_value == 1\n", encoding="utf-8")
+    (root / "scripts").mkdir()
+    monkeypatch.setattr(module, "TEST", Path("fake_test.py"))
+    monkeypatch.setattr(module, "MUTATIONS", (DRIFT_MUTATION,))
+    calls = []
+
+    def stub(interpreter, pycache):
+        calls.append(1)
+        # The baseline runs after the pre-flight map is resolved, so the drift
+        # read meets an assertion file the map never read.
+        expectation.write_bytes(b"\xff\xfe not utf-8\n")
+        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(module, "_run", stub)
+    previous = signal.getsignal(signal.SIGTERM)
+    try:
+        assert module.main([]) == 2
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+    output = capsys.readouterr()
+    assert output.err == ""
+    assert "FAIL: " in output.out
+    assert "the assertion file fake_test.py is not valid UTF-8" in output.out
+    # Only the baseline ran: the drift read is refused before any bite.
+    assert len(calls) == 1
+    assert target.read_bytes() == ORIGINAL
+    assert list(scratch.iterdir()) == []
+    assert [p for p in root.iterdir() if p.name.endswith(module.STAGE_SUFFIX)] == []
+    assert expectation.read_bytes() == b"\xff\xfe not utf-8\n"
 
 
 @POSIX_ONLY
