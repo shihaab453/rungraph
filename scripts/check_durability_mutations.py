@@ -56,13 +56,29 @@ parent is listed once and swept with the shapes of the targets it holds only, so
 a bystander in one target's parent that happens to match the other target's
 shape survives, because only a target's own sibling can be this harness's
 leftover. Any other name survives. The restores use the same staged write. That
-write reads the target's mode before staging and applies it to the sibling
-before the rename, so the replace keeps the permission bits, the execute bit
-included, and a ``0600`` target stays ``0600``. One node pins that mode through
-a mutation write; its restore assertion is only a behaviour check, because both
-writes share the one stage chmod and a ``_recover`` reverted to a direct write
-would keep the mode too. The two interrupt nodes, one on each restore site, carry the
-pin that a restore stages its own write.
+write reads the target's mode before staging and applies it to the sibling with
+``fchmod`` on the open descriptor before the rename, so the replace keeps the
+permission bits, the execute bit included, and a ``0600`` target stays ``0600``.
+One node pins that mode through a mutation write; its restore assertion is only
+a behaviour check, because both writes share the one stage chmod and a
+``_recover`` reverted to a direct write would keep the mode too. The two
+interrupt nodes, one on each restore site, carry the pin that a restore stages
+its own write.
+
+The sibling is created exclusively, with ``O_WRONLY | O_CREAT | O_EXCL |
+O_NOFOLLOW`` at ``0600``, and the bytes are written through that descriptor, so
+a name that already exists is never opened. That closes the planted-name hole:
+``Path.write_bytes`` used to follow a symlink or hardlink placed at the exact
+stage name, so the file outside the checkout received the mutated bytes and the
+target's mode, the target became the link, and the recovery restore then refused
+the linked target. Now the exclusive create raises ``FileExistsError``, the
+write refuses with a ``FAIL:`` line that names the stage path and says a file or
+link is already there and should be inspected, and the run exits 2 leaving the
+entry untouched. The startup sweep deliberately leaves a non-regular or
+symlinked exact-shape name alone, so a planted symlink reaches that refusal
+instead of being silently removed, and a hardlink planted after the sweep
+reaches it too. The stage is fsynced and ``fchmod``ed through its descriptor
+before the close, so the target's mode is in place before the rename.
 
 The writer refuses a target it must not rewrite. Before staging, it applies the
 rule ``_recover`` already applies to a recorded path: the target must be a
@@ -95,16 +111,20 @@ raw byte reads, because a truncated write can cut a multi-byte character and
 that prefix must still be recognised and restored rather than refused for not
 decoding.
 
-Four limits follow. The sweep does not probe the pid in the name, so a second
+Five limits follow. The sweep does not probe the pid in the name, so a second
 run in the same checkout can remove a sibling a live run is about to rename in.
 Two concurrent runs already share one record path, so concurrent runs in one
-checkout are unsupported. The target check and the rename are separate steps,
-so the linked-target guarantee is narrowed rather than absolute: a target
-swapped to a symlink, or linked again, after the check and before the
-``os.replace`` still has its link swapped or its pair broken, because only the
-state the check read is refused. The drift check compares line numbers only,
-so an edit between pre-flight and the bite that leaves the expected assertion
-on the same line is not refused.
+checkout are unsupported, and when the sweep leaves a live sibling in place the
+second run refuses at the exclusive create instead of writing through it. The
+target check and the rename are separate steps, so the linked-target guarantee
+is narrowed rather than absolute: a target swapped to a symlink, or linked
+again, after the check and before the ``os.replace`` still has its link swapped
+or its pair broken, because only the state the check read is refused. The drift
+check compares line numbers only, so an edit between pre-flight and the bite
+that leaves the expected assertion on the same line is not refused. And a
+person who can write the checkout can plant the stage name and make a run
+refuse until the entry is inspected, which is a denial rather than a redirect:
+the exclusive create never opens the plant, so the write cannot reach it.
 
 If the file holds the mutated bytes, the run restores the original, reports
 ``recovered <path> from an interrupted mutation``, and removes the record. If it
@@ -370,6 +390,20 @@ def _require_mutation_target(path: Path) -> int:
     return stat.S_IMODE(status.st_mode)
 
 
+def _fill_stage(stage: Path, descriptor: int, data: bytes) -> None:
+    """Write every byte of ``data`` into ``descriptor``.
+
+    The stage is filled through the descriptor that created it, never through a
+    path, so nothing can swap a link in between the create and the write. The
+    loop keeps a short write from truncating the staged bytes; the descriptor is
+    this process's own exclusive file, so ``stage`` is only used by a caller
+    that interrupts the fill in a test.
+    """
+    written = 0
+    while written < len(data):
+        written += os.write(descriptor, data[written:])
+
+
 def _write_atomic(path: Path, data: bytes) -> None:
     """Write ``data`` to ``path`` through a complete sibling and a rename.
 
@@ -384,16 +418,40 @@ def _write_atomic(path: Path, data: bytes) -> None:
     single link, or this raises instead of replacing the link with a regular
     file or breaking a hardlinked pair.
 
-    The sibling inherits the target's permission bits before the rename, because
-    the rename would otherwise swap in the mode the sibling was created with. A
-    ``0600`` target stays ``0600``, and the execute, read and write bits all
-    survive a mutation and a restore.
+    The sibling is created exclusively with ``O_CREAT | O_EXCL | O_NOFOLLOW`` at
+    ``0600`` and filled through that descriptor, so a plant already at the
+    predictable stage name is never opened: a symlink there used to receive the
+    mutated bytes and the target's mode, and the target then became the link. A
+    name that already exists raises instead, with a message that names the stage
+    path and asks for it to be inspected, and the entry is left untouched. The
+    bytes are fsynced, the descriptor is ``fchmod``ed to the target's bits, and
+    only then is it closed and renamed, so the replace keeps the permission
+    bits: a ``0600`` target stays ``0600``, and the execute, read and write bits
+    all survive a mutation and a restore.
     """
     mode = _require_mutation_target(path)
     stage = path.with_name(_stage_name(path))
     try:
-        stage.write_bytes(data)
-        os.chmod(stage, mode)
+        descriptor = os.open(
+            stage,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            0o600,
+        )
+    except FileExistsError as error:
+        raise HarnessError(
+            f"the stage path {stage} already exists, so a file or link is "
+            "already there; inspect it by hand instead of overwriting it"
+        ) from error
+    try:
+        _fill_stage(stage, descriptor, data)
+        os.fsync(descriptor)
+        os.fchmod(descriptor, mode)
+    except BaseException:
+        stage.unlink(missing_ok=True)
+        raise
+    finally:
+        os.close(descriptor)
+    try:
         os.replace(stage, path)
     except BaseException:
         stage.unlink(missing_ok=True)

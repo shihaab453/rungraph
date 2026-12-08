@@ -37,8 +37,13 @@ as a changed file, the mode node whose write assertion pins the stage chmod
 while its restore assertion is only a behaviour check, both restore sites
 staging their own write under the two interrupt nodes, the startup sweep of
 stage siblings, each parent swept only with its own target's name shape so a
-cross-pattern bystander survives, the writer refusing a symlinked or hardlinked
-target with exit 2 before it stages anything, and the record's own uid check,
+cross-pattern bystander survives, the exclusive stage create refusing a symlink
+planted at the exact stage name with exit 2 while the outside file, the link and
+the target stay untouched, the same refusal for a hardlink planted after the
+sweep with both names still one untouched inode, an ordinary staged run
+completing with the target's mode preserved, the writer refusing a symlinked or
+hardlinked target with exit 2 before it stages anything, and the record's own
+uid check,
 the recovery entry's uid check and the writer's own uid check, each reached by
 patching ``os.getuid`` on the loaded module, so a deletion at any of those seams
 fails a node instead of surviving.
@@ -98,6 +103,7 @@ from __future__ import annotations
 
 import base64
 import importlib.util
+import itertools
 import json
 import os
 import signal
@@ -163,26 +169,26 @@ def _plant_record(module, relative, original=ORIGINAL, mutated=MUTATED):
     return record
 
 
-def _interrupt_a_restore_stage(monkeypatch, target):
+def _interrupt_a_restore_stage(module, monkeypatch):
     """Make a staged write of the original bytes die half way through.
 
-    ``_write_atomic`` writes into a stage sibling and renames it in, so the
-    target is untouched when the write dies. Only a write to a sibling of
-    ``target`` is interrupted: a restore site that writes the target directly
-    gets no interrupt, so the node built on this helper fails when that site
-    stops staging. Return the names of the siblings the interrupt wrote to.
+    ``_write_atomic`` fills a stage sibling through its descriptor and renames
+    it in, so the target is untouched when the fill dies. Only a stage fill is
+    interrupted: a restore site reverted to writing the target directly never
+    reaches this seam, so the node built on this helper fails when that site
+    stops staging. Return the names of the siblings the interrupt filled.
     """
-    real_write = Path.write_bytes
+    real_fill = module._fill_stage
     observed = []
 
-    def interrupted_write(self, data):
-        if data == ORIGINAL and Path(self) != target:
-            observed.append(Path(self).name)
-            real_write(self, data[: len(data) // 2])
+    def interrupted_fill(stage, descriptor, data):
+        if data == ORIGINAL:
+            observed.append(Path(stage).name)
+            os.write(descriptor, data[: len(data) // 2])
             raise KeyboardInterrupt("simulated kill during the restore")
-        return real_write(self, data)
+        return real_fill(stage, descriptor, data)
 
-    monkeypatch.setattr(Path, "write_bytes", interrupted_write)
+    monkeypatch.setattr(module, "_fill_stage", interrupted_fill)
     return observed
 
 
@@ -1984,7 +1990,7 @@ def test_a_kill_during_the_recover_restore_leaves_the_mutation_and_record(
     target.write_bytes(MUTATED)
     record = _plant_record(module, "pkg/thing.py")
     record_before = record.read_bytes()
-    observed = _interrupt_a_restore_stage(monkeypatch, target)
+    observed = _interrupt_a_restore_stage(module, monkeypatch)
 
     with pytest.raises(KeyboardInterrupt):
         module._recover(record)
@@ -2019,7 +2025,7 @@ def test_a_kill_during_the_active_restore_leaves_the_mutation_and_state(
     monkeypatch.setattr(module, "_ACTIVE_RECORD", record)
     monkeypatch.setattr(module, "_ACTIVE_PATH", target)
     monkeypatch.setattr(module, "_ACTIVE_ORIGINAL", ORIGINAL)
-    observed = _interrupt_a_restore_stage(monkeypatch, target)
+    observed = _interrupt_a_restore_stage(module, monkeypatch)
 
     with pytest.raises(KeyboardInterrupt):
         module._restore_active()
@@ -2112,6 +2118,230 @@ def test_a_linked_target_is_refused_with_exit_two(case, tmp_path, monkeypatch, c
     assert list(scratch.iterdir()) == []
 
 
+# A name already at the stage path is refused, not written through.
+
+
+@POSIX_ONLY
+def test_a_symlink_at_the_stage_name_is_refused_with_exit_two(
+    tmp_path, monkeypatch, capsys
+):
+    """Pin the exclusive create against a symlink at the stage name.
+
+    The stage name is ``.<target>.<pid>-<serial>.durability-stage.tmp``, so
+    anyone with checkout write access can predict it. ``Path.write_bytes`` used
+    to follow a link planted there: the file outside the checkout received the
+    mutated bytes and the target's mode, the target became the link, and the
+    recovery restore then refused the linked target. The startup sweep leaves a
+    symlink alone because only a regular sibling can be this harness's leftover,
+    so the planted link reaches the exclusive create. That create raises
+    ``FileExistsError``, the run refuses with a ``FAIL:`` line that names the
+    stage path and exits 2, and the link, the outside file and the target are
+    untouched.
+    """
+    module = _load_harness()
+    root, scratch = _isolate(module, tmp_path, monkeypatch)
+    target = root / "fake_test.py"
+    target.write_bytes(ORIGINAL)
+    outside = tmp_path / "outside.txt"
+    outside.write_bytes(UNTOUCHED)
+    monkeypatch.setattr(module, "_STAGE_SERIAL", itertools.count(7))
+    stage = target.with_name(f".{target.name}.{os.getpid()}-7{module.STAGE_SUFFIX}")
+    stage.symlink_to(outside)
+    calls = []
+
+    def stub(interpreter, pycache):
+        calls.append(1)
+        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(module, "_run", stub)
+    monkeypatch.setattr(module, "TEST", Path("fake_test.py"))
+    # This target is the stand-in test file, so the expected line only has to
+    # resolve once in the mutated text: the refusal happens before any bite.
+    monkeypatch.setattr(
+        module,
+        "MUTATIONS",
+        (
+            (
+                "test: the fake line changes",
+                Path("fake_test.py"),
+                0,
+                "alpha\nbeta",
+                "ALPHA\ngamma",
+                "gamma",
+            ),
+        ),
+    )
+    previous = signal.getsignal(signal.SIGTERM)
+    try:
+        assert module.main([]) == 2
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+    output = capsys.readouterr().out
+    # The exploit this node pins: with the old direct write the link was
+    # followed, so the outside file held the mutated bytes and the target had
+    # become the link. These come first so a revert fails on the exploit.
+    assert outside.read_bytes() == UNTOUCHED
+    assert target.read_bytes() == ORIGINAL
+    assert not target.is_symlink()
+    assert stage.is_symlink()
+    assert stage.resolve() == outside.resolve()
+    assert f"FAIL: the stage path {stage} already exists" in output
+    assert "a file or link is already there" in output
+    # Only the baseline ran: the refusal happens on the first mutation.
+    assert len(calls) == 1
+    # The record is written before the target is staged, so a refused stage
+    # removes it: nothing was mutated and the next run must not restore.
+    assert list(scratch.iterdir()) == []
+    assert [
+        path for path in root.iterdir() if path.name.endswith(module.STAGE_SUFFIX)
+    ] == [stage]
+
+
+@POSIX_ONLY
+def test_a_hardlink_at_the_stage_name_is_refused_with_exit_two(
+    tmp_path, monkeypatch, capsys
+):
+    """Pin the exclusive create against a hardlink at the stage name.
+
+    The startup sweep removes an exact-shape regular sibling, so a hardlink
+    planted before the run is reclaimed as a leftover before any write and never
+    reaches the create. This node plants the link in the baseline stub, after
+    the sweep and before the mutation, which is the state a concurrent actor can
+    produce. The create raises ``FileExistsError`` and the run refuses with exit
+    2, and both names still point at one untouched inode.
+    """
+    module = _load_harness()
+    root, scratch = _isolate(module, tmp_path, monkeypatch)
+    target = root / "fake_test.py"
+    target.write_bytes(ORIGINAL)
+    outside = tmp_path / "outside.txt"
+    outside.write_bytes(UNTOUCHED)
+    monkeypatch.setattr(module, "_STAGE_SERIAL", itertools.count(7))
+    stage = target.with_name(f".{target.name}.{os.getpid()}-7{module.STAGE_SUFFIX}")
+    calls = []
+
+    def stub(interpreter, pycache):
+        calls.append(1)
+        if len(calls) == 1:
+            # After the sweep and before the write: plant the link now.
+            os.link(outside, stage)
+            return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+        return types.SimpleNamespace(
+            returncode=1,
+            stdout="tests/test_docs_contract.py:1: AssertionError\n",
+            stderr="",
+        )
+
+    monkeypatch.setattr(module, "_run", stub)
+    monkeypatch.setattr(module, "TEST", Path("fake_test.py"))
+    monkeypatch.setattr(
+        module,
+        "MUTATIONS",
+        (
+            (
+                "test: the fake line changes",
+                Path("fake_test.py"),
+                0,
+                "alpha\nbeta",
+                "ALPHA\ngamma",
+                "gamma",
+            ),
+        ),
+    )
+    previous = signal.getsignal(signal.SIGTERM)
+    try:
+        assert module.main([]) == 2
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+    output = capsys.readouterr().out
+    # Both names must still point at one untouched inode. The old direct
+    # write followed the hardlink, so the outside file held the mutated bytes
+    # and the link name was renamed onto the target; these come first so a
+    # revert fails on the exploit.
+    assert outside.read_bytes() == UNTOUCHED
+    assert stage.read_bytes() == UNTOUCHED
+    assert stage.stat().st_ino == outside.stat().st_ino
+    assert outside.stat().st_nlink == 2
+    assert target.read_bytes() == ORIGINAL
+    assert f"FAIL: the stage path {stage} already exists" in output
+    assert "a file or link is already there" in output
+    # Only the baseline ran: the plant and the refusal both happen before any
+    # mutation could be reported.
+    assert len(calls) == 1
+    assert list(scratch.iterdir()) == []
+    assert [
+        path for path in root.iterdir() if path.name.endswith(module.STAGE_SUFFIX)
+    ] == [stage]
+
+
+@POSIX_ONLY
+def test_a_normal_mutation_run_completes_and_keeps_the_mode(
+    tmp_path, monkeypatch, capsys
+):
+    """Pin that the exclusive stage create still lets an ordinary run finish.
+
+    The stage is created at ``0600`` and ``fchmod``ed to the target's bits
+    through its descriptor, so a run whose only mutation bites completes, the
+    target comes back byte for byte with its mode, no stage sibling survives and
+    no record is left. The ``0660`` target is not reachable through the default
+    umask, so a stage that kept its create mode would be visibly widened.
+    """
+    module = _load_harness()
+    root, scratch = _isolate(module, tmp_path, monkeypatch)
+    target = root / "fake.txt"
+    target.write_bytes(ORIGINAL)
+    target.chmod(0o660)
+    expectation = root / "fake_test.py"
+    expectation.write_text("assert fake_value == 1\n", encoding="utf-8")
+    calls = []
+
+    def stub(interpreter, pycache):
+        calls.append(1)
+        if len(calls) == 1:
+            return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+        return types.SimpleNamespace(
+            returncode=1,
+            stdout="tests/test_docs_contract.py:1: AssertionError\n",
+            stderr="",
+        )
+
+    monkeypatch.setattr(module, "_run", stub)
+    monkeypatch.setattr(module, "TEST", Path("fake_test.py"))
+    monkeypatch.setattr(
+        module,
+        "MUTATIONS",
+        (
+            (
+                "test: the fake line changes",
+                Path("fake.txt"),
+                0,
+                "alpha\nbeta",
+                "ALPHA\ngamma",
+                "assert fake_value == 1",
+            ),
+        ),
+    )
+    previous = signal.getsignal(signal.SIGTERM)
+    try:
+        assert module.main([]) == 0
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+    output = capsys.readouterr().out
+    assert "baseline: green" in output
+    assert "test: the fake line changes: bites" in output
+    assert "PASS: baseline green and all 1 mutations bite" in output
+    assert len(calls) == 2
+    assert target.read_bytes() == ORIGINAL
+    assert stat.S_IMODE(target.stat().st_mode) == 0o660
+    assert list(scratch.iterdir()) == []
+    assert [
+        path for path in root.iterdir() if path.name.endswith(module.STAGE_SUFFIX)
+    ] == []
+
+
 # A staged write keeps the target's mode.
 
 
@@ -2184,19 +2414,19 @@ def test_a_kill_during_the_staged_write_leaves_the_original_intact(
         "assert fake_value == 1",
     )
     observed = []
-    real_write = Path.write_bytes
+    real_fill = module._fill_stage
 
-    def interrupted_write(self, data):
+    def interrupted_fill(stage, descriptor, data):
         # The mutated bytes only ever land in a stage sibling, so a kill here
         # leaves the target untouched. A direct write would truncate the target
-        # instead, never reach this branch, and let the mutate call return.
-        if data == MUTATED and Path(self) != target:
-            observed.append((Path(self).name, target.read_bytes()))
-            real_write(self, data[: len(data) // 2])
+        # instead, never reach this seam, and let the mutate call return.
+        if data == MUTATED:
+            observed.append((Path(stage).name, target.read_bytes()))
+            os.write(descriptor, data[: len(data) // 2])
             raise KeyboardInterrupt("simulated kill during the staged write")
-        return real_write(self, data)
+        return real_fill(stage, descriptor, data)
 
-    monkeypatch.setattr(Path, "write_bytes", interrupted_write)
+    monkeypatch.setattr(module, "_fill_stage", interrupted_fill)
 
     with pytest.raises(KeyboardInterrupt):
         module._mutate(mutation, sys.executable, scratch / "pycache", 1)
