@@ -19,6 +19,7 @@ from __future__ import annotations
 import ast
 import os
 import re
+import statistics
 import subprocess
 import sys
 import textwrap
@@ -66,12 +67,12 @@ TMPDIR, and the three RUNEVIDENCE_DIFF_BASE* variables; the scale row
 added RUNEVIDENCE_SCALE_FULL_SET=1 and RUNEVIDENCE_SCALE_REQUIRED=1.
 
 Decomposition, nine pairs:
-  wall untraced [72.35, 73.03, 68.24, 72.98, 66.00, 66.10, 64.37, 62.77, 63.71]
-  wall traced   [80.50, 73.36, 82.70, 82.39, 67.35, 67.94, 64.13, 63.45, 64.64]
-  wall pair %   [11.26, 0.46, 21.19, 12.88, 2.05, 2.78, -0.37, 1.08, 1.46]; median +2.05%, ratio of medians +2.78%, untraced spread 10.26 s (15.52%)
-  CPU untraced  [71.44, 72.70, 68.14, 72.46, 65.86, 65.88, 64.28, 62.64, 63.54]
-  CPU traced    [80.36, 73.24, 81.50, 82.20, 66.26, 67.79, 64.04, 63.15, 64.54]
-  CPU pair %    [12.48, 0.74, 19.61, 13.45, 0.61, 2.91, -0.38, 0.81, 1.57]; median +1.57%, ratio of medians +2.91%, untraced spread 10.06 s (15.26%)
+  wall untraced [75.55, 78.06, 69.66, 68.12, 69.41, 64.78, 64.50, 68.32, 74.41]
+  wall traced   [86.68, 79.84, 67.95, 67.34, 67.85, 67.92, 65.39, 65.09, 65.69]
+  wall pair %   [14.73, 2.27, -2.46, -1.15, -2.25, 4.85, 1.39, -4.72, -11.72]; median -1.15%, ratio of medians -2.25%, untraced spread 13.57 s (19.55%)
+  CPU untraced  [75.37, 77.93, 69.51, 67.86, 68.13, 64.56, 64.36, 68.07, 74.11]
+  CPU traced    [85.56, 79.49, 67.90, 66.97, 67.51, 67.75, 65.28, 64.83, 65.44]
+  CPU pair %    [13.52, 2.00, -2.32, -1.31, -0.91, 4.95, 1.43, -4.76, -11.71]; median -0.91%, ratio of medians -0.91%, untraced spread 13.58 s (19.93%)
 Suite, five pairs:
   wall untraced [498.19, 475.56, 518.32, 512.87, 515.74]
   wall traced   [479.12, 493.88, 483.24, 501.06, 444.70]
@@ -89,9 +90,14 @@ Scale, five pairs:
 
 Every run exited 0 and every pair matched counts: decomposition 60/0,
 suite 7927 passed / 170 skipped / 236 deselected, scale 5/0. No pair voided.
-Share M/S: wall 12.89%, CPU 13.53%. Derived ceiling
-2/share: wall 15.52%, CPU 14.78%, beside the retained 13%.
-The module medians +2.05% wall and +1.57% CPU are under both.
+Share M/S: wall 13.53%, CPU 13.99%. Derived ceiling
+2/share: wall 14.78%, CPU 14.29%, beside the retained 13%.
+The module medians -1.15% wall and -0.91% CPU are under both.
+Addendum: the suite and scale rows were measured at b5c7e3dd. The
+decomposition row was re-measured at 3fc30f7e after the start-failure
+purge. That changed path is a start-failure branch outside the traced hot
+loop. This record was amended into 3fc30f7e after the runs, so the branch
+head differs by this addendum and the record meta-test only.
 Ordering note: the earlier recorded table ran untraced first in every
 pair. The direction of that confound is not established, so the
 alternating schedule is the required method.
@@ -720,6 +726,55 @@ def test_start_that_raises_leaves_no_ownership(tmp_path):
     proc = _run_tree(tmp_path, pin, START_RAISES_SOURCE)
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert "L9 runtime pin guard: swallowed AssertionError" not in proc.stdout
+    assert "unproven:" in proc.stdout
+    assert "unproven: 0" not in proc.stdout
+
+
+START_INSIDE_SOURCE = SWALLOW + '''
+gate = threading.Event()
+done = threading.Event()
+worker = None
+
+
+class BlockingStarted(threading.Event):
+    def is_set(self):
+        gate.set()
+        done.wait(5)
+        return super().is_set()
+
+
+def _worker():
+    gate.wait(5)
+    _swallow("inside-start")
+    done.set()
+
+
+def test_start_worker():
+    global worker
+    worker = threading.Thread(target=_worker)
+    worker.start()
+
+
+def test_start_again_raises():
+    blocking = BlockingStarted()
+    blocking.set()
+    worker._started = blocking
+    with pytest.raises(RuntimeError):
+        worker.start()
+    worker.join(5)
+    assert True
+'''
+
+
+def test_swallow_inside_a_failed_start_is_purged(tmp_path):
+    pin = [
+        "test_plant.py::test_start_worker",
+        "test_plant.py::test_start_again_raises",
+    ]
+    proc = _run_tree(tmp_path, pin, START_INSIDE_SOURCE)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "L9 runtime pin guard: swallowed AssertionError" not in proc.stdout
+    assert "swallowed AssertionError: 0" in proc.stdout
     assert "unproven:" in proc.stdout
     assert "unproven: 0" not in proc.stdout
 
@@ -1542,3 +1597,108 @@ def test_summary_line_is_printed_for_a_pin_module():
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert "guarded nodes: 65 (65 pin, 0 exempt)" in proc.stdout
+
+
+# --- measurement record ----------------------------------------------------
+
+
+def _record_blocks(text):
+    headers = [
+        ("decomposition", "Decomposition, nine pairs:"),
+        ("suite", "Suite, five pairs:"),
+        ("scale", "Scale, five pairs:"),
+    ]
+    blocks = {}
+    for index, (name, header) in enumerate(headers):
+        start = text.index(header) + len(header)
+        end = (
+            text.index(headers[index + 1][1])
+            if index + 1 < len(headers)
+            else text.index("Every run exited 0")
+        )
+        blocks[name] = text[start:end]
+    return blocks
+
+
+def _record_values(block, label):
+    match = re.search(
+        rf"^\s*{re.escape(label)}\s+\[([^\]]*)\]", block, re.MULTILINE
+    )
+    assert match is not None, label
+    return [float(value) for value in match.group(1).split(",")]
+
+
+def _record_summary(block, label):
+    match = re.search(
+        rf"^\s*{re.escape(label)}\s+\[[^\]]*\]; median ([+-]?\d+\.\d+)%, "
+        r"ratio of medians ([+-]?\d+\.\d+)%, untraced spread (\d+\.\d+) s "
+        r"\((\d+\.\d+)%\)",
+        block,
+        re.MULTILINE,
+    )
+    assert match is not None, label
+    return tuple(float(value) for value in match.groups())
+
+
+def test_measurement_record_matches_its_runs():
+    text = _MEASUREMENT_RECORD
+    blocks = _record_blocks(text)
+    medians = {}
+    pair_medians = {}
+    for row, block in blocks.items():
+        for statistic in ("wall", "CPU"):
+            untraced = _record_values(block, f"{statistic} untraced")
+            traced = _record_values(block, f"{statistic} traced")
+            stated_pairs = _record_values(block, f"{statistic} pair %")
+            (
+                stated_median,
+                stated_rom,
+                stated_spread,
+                stated_spread_pct,
+            ) = _record_summary(block, f"{statistic} pair %")
+            assert len(untraced) == len(traced) == len(stated_pairs)
+            recomputed_pairs = [
+                round((right / left - 1) * 100, 2)
+                for left, right in zip(untraced, traced)
+            ]
+            for recomputed, stated in zip(recomputed_pairs, stated_pairs):
+                assert abs(recomputed - stated) <= 0.05, (row, statistic)
+            recomputed_median = statistics.median(recomputed_pairs)
+            assert abs(recomputed_median - stated_median) <= 0.05
+            recomputed_rom = (
+                statistics.median(traced) / statistics.median(untraced) - 1
+            ) * 100
+            assert abs(recomputed_rom - stated_rom) <= 0.05
+            recomputed_spread = max(untraced) - min(untraced)
+            assert abs(recomputed_spread - stated_spread) <= 0.02
+            recomputed_spread_pct = (
+                recomputed_spread / statistics.median(untraced) * 100
+            )
+            assert abs(recomputed_spread_pct - stated_spread_pct) <= 0.05
+            medians[(row, statistic)] = statistics.median(untraced)
+            pair_medians[(row, statistic)] = recomputed_median
+    share_wall = (
+        medians[("decomposition", "wall")] / medians[("suite", "wall")] * 100
+    )
+    share_cpu = (
+        medians[("decomposition", "CPU")] / medians[("suite", "CPU")] * 100
+    )
+    match = re.search(
+        r"Share M/S: wall ([\d.]+)%, CPU ([\d.]+)%\. Derived ceiling\s+"
+        r"2/share: wall ([\d.]+)%, CPU ([\d.]+)%, beside the retained 13%",
+        text,
+    )
+    assert match is not None
+    stated_share_wall, stated_share_cpu, stated_ceiling_wall, stated_ceiling_cpu = (
+        float(value) for value in match.groups()
+    )
+    assert abs(share_wall - stated_share_wall) <= 0.05
+    assert abs(share_cpu - stated_share_cpu) <= 0.05
+    ceiling_wall = 200 / share_wall
+    ceiling_cpu = 200 / share_cpu
+    assert abs(ceiling_wall - stated_ceiling_wall) <= 0.05
+    assert abs(ceiling_cpu - stated_ceiling_cpu) <= 0.05
+    assert pair_medians[("decomposition", "wall")] < 13.0
+    assert pair_medians[("decomposition", "CPU")] < 13.0
+    assert pair_medians[("decomposition", "wall")] < ceiling_wall
+    assert pair_medians[("decomposition", "CPU")] < ceiling_cpu

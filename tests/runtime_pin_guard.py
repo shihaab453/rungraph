@@ -555,6 +555,7 @@ def _thread_start_wrapper(state: _PhaseState):
     """
 
     def wrapper(thread, *args, **kwargs):
+        global _TAMPER_TOTAL
         starter = threading.current_thread()
         previous = state.previous_thread
         if starter is threading.main_thread():
@@ -586,6 +587,24 @@ def _thread_start_wrapper(state: _PhaseState):
                     _UNOWNED_THREADS.add(thread)
                 else:
                     _UNOWNED_THREADS.discard(thread)
+                for key, events in list(_EVENTS.items()):
+                    kept = [event for event in events if event.thread is not thread]
+                    if len(kept) != len(events):
+                        if kept:
+                            _EVENTS[key] = kept
+                        else:
+                            _EVENTS.pop(key, None)
+                for key, tampers in list(_TAMPER.items()):
+                    kept_tampers = [
+                        entry for entry in tampers if entry[0] is not thread
+                    ]
+                    removed = len(tampers) - len(kept_tampers)
+                    if removed:
+                        _TAMPER_TOTAL -= removed
+                        if kept_tampers:
+                            _TAMPER[key] = kept_tampers
+                        else:
+                            _TAMPER.pop(key, None)
             raise
 
     return wrapper
