@@ -151,14 +151,17 @@ guarded reader and refuses with a ``FAIL:`` and exit 2 when it differs from the
 pre-flight value, before the mutated test is run, so a test file edited between
 the pre-flight check and the bite cannot move the line the bite is judged
 against. A refusal at the drift read leaves the run in the same state as any
-other post-write failure: the mutated source is restored byte for byte, leaving
-no stage sibling, and the record is removed. Both steps are attempted rather
-than guaranteed: a failed restore reports its failure line, and a failed removal
-warns and leaves the record in place for a person to inspect. The pre-flight
-read is not part of a mutation: it refuses before this run starts a new mutation
-or creates a new record, so there is nothing new to restore and nothing new to
-remove, though the startup recovery that runs first may already have restored a
-previous mutation.
+other post-write failure: the harness writes the original bytes back, leaving no
+stage sibling, and then attempts to remove the record. When that restore write
+succeeds, the removal is attempted: a failed unlink warns and can leave the
+record in place for a person to inspect, and a failed sync of the record's
+directory prints the same warning after the record is already gone. When the
+restore write itself fails, the removal is skipped and the record stays for the
+next run's recovery, and the restore failure line replaces the drift message.
+The pre-flight read is not part of a mutation: it refuses before this run starts
+a new mutation or creates a new record, so there is nothing new to restore and
+nothing new to remove, though the startup recovery that runs first may already
+have restored a previous mutation.
 The test's own fixture cases pin the staging error branches.
 """
 
