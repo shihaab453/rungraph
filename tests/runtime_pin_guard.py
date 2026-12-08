@@ -35,11 +35,11 @@ catches a swallow that the rebound binding causes inside a guarded node.
 
 from __future__ import annotations
 
-import functools
 import os
 import re
 import sys
 import threading
+import weakref
 from dataclasses import dataclass, field
 
 import pytest
@@ -50,6 +50,7 @@ import pytest
 _GUARD_FILE = os.path.realpath(__file__)
 _TESTS_ROOT = os.path.dirname(_GUARD_FILE)
 _CONFTEST_FILE = os.path.join(_TESTS_ROOT, "conftest.py")
+_DECOMPOSITION_FILE = os.path.join(_TESTS_ROOT, "test_full_set_decomposition.py")
 
 # The trace root is a module global so the meta-test's planted trees can point
 # it at their own directory. The shipped value is the repository tests tree.
@@ -138,9 +139,10 @@ class Exemption:
     message: str
 
 
-# The shipped registry has no exemptions. The pin entries above are the only
-# intentional raise-and-catch shapes the reader knows about and they are outside
-# this 65-node scope, so excusing them would guard no pin.
+# The shipped registry has no exemptions. The three dropped candidates are
+# intentional raise-and-catch shapes outside this 65-node scope: the reader
+# reads the two pin functions, these nodes are not among them, and excusing
+# them would guard no pin.
 EXEMPT: tuple[Exemption, ...] = ()
 PIN_SET = frozenset(PIN)
 EXPECTED_PIN_COUNT = 65
@@ -154,6 +156,7 @@ class _Event:
     filename: str
     lineno: int
     function: str
+    thread: object
 
 
 @dataclass
@@ -168,13 +171,12 @@ class _PhaseState:
     saved_sys_settrace: object
     saved_thread_settrace: object
     saved_thread_start: object = None
-    owner_ident: int = 0
     before_threads: set = field(default_factory=set)
 
 
 _LOCK = threading.RLock()
 _EVENTS: dict[tuple[str, str], list[_Event]] = {}
-_TAMPER: dict[tuple[str, str], list[str]] = {}
+_TAMPER: dict[tuple[str, str], list[tuple[object, str]]] = {}
 _OUTLIVED: dict[tuple[str, str], list[str]] = {}
 _KEEP: list[BaseException] = []
 _SEEN: set[int] = set()
@@ -182,11 +184,15 @@ _CURRENT: dict[str, object] = {
     "nodeid": None,
     "phase": None,
     "main_ident": None,
-    "owner_ident": None,
     "previous_main": None,
     "previous_thread": None,
 }
-_THREAD_OWNERS: dict[int, tuple[str, str]] = {}
+# Ownership is keyed by the Thread object, not by its ident. An OS ident can be
+# reused by a later thread, and a weak key lets a finished thread's entry go
+# when the object is collected.
+_THREAD_OWNERS = weakref.WeakKeyDictionary()
+_THREAD_PHASE = weakref.WeakKeyDictionary()
+_PERSISTENT_TRACERS = weakref.WeakKeyDictionary()
 _SELECTED: set[str] = set()
 _EXECUTED: set[str] = set()
 _CALLED: set[str] = set()
@@ -201,6 +207,18 @@ _TAMPER_TOTAL = 0
 _ORIGINAL_SYS_SETTRACE = sys.settrace
 _ORIGINAL_THREAD_SETTRACE = threading.settrace
 _ORIGINAL_THREAD_START = threading.Thread.start
+_TRACE_BUSY = threading.local()
+
+
+def _scope_of(filename: str) -> bool:
+    """Evaluate scope without letting the tracer recurse into its own calls."""
+    if getattr(_TRACE_BUSY, "flag", False):
+        return False
+    _TRACE_BUSY.flag = True
+    try:
+        return _in_scope(filename)
+    finally:
+        _TRACE_BUSY.flag = False
 
 
 def _validate_registry(pin, exempt) -> None:
@@ -255,23 +273,28 @@ def configure(pin=None, exempt=None, trace_root=None, expected_count=None) -> No
         EXPECTED_PIN_COUNT = int(expected_count)
     if pin is not None:
         PIN = tuple(pin)
-        PIN_SET = frozenset(PIN)
     if exempt is not None:
         EXEMPT = tuple(exempt)
     if trace_root is not None:
         TRACE_ROOT = os.path.realpath(os.fspath(trace_root))
-        _in_scope.cache_clear()
     _validate_registry(PIN, EXEMPT)
+    PIN_SET = frozenset(PIN)
 
 
-# The realpath decision is stable for a filename within a session, so it is
-# memoized: the dispatcher asks once per traced call frame, and the hot path
-# must not repeat a filesystem resolve. The cache is cleared when the trace
-# root is reconfigured.
-@functools.lru_cache(maxsize=None)
+# The trace root is resolved once. A frame is in scope when its absolute path is
+# lexically under that root; only an in-root path is resolved with realpath, so a
+# symlink retarget is seen and a working-directory change is felt through the
+# fresh abspath. Out-of-root frames, which are most frames, take one string
+# comparison and no filesystem call.
 def _in_scope(filename: str) -> bool:
     try:
-        resolved = os.path.realpath(filename)
+        absolute = os.path.abspath(filename)
+    except (OSError, TypeError):
+        return False
+    if not absolute.startswith(TRACE_ROOT + os.sep):
+        return False
+    try:
+        resolved = os.path.realpath(absolute)
     except (OSError, TypeError):
         return False
     if resolved in (_GUARD_FILE, _CONFTEST_FILE):
@@ -279,21 +302,42 @@ def _in_scope(filename: str) -> bool:
     return resolved.startswith(TRACE_ROOT + os.sep)
 
 
+def _prune_threads() -> None:
+    """Drop ownership and tracer entries for threads that have finished."""
+    with _LOCK:
+        for thread in list(_THREAD_OWNERS):
+            if thread.is_alive():
+                continue
+            _THREAD_OWNERS.pop(thread, None)
+            _PERSISTENT_TRACERS.pop(thread, None)
+            _THREAD_PHASE.pop(thread, None)
+
+
 def _record_exception(frame, exc: BaseException) -> None:
     current = _CURRENT
     nodeid = current["nodeid"]
     phase = current["phase"]
-    if nodeid is None:
-        return
-    ident = threading.get_ident()
-    owner = current["owner_ident"]
-    origin = _THREAD_OWNERS.get(ident)
-    if ident != owner and origin != (str(nodeid), str(phase)):
+    thread = threading.current_thread()
+    origin = _THREAD_OWNERS.get(thread)
+    is_main = thread is threading.main_thread()
+    bound = is_main or origin == (str(nodeid), str(phase))
+    if not bound:
+        instance_id = id(exc)
         with _LOCK:
+            if instance_id in _SEEN:
+                return
+            _SEEN.add(instance_id)
+            _KEEP.append(exc)
             if origin is not None:
                 _UNPROVEN.setdefault(origin[0], []).append(
                     "late AssertionError from a thread that outlived its phase"
                 )
+            elif nodeid is not None:
+                _UNPROVEN.setdefault(str(nodeid), []).append(
+                    "AssertionError from an untracked thread"
+                )
+        return
+    if nodeid is None:
         return
     instance_id = id(exc)
     with _LOCK:
@@ -303,23 +347,36 @@ def _record_exception(frame, exc: BaseException) -> None:
         _KEEP.append(exc)
         event = _Event(
             exc,
-            os.path.realpath(frame.f_code.co_filename),
+            frame.f_code.co_filename,
             frame.f_lineno,
             frame.f_code.co_name,
+            thread,
         )
         _EVENTS.setdefault((str(nodeid), str(phase)), []).append(event)
 
 
-def _record_tamper(message: str) -> None:
+def _record_tamper(message: str, thread=None) -> None:
     global _TAMPER_TOTAL
+    thread = thread or threading.current_thread()
     current = _CURRENT
     nodeid = current["nodeid"]
     phase = current["phase"]
-    if nodeid is None:
-        return
-    with _LOCK:
-        _TAMPER.setdefault((str(nodeid), str(phase)), []).append(message)
-        _TAMPER_TOTAL += 1
+    origin = _THREAD_OWNERS.get(thread)
+    is_main = thread is threading.main_thread()
+    if nodeid is not None and (is_main or origin == (str(nodeid), str(phase))):
+        with _LOCK:
+            _TAMPER.setdefault((str(nodeid), str(phase)), []).append((thread, message))
+            _TAMPER_TOTAL += 1
+    elif origin is not None:
+        with _LOCK:
+            _UNPROVEN.setdefault(origin[0], []).append(
+                "late tamper from a thread that outlived its phase"
+            )
+    elif nodeid is not None:
+        with _LOCK:
+            _UNPROVEN.setdefault(str(nodeid), []).append(
+                "tamper from an untracked thread"
+            )
 
 
 def _local(frame, event, arg):
@@ -357,38 +414,97 @@ def _chained(previous_local):
     return local
 
 
-def _chain_previous(previous, frame, event, arg):
+def _chain_previous(previous, frame, event, arg, thread):
     """Call a previous tracer for one call event and return its local unchanged."""
     try:
         previous_local = previous(frame, event, arg)
     except BaseException as exc:  # noqa: BLE001
-        _record_tamper(f"previous tracer raised {type(exc).__name__}: {exc}")
+        _record_tamper(f"previous tracer raised {type(exc).__name__}: {exc}", thread)
         return None
     if previous_local is None:
         return None
     if not callable(previous_local):
-        _record_tamper("previous tracer returned a non-callable local tracer")
+        _record_tamper("previous tracer returned a non-callable local tracer", thread)
         return None
     return previous_local
+
+
+def _make_worker_tracer(thread, previous):
+    """A worker's tracer that keeps the previous tracer for the thread's life.
+
+    Assertion recording is scoped by ownership in ``_record_exception``; the
+    chained tracer is not dropped when the phase ends, so a previous tracer
+    still sees the worker's later frames.
+    """
+    state = {"previous": previous}
+
+    def local(frame, event, arg):
+        if event == "exception":
+            exc_type = arg[0]
+            if (
+                isinstance(exc_type, type)
+                and issubclass(exc_type, AssertionError)
+                and _scope_of(frame.f_code.co_filename)
+            ):
+                _record_exception(frame, arg[1])
+        if event == "return" and frame.f_code.co_name in ("_bootstrap_inner", "_bootstrap"):
+            with _LOCK:
+                _THREAD_OWNERS.pop(thread, None)
+                _PERSISTENT_TRACERS.pop(thread, None)
+                _THREAD_PHASE.pop(thread, None)
+            return None
+        callback = state["previous"]
+        if callable(callback):
+            try:
+                result = callback(frame, event, arg)
+            except BaseException as exc:  # noqa: BLE001
+                _record_tamper(
+                    f"previous tracer raised {type(exc).__name__}: {exc}", thread
+                )
+                return local
+            if result is None:
+                pass
+            elif not callable(result):
+                _record_tamper(
+                    "previous tracer returned a non-callable local tracer", thread
+                )
+            else:
+                state["previous"] = result
+        return local
+
+    return local
 
 
 def _dispatcher(frame, event, arg):
     if event != "call":
         return None
     current = _CURRENT
-    nodeid = current["nodeid"]
-    ident = threading.get_ident()
-    if ident == current["main_ident"]:
-        previous = current["previous_main"]
-    else:
+    thread = threading.current_thread()
+    if thread is not threading.main_thread():
+        tracer = _PERSISTENT_TRACERS.get(thread)
+        if tracer is not None:
+            return tracer
+        entry = _THREAD_PHASE.get(thread)
+        if entry is not None:
+            origin_node, origin_phase, previous = entry
+            with _LOCK:
+                _THREAD_OWNERS[thread] = (str(origin_node), str(origin_phase))
+            tracer = _make_worker_tracer(thread, previous)
+            _PERSISTENT_TRACERS[thread] = tracer
+            return tracer
         previous = current["previous_thread"]
-    if nodeid is None or not _in_scope(frame.f_code.co_filename):
         if callable(previous):
-            return _chain_previous(previous, frame, event, arg)
+            return _chain_previous(previous, frame, event, arg, thread)
+        return None
+    nodeid = current["nodeid"]
+    previous = current["previous_main"]
+    if nodeid is None or not _scope_of(frame.f_code.co_filename):
+        if callable(previous):
+            return _chain_previous(previous, frame, event, arg, thread)
         return None
     previous_local = None
     if callable(previous):
-        previous_local = _chain_previous(previous, frame, event, arg)
+        previous_local = _chain_previous(previous, frame, event, arg, thread)
     if previous_local is not None:
         return _chained(previous_local)
     try:
@@ -418,20 +534,22 @@ def _thread_settrace_wrapper(state: _PhaseState):
 
 
 def _thread_start_wrapper(state: _PhaseState):
-    """Bind a thread to the phase that starts it, before the thread runs.
+    """Associate a thread with its starting phase before the thread runs.
 
-    ``threading.Thread.start`` is synchronous: when it returns, ``thread.ident``
-    is assigned. Recording that ident here avoids blaming a late first call on
-    whichever phase happens to be current when the worker is scheduled.
+    The entry is keyed by the Thread object, not its ident, so an early event
+    before ``start()`` returns is still attributed and a reused OS ident cannot
+    inherit an old owner. The dispatcher binds the object at the first trace
+    event in that thread.
     """
 
     def wrapper(thread, *args, **kwargs):
-        result = _ORIGINAL_THREAD_START(thread, *args, **kwargs)
-        ident = thread.ident
-        if ident is not None:
-            with _LOCK:
-                _THREAD_OWNERS[ident] = (state.nodeid, state.phase)
-        return result
+        with _LOCK:
+            _THREAD_PHASE[thread] = (
+                state.nodeid,
+                state.phase,
+                state.previous_thread,
+            )
+        return _ORIGINAL_THREAD_START(thread, *args, **kwargs)
 
     return wrapper
 
@@ -443,6 +561,7 @@ class _Phase:
         self.state: _PhaseState | None = None
 
     def __enter__(self):
+        _prune_threads()
         nodeid = self.item.nodeid
         state = _PhaseState(
             nodeid=nodeid,
@@ -458,11 +577,9 @@ class _Phase:
         )
         state.sys_wrapper = _sys_settrace_wrapper(state)
         state.thread_wrapper = _thread_settrace_wrapper(state)
-        state.owner_ident = threading.get_ident()
         _CURRENT["nodeid"] = nodeid
         _CURRENT["phase"] = self.phase
         _CURRENT["main_ident"] = threading.get_ident()
-        _CURRENT["owner_ident"] = state.owner_ident
         _CURRENT["previous_main"] = state.previous_main
         _CURRENT["previous_thread"] = state.previous_thread
         with _LOCK:
@@ -479,6 +596,7 @@ class _Phase:
         return state
 
     def __exit__(self, exc_type, exc, traceback):
+        global _TAMPER_TOTAL
         state = self.state
         if state is None:
             return False
@@ -490,14 +608,38 @@ class _Phase:
             _record_tamper("the main thread tracer is not the guard dispatcher")
         after_threads = set(threading.enumerate())
         new_threads = after_threads - state.before_threads
-        if new_threads:
-            with _LOCK:
-                bucket = _OUTLIVED.setdefault((state.nodeid, state.phase), [])
+        key = (state.nodeid, state.phase)
+        outlived = set()
+        with _LOCK:
+            if new_threads:
+                bucket = _OUTLIVED.setdefault(key, [])
                 for thread in new_threads:
                     bucket.append(f"thread outlived the phase: {thread.name}")
+                    if _THREAD_OWNERS.get(thread) == key:
+                        outlived.add(thread)
                 _UNPROVEN.setdefault(state.nodeid, []).append(
                     "thread outlived the phase"
                 )
+            events = _EVENTS.get(key, [])
+            moved_events = [event for event in events if event.thread in outlived]
+            if moved_events:
+                _EVENTS[key] = [event for event in events if event.thread not in outlived]
+                _UNPROVEN.setdefault(state.nodeid, []).append(
+                    "AssertionError from a thread that outlived the phase"
+                )
+            tampers = _TAMPER.get(key, [])
+            moved_tampers = [
+                entry for entry in tampers if entry[0] in outlived
+            ]
+            if moved_tampers:
+                _TAMPER[key] = [
+                    entry for entry in tampers if entry[0] not in outlived
+                ]
+                _TAMPER_TOTAL -= len(moved_tampers)
+                _UNPROVEN.setdefault(state.nodeid, []).append(
+                    "tamper from a thread that outlived the phase"
+                )
+        _prune_threads()
         sys.settrace = state.saved_sys_settrace
         threading.settrace = state.saved_thread_settrace
         threading.Thread.start = state.saved_thread_start
@@ -506,7 +648,6 @@ class _Phase:
         _CURRENT["nodeid"] = None
         _CURRENT["phase"] = None
         _CURRENT["main_ident"] = None
-        _CURRENT["owner_ident"] = None
         _CURRENT["previous_main"] = None
         _CURRENT["previous_thread"] = None
         self.state = None
@@ -518,15 +659,25 @@ def _guarded(item) -> bool:
 
 
 def pytest_fixture_setup(fixturedef, request):
-    """Record a session fixture that was initialized outside a guarded phase."""
+    """Record the decomposition session fixture initialized outside a guarded phase."""
     if fixturedef.argname != "base_root":
         return None
-    nodeid = getattr(request.node, "nodeid", "")
-    if _CURRENT["nodeid"] is None or nodeid not in PIN_SET:
-        with _LOCK:
-            _FIXTURE_OUTSIDE.append(
-                f"base_root initialized outside a guarded phase (node: {nodeid})"
-            )
+    code = getattr(fixturedef.func, "__code__", None)
+    if code is None or os.path.realpath(code.co_filename) != _DECOMPOSITION_FILE:
+        return None
+    if _CURRENT["nodeid"] in PIN_SET:
+        return None
+    item = getattr(request, "_pyfuncitem", None)
+    label = (
+        getattr(item, "nodeid", "")
+        or getattr(request.node, "nodeid", "")
+        or getattr(request.node, "name", "")
+        or type(request.node).__name__
+    )
+    with _LOCK:
+        _FIXTURE_OUTSIDE.append(
+            f"base_root initialized outside a guarded phase (node: {label})"
+        )
     return None
 
 
@@ -641,34 +792,44 @@ def pytest_runtest_makereport(item, call):
     with _LOCK:
         events = _EVENTS.pop((nodeid, report.when), [])
         tampers = _TAMPER.pop((nodeid, report.when), [])
-    if report.skipped:
-        with _LOCK:
-            _SKIPPED.add(nodeid)
-    if not events and not tampers:
-        return report
     global _SWALLOWED
-    if tampers:
-        diagnostic = _tamper_diagnostic(tampers, nodeid, report.when)
+    if not events and not tampers:
+        final = report
+    elif tampers:
+        diagnostic = _tamper_diagnostic(
+            [message for _thread, message in tampers], nodeid, report.when
+        )
         if report.failed:
             _append_evidence(report, diagnostic)
-            return report
-        _mark_failed(report, item, diagnostic)
-        return report
-    remaining = _apply_exemptions(nodeid, events)
-    if not remaining:
-        return report
-    excinfo = call.excinfo
-    if report.skipped and hasattr(report, "wasxfail") and excinfo is not None:
-        expected = excinfo.value
-        if all(event.instance is expected for event in remaining):
-            return report
-    diagnostic = _diagnostic(remaining[0], nodeid, report.when)
-    if report.failed:
-        _append_evidence(report, diagnostic)
-        return report
-    _SWALLOWED += 1
-    _mark_failed(report, item, diagnostic)
-    return report
+        else:
+            _mark_failed(report, item, diagnostic)
+        final = report
+    else:
+        remaining = _apply_exemptions(nodeid, events)
+        if not remaining:
+            final = report
+        else:
+            excinfo = call.excinfo
+            expected_xfail = (
+                report.skipped
+                and hasattr(report, "wasxfail")
+                and excinfo is not None
+                and all(event.instance is excinfo.value for event in remaining)
+            )
+            if expected_xfail:
+                final = report
+            else:
+                diagnostic = _diagnostic(remaining[0], nodeid, report.when)
+                if report.failed:
+                    _append_evidence(report, diagnostic)
+                else:
+                    _SWALLOWED += 1
+                    _mark_failed(report, item, diagnostic)
+                final = report
+    if final.skipped and not hasattr(final, "wasxfail"):
+        with _LOCK:
+            _SKIPPED.add(nodeid)
+    return final
 
 
 def pytest_collection_finish(session):

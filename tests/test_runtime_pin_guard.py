@@ -14,9 +14,11 @@ from __future__ import annotations
 
 import ast
 import os
+import re
 import subprocess
 import sys
 import textwrap
+import threading
 from pathlib import Path
 
 import pytest
@@ -92,6 +94,7 @@ def _write_tree(tmp_path, source, pin, exempt=(), guard_loaded=True, extra_conft
             )
         conftest = (
             "import sys\n"
+            "import threading\n"
             "import runtime_pin_guard as guard\n\n"
             f"PIN = {sorted(pin)!r}\n"
             f"EXEMPT = [{', '.join(entries)}]\n\n"
@@ -404,6 +407,156 @@ def test_late_worker_event_is_unproven_for_its_own_node(tmp_path):
     assert "test_start_worker" in proc.stdout
 
 
+EARLY_WORKER_SOURCE = SWALLOW + '''
+ready = threading.Event()
+
+
+class EarlyThread(threading.Thread):
+    def start(self):
+        super().start()
+        ready.wait(5)
+
+
+def _early_worker():
+    _swallow("early")
+    ready.set()
+
+
+def test_early_worker():
+    thread = EarlyThread(target=_early_worker)
+    thread.start()
+    thread.join()
+'''
+
+
+def test_early_worker_swallow_before_start_returns_fails(tmp_path):
+    pin = ["test_plant.py::test_early_worker"]
+    proc = _run_tree(tmp_path, pin, EARLY_WORKER_SOURCE)
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert "swallowed=1" in proc.stdout or "swallowed AssertionError: 1" in proc.stdout
+
+
+IN_PHASE_OUTLIVING_SOURCE = SWALLOW + '''
+gate = threading.Event()
+done = threading.Event()
+worker = None
+
+
+def _in_phase_worker():
+    _swallow("in-phase")
+    done.set()
+    gate.wait(5)
+
+
+def test_worker_swallow_then_outlives():
+    global worker
+    worker = threading.Thread(target=_in_phase_worker)
+    worker.start()
+    done.wait(5)
+
+
+def test_join_worker():
+    gate.set()
+    worker.join(5)
+    assert True
+'''
+
+
+def test_worker_that_swallows_and_outlives_is_unproven(tmp_path):
+    pin = [
+        "test_plant.py::test_worker_swallow_then_outlives",
+        "test_plant.py::test_join_worker",
+    ]
+    proc = _run_tree(tmp_path, pin, IN_PHASE_OUTLIVING_SOURCE)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "L9 runtime pin guard: swallowed AssertionError" not in proc.stdout
+    assert "unproven: 1" in proc.stdout
+
+
+LATE_TAMPER_SOURCE = '''
+gate = threading.Event()
+worker = None
+
+
+def _late_tamper():
+    gate.wait(5)
+    sys.settrace(None)
+
+
+def test_start_worker():
+    global worker
+    worker = threading.Thread(target=_late_tamper)
+    worker.start()
+
+
+def test_next_node():
+    gate.set()
+    worker.join(5)
+    assert True
+'''
+
+
+def test_late_tamper_from_outliving_worker_does_not_fail_next_node(tmp_path):
+    pin = [
+        "test_plant.py::test_start_worker",
+        "test_plant.py::test_next_node",
+    ]
+    proc = _run_tree(tmp_path, pin, LATE_TAMPER_SOURCE)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "tamper: 1" not in proc.stdout.split("trace integrity")[0]
+    assert "late tamper from a thread that outlived its phase" in proc.stdout
+
+
+SEQUENTIAL_SOURCE = SWALLOW + '''
+def _run_worker():
+    thread = threading.Thread(target=lambda: _swallow("sequential"))
+    thread.start()
+    thread.join()
+
+
+''' + "".join(
+    f"def test_worker_{index:02d}():\n    _run_worker()\n\n" for index in range(60)
+)
+
+
+def test_sixty_sequential_joined_workers_all_fail(tmp_path):
+    pin = [f"test_plant.py::test_worker_{index:02d}" for index in range(60)]
+    proc = _run_tree(tmp_path, pin, SEQUENTIAL_SOURCE)
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert "60 failed" in proc.stdout
+    assert "unproven: 0" in proc.stdout
+
+
+TWO_NODE_SOURCE = SWALLOW + '''
+def _run_worker():
+    thread = threading.Thread(target=lambda: _swallow("two-node"))
+    thread.start()
+    thread.join()
+
+
+def test_first_worker():
+    _run_worker()
+
+
+def test_second_worker():
+    _run_worker()
+'''
+
+
+def test_two_sequential_joined_workers_both_fail_every_run(tmp_path):
+    pin = [
+        "test_plant.py::test_first_worker",
+        "test_plant.py::test_second_worker",
+    ]
+    for run in range(8):
+        case = tmp_path / str(run)
+        case.mkdir()
+        proc = _run_tree(case, pin, TWO_NODE_SOURCE)
+        assert proc.returncode == 1, (run, proc.stdout + proc.stderr)
+        assert "2 failed" in proc.stdout, (run, proc.stdout)
+        assert "unproven: 0" in proc.stdout, (run, proc.stdout)
+
+
 # --- chained previous tracer ----------------------------------------------
 
 
@@ -423,6 +576,7 @@ def local(frame, event, arg):
 
 CHAINED_SOURCE = '''
 import json
+import pathlib
 import counter
 
 
@@ -430,17 +584,21 @@ def test_chained_out_of_scope_frames():
     counter.COUNTER["armed"] = True
     counter.COUNTER["frames"].clear()
     json.dumps({"a": [1, 2, 3]})
-    names = counter.COUNTER["frames"]
-    assert any("json" in name and name.endswith("encoder.py") for name in names)
-    assert any("test_plant.py" in name for name in names)
+    counter.COUNTER["armed"] = False
+    names = list(counter.COUNTER["frames"])
+    parts = [pathlib.Path(name).parts for name in names]
+    assert any("json" in item and item[-1] == "encoder.py" for item in parts)
+    assert any("test_plant.py" in item for item in parts)
 '''
 
 RAISING_TRACER = '''
+import pathlib
+
 RAISER = {"armed": False}
 
 
 def tracer(frame, event, arg):
-    if RAISER["armed"] and "json/" in frame.f_code.co_filename:
+    if RAISER["armed"] and "json" in pathlib.Path(frame.f_code.co_filename).parts:
         raise RuntimeError("previous tracer exploded")
     return local
 
@@ -485,6 +643,61 @@ def test_previous_tracer_that_raises_fails_the_node(tmp_path):
     assert proc.returncode == 1, proc.stdout + proc.stderr
     assert "tampered" in proc.stdout
     assert "previous tracer raised RuntimeError" in proc.stdout
+
+
+WORKER_CHAINED_SOURCE = '''
+import json
+import pathlib
+import counter
+
+gate = threading.Event()
+done = threading.Event()
+worker = None
+
+
+def _worker():
+    gate.wait(5)
+    counter.COUNTER["armed"] = True
+    counter.COUNTER["frames"].clear()
+    json.dumps({"a": 1})
+    done.set()
+
+
+def test_start_worker():
+    global worker
+    worker = threading.Thread(target=_worker)
+    worker.start()
+
+
+def test_worker_outlives_and_chains():
+    gate.set()
+    done.wait(5)
+    worker.join(5)
+    counter.COUNTER["armed"] = False
+    names = list(counter.COUNTER["frames"])
+    parts = [pathlib.Path(name).parts for name in names]
+    assert any("json" in item and item[-1] == "encoder.py" for item in parts)
+    assert any("test_plant.py" in item for item in parts)
+'''
+
+
+def test_previous_tracer_survives_a_worker_outliving_the_phase(tmp_path):
+    (tmp_path / "counter.py").write_text(COUNTER, encoding="utf-8")
+    pin = [
+        "test_plant.py::test_start_worker",
+        "test_plant.py::test_worker_outlives_and_chains",
+    ]
+    proc = _run_tree(
+        tmp_path,
+        pin,
+        WORKER_CHAINED_SOURCE,
+        extra_conftest=(
+            "    import counter\n"
+            "    sys.settrace(counter.tracer)\n"
+            "    threading.settrace(counter.tracer)\n"
+        ),
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
 
 
 # --- exemptions and the loud control --------------------------------------
@@ -598,7 +811,9 @@ def test_exemption_matcher_accepts_only_the_authored_message(tmp_path):
     )
 
     def event(text):
-        return guard._Event(AssertionError(text), str(path), 1, "f")
+        return guard._Event(
+            AssertionError(text), str(path), 1, "f", threading.current_thread()
+        )
 
     assert guard._authored_match(accepted, event("authored"))
     assert guard._authored_match(accepted, event("authored\nassert False"))
@@ -645,6 +860,7 @@ def test_skip_after_swallow():
     proc = _run_tree(tmp_path, pin, source)
     assert proc.returncode == 1, proc.stdout + proc.stderr
     assert "swallowed AssertionError" in proc.stdout
+    assert "skipped: 0" in proc.stdout
 
 
 def test_non_strict_xfail_swallow_exits_nonzero(tmp_path):
@@ -669,6 +885,7 @@ def test_expected_xfail():
     proc = _run_tree(tmp_path, pin, source)
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert "xfailed" in proc.stdout
+    assert "skipped: 0" in proc.stdout
 
 
 # --- trace tampering -------------------------------------------------------
@@ -755,7 +972,49 @@ def test_base_root_initialized_outside_a_guarded_phase_is_named():
     ]
     proc = _run(args)
     assert proc.returncode == 0, proc.stdout + proc.stderr
-    assert "base_root initialized outside a guarded phase" in proc.stdout
+    assert (
+        "base_root initialized outside a guarded phase (node: "
+        "tests/test_full_set_decomposition.py::test_digest_mismatch_between_the_index_and_check"
+        "[validate])" in proc.stdout
+    )
+    assert "(node: )" not in proc.stdout
+    assert "unproven: 1" in proc.stdout
+
+
+def test_guarded_first_does_not_report_base_root_outside():
+    if not os.environ.get("RUNEVIDENCE_DIFF_BASE_FULL_SET"):
+        pytest.skip("RUNEVIDENCE_DIFF_BASE_FULL_SET is unset")
+    proc = _run(
+        [
+            "-q",
+            "-p",
+            "no:cacheprovider",
+            "-o",
+            "addopts=",
+            "tests/test_full_set_decomposition.py::test_head_rows_match_the_pinned_base"
+            "[report-baseline-identical]",
+        ]
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "base_root initialized outside a guarded phase" not in proc.stdout
+    assert "unproven: 0" in proc.stdout
+
+
+def test_only_the_decomposition_base_root_is_reported():
+    if not os.environ.get("RUNEVIDENCE_DIFF_BASE_FULL_SET"):
+        pytest.skip("RUNEVIDENCE_DIFF_BASE_FULL_SET is unset")
+    proc = _run(
+        [
+            "-q",
+            "-p",
+            "no:cacheprovider",
+            "-o",
+            "addopts=",
+            "tests/test_full_set_base_arm.py::test_full_set_base_heavy[validate-250-0]",
+        ]
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "base_root initialized outside a guarded phase" not in proc.stdout
 
 
 def test_skipped_exempt_node_is_reported_unverified(tmp_path):
@@ -800,8 +1059,17 @@ def _malformed_tree(tmp_path, pin_literal, expected_count, source=""):
         ('["not a node id"]', 1),
         ("[123]", 1),
         ('["test_plant.py::test_a"]', 2),
+        ('[["test_plant.py::test_a"]]', 1),
+        ('[("test_plant.py::test_a",)]', 1),
     ],
-    ids=["duplicate", "bad-shape", "not-a-string", "wrong-count"],
+    ids=[
+        "duplicate",
+        "bad-shape",
+        "not-a-string",
+        "wrong-count",
+        "list-entry",
+        "nested-tuple",
+    ],
 )
 def test_malformed_registry_is_a_usage_error(tmp_path, literal, expected):
     proc = _malformed_tree(tmp_path, literal, expected)
@@ -818,6 +1086,63 @@ def test_call_skip():
     proc = _run_tree(tmp_path, pin, source)
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert "selected: 1, executed: 1, not selected: 0, skipped: 1" in proc.stdout
+
+
+# --- scope check -----------------------------------------------------------
+
+
+def _reset_scope(root, cwd):
+    guard.TRACE_ROOT = str(root)
+    if hasattr(guard._in_scope, "cache_clear"):
+        guard._in_scope.cache_clear()
+    os.chdir(cwd)
+
+
+def test_scope_check_tracks_a_working_directory_change(tmp_path):
+    root = tmp_path / "root"
+    other = tmp_path / "other"
+    root.mkdir()
+    other.mkdir()
+    (root / "test.py").write_text("", encoding="utf-8")
+    old_root = guard.TRACE_ROOT
+    old_cwd = os.getcwd()
+    try:
+        _reset_scope(root, root)
+        assert guard._in_scope("test.py") is True
+        os.chdir(other)
+        assert guard._in_scope("test.py") is False
+    finally:
+        os.chdir(old_cwd)
+        guard.TRACE_ROOT = old_root
+        if hasattr(guard._in_scope, "cache_clear"):
+            guard._in_scope.cache_clear()
+
+
+def test_scope_check_tracks_a_symlink_retarget(tmp_path):
+    root = tmp_path / "root"
+    inside = root / "inside"
+    outside = tmp_path / "outside"
+    inside.mkdir(parents=True)
+    outside.mkdir()
+    link = root / "link"
+    try:
+        os.symlink(inside, link, target_is_directory=True)
+    except OSError as exc:
+        pytest.skip(f"cannot create a directory symlink here: {exc}")
+    old_root = guard.TRACE_ROOT
+    old_cwd = os.getcwd()
+    try:
+        _reset_scope(root, old_cwd)
+        target = str(link / "test.py")
+        assert guard._in_scope(target) is True
+        link.unlink()
+        os.symlink(outside, link, target_is_directory=True)
+        assert guard._in_scope(target) is False
+    finally:
+        os.chdir(old_cwd)
+        guard.TRACE_ROOT = old_root
+        if hasattr(guard._in_scope, "cache_clear"):
+            guard._in_scope.cache_clear()
 
 
 # --- loading ---------------------------------------------------------------
