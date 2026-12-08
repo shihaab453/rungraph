@@ -135,11 +135,13 @@ says which branch broke as well as where. The resolved-parent subset catches
 the lexical parent fsync, the set equality catches the lexical final directory
 set, the symlink assertion catches the display target, the ordering assertion
 catches the skipped repeat, one line per page catches the earlier-share
-expectation, and the observed count catches the deferred directory fsync. Two
-mutations read the same assertion: the lexical earlier side and the zero
-expectation both leave the last page's expected count at zero in this fixture,
-so no assertion separates them, and only their reported line numbers differ,
-because the collapsed expectation block shifts that line. A run resolves every
+expectation, and the observed count catches the deferred directory fsync. No
+two mutations share an assertion, so each reported line names one branch: the
+durability fixture's extra ``docs/`` page, placed before the ``extra/`` page,
+is the first page with a non-zero earlier share, so the zero expectation fails
+on that page, while the lexical earlier side agrees on it and departs only on
+the last page, where the symlinked earlier page's lexical ``notes/`` parent is
+not ``extra/``. A run resolves every
 mutation's expected line from the mutated text held in memory before the loop,
 before the loop writes any target and before the baseline, and refuses two
 mutations that resolve to one expected line, because one assertion cannot prove
@@ -228,7 +230,7 @@ MUTATIONS = (
         "test: earlier side uses the lexical parent", TEST, 16,
         "if (tmp_path / earlier).resolve().parent == page.parent",
         "if (tmp_path / earlier).parent.resolve() == page.parent",
-        "assert expected_counts[2] == 1",
+        "assert expected_counts[3] == 1",
     ),
     (
         "test: expected_before is the page index", TEST, 12, BEFORE,
@@ -270,7 +272,7 @@ MUTATIONS = (
             _fsync_directory(real.parent)
         return 0
         """,
-        "assert before_counts == [0, 0, 1]",
+        "assert before_counts == [0, 0, 1, 1]",
     ),
     (
         "source: a repeated directory fsync is skipped", SOURCE, 12,
