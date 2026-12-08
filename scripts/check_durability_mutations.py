@@ -71,20 +71,35 @@ a name that already exists is never opened. That closes the planted-name hole:
 ``Path.write_bytes`` used to follow a symlink or hardlink placed at the exact
 stage name, so the file outside the checkout received the mutated bytes and the
 target's mode, the target became the link, and the recovery restore then refused
-the linked target. Now the exclusive create raises ``FileExistsError``, the
-write refuses with a ``FAIL:`` line that names the stage path and says a file or
-link is already there and should be inspected, and the run exits 2. At the
-mutation site that refusal leaves the entry untouched: the mutation write never
-returned, so the target keeps its bytes, its inode and its mtime, and the
-restore is skipped because there is nothing to restore. A plant at a restore
-stage is different: the mutation write already renamed the mutated bytes onto
-the target, so the target keeps them and the record stays for the next run,
-which recovers from it, and the failure line names that the target may still be
-mutated. The startup sweep deliberately leaves a non-regular or symlinked
-exact-shape name alone, so a planted symlink reaches that refusal instead of
-being silently removed, and a hardlink planted after the sweep reaches it too.
-The stage is fsynced and ``fchmod``ed through its descriptor before it is closed
-and renamed, so the target's mode is in place before the rename.
+the linked target. Now the exclusive create raises ``FileExistsError``, which
+becomes a ``StageExistsError``, the ``HarnessError`` subclass a mutation site
+catches to tell a refusal before the rename from a write that may have replaced
+the target; the write refuses with a ``FAIL:`` line that names the stage path and
+says a file or link is already there and should be inspected, and the run exits
+2. At the mutation site that refusal leaves the entry untouched: the mutation
+write never returned, so the target keeps its bytes, its inode and its mtime, and
+the restore is skipped because there is nothing to restore. A plant at a restore
+stage is different: it raises plain ``HarnessError``, because the mutation write
+already renamed the mutated bytes onto the target, so the target keeps them and
+the record stays for the next run, which recovers from it, and the failure line
+names that the target may still be mutated. The startup sweep deliberately
+leaves a non-regular or symlinked exact-shape name alone, so a planted symlink
+reaches that refusal instead of being silently removed, and a hardlink planted
+after the sweep reaches it too. The stage is fsynced and ``fchmod``ed through its
+descriptor before it is closed and renamed, so the target's mode is in place
+before the rename, and the close runs once: a close error unlinks the stage and
+re-raises, never retrying, because a failed close may already have released the
+number for another open in this process to reuse.
+
+The restore is the default at a mutation site, not a consequence of the write
+returning. A ``KeyboardInterrupt`` delivered just after ``os.replace`` returns is
+run as the builtin returns, before the next statement, so a ``replaced = True``
+flag set after the call would stay false: the restore would be skipped and
+``_clear_active`` would delete the record, leaving the mutated bytes with nothing
+to recover them. Now only ``StageExistsError`` sets ``refused`` and skips the
+restore; every other exit, including an asynchronous one, restores, and the
+record is removed only after the restore or the refusal. If the restore itself
+cannot run, the record stays for the next run.
 
 The writer refuses a target it must not rewrite. Before staging, it applies the
 rule ``_recover`` already applies to a recorded path: the target must be a
@@ -94,9 +109,12 @@ naming the path and exit 2 before anything is written, and a hardlinked target
 is refused the same way instead of having the pair broken, so a target that is
 already linked when the check runs is refused instead of silently having its
 link swapped for a regular file, and a foreign-owned or multiply linked target
-is never rewritten. The record is written before the mutation, so a refused
-write removes it again: the target was never touched, and the next run has
-nothing to restore and nothing to refuse a second time.
+is never rewritten. The mutation site checks it once before it writes the
+record, so a target the writer must not rewrite leaves no record behind, and
+``_write_atomic`` checks again immediately before staging, so a target swapped
+in between is still refused and that refusal restores: the record was written,
+and a restore that cannot run leaves it for the next run. A refused write at
+either check leaves nothing staged, so the next run has nothing to restore.
 
 Every read that interprets a target as text shares one guarded reader. It
 checks the target's type first, so a target that is neither a regular file nor
@@ -346,6 +364,16 @@ class HarnessError(RuntimeError):
     """A mutation anchor is missing, or the file could not be restored."""
 
 
+class StageExistsError(HarnessError):
+    """A file or link already sits at the stage path, so nothing was staged.
+
+    The exclusive create refused before the rename, so the target still holds
+    its own bytes, inode and mtime. This is the one refusal a mutation site can
+    tell apart from a write that may have replaced the target, so it is the one
+    refusal that skips the restore.
+    """
+
+
 def _record_path() -> Path:
     """Return the recovery record path for this repository root.
 
@@ -437,17 +465,25 @@ def _write_atomic(path: Path, data: bytes) -> None:
     ``0600`` and filled through that descriptor, so a plant already at the
     predictable stage name is never opened: a symlink there used to receive the
     mutated bytes and the target's mode, and the target then became the link. A
-    name that already exists raises instead, with a message that names the stage
-    path and asks for it to be inspected. This write never touches the target on
-    that path, so the target keeps its inode, its mtime and its bytes, and the
-    caller is left to decide whether to restore or to clear the record. The
-    bytes are fsynced, the descriptor is ``fchmod``ed to the target's bits, and
-    only then is it closed and renamed, so the replace keeps the permission
-    bits: a ``0600`` target stays ``0600``, and the execute, read and write bits
-    all survive a mutation and a restore. The close runs inside the guarded
-    block as well, so an error from the fill, the fsync, the ``fchmod`` or the
-    close itself unlinks the stage before it is re-raised: a close error used to
-    escape every handler and leave one stage file beside the target.
+    name that already exists raises a ``StageExistsError``, the ``HarnessError``
+    subclass a mutation site catches to know the target was never touched, with a
+    message that names the stage path and asks for it to be inspected. This write
+    never touches the target on that path, so the target keeps its inode, its
+    mtime and its bytes, and the caller is left to decide whether to restore or
+    to clear the record. The bytes are fsynced, the descriptor is ``fchmod``ed to
+    the target's bits, and only then is it closed and renamed, so the replace
+    keeps the permission bits: a ``0600`` target stays ``0600``, and the execute,
+    read and write bits all survive a mutation and a restore.
+
+    The close runs once, inside the guarded block, and a failure from it unlinks
+    the stage before the error is re-raised: a close error used to escape every
+    handler and leave one stage file beside the target. It is never retried. A
+    failed ``close()`` may already have released the descriptor number, so a
+    second call can close a descriptor another open in this process has since
+    reused; the one call is the only safe count. A flag records that the close
+    was attempted, so an error from the fill, the fsync or the ``fchmod`` still
+    closes this process's own descriptor once, while an error from the close
+    itself does not close anything again.
     """
     mode = _require_mutation_target(path)
     stage = path.with_name(_stage_name(path))
@@ -458,23 +494,28 @@ def _write_atomic(path: Path, data: bytes) -> None:
             0o600,
         )
     except FileExistsError as error:
-        raise HarnessError(
+        raise StageExistsError(
             f"the stage path {stage} already exists, so a file or link is "
             "already there; inspect it by hand instead of overwriting it"
         ) from error
+    close_attempted = False
     try:
         _fill_stage(stage, descriptor, data)
         os.fsync(descriptor)
         os.fchmod(descriptor, mode)
+        close_attempted = True
         os.close(descriptor)
     except BaseException:
-        # The close is inside this block, so a close error unlinks the stage
-        # too instead of escaping with the sibling still on disk.
+        # The stage goes first, so no exit from this block leaves the sibling
+        # behind. The close is attempted here only when it was never reached:
+        # after a failed close the number may already be free for another open,
+        # so a retry could close a descriptor this process still needs.
         stage.unlink(missing_ok=True)
-        try:
-            os.close(descriptor)
-        except OSError:
-            pass
+        if not close_attempted:
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
         raise
     try:
         os.replace(stage, path)
@@ -994,21 +1035,37 @@ def _mutate(
     original, written = _mutated_bytes(mutation)
     original_text, written_text = original.decode("utf-8"), written.decode("utf-8")
     global _ACTIVE_PATH, _ACTIVE_ORIGINAL, _ACTIVE_RECORD
+    # The target is checked before the record is written, so a target this
+    # writer must not rewrite is refused with nothing staged, nothing to
+    # restore and no record for the next run to refuse a second time.
+    # ``_write_atomic`` checks again immediately before it stages, so a target
+    # swapped in between is still refused, and that refusal is not the
+    # exclusive create's and does restore.
+    _require_mutation_target(path)
     record_path = _record_path()
     _write_record(record_path, relative, original, written)
     _ACTIVE_RECORD = record_path
-    # Only a staged write that returned replaced the target. A refused create
-    # raised before the rename, so the target still holds the original bytes at
-    # its own inode and mtime: restoring it would stage a fresh copy of the
-    # original and rename that in, changing the inode and the mtime for no
-    # reason, so the restore below is conditional on this flag.
-    replaced = False
+    # The restore is the default, not a flag set after a successful write. A
+    # ``KeyboardInterrupt`` delivered right after the rename returns skips every
+    # statement after it, so a ``replaced`` flag would leave the mutated bytes
+    # in the target while ``_clear_active`` deleted the record that could
+    # restore them. Only the exclusive create's own refusal proves the target
+    # was never touched, so only that refusal skips the restore.
+    refused = False
     try:
         _ACTIVE_PATH, _ACTIVE_ORIGINAL = path, original
-        # Stage the complete mutation in a sibling and rename it in, so a kill
-        # can only leave the original or the complete mutation in the target.
-        _write_atomic(path, written)
-        replaced = True
+        try:
+            # Stage the complete mutation in a sibling and rename it in, so a
+            # kill can only leave the original or the complete mutation in the
+            # target.
+            _write_atomic(path, written)
+        except StageExistsError:
+            # The create refused before the rename, so the target still holds
+            # the original bytes at its own inode and mtime. Restoring it would
+            # stage a fresh copy of the original and rename that in, changing
+            # the inode and the mtime for no reason.
+            refused = True
+            raise
         if _read_target_text(path, relative, label=label) != written_text:
             raise HarnessError(f"{label}: {relative} did not take the mutation")
         # The pre-flight line is the authoritative expectation. Recompute it
@@ -1031,19 +1088,19 @@ def _mutate(
         # here, so the map stays authoritative even when the file moved.
         return _run(interpreter, pycache), expected_line
     finally:
-        if replaced:
+        if not refused:
             try:
                 _write_atomic(path, original)
             except HarnessError as error:
-                # A plant at the restore stage leaves the target holding the
-                # mutated bytes, so the failure line has to say so instead of
+                # A plant at the restore stage, or a target swapped for a link
+                # after the write, leaves the target holding bytes this run did
+                # not put back, so the failure line has to say so instead of
                 # claiming the entry is untouched. The record stays, because
                 # the next run restores from it.
                 raise HarnessError(
-                    f"{label}: the restore of {relative} was refused after the "
-                    "mutation was written, so the target may still hold the "
-                    f"mutated bytes and the record {record_path} is left for "
-                    f"the next run; {error}"
+                    f"{label}: the restore of {relative} was refused, so the "
+                    "target may still hold the mutated bytes and the record "
+                    f"{record_path} is left for the next run; {error}"
                 ) from error
             if _read_target_text(path, relative, label=label) != original_text:
                 raise HarnessError(
