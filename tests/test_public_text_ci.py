@@ -7,7 +7,9 @@ properties that make the call trustworthy: the job is guarded to the
 `pull_request` event by one job-level key on its own exact line, the payload
 reaches the script through the two environment values and through no other
 expression anywhere in the job, both `run` bodies are pinned as whole programs,
-and the trigger stays the bare `pull_request:` with no filter under it.
+the trigger stays the bare `pull_request:` with no filter under it, and neither
+the workflow nor the job declares a `defaults` block that could replace the
+shell of a step which does not name one.
 
 The job runs the objective rules only: an em dash, an HTML comment and a
 co-author trailer. No name list is passed, so no private vocabulary is involved.
@@ -28,10 +30,10 @@ pytest and jsonschema only, and PyYAML arrives with the adapter packages under
 `packages/`. The test job installs those adapters before it runs pytest (see
 `.github/workflows/ci.yml`), so the parse nodes always have it in CI, and a
 local install of `.[dev]` alone does not. The import is therefore guarded: with
-no PyYAML the module skips with that reason instead of failing collection. The
-other fix, adding PyYAML to the `dev` extra, would work as well, but it is a
-packaging change and this branch is test-only plus the workflow job and the
-counts block.
+no PyYAML, or with a PyYAML that is present but fails to import, the module
+skips once with that reason instead of failing collection. The other fix,
+adding PyYAML to the `dev` extra, would work as well, but it is a packaging
+change and this branch is test-only plus the workflow job and the counts block.
 """
 
 from __future__ import annotations
@@ -48,6 +50,7 @@ yaml = pytest.importorskip(
         "before pytest; a local install of the dev extra alone does not "
         "provide it"
     ),
+    exc_type=ImportError,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -77,6 +80,18 @@ PAYLOAD_VALUES = (
 
 WRITE_STEP = "Write the pull request title and body to files"
 CHECK_STEP = "Check the title and body for objective hazards"
+
+# Every key the reviewed job carries, and no other. A key such as `defaults`
+# with a rewritten shell, or a second condition, would sit outside the text
+# pins while changing what GitHub runs.
+REVIEWED_JOB_KEYS = {
+    "name",
+    "if",
+    "runs-on",
+    "timeout-minutes",
+    "permissions",
+    "steps",
+}
 
 # The write step's `run` body, one entry per line, in order. The parsed view
 # keeps the indentation and the trailing newline that a block scalar has, so a
@@ -236,6 +251,32 @@ def test_workflow_parses_as_yaml_and_keeps_the_public_text_job_guarded() -> None
     )
 
 
+def test_public_text_job_has_no_defaults_and_only_the_reviewed_keys() -> None:
+    relative = WORKFLOW.relative_to(ROOT)
+    document = parsed_document()
+
+    # A workflow-level `defaults.run.shell` applies to every step that does not
+    # name its own shell. A shell of the form `bash -c "{0} || true"` would run
+    # the check step's command and discard its exit 2, so a flagged body would
+    # pass while every text pin still read the step as present and bare.
+    assert "defaults" not in document, (
+        f"{relative} must not set a workflow-level defaults block: a "
+        f"defaults.run.shell would replace the shell of every step that does "
+        f"not name one, so the check step's exit 2 could be swallowed"
+    )
+
+    job = parsed_job()
+    assert "defaults" not in job, (
+        f"the {JOB!r} job in {relative} must not override defaults, because a "
+        f"rewritten shell would run the check step without failing on its exit 2"
+    )
+    assert set(job) == REVIEWED_JOB_KEYS, (
+        f"the {JOB!r} job in {relative} must carry exactly the reviewed keys "
+        f"{sorted(REVIEWED_JOB_KEYS)}, found {sorted(job)}; an added key can "
+        f"change what GitHub runs while every text pin stays green"
+    )
+
+
 def test_public_text_job_reads_the_event_payload_through_the_environment() -> None:
     assert SCRIPT.is_file(), "the job must call a script that exists"
     job = parsed_job()
@@ -308,9 +349,23 @@ def test_public_text_job_reads_the_event_payload_through_the_environment() -> No
         "shell": "bash",
         "run": WRITE_RUN,
     }, "the environment write step changed"
-    assert steps[3] == {"name": CHECK_STEP, "run": CHECK_RUN}, (
-        "the check step must be exactly the bare script invocation"
+    assert steps[3] == {"name": CHECK_STEP, "shell": "bash", "run": CHECK_RUN}, (
+        "the check step must be the bare script invocation with an explicit "
+        "bash shell, so no workflow or job default shell can swallow its exit 2"
     )
+
+    # `continue-on-error` is read from the parsed mapping, so an escaped key
+    # spelling such as "continue\x2don-error" satisfies the text pin below but
+    # not this one. Neither the job nor any step may allow a failure.
+    assert job.get("continue-on-error") is not True, (
+        "the job must not set continue-on-error, or a flagged body would not "
+        "fail the check"
+    )
+    for index, step in enumerate(steps):
+        assert step.get("continue-on-error") is not True, (
+            f"step {index} must not set continue-on-error, or a flagged body "
+            f"would not fail the check"
+        )
 
     # The same two bodies in the line view, plus the text-level escapes.
     run_lines = [line for line in lines if line.startswith("run:")]

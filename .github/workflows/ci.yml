@@ -670,4 +670,5 @@ jobs:
       # HTML comment and a co-author trailer. A flagged line exits 2 and fails
       # the job.
       - name: Check the title and body for objective hazards
+        shell: bash
         run: python scripts/check_public_text.py pr-title.txt pr-body.txt
