@@ -1671,6 +1671,199 @@ def test_an_invalid_utf8_assertion_file_is_refused_and_the_target_restored(
 
 
 @POSIX_ONLY
+def test_a_target_that_cannot_be_inspected_is_refused_with_a_fail_line(tmp_path):
+    """Pin the ``lstat`` refusal of the shared reader with a parent that is a file.
+
+    ``_read_target_text`` ``lstat``s the target before it opens anything, so a
+    target whose parent is a regular file makes that call raise
+    ``NotADirectoryError`` (ENOTDIR). The parent exists, so nothing on the path
+    is missing, and no permission bit is involved, so the same ``OSError`` is
+    forced on every POSIX host. No other refusal in the reader can answer for
+    it: the type check, the link check and the decode check all need ``lstat``
+    to return a status and then need the bytes read, and a path under a regular
+    file provides neither. ``main`` reports the guard's own words and exits 2
+    before the cache directory or the baseline. Deleting the guard leaves the
+    bare ``NotADirectoryError`` to reach the same exit 2 handler without the
+    "cannot be inspected" wording, so the message assertions are what fail.
+    """
+    root = tmp_path / "repo"
+    scratch = tmp_path / "scratch"
+    root.mkdir()
+    scratch.mkdir()
+    blocker = root / "blocker"
+    blocker.write_text("a regular file where a directory is needed\n", encoding="utf-8")
+    (root / "fake_test.py").write_text("assert fake_value == 1\n", encoding="utf-8")
+    (root / "scripts").mkdir()
+    script = tmp_path / "lstat_child.py"
+    script.write_text(
+        textwrap.dedent(
+            f"""\
+            import importlib.util
+            import sys
+            import tempfile
+            from pathlib import Path
+
+            HARNESS = {str(DURABILITY)!r}
+            ROOT = {str(root)!r}
+            SCRATCH = {str(scratch)!r}
+
+            spec = importlib.util.spec_from_file_location("durability_lstat", HARNESS)
+            assert spec is not None and spec.loader is not None
+            harness = importlib.util.module_from_spec(spec)
+            sys.modules["durability_lstat"] = harness
+            spec.loader.exec_module(harness)
+            harness.REPO_ROOT = Path(ROOT)
+            harness.TEST = Path("fake_test.py")
+            harness.MUTATIONS = (
+                (
+                    "test: the fake line changes",
+                    Path("blocker/fake.txt"),
+                    0,
+                    "alpha\\nbeta",
+                    "ALPHA\\ngamma",
+                    "assert fake_value == 1",
+                ),
+            )
+            tempfile.tempdir = SCRATCH
+            raise SystemExit(harness.main([]))
+            """
+        ),
+        encoding="utf-8",
+    )
+    environment = os.environ | {
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "PYTHONPYCACHEPREFIX": str(scratch / "pycache"),
+    }
+    environment.pop("DURABILITY_MUTATION_KILL_AFTER_WRITE", None)
+
+    result = subprocess.run(
+        [sys.executable, str(script)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env=environment,
+        check=False,
+    )
+
+    output = result.stdout + result.stderr
+    assert result.returncode == 2, output
+    assert "FAIL: " in output
+    assert (
+        "test: the fake line changes: the mutation target blocker/fake.txt "
+        "cannot be inspected: " in output
+    )
+    assert "Not a directory" in output
+    assert "inspect it by hand" in output
+    assert blocker.read_text(encoding="utf-8") == (
+        "a regular file where a directory is needed\n"
+    )
+    assert [
+        path for path in root.iterdir() if path.name.endswith(".durability-stage.tmp")
+    ] == []
+    assert list(scratch.iterdir()) == []
+
+
+ASSERTION_COUNT_CASES = (
+    pytest.param(
+        "assert fake_value == 1\nassert fake_value == 1\n", 2, id="duplicate"
+    ),
+    pytest.param("assert fake_value == 2\n", 0, id="absent"),
+)
+
+
+@POSIX_ONLY
+@pytest.mark.parametrize(("assertion_text", "occurrences"), ASSERTION_COUNT_CASES)
+def test_an_assertion_count_that_is_not_one_is_refused(
+    assertion_text, occurrences, tmp_path
+):
+    """Pin the count refusal of the expected-line resolver.
+
+    ``_line_in_text`` accepts only the one line whose stripped text is the
+    expected assertion, so the resolver cannot tell which line a bite must land
+    on when the count is not one. The case fixtures put the pinned text in the
+    assertion file twice and, in the second case, not at all; the mutation is a
+    source mutation, so the count is read from the assertion file's own text
+    rather than from a mutated copy of it. ``main`` reports the count it found
+    and exits 2 before the cache directory or the baseline. A no-op count check
+    returns the first match for the duplicate and raises an uncaught
+    ``IndexError`` for the absent one, so neither case passes then.
+    """
+    root = tmp_path / "repo"
+    scratch = tmp_path / "scratch"
+    root.mkdir()
+    scratch.mkdir()
+    target = root / "fake.txt"
+    target.write_bytes(ORIGINAL)
+    expectation = root / "fake_test.py"
+    expectation.write_text(assertion_text, encoding="utf-8")
+    (root / "scripts").mkdir()
+    script = tmp_path / "count_child.py"
+    script.write_text(
+        textwrap.dedent(
+            f"""\
+            import importlib.util
+            import sys
+            import tempfile
+            from pathlib import Path
+
+            HARNESS = {str(DURABILITY)!r}
+            ROOT = {str(root)!r}
+            SCRATCH = {str(scratch)!r}
+
+            spec = importlib.util.spec_from_file_location("durability_count", HARNESS)
+            assert spec is not None and spec.loader is not None
+            harness = importlib.util.module_from_spec(spec)
+            sys.modules["durability_count"] = harness
+            spec.loader.exec_module(harness)
+            harness.REPO_ROOT = Path(ROOT)
+            harness.TEST = Path("fake_test.py")
+            harness.MUTATIONS = (
+                (
+                    "test: the fake line changes",
+                    Path("fake.txt"),
+                    0,
+                    "alpha\\nbeta",
+                    "ALPHA\\ngamma",
+                    "assert fake_value == 1",
+                ),
+            )
+            tempfile.tempdir = SCRATCH
+            raise SystemExit(harness.main([]))
+            """
+        ),
+        encoding="utf-8",
+    )
+    environment = os.environ | {
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "PYTHONPYCACHEPREFIX": str(scratch / "pycache"),
+    }
+    environment.pop("DURABILITY_MUTATION_KILL_AFTER_WRITE", None)
+
+    result = subprocess.run(
+        [sys.executable, str(script)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env=environment,
+        check=False,
+    )
+
+    output = result.stdout + result.stderr
+    assert result.returncode == 2, output
+    assert "FAIL: " in output
+    assert (
+        f"expected assertion occurs {occurrences} times in fake_test.py, expected 1"
+        in output
+    )
+    assert expectation.read_text(encoding="utf-8") == assertion_text
+    assert target.read_bytes() == ORIGINAL
+    assert [
+        path for path in root.iterdir() if path.name.endswith(".durability-stage.tmp")
+    ] == []
+    assert list(scratch.iterdir()) == []
+
+
+@POSIX_ONLY
 def test_a_planted_stage_temporary_is_swept_at_startup(
     tmp_path, monkeypatch, capsys
 ):
