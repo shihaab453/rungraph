@@ -1,12 +1,17 @@
 """Proofs for the mutation-proof runner in ``scripts/check_mutation_proofs.py``.
 
 Each test drives the runner as a subprocess against a small fixture tree, so no
-test depends on this checkout's source and none writes to it. The fixtures hold
-one guarded refusal, one node that depends on it and, where a case needs it, a
-node that does not. The final node hashes the fixture tree before and after a
-run and requires every byte and every path to be unchanged, which is the
-runner's central promise: it reads the tree it names and mutates only its
-private copy.
+test writes to this checkout and almost none depends on its source. The fixtures
+hold one guarded refusal, one node that depends on it and, where a case needs it,
+a node that does not. One node runs a real adapter entry against this checkout,
+read-only, because the adapter bug it pins needs an installed distribution.
+
+Two nodes guard the runner's central promise, that it reads the tree it names and
+mutates only its private copy. One records every path's bytes, inode and
+modification time before and after a run, because a runner that mutated the named
+tree in place would restore the content and change only the identity. The other
+runs a node that writes a marker beside itself, so a run that executed the node
+inside the named tree leaves the marker behind.
 
 Anchor text is written with ``newline="\\n"`` so a checkout that would apply
 CRLF translation cannot make the fixture and the registry disagree.
@@ -15,8 +20,10 @@ CRLF translation cannot make the fixture and the registry disagree.
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import json
 import os
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -129,6 +136,65 @@ def modulo(numerator, denominator):
     return numerator % denominator
 '''
 
+MARKER_TEST = '''"""A node that records the tree it ran in."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from guardmod import check
+
+
+def test_a_negative_value_is_named():
+    root = Path(__file__).resolve().parents[1]
+    (root / "node-ran-here.marker").write_text("the node ran here\\n", encoding="utf-8")
+    assert check(-1) == "negative"
+'''
+
+SWAP_NODE = "tests/test_guard.py::test_the_source_becomes_a_symlink"
+
+SWAP_TEST = '''"""A node that swaps its source for a link to a file outside the tree."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+
+def test_the_source_becomes_a_symlink():
+    root = Path(__file__).resolve().parents[1]
+    target = Path((root / "sentinel-path.txt").read_text(encoding="utf-8"))
+    source = root / "src" / "guardmod.py"
+    source.unlink()
+    source.symlink_to(target)
+'''
+
+REASON_TEST = '''"""A node whose failure carries its own reason."""
+
+from __future__ import annotations
+
+from guardmod import check
+
+
+def test_a_negative_value_is_named():
+    assert check(-1) == "negative", "the guarded branch was not reached"
+'''
+
+KERAS_SOURCE = "packages/runevidence-keras/src/runevidence_keras/adapter.py"
+KERAS_NODE = (
+    "packages/runevidence-keras/tests/test_keras_adapter.py"
+    "::test_history_csv_wins_over_other_csvs"
+)
+KERAS_ANCHOR = (
+    "        preferred = [rel for rel in candidates if rel.lower() == HISTORY_NAME]\n"
+    "        if preferred:\n"
+    "            history = preferred[0]\n"
+)
+KERAS_REPLACEMENT = (
+    "        preferred = [rel for rel in candidates if rel.lower() == HISTORY_NAME]\n"
+    "        if False:  # mutation: the history.csv preference is removed\n"
+    "            history = preferred[0]\n"
+)
+
 
 def _entry(**overrides: object) -> dict[str, object]:
     entry: dict[str, object] = {
@@ -182,15 +248,38 @@ def _run(tree: Path, registry: Path, *extra: str) -> subprocess.CompletedProcess
     )
 
 
-def _digest(root: Path) -> dict[str, str]:
-    digests: dict[str, str] = {}
+def _tree_state(root: Path) -> dict[str, object]:
+    """Record every path's bytes, inode, modification time and link target."""
+    state: dict[str, object] = {}
     for path in sorted(root.rglob("*")):
         relative = path.relative_to(root).as_posix()
-        if path.is_file():
-            digests[relative] = hashlib.sha256(path.read_bytes()).hexdigest()
+        info = path.lstat()
+        if stat.S_ISLNK(info.st_mode):
+            state[relative] = (
+                "symlink",
+                os.readlink(path),
+                info.st_ino,
+                info.st_mtime_ns,
+            )
+        elif stat.S_ISDIR(info.st_mode):
+            state[relative] = ("directory", info.st_ino, info.st_mtime_ns)
         else:
-            digests[relative] = "directory"
-    return digests
+            state[relative] = (
+                hashlib.sha256(path.read_bytes()).hexdigest(),
+                info.st_ino,
+                info.st_mtime_ns,
+                info.st_size,
+            )
+    return state
+
+
+def _changed_paths(
+    before: dict[str, object], after: dict[str, object]
+) -> list[str]:
+    """Name the paths whose state differs, so a failure says what moved."""
+    return sorted(
+        path for path in set(before) | set(after) if before.get(path) != after.get(path)
+    )
 
 
 def test_a_guarded_node_fails_under_the_removal_and_the_run_exits_zero(
@@ -365,25 +454,159 @@ def test_a_timeout_is_refused_by_name_and_the_source_is_restored(
     tree = _make_tree(tmp_path / "tree", node=SLOW_TEST)
     node = "tests/test_guard.py::test_a_slow_check"
     registry = _registry(tmp_path / "registry.json", [_entry(node=node)])
-    before = _digest(tree)
+    before = _tree_state(tree)
 
     result = _run(tree, registry, "--timeout", "1")
 
     assert result.returncode == 2, result.stdout + result.stderr
     assert "TIMEOUT guard" in result.stdout
     assert node in result.stdout
-    assert _digest(tree) == before
+    after = _tree_state(tree)
+    assert after == before, _changed_paths(before, after)
 
 
 def test_the_runner_never_writes_to_the_tree_it_reads(tmp_path: Path) -> None:
+    """The named tree keeps its content, its inodes and its modification times.
+
+    Content alone is not enough: a runner that mutated the named tree in place
+    and then restored the saved bytes would pass a byte-for-byte hash, because
+    the bytes come back. Only the file identity and its modification time record
+    that the write happened, so both are pinned here.
+    """
     tree = _make_tree(tmp_path / "tree")
     registry = _registry(tmp_path / "registry.json", [_entry()])
-    before = _digest(tree)
+    before = _tree_state(tree)
 
     result = _run(tree, registry)
 
     assert result.returncode == 0, result.stdout + result.stderr
-    assert _digest(tree) == before
+    after = _tree_state(tree)
+    assert after == before, _changed_paths(before, after)
+
+
+def test_a_write_from_the_node_lands_in_the_copy_and_not_the_named_tree(
+    tmp_path: Path,
+) -> None:
+    """A node that writes beside itself must not reach the tree it was given."""
+    tree = _make_tree(tmp_path / "tree", node=MARKER_TEST)
+    registry = _registry(tmp_path / "registry.json", [_entry()])
+    before = _tree_state(tree)
+
+    result = _run(tree, registry)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "BITE guard" in result.stdout
+    assert list(tree.rglob("node-ran-here.marker")) == []
+    after = _tree_state(tree)
+    assert after == before, _changed_paths(before, after)
+
+
+@pytest.mark.skipif(
+    os.name != "posix", reason="a symlinked source needs POSIX link creation"
+)
+def test_a_restore_through_a_swapped_symlink_is_refused_and_the_target_is_untouched(
+    tmp_path: Path,
+) -> None:
+    """A node that swaps the source for a link cannot make the restore write through it."""
+    tree = _make_tree(tmp_path / "tree", node=SWAP_TEST)
+    sentinel = tmp_path / "sentinel.txt"
+    sentinel.write_text("outside bytes\n", encoding="utf-8", newline="\n")
+    (tree / "sentinel-path.txt").write_text(
+        str(sentinel), encoding="utf-8", newline="\n"
+    )
+    registry = _registry(tmp_path / "registry.json", [_entry(node=SWAP_NODE)])
+    before = _tree_state(tree)
+
+    result = _run(tree, registry)
+
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert "RESTORE FAILED guard" in result.stdout
+    assert "a symlink" in result.stdout
+    assert "0 false pins" in result.stdout
+    assert sentinel.read_text(encoding="utf-8") == "outside bytes\n"
+    after = _tree_state(tree)
+    assert after == before, _changed_paths(before, after)
+
+
+def test_a_bite_prints_the_reason_the_node_failed(tmp_path: Path) -> None:
+    """A bite carries a short excerpt of the node's own output, not only its exit code."""
+    tree = _make_tree(tmp_path / "tree", node=REASON_TEST)
+    registry = _registry(tmp_path / "registry.json", [_entry()])
+
+    result = _run(tree, registry)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "BITE guard" in result.stdout
+    assert "the guarded branch was not reached" in result.stdout
+    assert "  | " in result.stdout
+
+
+@pytest.mark.skipif(
+    os.name != "posix", reason="the Keras adapter needs POSIX descriptor reads"
+)
+def test_a_real_adapter_entry_bites_from_the_copy(tmp_path: Path) -> None:
+    """An adapter source under ``packages/*/src`` is mutated in the module that is imported.
+
+    The installed adapter distribution puts this checkout on the interpreter's
+    path through its editable file. With only ``src`` on ``PYTHONPATH`` the node
+    imports the unmutated adapter from there, so the removal is invisible and the
+    entry is reported as a false pin; the copy's package source must come first.
+    """
+    if importlib.util.find_spec("runevidence_keras") is None:
+        pytest.skip("install packages/runevidence-keras to run its node")
+    registry = _registry(
+        tmp_path / "registry.json",
+        [
+            {
+                "id": "keras-history-preferred",
+                "source": KERAS_SOURCE,
+                "anchor": KERAS_ANCHOR,
+                "replacement": KERAS_REPLACEMENT,
+                "node": KERAS_NODE,
+            }
+        ],
+    )
+
+    result = _run(ROOT, registry)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "BITE keras-history-preferred" in result.stdout
+    assert "more than one CSV is present" in result.stdout
+    assert "0 false pins" in result.stdout
+
+
+def test_a_nul_byte_in_a_source_is_a_named_fault_and_never_a_false_pin(
+    tmp_path: Path,
+) -> None:
+    """An unexpected exception exits 2 with a named fault, not 1 with a traceback."""
+    tree = _make_tree(tmp_path / "tree")
+    registry = _registry(
+        tmp_path / "registry.json", [_entry(source="src/guardmod.py\x00")]
+    )
+
+    result = _run(tree, registry)
+
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert "FAULT entry 0 (guard)" in result.stdout
+    assert "embedded null byte" in result.stdout
+    assert "Traceback" not in result.stdout + result.stderr
+
+
+def test_a_node_path_that_collects_nothing_is_refused_at_exit_five(
+    tmp_path: Path,
+) -> None:
+    """pytest exit 5 is a fault, and the entry is not counted as a bite."""
+    tree = _make_tree(tmp_path / "tree")
+    (tree / "tests" / "hollow").mkdir()
+    node = "tests/hollow"
+    registry = _registry(tmp_path / "registry.json", [_entry(node=node)])
+
+    result = _run(tree, registry)
+
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert "NODE NOT COLLECTED guard" in result.stdout
+    assert node in result.stdout
+    assert "0 bites" in result.stdout
 
 
 @pytest.mark.skipif(
@@ -398,10 +621,11 @@ def test_a_symlinked_source_is_refused_and_its_target_is_untouched(
     (tree / "src" / "guardmod.py").rename(target)
     (tree / "src" / "guardmod.py").symlink_to(target)
     registry = _registry(tmp_path / "registry.json", [_entry()])
-    before = _digest(tree)
+    before = _tree_state(tree)
 
     result = _run(tree, registry)
 
     assert result.returncode == 2, result.stdout + result.stderr
     assert "SOURCE IS A SYMLINK entry 0 (guard)" in result.stdout
-    assert _digest(tree) == before
+    after = _tree_state(tree)
+    assert after == before, _changed_paths(before, after)
