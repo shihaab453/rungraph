@@ -4,10 +4,12 @@ Each node names one refusal or one allowed case: a red report, a nested
 testsuite (direct or behind a wrapper), a malformed or negative count, a report
 with no test cases, an uncounted failure or error element, a dirty tree, a
 rename into the excluded report path, untracked files inside and outside a new
-directory, every collection config file, a root pytest.ini, the two allowed
-paths and a green record on a clean tree. The tree rule runs in the CLI entry
-point, so every node drives the tool as a child process and checks that no page
-byte changed on a refusal.
+directory, every collection config file including ``pytest.toml`` and an
+untracked ``pyproject.toml``, an ignored test file and an ignored directory
+holding one, the allowed caches and coverage output, a root pytest.ini, a change
+outside the ``--root`` directory, the two allowed paths and a green record on a
+clean tree. The tree rule runs in the CLI entry point, so every node drives the
+tool as a child process and checks that no page byte changed on a refusal.
 """
 
 from __future__ import annotations
@@ -334,6 +336,7 @@ def test_a_report_whose_arithmetic_does_not_hold_is_refused(tmp_path):
     assert result.returncode == 2
     assert "does not add up" in result.stdout
     assert "subtests fall outside its testcases" in result.stdout
+    assert "it declares 0 tests but carries 1 testcase element," in result.stdout
     assert _pages(root) == before
 
     skipped_outside = _report(root, SKIPPED_OUTSIDE_REPORT, "skipped.xml")
@@ -342,6 +345,7 @@ def test_a_report_whose_arithmetic_does_not_hold_is_refused(tmp_path):
     assert result.returncode == 2
     assert "does not add up" in result.stdout
     assert "it declares 2 skipped but carries only 1 testcase" in result.stdout
+    assert "carries only 1 testcase element, so the passed total" in result.stdout
     assert "subtests fall outside" not in result.stdout
     assert _pages(root) == before
 
@@ -507,6 +511,149 @@ def test_an_untracked_config_or_conftest_at_any_level_is_refused(tmp_path):
         assert result.returncode == 2, name
         assert f"packages/adapter/{name}" in result.stdout, (name, result.stdout)
         path.unlink()
+    assert _pages(root) == before
+
+
+def test_an_untracked_pytest_toml_is_refused(tmp_path):
+    """A pytest.toml sets testpaths, so it changes what the suite walks."""
+    root = tmp_path / "repo"
+    root.mkdir()
+    _write_checkout(root)
+    report = _report(tmp_path, GREEN_REPORT)
+    before = _pages(root)
+    for name in ("pytest.toml", ".pytest.toml", ".pytest.ini"):
+        path = root / name
+        path.write_text('[pytest]\ntestpaths = ["nowhere"]\n', encoding="utf-8")
+
+        result = _run(root, "--record", str(report))
+
+        assert result.returncode == 2, name
+        assert "untracked file(s) that would change what the suite collects" in (
+            result.stdout
+        ), (name, result.stdout)
+        assert name in result.stdout, (name, result.stdout)
+        path.unlink()
+    assert _pages(root) == before
+
+
+def test_an_untracked_pyproject_toml_is_refused(tmp_path):
+    """A pyproject.toml outside the tracked one still refuses by its name."""
+    root = tmp_path / "repo"
+    root.mkdir()
+    _write_checkout(root)
+    report = _report(tmp_path, GREEN_REPORT)
+    adapter = root / "packages" / "adapter"
+    adapter.mkdir(parents=True)
+    (adapter / "pyproject.toml").write_text(
+        '[tool.pytest.ini_options]\ntestpaths = ["nowhere"]\n', encoding="utf-8"
+    )
+    before = _pages(root)
+
+    result = _run(root, "--record", str(report))
+
+    assert result.returncode == 2
+    assert "untracked file(s) that would change what the suite collects" in result.stdout
+    assert "packages/adapter/pyproject.toml" in result.stdout
+    assert _pages(root) == before
+
+
+def test_an_ignored_collectable_test_is_refused(tmp_path):
+    """A test named in .gitignore is not in git status, so it is read by name."""
+    root = tmp_path / "repo"
+    root.mkdir()
+    _write_checkout(root)
+    (root / ".gitignore").write_text("tests/test_hidden.py\n", encoding="utf-8")
+    _commit(root, "ignore")
+    hidden = root / "tests" / "test_hidden.py"
+    hidden.write_text("def test_hidden():\n    assert True\n", encoding="utf-8")
+    report = _report(tmp_path, GREEN_REPORT)
+    before = _pages(root)
+
+    result = _run(root, "--record", str(report))
+
+    assert result.returncode == 2
+    assert "ignored file(s) that would change what the suite collects" in result.stdout
+    assert "tests/test_hidden.py" in result.stdout
+    assert "untracked file(s)" not in result.stdout
+    assert "commit them or delete them before recording" in result.stdout
+    assert _pages(root) == before
+
+
+def test_an_ignored_directory_holding_a_test_file_is_refused(tmp_path):
+    """The ignored listing recurses, because status names only the directory."""
+    root = tmp_path / "repo"
+    root.mkdir()
+    _write_checkout(root)
+    (root / ".gitignore").write_text("scratch/\n", encoding="utf-8")
+    _commit(root, "ignore")
+    hidden = root / "scratch" / "test_hidden.py"
+    hidden.parent.mkdir()
+    hidden.write_text("def test_hidden():\n    assert True\n", encoding="utf-8")
+    report = _report(tmp_path, GREEN_REPORT)
+    before = _pages(root)
+
+    result = _run(root, "--record", str(report))
+
+    assert result.returncode == 2
+    assert "ignored file(s) that would change what the suite collects" in result.stdout
+    assert "scratch/test_hidden.py" in result.stdout
+    assert _pages(root) == before
+
+
+def test_ignored_caches_and_coverage_output_do_not_block_a_record(tmp_path):
+    """Byte caches, pytest's skipped directories and coverage output are allowed."""
+    root = tmp_path / "repo"
+    root.mkdir()
+    _write_checkout(root)
+    (root / ".gitignore").write_text(
+        ".pytest_cache/\n__pycache__/\nhtmlcov/\n.coverage\ncoverage.xml\n.venv/\n",
+        encoding="utf-8",
+    )
+    _commit(root, "ignore")
+    for relative, text in (
+        (".pytest_cache/v/cache/nodeids", "[]\n"),
+        ("tests/__pycache__/test_scale_memory.cpython-312.pyc", "\0"),
+        ("htmlcov/index.html", "<html></html>\n"),
+        (".coverage", ""),
+        ("coverage.xml", "<coverage/>\n"),
+        (
+            ".venv/lib/python3.12/site-packages/adapter/tests/test_installed.py",
+            "def test_installed():\n    assert True\n",
+        ),
+    ):
+        path = root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+    report = _report(tmp_path, GREEN_REPORT)
+
+    result = _run(root, "--record", str(report))
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    page = (root / "docs" / "qualification.md").read_text(encoding="utf-8")
+    assert "1 passed, 0 skipped" in page
+    assert "2 collected and 1 selected" in page
+
+
+def test_a_change_outside_the_root_still_refuses_the_record(tmp_path):
+    """The guard reads the whole checkout, not just the directory named by --root."""
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    root = checkout / "repo"
+    root.mkdir()
+    _write_fixture_tree(root)
+    notes = checkout / "notes.txt"
+    notes.write_text("shared notes\n", encoding="utf-8")
+    _git(checkout, "init", "-q")
+    _commit(checkout)
+    notes.write_text("shared notes, edited\n", encoding="utf-8")
+    report = _report(tmp_path, GREEN_REPORT)
+    before = _pages(root)
+
+    result = _run(root, "--record", str(report))
+
+    assert result.returncode == 2
+    assert "has changes outside the generated count pages" in result.stdout
+    assert "notes.txt" in result.stdout
     assert _pages(root) == before
 
 

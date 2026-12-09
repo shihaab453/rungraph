@@ -27,21 +27,38 @@ pytest JUnit XML report (``--record``) and the check enforces
 
 A report is refused unless it is green, uses pytest's flat report shape and
 adds up. A record is refused from a checkout whose tracked files are changed
-outside the generated count pages, or whose untracked files would change what
-the suite collects. The untracked rule is exact: any ``pytest.ini``,
-``tox.ini`` or ``setup.cfg`` at any level, any ``conftest.py``, any collectable
-test file (``test_*.py`` or ``*_test.py``) anywhere, and anything under a
-``tests/`` directory. The rule is conservative: an unrelated untracked file
-under ``tests/``, such as a fixture data file that pytest would not collect, is
-still refused, because such a file can change what a fixture reads or what the
-run depends on. The report path is excluded from the untracked check. A root
-that is not a Git checkout, or a host without ``git``, cannot run this guard;
-that is reported as a named note on standard error instead of failing in
-silence. Because the guard sees an uncommitted tree, the order is commit, run,
-record, amend: commit the guards and tests, run the suite on that clean tree,
-record the report, then amend the record into the same commit. The amend
-changes the commit and the page bytes, and the recorded counts still describe
-the code that ran.
+outside the generated count pages, or whose untracked or ignored files would
+change what the suite collects. The rule is exact: four kinds of path can change
+collection or how it reads the tree, and one of them refuses the record whether
+it is untracked or ignored. First, every config file pytest discovers by name
+at any level, which is pytest 9.2's own loader table: ``pytest.toml``,
+``.pytest.toml``, ``pytest.ini``, ``.pytest.ini``, ``pyproject.toml``,
+``tox.ini`` and ``setup.cfg``. A ``pytest.toml`` or an untracked
+``pyproject.toml`` sets ``testpaths`` and changes what the suite walks, so it is
+in the set. Second, every ``conftest.py``. Third, every collectable test file
+(``test_*.py`` or ``*_test.py``) anywhere. Fourth, anything under a ``tests/``
+directory. Ignored paths are read with
+``git ls-files --others --ignored --exclude-standard``, which recurses into an
+ignored directory; ``git status --ignored=matching`` reports such a directory
+but not the files inside it, so a test hidden behind an ignored directory would
+be missed. What discovery never reads is allowed instead of refused:
+``__pycache__``, bytecode files, coverage output (``.coverage``, ``.coverage.*``,
+``coverage.xml``, ``coverage.json``, ``coverage.lcov`` and ``htmlcov``), and the
+directories pytest skips by default through its ``norecursedirs`` of ``*.egg``,
+``.*``, ``_darcs``, ``build``, ``CVS``, ``dist``, ``node_modules`` and ``venv``.
+The rule is conservative: an unrelated untracked file under ``tests/``, such as
+a fixture data file that pytest would not collect, is still refused, because
+such a file can change what a fixture reads or what the run depends on. The
+report path is excluded from the untracked check. A root that is not a Git
+checkout, or a host without ``git``, cannot run this guard; that is reported as
+a named note on standard error instead of failing in silence. The guard is
+whole-repo, not per ``--root``: it reads the status of the checkout that
+contains the root, so a record from a subdirectory is judged by every other
+change in that checkout. Because the guard sees an uncommitted tree, the order
+is commit, run, record, amend: commit the guards and tests, run the suite on
+that clean tree, record the report, then amend the record into the same commit.
+The amend changes the commit and the page bytes, and the recorded counts still
+describe the code that ran.
 
 A refresh stages every page beside its target and replaces the targets only
 after every write and fsync succeeds. A ``SIGKILL`` cannot be caught, so two
@@ -95,6 +112,22 @@ DOC = Path("docs") / "qualification.md"
 SCALE_DOC = Path("docs") / "scale-measurement.md"
 FULL_SET_RFC = Path("docs") / "full-set-decomposition-rfc.md"
 COUNT_PAGES = (DOC, SCALE_DOC, FULL_SET_RFC)
+
+# Every config file pytest 9.2 discovers by name, in its precedence order, from
+# ``_pytest.config.findpaths.CONFIG_LOADERS_BY_NAME``. Any of them can set
+# ``testpaths``, ``norecursedirs`` or an addopts clause, so any of them can
+# change what the suite collects.
+CONFIG_FILES = frozenset(
+    {
+        "pytest.toml",
+        ".pytest.toml",
+        "pytest.ini",
+        ".pytest.ini",
+        "pyproject.toml",
+        "tox.ini",
+        "setup.cfg",
+    }
+)
 
 BEGIN = "<!-- counts:begin -->"
 END = "<!-- counts:end -->"
@@ -374,6 +407,11 @@ def collect_counts(root: Path) -> Counts:
     )
 
 
+def _plural(count: int, singular: str) -> str:
+    """The noun for a count: singular when it is one, plural otherwise."""
+    return singular if count == 1 else f"{singular}s"
+
+
 def _suite_count(suite: ElementTree.Element, attribute: str, path: Path) -> int:
     """Read one testsuite count, refusing a non-integer or negative value."""
     raw = suite.get(attribute, "0")
@@ -445,14 +483,15 @@ def record_from_junit(path: Path) -> Record:
     problems: list[str] = []
     if subtests < 0:
         problems.append(
-            f"it declares {tests} tests but carries {cases} testcase elements, "
-            f"so the subtest total would be {subtests} and subtests fall outside "
-            f"its testcases"
+            f"it declares {tests} {_plural(tests, 'test')} but carries "
+            f"{cases} {_plural(cases, 'testcase element')}, so the subtest "
+            f"total would be {subtests} and subtests fall outside its testcases"
         )
     if passed < 0:
         problems.append(
-            f"it declares {skipped} skipped but carries only {cases} testcase "
-            f"elements, so the passed total would be {passed}"
+            f"it declares {skipped} skipped but carries only {cases} "
+            f"{_plural(cases, 'testcase element')}, so the passed total would "
+            f"be {passed}"
         )
     if problems:
         raise CountError(
@@ -463,27 +502,57 @@ def record_from_junit(path: Path) -> Record:
     return Record(passed=passed, skipped=skipped, subtests=subtests)
 
 
+def _skipped_directory(part: str) -> bool:
+    """True for a directory pytest's default ``norecursedirs`` never enters."""
+    return (
+        part.startswith(".")
+        or part in {"build", "dist", "node_modules", "venv", "_darcs"}
+        or part.endswith(".egg")
+    )
+
+
+def _artifact_name(name: str) -> bool:
+    """True for a byte cache or coverage output that discovery never reads."""
+    return (
+        name == "__pycache__"
+        or name.endswith((".pyc", ".pyo", ".pyd"))
+        or name in {".coverage", "coverage.xml", "coverage.json", "coverage.lcov"}
+        or name.startswith(".coverage.")
+        or name == "htmlcov"
+        or name.endswith(".egg-info")
+    )
+
+
 def _collectable(relative: str) -> bool:
     """True when pytest discovery or a fixture could read this path.
 
-    The rule is exact: any ``pytest.ini``, ``tox.ini`` or ``setup.cfg`` at any
-    level, any ``conftest.py``, any collectable test file (``test_*.py`` or
-    ``*_test.py``) anywhere, and anything under a ``tests/`` directory. Byte
-    caches are never read by discovery. The rule is deliberately conservative:
-    an unrelated untracked file under ``tests/`` is refused even when pytest
-    would not collect it, because a fixture there can still change the run.
+    The rule is exact: every config file pytest discovers by name (see
+    ``CONFIG_FILES``) at any level, any ``conftest.py``, any collectable test
+    file (``test_*.py`` or ``*_test.py``) anywhere, and anything under a
+    ``tests/`` directory. What discovery never reads is allowed: a directory
+    pytest's default ``norecursedirs`` skips, and a byte cache or coverage
+    output (see ``_artifact_name``). The artifact rule is applied to the
+    directory part first, so a ``pytest.ini`` inside an installed ``.venv`` and
+    a ``.pyc`` inside ``tests/__pycache__`` are both allowed, and then to the
+    last name, so ``.pytest.ini`` at the root is still refused. The rule is
+    deliberately conservative: an unrelated file under ``tests/`` is refused
+    even when pytest would not collect it, because a fixture there can still
+    change the run.
     """
-    parts = relative.split("/")
-    if "__pycache__" in parts:
+    parts = [part for part in relative.split("/") if part]
+    if not parts:
         return False
-    if "tests" in parts[:-1]:
+    directories, name = parts[:-1], parts[-1]
+    if any(_skipped_directory(part) or _artifact_name(part) for part in directories):
+        return False
+    if _artifact_name(name):
+        return False
+    if name in CONFIG_FILES or name == "conftest.py":
         return True
-    name = parts[-1]
     return (
-        name in {"pytest.ini", "tox.ini", "setup.cfg"}
-        or name == "conftest.py"
-        or (name.startswith("test_") and name.endswith(".py"))
+        (name.startswith("test_") and name.endswith(".py"))
         or name.endswith("_test.py")
+        or "tests" in directories
     )
 
 
@@ -547,15 +616,20 @@ def _status_paths(
 
 def _status_problems(
     root: Path, report: Path, given_report: Path | None = None
-) -> tuple[list[str], list[str]]:
-    """Parse ``git status --porcelain=v1 -z --untracked-files=all``.
+) -> tuple[list[str], list[str], list[str]]:
+    """Read ``git status`` and the ignored listing for one checkout.
 
-    The output is NUL separated, so a path with a newline stays one field; see
-    ``_status_paths`` for the rename and copy rule. The generated count pages
-    and the report path are excluded, and a file is judged by the collection
-    rule in ``_collectable``. ``--untracked-files=all`` lists the files inside
-    an untracked directory instead of hiding them behind the directory, so a
-    new directory holding a test file cannot collapse to one accepted entry.
+    The status output is NUL separated, so a path with a newline stays one
+    field; see ``_status_paths`` for the rename and copy rule.
+    ``--untracked-files=all`` lists the files inside an untracked directory
+    instead of hiding them behind the directory, so a new directory holding a
+    test file cannot collapse to one accepted entry. Ignored paths are read
+    separately with ``git ls-files --others --ignored --exclude-standard``,
+    which recurses into an ignored directory: ``git status --ignored=matching``
+    names such a directory and not the files inside it, so an ignored
+    ``tests/test_hidden.py`` reached through an ignored parent would be missed.
+    The generated count pages and the report path are excluded, and a path is
+    judged by the collection rule in ``_collectable``.
 
     A root outside Git, or a host without ``git``, cannot run the guard; that
     is a named note on standard error, not a silent pass.
@@ -568,7 +642,7 @@ def _status_problems(
             "dirty files are not checked",
             file=sys.stderr,
         )
-        return [], []
+        return [], [], []
     completed = subprocess.run(
         [
             "git",
@@ -603,20 +677,64 @@ def _status_problems(
             excluded.add(candidate.relative_to(top).as_posix())
         except ValueError:
             pass
-    return _status_paths(completed.stdout, excluded)
+    dirty, untracked = _status_paths(completed.stdout, excluded)
+    return dirty, untracked, _ignored_paths(top, root, excluded)
+
+
+def _ignored_paths(top: Path, root: Path, excluded: set[str]) -> list[str]:
+    """Ignored files that would change what the suite collects, by name.
+
+    ``git ls-files --others --ignored --exclude-standard`` lists every ignored
+    file, including the files inside an ignored directory, so a collectable test
+    cannot hide behind one. Every entry goes through ``_collectable``, which is
+    what keeps ``__pycache__``, the build directories pytest skips and coverage
+    output from refusing a record.
+    """
+    completed = subprocess.run(
+        [
+            "git",
+            "-C",
+            str(top),
+            "ls-files",
+            "-z",
+            "--others",
+            "--ignored",
+            "--exclude-standard",
+        ],
+        capture_output=True,
+        check=False,
+    )
+    if completed.returncode != 0:
+        raise CountError(
+            f"cannot read the ignored files in {root}: "
+            f"{completed.stderr.decode('utf-8', 'replace').strip()}"
+        )
+    return [
+        path
+        for path in completed.stdout.decode("utf-8", "surrogateescape").split("\0")
+        if path and path not in excluded and _collectable(path)
+    ]
 
 
 def _refuse_unusable_tree(
     root: Path, report: Path, given_report: Path | None = None
 ) -> None:
     """Refuse a record from a tree whose run would not be the recorded one."""
-    dirty, untracked = _status_problems(root, report, given_report)
+    dirty, untracked, ignored = _status_problems(root, report, given_report)
     if untracked:
         raise CountError(
             "the working tree has untracked file(s) that would change what the "
             "suite collects: "
             + ", ".join(untracked)
             + "; commit them or add them to .gitignore before recording"
+        )
+    if ignored:
+        raise CountError(
+            "the working tree has ignored file(s) that would change what the "
+            "suite collects: "
+            + ", ".join(ignored)
+            + "; git status hides them, so commit them or delete them before "
+            "recording"
         )
     if dirty:
         raise CountError(
