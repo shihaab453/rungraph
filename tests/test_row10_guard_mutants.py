@@ -103,15 +103,15 @@ class Seam:
     node: str
 
 
-# Ordering dependency: the exclusive-stage-create branch (#253) inserts about
-# 196 lines above the sweeps, so if it lands first these two anchors move to
-# about lines 858 and 902. The registry line must move with them, and the
-# anchor-drift failure below names both numbers.
+# Ordering dependency: the exclusive-stage-create branch (#253) and the
+# durability run lock (#258) both insert lines above the sweeps, so if they land
+# first these two anchors move. The registry line must move with them, and the
+# anchor-drift failure below reports both numbers.
 SEAMS = (
     Seam(
         name="cache-sweep-symlink",
         path=Path("scripts") / "check_durability_mutations.py",
-        line=858,
+        line=1038,
         anchor="            if not entry.is_dir() or entry.is_symlink():\n",
         mutation="            if not entry.is_dir():\n",
         node=(
@@ -122,7 +122,7 @@ SEAMS = (
     Seam(
         name="stage-sweep-symlink",
         path=Path("scripts") / "check_durability_mutations.py",
-        line=902,
+        line=1083,
         anchor="                if not entry.is_file() or entry.is_symlink():\n",
         mutation="                if not entry.is_file():\n",
         node=(
@@ -433,9 +433,8 @@ def _mutate(tree: Path, seam: Seam) -> None:
         pytest.fail(
             f"seam {seam.name}: the anchor sits at {seam.path}:{line}, not the "
             f"registered {seam.path}:{seam.line}; update the registry line and "
-            "reconfirm the seam by hand. If the exclusive-stage-create branch "
-            "(#253) landed first, the two sweep anchors moved to about 858 and "
-            "902."
+            "reconfirm the seam by hand. A merge that inserts lines above the "
+            "sweeps moves the anchor, so update the registered line."
         )
     source.write_text(text.replace(seam.anchor, seam.mutation), encoding="utf-8")
 

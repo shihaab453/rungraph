@@ -22,28 +22,53 @@ stopping the run. Each file is restored byte for byte after its run, a
 interrupted mid-mutation, and a missing anchor also fails the job.
 
 A ``SIGKILL`` cannot be caught, so it cannot run that restore. Before each
-mutation the harness writes a recovery record to the system temp directory,
-named ``durability-recovery-<first 16 hex of the root sha256>.json``, holding the
-root, the relative path, and the original and mutated bytes, base64-encoded.
-The record is written atomically: a temporary sibling, fsync, ``os.replace``,
-then fsync the parent directory. It is removed on every path that can remove
-it: a bite, a survivor, a wrong-reason failure, and the ``SIGTERM`` handler. A
-run checks for the record before the cache sweep and the baseline. The record
-is untrusted input, so each entry must name a relative path to a regular file
-owned by this user with a single link, and must resolve inside this checkout,
-or the run refuses the record and leaves the file and the record untouched. A
-record must carry at least one entry: an empty ``files`` list is refused, not
-treated as a completed recovery, and a ``files`` value that is not a list at all
-is refused by that check instead of iterating to nothing. An empty mapping would
-otherwise skip the loop, remove the record and return as if the restore had
-happened, leaving the target mutated with no record left to say so.
+mutation the harness writes a recovery record beside the lock in the checkout's
+Git directory, named ``durability-run.json``, holding the root, the relative
+path, and the original and mutated bytes, base64-encoded. The record is written
+atomically: a temporary sibling, fsync, ``os.replace``, then fsync the parent
+directory. It is removed on every path that can remove it: a bite, a survivor, a
+wrong-reason failure, and the ``SIGTERM`` handler. A run checks for the record
+before the cache sweep and the baseline. Because the record and the lock sit
+beside each other in the Git directory, a run with a different ``TMPDIR`` still
+sees a crash another run in the same checkout left. A record written by an
+earlier revision to the old ``<tempdir>/durability-recovery-<digest>.json``
+location is not found here, so that crash needs its original temp directory:
+rerun the earlier revision with ``TMPDIR`` set to it. The record is untrusted
+input, so each entry must name a relative path to a regular file owned by this
+user with a single link, and must resolve inside this checkout, or the run
+refuses the record and leaves the file and the record untouched. A record must
+carry at least one entry: an empty ``files`` list is refused, not treated as a
+completed recovery, and a ``files`` value that is not a list at all is refused
+by that check instead of iterating to nothing. An empty mapping would otherwise
+skip the loop, remove the record and return as if the restore had happened,
+leaving the target mutated with no record left to say so.
 
 A ``SIGKILL`` inside that write, before its ``os.replace``, leaves a
-``durability-recovery-*.json.<random>`` sibling from ``tempfile.mkstemp`` in the
-system temp directory, and nothing sweeps it. The mutation is not applied in
-that window, because the record is written before the target is touched, so the
-next run has nothing to restore from that attempt and removes the record itself
-if one is present. The leftover sibling needs a manual cleanup.
+``durability-run.json.<random>`` sibling from ``tempfile.mkstemp`` in the Git
+directory, and nothing sweeps it. The mutation is not applied in that window,
+because the record is written before the target is touched, so the next run has
+nothing to restore from that attempt and removes the record itself if one is
+present. The leftover sibling needs a manual cleanup.
+
+One run per checkout is enforced by the kernel. Before the startup recovery the
+harness opens ``<gitdir>/durability-run.lock``, without following a symlink and
+without blocking, refuses anything that is not a regular file, and takes an
+exclusive ``flock`` without waiting. A second run in the same checkout is
+refused with a ``FAIL:`` line naming the lock and exit 2. Any other open or
+``flock`` failure, ``ENOLCK`` and ``EOPNOTSUPP`` included, also refuses the run
+with exit 2, because a platform that cannot take the lock cannot prove an
+exclusive run and must not proceed unlocked. A run after a ``SIGKILL`` just
+finds the lock free, because the kernel releases it when the holding process
+dies, so there is nothing to reclaim and no stale-pid rule to get wrong. The
+file is closed rather than removed, and the descriptor is never inherited by a
+child, so the lock covers every step from the startup recovery to the cache
+cleanup. A FIFO or a symlink at the lock path is refused by name instead of
+being read or followed, so it cannot hang the run. The lock is advisory: a
+process that does not take it, and anything that unlinks or replaces the lock
+inode, is outside the guarantee. It is per checkout: a run in another checkout
+is not refused, and the cache sweep still removes every
+``durability-pycache-*`` directory in the temp directory, so that warning
+stands.
 
 The mutation is staged as well. The complete mutated bytes land in a sibling
 named ``.<target>.<pid>-<serial>.durability-stage.tmp`` and are renamed onto
@@ -153,34 +178,33 @@ raw byte reads, because a truncated write can cut a multi-byte character and
 that prefix must still be recognised and restored rather than refused for not
 decoding.
 
-Nine limits follow. The sweep does not probe the pid in the name, so a second
-run in the same checkout can remove a sibling a live run is about to rename in.
-Two concurrent runs already share one record path, so concurrent runs in one
-checkout are unsupported, and when the sweep leaves a live sibling in place the
-second run refuses at the exclusive create instead of writing through it. The
-target check and the rename are separate steps, so the linked-target guarantee
-is narrowed rather than absolute: a target swapped to a symlink, or linked
-again, after the check and before the ``os.replace`` still has its link swapped
-or its pair broken, because only the state the check read is refused. The drift
-check compares line numbers only, so an edit between pre-flight and the bite
-that leaves the expected assertion on the same line is not refused. A person
-who can write the checkout can plant the stage name and make a run refuse until
-the entry is inspected, which is a denial rather than a redirect: the exclusive
-create never opens the plant, so the write cannot reach it. The ``os.replace``
-is the last step and it moves the name, not the file it opened: a checkout
-writer who renames a link onto the stage name after the close and before that
-replace makes the target that link, with no byte reaching the outside file, and
-the restore then refuses the linked target. ``O_EXCL`` alone already refuses a
-name that exists, so ``O_NOFOLLOW`` is defence in depth and no node
-distinguishes it, because the exclusive create fails before a link at that name
-could be followed. The ``fstat`` probe that decides whether an interrupted
-close still owns its number answers openness, not ownership: this single-threaded
-harness opens nothing between the interrupted close and the probe, so an open
-number is the stage's, but a thread that opened a descriptor in that window would
-have it closed instead, and no node makes that window. And the fsync precedes the
-``fchmod``, so a machine crash in
-that window can leave the replaced target at ``0600``; a ``SIGKILL`` does not,
-because the ``fchmod`` has already reached the file before the rename.
+Eight limits follow. The sweep does not probe the pid in the name, so only the
+run lock keeps a second run in the same checkout from removing a sibling a live
+run is about to rename in: the lock refuses that run before the sweep, so the
+gap is unreachable while the lock holds. The target check and the rename are
+separate steps, so the linked-target guarantee is narrowed rather than absolute:
+a target swapped to a symlink, or linked again, after the check and before the
+``os.replace`` still has its link swapped or its pair broken, because only the
+state the check read is refused. The drift check compares line numbers only,
+so an edit between pre-flight and the bite that leaves the expected assertion
+on the same line is not refused. A person who can write the checkout can plant
+the stage name and make a run refuse until the entry is inspected, which is a
+denial rather than a redirect: the exclusive create never opens the plant, so
+the write cannot reach it. The ``os.replace`` is the last step and it moves the
+name, not the file it opened: a checkout writer who renames a link onto the
+stage name after the close and before that replace makes the target that link,
+with no byte reaching the outside file, and the restore then refuses the linked
+target. ``O_EXCL`` alone already refuses a name that exists, so ``O_NOFOLLOW``
+is defence in depth and no node distinguishes it, because the exclusive create
+fails before a link at that name could be followed. The ``fstat`` probe that
+decides whether an interrupted close still owns its number answers openness,
+not ownership: this single-threaded harness opens nothing between the
+interrupted close and the probe, so an open number is the stage's, but a thread
+that opened a descriptor in that window would have it closed instead, and no
+node makes that window. And the fsync precedes the ``fchmod``, so a machine
+crash in that window can leave the replaced target at ``0600``; a ``SIGKILL``
+does not, because the ``fchmod`` has already reached the file before the
+rename.
 
 If the file holds the mutated bytes, the run restores the original, reports
 ``recovered <path> from an interrupted mutation``, and removes the record. If it
@@ -252,7 +276,6 @@ from __future__ import annotations
 
 import argparse
 import base64
-import hashlib
 import itertools
 import json
 import os
@@ -275,7 +298,8 @@ FOCUSED_TEST = (
 )
 TIMEOUT = 180
 CACHE_PREFIX = "durability-pycache-"
-RECORD_PREFIX = "durability-recovery-"
+LOCK_NAME = "durability-run.lock"
+RECORD_NAME = "durability-run.json"
 STAGE_SUFFIX = ".durability-stage.tmp"
 KILL_AFTER_WRITE = "DURABILITY_MUTATION_KILL_AFTER_WRITE"
 ASSERTION = re.compile(
@@ -397,14 +421,85 @@ class StageExistsError(HarnessError):
     """
 
 
-def _record_path() -> Path:
-    """Return the recovery record path for this repository root.
+def _git_dir() -> Path:
+    """Return this checkout's own Git directory, or the root without one.
 
-    The name is derived from the root alone, so each checkout gets its own
-    record and a run finds the record a killed earlier run left behind.
+    ``.git`` is a directory in an ordinary checkout and a file holding
+    ``gitdir: <path>`` in a linked worktree, where the real directory is that
+    worktree's own entry under the main repository. The run lock and the recovery
+    record live there, so every run in one checkout opens the same two paths
+    whatever its ``TMPDIR`` is, and a linked worktree does not share the lock of
+    the checkout it came from.
+
+    A tree with no ``.git`` at all, such as a copied fixture, locks at the
+    checkout root instead: that keeps the paths derived from ``REPO_ROOT`` and
+    never from the temp directory, so two runs over one copied tree still meet.
+    A ``.git`` that is neither a directory nor a regular ``gitdir:`` file is
+    refused rather than guessed at.
     """
-    digest = hashlib.sha256(str(REPO_ROOT).encode("utf-8")).hexdigest()[:16]
-    return Path(tempfile.gettempdir()) / f"{RECORD_PREFIX}{digest}.json"
+    marker = REPO_ROOT / ".git"
+    try:
+        status = marker.lstat()
+    except FileNotFoundError:
+        return REPO_ROOT
+    except OSError as error:
+        raise HarnessError(
+            f"cannot inspect this checkout's Git directory at {marker}: {error}; "
+            "the run lock and the recovery record live there"
+        ) from error
+    if stat.S_ISLNK(status.st_mode):
+        try:
+            status = marker.stat()
+        except OSError as error:
+            raise HarnessError(
+                f"the .git link at {marker} cannot be resolved: {error}; "
+                "inspect it by hand"
+            ) from error
+    if stat.S_ISDIR(status.st_mode):
+        return marker
+    if not stat.S_ISREG(status.st_mode):
+        raise HarnessError(
+            f"the .git at {marker} is neither a directory nor a regular "
+            "gitdir file; inspect it by hand"
+        )
+    try:
+        raw = marker.read_bytes()
+    except OSError as error:
+        raise HarnessError(
+            f"cannot read the .git file at {marker}: {error}; inspect it by hand"
+        ) from error
+    # Git's prefix is exactly ``gitdir: `` including its one space, and the path
+    # is every byte after it with only terminal CR and LF characters removed, so
+    # a path that begins with a space keeps it and a path with an interior
+    # newline stays whole. Splitting on a newline would truncate such a path and
+    # lock a directory Git never names. An empty marker is refused rather than
+    # read as the checkout root, which would lock somewhere no other run looks.
+    prefix = b"gitdir: "
+    if not raw.startswith(prefix):
+        raise HarnessError(
+            f"the .git file at {marker} does not begin with 'gitdir: '; "
+            "inspect it by hand"
+        )
+    payload = raw[len(prefix):].rstrip(b"\r\n")
+    if not payload:
+        raise HarnessError(
+            f"the .git file at {marker} names an empty Git directory; "
+            "inspect it by hand"
+        )
+    target = Path(os.fsdecode(payload))
+    if not target.is_absolute():
+        target = REPO_ROOT / target
+    return target
+
+
+def _lock_path() -> Path:
+    """Return the run-lock path, beside the record in the Git directory."""
+    return _git_dir() / LOCK_NAME
+
+
+def _record_path() -> Path:
+    """Return the recovery record path, beside the lock in the Git directory."""
+    return _git_dir() / RECORD_NAME
 
 
 def _fsync_directory(path: Path) -> None:
@@ -413,6 +508,91 @@ def _fsync_directory(path: Path) -> None:
         os.fsync(descriptor)
     finally:
         os.close(descriptor)
+
+
+def _acquire_lock(lock_path: Path) -> int:
+    """Take this checkout's kernel run lock, or refuse without waiting.
+
+    The file is opened without following a symlink and without blocking, and
+    ``fstat`` must find a regular file, so a FIFO, a symlink or a directory at
+    the path is refused by name instead of being read or followed: nothing here
+    opens a stream, so a FIFO cannot hang the run. ``flock`` then takes the
+    exclusive lock without waiting, and ``EWOULDBLOCK`` means another run in this
+    checkout holds it, which the caller turns into a ``FAIL:`` line and exit 2.
+
+    The descriptor is returned and stays owned by this process; ``flock`` is
+    released by closing it, so the file itself is never removed and a run after
+    a ``SIGKILL`` finds the lock free without any stale-pid rule. The import is
+    local because ``fcntl`` does not exist on Windows, where this harness refuses
+    to run.
+    """
+    import fcntl
+
+    try:
+        descriptor = os.open(
+            lock_path,
+            os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
+            0o600,
+        )
+    except OSError as error:
+        raise HarnessError(
+            f"the run lock {lock_path} cannot be opened: {error}; a run without "
+            "an exclusive lock could collide with another, so this run is refused"
+        ) from error
+    try:
+        status = os.fstat(descriptor)
+    except OSError as error:
+        os.close(descriptor)
+        raise HarnessError(
+            f"the run lock {lock_path} cannot be inspected: {error}; "
+            "inspect it by hand"
+        ) from error
+    if not stat.S_ISREG(status.st_mode):
+        os.close(descriptor)
+        raise HarnessError(
+            f"the run lock {lock_path} is not a regular file, so it is refused "
+            "without being read; inspect it by hand"
+        )
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError as error:
+        os.close(descriptor)
+        raise HarnessError(
+            f"another durability run holds the run lock {lock_path}; wait for "
+            "that run to finish, then rerun"
+        ) from error
+    except OSError as error:
+        # ENOLCK, EOPNOTSUPP and every other failure means this platform cannot
+        # prove an exclusive run, so it is refused rather than run unlocked.
+        os.close(descriptor)
+        raise HarnessError(
+            f"the run lock {lock_path} cannot be locked: {error}; this platform "
+            "cannot prove an exclusive run, so the run is refused rather than "
+            "proceeding unlocked"
+        ) from error
+    # ``os.open`` already returns a descriptor Python does not inherit, and the
+    # runner passes close_fds as well, so no pytest child can hold the lock open.
+    # Nothing may run between the flock and this return that can fail, because a
+    # descriptor acquired and then dropped would keep the lock until the process
+    # exits; a step that must run here has to close it on failure.
+    return descriptor
+
+
+def _release_lock(descriptor: int) -> None:
+    """Release the run lock by closing it, warning rather than raising.
+
+    Closing the descriptor is the release, because the kernel drops the
+    ``flock`` when the last descriptor for it closes, including when the process
+    is killed. The lock file is deliberately left in place: a removed file would
+    let the next run create a new one while another run still held the old one.
+    The caller releases in a ``finally``, including on the ``SIGTERM`` handler's
+    ``SystemExit``, so an interrupt mid-mutation leaves no record behind and the
+    lock free.
+    """
+    try:
+        os.close(descriptor)
+    except OSError as error:
+        print(f"warning: cannot close the run lock descriptor: {error}")
 
 
 _STAGE_SERIAL = itertools.count()
@@ -589,14 +769,14 @@ def _write_atomic(path: Path, data: bytes) -> None:
 def _write_record(
     record_path: Path, relative: Path, original: bytes, mutated: bytes
 ) -> None:
-    """Write the recovery record atomically, then fsync the temp directory.
+    """Write the recovery record atomically, then fsync its directory.
 
     A kill during this write must not leave a half-written record, so the bytes
     land in a temporary sibling, are fsynced, and are renamed into place. The
     parent is fsynced after the rename so the record outlives a crash. A
     ``SIGKILL`` before the rename leaves that ``tempfile.mkstemp`` sibling,
-    named ``durability-recovery-*.json.<random>``, in the system temp directory,
-    and nothing sweeps it. The mutation is not applied in that window, because
+    named ``durability-run.json.<random>``, beside the record in the Git
+    directory, and nothing sweeps it. The mutation is not applied in that window, because
     the record is written before the target is touched, so the next run has
     nothing to restore from that attempt and removes the record itself if one is
     present. The sibling needs a manual cleanup.
@@ -883,8 +1063,9 @@ def _sweep_stage_temporaries() -> None:
     target tuple this sweep reads, even if its parent is already visited,
     because the name shape comes from the target. A near miss or any foreign
     file survives too. A removal failure is reported and skipped: a leftover
-    sibling must not stop this run. The pid in the name is not probed, so a
-    second run in the same checkout can remove a live sibling.
+    sibling must not stop this run. The pid in the name is not probed, because
+    this sweep only runs while this checkout's run lock is held, and that lock
+    has already refused any second run in the same checkout.
     """
     per_parent: dict[Path, list[re.Pattern[str]]] = {}
     for target in (REPO_ROOT / TEST, REPO_ROOT / SOURCE):
@@ -1101,6 +1282,9 @@ def _run(interpreter: str, pycache: Path) -> subprocess.CompletedProcess[str]:
         text=True,
         timeout=TIMEOUT,
         env=environment,
+        # The run lock is not inheritable and this closes every other descriptor
+        # anyway, so no pytest child can hold the lock open.
+        close_fds=True,
         check=False,
     )
 
@@ -1190,20 +1374,8 @@ def _mutate(
         _clear_active()
 
 
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--pytest", default=sys.executable)
-    arguments = parser.parse_args(argv)
-    if os.name != "posix":
-        print("FAIL: the durability mutation harness is POSIX-only")
-        return 2
-    signal.signal(signal.SIGTERM, _on_sigterm)
-    try:
-        if not _recover(_record_path()):
-            return 2
-    except (HarnessError, OSError) as error:
-        print(f"FAIL: {error}")
-        return 2
+def _run_locked(pytest: str) -> int:
+    """Sweep and mutate, with the lock held and the recovery already verified."""
     _sweep_cache_dirs()
     _sweep_stage_temporaries()
     try:
@@ -1217,7 +1389,7 @@ def main(argv: list[str] | None = None) -> int:
     expected_lines = {label: line for line, label in resolved.items()}
     pycache = Path(tempfile.mkdtemp(prefix=CACHE_PREFIX))
     try:
-        baseline = _run(arguments.pytest, pycache)
+        baseline = _run(pytest, pycache)
         if baseline.returncode != 0:
             print("FAIL: the unmutated durability test is not green")
             print(_tail(baseline))
@@ -1227,7 +1399,7 @@ def main(argv: list[str] | None = None) -> int:
             for mutation in MUTATIONS:
                 result, expected_line = _mutate(
                     mutation,
-                    arguments.pytest,
+                    pytest,
                     pycache,
                     expected_lines[mutation[0]],
                 )
@@ -1254,6 +1426,37 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     finally:
         shutil.rmtree(pycache, ignore_errors=True)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--pytest", default=sys.executable)
+    arguments = parser.parse_args(argv)
+    if os.name != "posix":
+        print("FAIL: the durability mutation harness is POSIX-only")
+        return 2
+    try:
+        descriptor = _acquire_lock(_lock_path())
+    except (HarnessError, OSError) as error:
+        print(f"FAIL: {error}")
+        return 2
+    try:
+        try:
+            if not _recover(_record_path()):
+                return 2
+        except (HarnessError, OSError) as error:
+            print(f"FAIL: {error}")
+            return 2
+        # The handler is installed only after a verified recovery: a signal
+        # during the recovery keeps the default disposition, so the process dies
+        # and the record stays for the next run. Installing it earlier could
+        # interrupt the restore and leave a half-recovered record.
+        signal.signal(signal.SIGTERM, _on_sigterm)
+        return _run_locked(arguments.pytest)
+    finally:
+        # The ``SIGTERM`` handler raises ``SystemExit``, so closing the lock also
+        # runs when the harness is interrupted mid-mutation.
+        _release_lock(descriptor)
 
 
 if __name__ == "__main__":

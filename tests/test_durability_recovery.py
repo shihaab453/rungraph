@@ -63,6 +63,23 @@ the recovery entry's uid check and the writer's own uid check, each reached by
 patching ``os.getuid`` on the loaded module, so a deletion at any of those seams
 fails a node instead of surviving.
 
+Eight nodes pin the run lock. Two real runs in one checkout, started together
+under different ``TMPDIR`` values, must leave exactly one run and one refusal
+naming the lock path, so the lock cannot depend on the temp directory. A FIFO at
+the lock path must be refused by type without hanging. A real child holding the
+flock must refuse this run with exit 2 naming the path, before any record or
+cache directory is written. A child that SIGKILLs itself mid-mutation must leave
+the record and a free lock, and the next run must take the lock with no reclaim
+message, restore the target and finish. A real ``SIGTERM`` mid-mutation must
+leave no record and a free lock, with the lock file still in place. A second
+descriptor's failed ``flock`` must show the lock held at the recovery and again
+at the baseline, in that order, and free before and after the run. The lock and
+the record must follow a ``.git`` directory, a linked worktree's ``gitdir:``
+file, a bare fixture root, and a separate Git directory whose name holds a
+newline, with its space runs kept. A descriptor taken for a run must not be
+inheritable, and a failure while it is inspected must close it, so the refusal
+names the lock and no descriptor is leaked.
+
 The harness has three ``status.st_uid != os.getuid()`` terms: the write path's
 target check in ``_require_mutation_target``, the recovery record's own check
 and the per-entry check inside recovery. It reads ``os.getuid()`` when each
@@ -81,7 +98,7 @@ record itself is never checked for a single link; the mutation target and every
 recorded entry are, and the linked-target and refused-entry nodes pin those link
 terms.
 
-Six limits remain. First, the handler node reads ``signal.getsignal`` after
+Seven limits remain. First, the handler node reads ``signal.getsignal`` after
 ``main`` returns, so no node shows that the install precedes the first
 ``_recover`` call or the baseline, only that it happened before ``main``
 returned. Second, the active node stubs ``_run``, so no node shows that
@@ -108,6 +125,11 @@ handler's refusal line and the mutation site's ``finally`` refusal line, both
 with the record kept, are pinned; the recovery path's own refused-restore line,
 which wraps the same writer error, is still pinned by no node, and the two
 stage-name nodes pin the mutation-site refusal, which never restored.
+Seventh, the lock is advisory: a run that does not take it, and
+anything that unlinks or replaces the lock inode, is outside its guarantee. The
+recovery record now sits beside the lock, so a record an earlier revision wrote
+to the old system temp location is not found and needs that original temp
+directory.
 
 This module loads the harness by path, the way the docs-contract check loads the
 counts tool, and points its ``REPO_ROOT`` and temp directory at each test's
@@ -233,7 +255,8 @@ def test_record_holds_the_root_path_and_both_byte_strings(tmp_path, monkeypatch)
     assert entry["path"] == "pkg/thing.py"
     assert base64.b64decode(entry["original"]) == ORIGINAL
     assert base64.b64decode(entry["mutated"]) == MUTATED
-    assert sorted(path.name for path in scratch.iterdir()) == [record.name]
+    assert record.is_file()
+    assert list(scratch.iterdir()) == []
 
 
 # The ordinary path, where an earlier run left no record at all.
@@ -763,7 +786,8 @@ def test_a_record_without_entries_is_refused_and_left_in_place(
         assert f"files is {type(files).__name__}, not a list of entries" in message
     assert target.read_bytes() == MUTATED
     assert record.read_bytes() == record_before
-    assert list(scratch.iterdir()) == [record]
+    assert record.is_file()
+    assert list(scratch.iterdir()) == []
 
 
 @POSIX_ONLY
@@ -978,7 +1002,8 @@ def test_an_unreadable_record_stops_the_startup_before_the_baseline(
     assert "it contains no entries" in output.out
     assert target.read_bytes() == MUTATED
     assert record.read_bytes() == record_before
-    assert list(scratch.iterdir()) == [record]
+    assert record.is_file()
+    assert list(scratch.iterdir()) == []
 
 
 @POSIX_ONLY
@@ -2452,7 +2477,8 @@ def test_a_refused_restore_on_sigterm_keeps_the_record_for_the_next_run(
     assert entry["path"] == "data.txt"
     assert base64.b64decode(entry["original"]) == ORIGINAL
     assert base64.b64decode(entry["mutated"]) == MUTATED
-    assert sorted(path.name for path in scratch.iterdir()) == [record.name]
+    assert record == root / module.RECORD_NAME
+    assert list(scratch.iterdir()) == []
 
     # The next startup recovery is the one that restores the mutation.
     assert module._recover(record) is True
@@ -2496,7 +2522,8 @@ def test_a_kill_during_the_recover_restore_leaves_the_mutation_and_record(
         for path in target.parent.iterdir()
         if path.name.endswith(module.STAGE_SUFFIX)
     ] == []
-    assert list(scratch.iterdir()) == [record]
+    assert record.is_file()
+    assert list(scratch.iterdir()) == []
 
 
 @POSIX_ONLY
@@ -3315,3 +3342,665 @@ def test_a_real_kill_leaves_a_record_and_the_next_run_restores(
         "recovered data.txt from an interrupted mutation"
         in capsys.readouterr().out
     )
+
+
+
+# The run lock: one run per checkout, enforced by the kernel.
+
+_CHILD_ENVIRONMENT = os.environ | {"PYTHONDONTWRITEBYTECODE": "1"}
+
+
+def _lock_is_held(path):
+    """Whether a second open of ``path`` is refused the flock, from this process.
+
+    ``flock`` is per open file description, so a second descriptor sees the
+    lock the harness holds through its own, and the answer is a real probe
+    rather than a reading of harness state.
+    """
+    import fcntl
+
+    try:
+        descriptor = os.open(path, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    else:
+        fcntl.flock(descriptor, fcntl.LOCK_UN)
+        return False
+    finally:
+        os.close(descriptor)
+
+
+def _write_runner_child(path, root, go):
+    """Write a child that runs the harness with a stubbed focused test run."""
+    path.write_text(
+        textwrap.dedent(
+            f"""\
+            import importlib.util
+            import sys
+            import time
+            import types
+            from pathlib import Path
+
+            HARNESS = {str(DURABILITY)!r}
+            ROOT = {str(root)!r}
+            GO = {str(go)!r}
+
+            spec = importlib.util.spec_from_file_location("durability_child", HARNESS)
+            assert spec is not None and spec.loader is not None
+            harness = importlib.util.module_from_spec(spec)
+            sys.modules["durability_child"] = harness
+            spec.loader.exec_module(harness)
+            harness.REPO_ROOT = Path(ROOT)
+            harness.TEST = Path("fake_test.py")
+            harness.MUTATIONS = (
+                (
+                    "test: the fake line changes",
+                    Path("fake.txt"),
+                    0,
+                    "alpha\\nbeta",
+                    "ALPHA\\ngamma",
+                    "gamma",
+                ),
+            )
+
+            def runner(interpreter, pycache):
+                if harness._ACTIVE_RECORD is None:
+                    print("call: baseline", flush=True)
+                    time.sleep(0.4)
+                    return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+                print("call: bite", flush=True)
+                time.sleep(0.4)
+                return types.SimpleNamespace(
+                    returncode=1,
+                    stdout="tests/test_docs_contract.py:3: AssertionError\\n",
+                    stderr="",
+                )
+
+            harness._run = runner
+            deadline = time.time() + 30
+            while not Path(GO).exists():
+                if time.time() > deadline:
+                    raise SystemExit(3)
+                time.sleep(0.005)
+            raise SystemExit(harness.main([]))
+            """
+        ),
+        encoding="utf-8",
+    )
+
+
+@POSIX_ONLY
+def test_two_runs_with_different_tmpdir_leave_one_run_and_one_refusal(tmp_path):
+    """Two runs of one checkout, under different TMPDIR values, cannot both run.
+
+    The lock and the record are derived from ``REPO_ROOT`` alone, so the temp
+    directory a run is given cannot move either path. Both children wait for one
+    go file and then start together; exactly one runs its baseline and mutation
+    loop, and the other is refused with exit 2 and a ``FAIL:`` line naming the
+    lock path.
+    """
+    module = _load_harness()
+    root = tmp_path / "repo"
+    root.mkdir()
+    target = root / "fake.txt"
+    target.write_bytes(ORIGINAL)
+    (root / "fake_test.py").write_text("alpha\nbeta\ngamma\n", encoding="utf-8")
+    for name in ("tmpA", "tmpB"):
+        (tmp_path / name).mkdir()
+    go = tmp_path / "go"
+    script = tmp_path / "runner_child.py"
+    _write_runner_child(script, root, go)
+
+    children = [
+        subprocess.Popen(
+            [sys.executable, str(script)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            env=_CHILD_ENVIRONMENT | {"TMPDIR": str(tmp_path / name)},
+        )
+        for name in ("tmpA", "tmpB")
+    ]
+    go.write_text("go", encoding="utf-8")
+    outputs = [child.communicate(timeout=180)[0] for child in children]
+    codes = [child.returncode for child in children]
+
+    assert sorted(codes) == [0, 2], outputs
+    winner = 0 if codes[0] == 0 else 1
+    loser = 1 - winner
+    lock = root / module.LOCK_NAME
+    assert "call: baseline" in outputs[winner]
+    assert "call: bite" in outputs[winner]
+    assert "call: baseline" not in outputs[loser]
+    assert (
+        f"FAIL: another durability run holds the run lock {lock}" in outputs[loser]
+    )
+    assert target.read_bytes() == ORIGINAL
+    assert not (root / module.RECORD_NAME).exists()
+    # The lock file is left in place and free, and each TMPDIR is clean.
+    assert lock.is_file()
+    assert _lock_is_held(lock) is False
+    assert list((tmp_path / "tmpA").iterdir()) == []
+    assert list((tmp_path / "tmpB").iterdir()) == []
+
+
+@POSIX_ONLY
+def test_a_fifo_at_the_lock_path_is_refused_without_hanging(tmp_path):
+    """A FIFO at the lock path is refused by type, never opened for a read."""
+    module = _load_harness()
+    root = tmp_path / "repo"
+    root.mkdir()
+    temp = tmp_path / "tmp"
+    temp.mkdir()
+    lock = root / module.LOCK_NAME
+    os.mkfifo(lock)
+    script = tmp_path / "fifo_child.py"
+    script.write_text(
+        textwrap.dedent(
+            f"""\
+            import importlib.util
+            import sys
+            from pathlib import Path
+
+            spec = importlib.util.spec_from_file_location("durability_child", {str(DURABILITY)!r})
+            assert spec is not None and spec.loader is not None
+            harness = importlib.util.module_from_spec(spec)
+            sys.modules["durability_child"] = harness
+            spec.loader.exec_module(harness)
+            harness.REPO_ROOT = Path({str(root)!r})
+            raise SystemExit(harness.main([]))
+            """
+        ),
+        encoding="utf-8",
+    )
+
+    completed = subprocess.run(
+        [sys.executable, str(script)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env=_CHILD_ENVIRONMENT | {"TMPDIR": str(temp)},
+        check=False,
+    )
+
+    assert completed.returncode == 2, completed.stdout + completed.stderr
+    assert (
+        f"FAIL: the run lock {lock} is not a regular file" in completed.stdout
+    )
+    assert list(temp.iterdir()) == []
+    assert stat.S_ISFIFO(lock.lstat().st_mode)
+    assert not (root / module.RECORD_NAME).exists()
+
+
+@POSIX_ONLY
+def test_a_real_lock_holder_refuses_the_run_with_exit_two(
+    tmp_path, monkeypatch, capsys
+):
+    """A real child holding the flock refuses this run, before any record.
+
+    The holder is a separate process, so its lock is visible through the kernel
+    rather than through any state this process could read. The refusal comes
+    before the recovery and the baseline, so no record and no cache directory
+    are written.
+    """
+    module = _load_harness()
+    root, scratch = _isolate(module, tmp_path, monkeypatch)
+    lock = module._lock_path()
+    holder = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import fcntl, os, sys, time\n"
+                "descriptor = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT, 0o600)\n"
+                "fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+                "print('holding', flush=True)\n"
+                "time.sleep(120)\n"
+            ),
+            str(lock),
+        ],
+        stdout=subprocess.PIPE,
+        text=True,
+        env=_CHILD_ENVIRONMENT,
+    )
+    assert holder.stdout is not None
+    assert holder.stdout.readline().strip() == "holding"
+    try:
+        previous = signal.getsignal(signal.SIGTERM)
+        try:
+            assert module.main([]) == 2
+        finally:
+            signal.signal(signal.SIGTERM, previous)
+
+        output = capsys.readouterr().out
+        assert f"FAIL: another durability run holds the run lock {lock}" in output
+        assert not module._record_path().exists()
+        assert list(scratch.iterdir()) == []
+    finally:
+        holder.kill()
+        holder.wait()
+
+
+@POSIX_ONLY
+def test_a_sigkill_leaves_the_lock_free_and_the_next_run_restores(
+    tmp_path, monkeypatch, capsys
+):
+    """A killed run leaves the record and a free lock, and the next run restores.
+
+    The child SIGKILLs itself through the in-tree hook after the record and the
+    mutation are on disk, so the kernel drops its lock. The next run must take
+    the lock with no reclaim message, restore the target, remove the record and
+    finish its mutation loop.
+    """
+    module = _load_harness()
+    root = tmp_path / "repo"
+    scratch = tmp_path / "scratch"
+    root.mkdir()
+    scratch.mkdir()
+    target = root / "fake.txt"
+    target.write_bytes(ORIGINAL)
+    (root / "fake_test.py").write_text("alpha\nbeta\ngamma\n", encoding="utf-8")
+    go = tmp_path / "go"
+    go.write_text("go", encoding="utf-8")
+    script = tmp_path / "kill_child.py"
+    _write_runner_child(script, root, go)
+
+    killed = subprocess.run(
+        [sys.executable, str(script)],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        env=_CHILD_ENVIRONMENT
+        | {"TMPDIR": str(scratch), "DURABILITY_MUTATION_KILL_AFTER_WRITE": "1"},
+        check=False,
+    )
+
+    assert killed.returncode in (-signal.SIGKILL, 128 + signal.SIGKILL)
+    record = root / module.RECORD_NAME
+    lock = root / module.LOCK_NAME
+    assert record.is_file()
+    assert target.read_bytes() == MUTATED
+    assert lock.is_file()
+    assert _lock_is_held(lock) is False
+
+    monkeypatch.setattr(module, "REPO_ROOT", root)
+    monkeypatch.setattr(module.tempfile, "tempdir", str(scratch))
+    monkeypatch.setattr(module, "TEST", Path("fake_test.py"))
+    monkeypatch.setattr(
+        module,
+        "MUTATIONS",
+        (
+            (
+                "test: the fake line changes",
+                Path("fake.txt"),
+                0,
+                "alpha\nbeta",
+                "ALPHA\ngamma",
+                "gamma",
+            ),
+        ),
+    )
+    calls = []
+
+    def stub(interpreter, pycache):
+        calls.append(1)
+        if len(calls) == 1:
+            return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+        return types.SimpleNamespace(
+            returncode=1,
+            stdout="tests/test_docs_contract.py:3: AssertionError\n",
+            stderr="",
+        )
+
+    monkeypatch.setattr(module, "_run", stub)
+    previous = signal.getsignal(signal.SIGTERM)
+    try:
+        assert module.main([]) == 0
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+    output = capsys.readouterr().out
+    assert "recovered fake.txt from an interrupted mutation" in output
+    assert "reclaim" not in output
+    assert len(calls) == 2
+    assert target.read_bytes() == ORIGINAL
+    assert not record.exists()
+    assert list(scratch.iterdir()) == []
+
+
+@POSIX_ONLY
+def test_a_sigterm_mid_mutation_leaves_no_record_and_a_free_lock(tmp_path):
+    """A real ``SIGTERM`` mid-mutation restores, removes the record and frees the lock.
+
+    The child runs ``main``, so the handler is the harness's own and the lock is
+    closed by its ``finally``. Its stubbed runner reports whether the record and
+    the lock are live while the mutation is in flight, then signals itself. Both
+    the record and the lock must be gone or free when the process exits, and the
+    lock file must still be in place.
+    """
+    module = _load_harness()
+    root = tmp_path / "repo"
+    root.mkdir()
+    (tmp_path / "tmp").mkdir()
+    target = root / "fake.txt"
+    target.write_bytes(ORIGINAL)
+    (root / "fake_test.py").write_text("alpha\nbeta\ngamma\n", encoding="utf-8")
+    script = tmp_path / "sigterm_child.py"
+    script.write_text(
+        textwrap.dedent(
+            f"""\
+            import importlib.util
+            import os
+            import signal
+            import sys
+            import types
+            from pathlib import Path
+
+            HARNESS = {str(DURABILITY)!r}
+            ROOT = {str(root)!r}
+
+            spec = importlib.util.spec_from_file_location("durability_child", HARNESS)
+            assert spec is not None and spec.loader is not None
+            harness = importlib.util.module_from_spec(spec)
+            sys.modules["durability_child"] = harness
+            spec.loader.exec_module(harness)
+            harness.REPO_ROOT = Path(ROOT)
+            harness.TEST = Path("fake_test.py")
+            harness.MUTATIONS = (
+                (
+                    "test: the fake line changes",
+                    Path("fake.txt"),
+                    0,
+                    "alpha\\nbeta",
+                    "ALPHA\\ngamma",
+                    "gamma",
+                ),
+            )
+
+            def runner(interpreter, pycache):
+                if harness._ACTIVE_RECORD is None:
+                    return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+                print(
+                    "in flight: "
+                    f"lock={{harness._lock_path().is_file()}} "
+                    f"record={{harness._record_path().exists()}}",
+                    flush=True,
+                )
+                os.kill(os.getpid(), signal.SIGTERM)
+                print("the handler returned instead of exiting")
+
+            harness._run = runner
+            harness.main([])
+            print("the run returned instead of exiting")
+            """
+        ),
+        encoding="utf-8",
+    )
+
+    completed = subprocess.run(
+        [sys.executable, str(script)],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        env=_CHILD_ENVIRONMENT | {"TMPDIR": str(tmp_path / "tmp")},
+        check=False,
+    )
+
+    assert completed.returncode == 2, completed.stdout + completed.stderr
+    assert "in flight: lock=True record=True" in completed.stdout
+    assert (
+        f"FAIL: terminated during a mutation; restored {target} byte for byte"
+        in completed.stdout
+    )
+    assert "returned instead of exiting" not in completed.stdout
+    assert target.read_bytes() == ORIGINAL
+    assert not (root / module.RECORD_NAME).exists()
+    assert (root / module.LOCK_NAME).is_file()
+    assert _lock_is_held(root / module.LOCK_NAME) is False
+
+
+@POSIX_ONLY
+def test_the_lock_is_held_across_the_recovery_and_the_baseline(
+    tmp_path, monkeypatch
+):
+    """The lock is held at the recovery and again at the baseline, in that order.
+
+    A second descriptor cannot take the lock while the run holds it, so each
+    recorded probe answers whether the lock is held at that step. The probe is
+    false before ``main`` and after it returns, so the two true answers are the
+    run's own hold and not an artefact of the probe.
+    """
+    module = _load_harness()
+    root, scratch = _isolate(module, tmp_path, monkeypatch)
+    lock = module._lock_path()
+    lock.touch()
+    (root / "fake_test.py").write_text("alpha\n", encoding="utf-8")
+    monkeypatch.setattr(module, "TEST", Path("fake_test.py"))
+    monkeypatch.setattr(module, "MUTATIONS", ())
+    assert _lock_is_held(lock) is False
+
+    order = []
+    real_recover = module._recover
+
+    def probing_recover(record_path):
+        order.append(("recover", _lock_is_held(lock)))
+        return real_recover(record_path)
+
+    def probing_run(interpreter, pycache):
+        order.append(("baseline", _lock_is_held(lock)))
+        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(module, "_recover", probing_recover)
+    monkeypatch.setattr(module, "_run", probing_run)
+    previous = signal.getsignal(signal.SIGTERM)
+    try:
+        assert module.main([]) == 0
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+    assert [name for name, _ in order] == ["recover", "baseline"]
+    assert [held for _, held in order] == [True, True]
+    assert _lock_is_held(lock) is False
+    assert lock.is_file()
+    assert list(scratch.iterdir()) == []
+
+
+@POSIX_ONLY
+def test_the_lock_and_record_follow_the_git_dir_file_or_bare_root(tmp_path, monkeypatch):
+    """The lock lives in the Git directory, a worktree's gitdir, or the bare root.
+
+    A checkout with a ``.git`` directory uses it; a linked worktree whose
+    ``.git`` is a ``gitdir:`` file uses that worktree's own directory; and a
+    copied tree with no ``.git`` locks at its root, never in the temp directory.
+    The ``gitdir:`` parsing keeps a leading space in the path, as Git does, and
+    refuses an empty or space-less marker instead of reading it as the root. The
+    run's temp directory is this fixture's, and a sentinel cache directory in a
+    different one must survive the startup sweep.
+    """
+    module = _load_harness()
+
+    bare = tmp_path / "bare"
+    bare.mkdir()
+    monkeypatch.setattr(module, "REPO_ROOT", bare)
+    assert module._lock_path() == bare / module.LOCK_NAME
+    assert module._record_path() == bare / module.RECORD_NAME
+
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    (plain / ".git").mkdir()
+    monkeypatch.setattr(module, "REPO_ROOT", plain)
+    assert module._lock_path() == plain / ".git" / module.LOCK_NAME
+    assert module._record_path() == plain / ".git" / module.RECORD_NAME
+
+    worktree = tmp_path / "worktree"
+    worktree.mkdir()
+    gitdir = tmp_path / "main" / ".git" / "worktrees" / "worktree"
+    gitdir.mkdir(parents=True)
+    (worktree / ".git").write_text(f"gitdir: {gitdir}\n", encoding="utf-8")
+    monkeypatch.setattr(module, "REPO_ROOT", worktree)
+    assert module._lock_path() == gitdir / module.LOCK_NAME
+    assert module._record_path() == gitdir / module.RECORD_NAME
+
+    # A path that begins with a space keeps it: the prefix is "gitdir: " and
+    # only trailing whitespace is trimmed, which is how Git reads the file.
+    spaced = tmp_path / "spaced"
+    spaced.mkdir()
+    (spaced / " spaced").mkdir()
+    (spaced / ".git").write_text("gitdir:  spaced\n", encoding="utf-8")
+    monkeypatch.setattr(module, "REPO_ROOT", spaced)
+    assert module._lock_path() == spaced / " spaced" / module.LOCK_NAME
+
+    # Trailing spaces belong to the path and are kept: only terminal CR and LF
+    # bytes are removed.
+    trailing = tmp_path / "trailing"
+    trailing.mkdir()
+    (trailing / " spaced  ").mkdir()
+    (trailing / ".git").write_text("gitdir:  spaced  \n", encoding="utf-8")
+    monkeypatch.setattr(module, "REPO_ROOT", trailing)
+    assert module._lock_path() == trailing / " spaced  " / module.LOCK_NAME
+
+    # An empty marker, an empty path and a missing space are refused, not read
+    # as the checkout root.
+    monkeypatch.setattr(module, "REPO_ROOT", spaced)
+    for marker_text in ("gitdir:\n", "gitdir: \n", "gitdir:/nowhere\n"):
+        (spaced / ".git").write_text(marker_text, encoding="utf-8")
+        with pytest.raises(module.HarnessError) as raised:
+            module._lock_path()
+        assert f"the .git file at {spaced / '.git'}" in str(raised.value)
+
+    monkeypatch.setattr(module, "REPO_ROOT", bare)
+    temp = tmp_path / "tmp"
+    temp.mkdir()
+    other = tmp_path / "other"
+    other.mkdir()
+    sentinel = other / "durability-pycache-sentinel"
+    sentinel.mkdir()
+    monkeypatch.setattr(module.tempfile, "tempdir", str(temp))
+    (bare / "fake_test.py").write_text("alpha\n", encoding="utf-8")
+    monkeypatch.setattr(module, "TEST", Path("fake_test.py"))
+    monkeypatch.setattr(module, "MUTATIONS", ())
+    observed_temp = []
+
+    def stub(interpreter, pycache):
+        observed_temp.append(module.tempfile.gettempdir())
+        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(module, "_run", stub)
+    previous = signal.getsignal(signal.SIGTERM)
+    try:
+        assert module.main([]) == 0
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+    assert (bare / module.LOCK_NAME).is_file()
+    assert not (bare / module.RECORD_NAME).exists()
+    # The run's temp root is this fixture's, so its cache sweep cannot reach the
+    # sentinel in the sibling directory or another checkout's temporaries.
+    assert observed_temp == [str(temp)]
+    assert sentinel.is_dir()
+    assert list(temp.iterdir()) == []
+
+
+@POSIX_ONLY
+def test_the_lock_descriptor_is_not_inherited_and_a_setup_failure_frees_it(
+    tmp_path, monkeypatch
+):
+    """The lock descriptor is not inherited, and a setup failure leaves no lock.
+
+    ``os.open`` returns a descriptor Python does not inherit, so the redundant
+    call that could fail after the flock is gone. A failure while the descriptor
+    is inspected closes it before the lock is taken, names the lock, and leaves
+    it free; an ``OSError`` from ``fstat`` stands in for any setup failure.
+    """
+    module = _load_harness()
+    root, scratch = _isolate(module, tmp_path, monkeypatch)
+    lock = module._lock_path()
+    descriptor = module._acquire_lock(lock)
+    try:
+        assert os.get_inheritable(descriptor) is False
+        assert _lock_is_held(lock) is True
+    finally:
+        module._release_lock(descriptor)
+    assert _lock_is_held(lock) is False
+
+    class FailingFstat:
+        """The harness's own ``os``, with ``fstat`` failing and ``close`` recorded."""
+
+        def __init__(self):
+            self.opened = []
+            self.closed = []
+
+        def __getattr__(self, name):
+            return getattr(os, name)
+
+        def open(self, *args, **kwargs):
+            descriptor = os.open(*args, **kwargs)
+            self.opened.append(descriptor)
+            return descriptor
+
+        def fstat(self, descriptor):
+            raise OSError("the descriptor cannot be inspected")
+
+        def close(self, descriptor):
+            self.closed.append(descriptor)
+            os.close(descriptor)
+
+    # The proxy replaces the harness module's ``os`` only. Patching the real
+    # module would also break pytest's capture teardown, which calls ``fstat``.
+    proxy = FailingFstat()
+    monkeypatch.setattr(module, "os", proxy)
+    with pytest.raises(module.HarnessError) as raised:
+        module._acquire_lock(lock)
+    assert f"the run lock {lock} cannot be inspected" in str(raised.value)
+    # The descriptor opened before the failure is closed, not leaked, so the
+    # refusal cannot leave a lock behind or lose a descriptor.
+    assert proxy.opened
+    assert proxy.closed == proxy.opened
+    assert _lock_is_held(lock) is False
+
+
+@POSIX_ONLY
+def test_a_separate_git_dir_with_an_embedded_newline_resolves_like_git(
+    tmp_path, monkeypatch
+):
+    """A gitdir path with an interior newline is kept whole, as Git keeps it.
+
+    ``git init --separate-git-dir`` can name a directory with a newline in it.
+    The marker then holds that newline inside the path and one more at the end,
+    so only the terminal CR and LF bytes may be removed. Git is asked for the
+    directory it resolves so the assertion is against Git's own answer.
+    """
+    module = _load_harness()
+    gitdir = tmp_path / "line\nbreak"
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    environment = os.environ | {
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_CONFIG_NOSYSTEM": "1",
+    }
+    subprocess.run(
+        ["git", "init", "--separate-git-dir", str(gitdir), str(checkout)],
+        capture_output=True,
+        text=True,
+        check=True,
+        env=environment,
+    )
+    marker = (checkout / ".git").read_bytes()
+    assert b"\n" in marker[len(b"gitdir: "):].rstrip(b"\r\n")
+
+    discovered = subprocess.run(
+        ["git", "-C", str(checkout), "rev-parse", "--absolute-git-dir"],
+        capture_output=True,
+        text=True,
+        check=True,
+        env=environment,
+    )
+    expected = Path(discovered.stdout.rstrip("\r\n"))
+    assert "\n" in expected.name
+
+    monkeypatch.setattr(module, "REPO_ROOT", checkout)
+    assert module._lock_path() == expected / module.LOCK_NAME
+    assert module._record_path() == expected / module.RECORD_NAME
