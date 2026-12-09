@@ -2488,6 +2488,8 @@ def test_a_fifo_at_the_lock_path_is_refused_without_hanging(tmp_path):
     module = _load_harness()
     root = tmp_path / "repo"
     root.mkdir()
+    temp = tmp_path / "tmp"
+    temp.mkdir()
     lock = root / module.LOCK_NAME
     os.mkfifo(lock)
     script = tmp_path / "fifo_child.py"
@@ -2515,7 +2517,7 @@ def test_a_fifo_at_the_lock_path_is_refused_without_hanging(tmp_path):
         capture_output=True,
         text=True,
         timeout=60,
-        env=_CHILD_ENVIRONMENT,
+        env=_CHILD_ENVIRONMENT | {"TMPDIR": str(temp)},
         check=False,
     )
 
@@ -2523,6 +2525,7 @@ def test_a_fifo_at_the_lock_path_is_refused_without_hanging(tmp_path):
     assert (
         f"FAIL: the run lock {lock} is not a regular file" in completed.stdout
     )
+    assert list(temp.iterdir()) == []
     assert stat.S_ISFIFO(lock.lstat().st_mode)
     assert not (root / module.RECORD_NAME).exists()
 
@@ -2605,7 +2608,8 @@ def test_a_sigkill_leaves_the_lock_free_and_the_next_run_restores(
         capture_output=True,
         text=True,
         timeout=120,
-        env=_CHILD_ENVIRONMENT | {"DURABILITY_MUTATION_KILL_AFTER_WRITE": "1"},
+        env=_CHILD_ENVIRONMENT
+        | {"TMPDIR": str(scratch), "DURABILITY_MUTATION_KILL_AFTER_WRITE": "1"},
         check=False,
     )
 
@@ -2675,6 +2679,7 @@ def test_a_sigterm_mid_mutation_leaves_no_record_and_a_free_lock(tmp_path):
     module = _load_harness()
     root = tmp_path / "repo"
     root.mkdir()
+    (tmp_path / "tmp").mkdir()
     target = root / "fake.txt"
     target.write_bytes(ORIGINAL)
     (root / "fake_test.py").write_text("alpha\nbeta\ngamma\n", encoding="utf-8")
@@ -2735,7 +2740,7 @@ def test_a_sigterm_mid_mutation_leaves_no_record_and_a_free_lock(tmp_path):
         capture_output=True,
         text=True,
         timeout=120,
-        env=_CHILD_ENVIRONMENT,
+        env=_CHILD_ENVIRONMENT | {"TMPDIR": str(tmp_path / "tmp")},
         check=False,
     )
 
@@ -2805,6 +2810,10 @@ def test_the_lock_and_record_follow_the_git_dir_file_or_bare_root(tmp_path, monk
     A checkout with a ``.git`` directory uses it; a linked worktree whose
     ``.git`` is a ``gitdir:`` file uses that worktree's own directory; and a
     copied tree with no ``.git`` locks at its root, never in the temp directory.
+    The ``gitdir:`` parsing keeps a leading space in the path, as Git does, and
+    refuses an empty or space-less marker instead of reading it as the root. The
+    run's temp directory is this fixture's, and a sentinel cache directory in a
+    different one must survive the startup sweep.
     """
     module = _load_harness()
 
@@ -2830,17 +2839,41 @@ def test_the_lock_and_record_follow_the_git_dir_file_or_bare_root(tmp_path, monk
     assert module._lock_path() == gitdir / module.LOCK_NAME
     assert module._record_path() == gitdir / module.RECORD_NAME
 
+    # A path that begins with a space keeps it: the prefix is "gitdir: " and
+    # only trailing whitespace is trimmed, which is how Git reads the file.
+    spaced = tmp_path / "spaced"
+    spaced.mkdir()
+    (spaced / " spaced").mkdir()
+    (spaced / ".git").write_text("gitdir:  spaced\n", encoding="utf-8")
+    monkeypatch.setattr(module, "REPO_ROOT", spaced)
+    assert module._lock_path() == spaced / " spaced" / module.LOCK_NAME
+
+    # An empty marker, an empty path and a missing space are refused, not read
+    # as the checkout root.
+    for marker_text in ("gitdir:\n", "gitdir: \n", "gitdir:/nowhere\n"):
+        (spaced / ".git").write_text(marker_text, encoding="utf-8")
+        with pytest.raises(module.HarnessError) as raised:
+            module._lock_path()
+        assert f"the .git file at {spaced / '.git'}" in str(raised.value)
+
     monkeypatch.setattr(module, "REPO_ROOT", bare)
+    temp = tmp_path / "tmp"
+    temp.mkdir()
+    other = tmp_path / "other"
+    other.mkdir()
+    sentinel = other / "durability-pycache-sentinel"
+    sentinel.mkdir()
+    monkeypatch.setattr(module.tempfile, "tempdir", str(temp))
     (bare / "fake_test.py").write_text("alpha\n", encoding="utf-8")
     monkeypatch.setattr(module, "TEST", Path("fake_test.py"))
     monkeypatch.setattr(module, "MUTATIONS", ())
-    monkeypatch.setattr(
-        module,
-        "_run",
-        lambda interpreter, pycache: types.SimpleNamespace(
-            returncode=0, stdout="", stderr=""
-        ),
-    )
+    observed_temp = []
+
+    def stub(interpreter, pycache):
+        observed_temp.append(module.tempfile.gettempdir())
+        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(module, "_run", stub)
     previous = signal.getsignal(signal.SIGTERM)
     try:
         assert module.main([]) == 0
@@ -2848,3 +2881,48 @@ def test_the_lock_and_record_follow_the_git_dir_file_or_bare_root(tmp_path, monk
         signal.signal(signal.SIGTERM, previous)
     assert (bare / module.LOCK_NAME).is_file()
     assert not (bare / module.RECORD_NAME).exists()
+    # The run's temp root is this fixture's, so its cache sweep cannot reach the
+    # sentinel in the sibling directory or another checkout's temporaries.
+    assert observed_temp == [str(temp)]
+    assert sentinel.is_dir()
+    assert list(temp.iterdir()) == []
+
+
+@POSIX_ONLY
+def test_the_lock_descriptor_is_not_inherited_and_a_setup_failure_frees_it(
+    tmp_path, monkeypatch
+):
+    """The lock descriptor is not inherited, and a setup failure leaves no lock.
+
+    ``os.open`` returns a descriptor Python does not inherit, so the redundant
+    call that could fail after the flock is gone. A failure while the descriptor
+    is inspected closes it before the lock is taken, names the lock, and leaves
+    it free; an ``OSError`` from ``fstat`` stands in for any setup failure.
+    """
+    module = _load_harness()
+    root, scratch = _isolate(module, tmp_path, monkeypatch)
+    lock = module._lock_path()
+    descriptor = module._acquire_lock(lock)
+    try:
+        assert os.get_inheritable(descriptor) is False
+        assert _lock_is_held(lock) is True
+    finally:
+        module._release_lock(descriptor)
+    assert _lock_is_held(lock) is False
+
+    class FailingFstat:
+        """The harness's own ``os``, with ``fstat`` made to fail."""
+
+        def __getattr__(self, name):
+            return getattr(os, name)
+
+        def fstat(self, descriptor):
+            raise OSError("the descriptor cannot be inspected")
+
+    # The proxy replaces the harness module's ``os`` only. Patching the real
+    # module would also break pytest's capture teardown, which calls ``fstat``.
+    monkeypatch.setattr(module, "os", FailingFstat())
+    with pytest.raises(module.HarnessError) as raised:
+        module._acquire_lock(lock)
+    assert f"the run lock {lock} cannot be inspected" in str(raised.value)
+    assert _lock_is_held(lock) is False

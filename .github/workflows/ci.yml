@@ -584,19 +584,21 @@ jobs:
   # claim the job is required.
   #
   # The harness restores every caught failure, including SIGTERM. A SIGKILL
-  # cannot run its restore, so the harness writes a recovery record to the
-  # system temp directory before each mutation. It also stages each mutation in
-  # a sibling named for the target, the pid and a serial, then renames it onto
-  # the target, so a kill leaves the complete original or the complete mutation
-  # rather than a prefix, and the sibling takes the target's mode so the rename
-  # keeps it. The next local run restores the original bytes before it does
-  # anything else, restores a proper prefix of the mutation when it finds one,
-  # and sweeps only that exact stage-sibling shape beside the two mutation
-  # targets, reporting each removal. A file matching neither the original nor a
-  # prefix of the complete mutation is refused rather than overwritten: undo
-  # the edit or reset the tree from git, then rerun. The sweep does not probe
-  # the pid, so two concurrent runs in one checkout are unsupported. A CI run
-  # uses a throwaway checkout and is unaffected.
+  # cannot run its restore, so the harness writes a recovery record beside its
+  # run lock in the checkout's Git directory before each mutation. It also
+  # stages each mutation in a sibling named for the target, the pid and a
+  # serial, then renames it onto the target, so a kill leaves the complete
+  # original or the complete mutation rather than a prefix, and the sibling
+  # takes the target's mode so the rename keeps it. The next local run restores
+  # the original bytes before it does anything else, restores a proper prefix of
+  # the mutation when it finds one, and sweeps only that exact stage-sibling
+  # shape beside the two mutation targets, reporting each removal. A file
+  # matching neither the original nor a prefix of the complete mutation is
+  # refused rather than overwritten: undo the edit or reset the tree from git,
+  # then rerun. The run holds an exclusive kernel lock on the lock file, so a
+  # second run in the same checkout is refused with exit 2 instead of racing
+  # the first, and a run after a killed one finds the lock free. A CI run uses
+  # a throwaway checkout and is unaffected.
   durability-mutations:
     name: durability mutations
     runs-on: ubuntu-latest

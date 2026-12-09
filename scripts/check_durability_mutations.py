@@ -120,7 +120,7 @@ raw byte reads, because a truncated write can cut a multi-byte character and
 that prefix must still be recognised and restored rather than refused for not
 decoding.
 
-Four limits follow. The sweep does not probe the pid in the name, so only the
+Three limits follow. The sweep does not probe the pid in the name, so only the
 run lock keeps a second run in the same checkout from removing a sibling a live
 run is about to rename in: the lock refuses that run before the sweep, so the
 gap is unreachable while the lock holds. The target check and the rename are
@@ -378,18 +378,30 @@ def _git_dir() -> Path:
             "gitdir file; inspect it by hand"
         )
     try:
-        text = marker.read_text(encoding="utf-8").strip()
+        text = marker.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as error:
         raise HarnessError(
             f"cannot read the .git file at {marker}: {error}; inspect it by hand"
         ) from error
-    prefix = "gitdir:"
-    if not text.startswith(prefix):
+    line = text.split("\n", 1)[0]
+    # Git's prefix is exactly ``gitdir: `` including its one space, and only
+    # trailing whitespace is trimmed, so a path that begins with a space keeps
+    # it. Stripping the path would resolve a real worktree to the wrong
+    # directory. An empty marker is refused rather than read as the checkout
+    # root, which would silently lock somewhere no other run looks.
+    prefix = "gitdir: "
+    if not line.startswith(prefix):
         raise HarnessError(
-            f"the .git file at {marker} does not name a Git directory; "
+            f"the .git file at {marker} does not begin with 'gitdir: '; "
             "inspect it by hand"
         )
-    target = Path(text[len(prefix):].strip())
+    target_text = line[len(prefix):].rstrip()
+    if not target_text:
+        raise HarnessError(
+            f"the .git file at {marker} names an empty Git directory; "
+            "inspect it by hand"
+        )
+    target = Path(target_text)
     if not target.is_absolute():
         target = REPO_ROOT / target
     return target
@@ -473,9 +485,11 @@ def _acquire_lock(lock_path: Path) -> int:
             "cannot prove an exclusive run, so the run is refused rather than "
             "proceeding unlocked"
         ) from error
-    # Keep the lock out of every child: the file is not inherited, and the
-    # runner passes close_fds as well, so a pytest child never holds it open.
-    os.set_inheritable(descriptor, False)
+    # ``os.open`` already returns a descriptor Python does not inherit, and the
+    # runner passes close_fds as well, so no pytest child can hold the lock open.
+    # Nothing may run between the flock and this return that can fail, because a
+    # descriptor acquired and then dropped would keep the lock until the process
+    # exits; a step that must run here has to close it on failure.
     return descriptor
 
 
@@ -570,14 +584,14 @@ def _write_atomic(path: Path, data: bytes) -> None:
 def _write_record(
     record_path: Path, relative: Path, original: bytes, mutated: bytes
 ) -> None:
-    """Write the recovery record atomically, then fsync the temp directory.
+    """Write the recovery record atomically, then fsync its directory.
 
     A kill during this write must not leave a half-written record, so the bytes
     land in a temporary sibling, are fsynced, and are renamed into place. The
     parent is fsynced after the rename so the record outlives a crash. A
     ``SIGKILL`` before the rename leaves that ``tempfile.mkstemp`` sibling,
-    named ``durability-recovery-*.json.<random>``, in the system temp directory,
-    and nothing sweeps it. The mutation is not applied in that window, because
+    named ``durability-run.json.<random>``, beside the record in the Git
+    directory, and nothing sweeps it. The mutation is not applied in that window, because
     the record is written before the target is touched, so the next run has
     nothing to restore from that attempt and removes the record itself if one is
     present. The sibling needs a manual cleanup.
