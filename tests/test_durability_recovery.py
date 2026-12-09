@@ -37,8 +37,10 @@ as a changed file, the mode node whose write assertion pins the stage chmod
 while its restore assertion is only a behaviour check, both restore sites
 staging their own write under the two interrupt nodes, the startup sweep of
 stage siblings, each parent swept only with its own target's name shape so a
-cross-pattern bystander survives, the writer refusing a symlinked or hardlinked
-target with exit 2 before it stages anything, and the record's own uid check,
+cross-pattern bystander survives, a symlinked stage sibling and a symlinked
+cache directory both left alone by their sweeps, the writer refusing a
+symlinked or hardlinked target with exit 2 before it stages anything, and the
+record's own uid check,
 the recovery entry's uid check and the writer's own uid check, each reached by
 patching ``os.getuid`` on the loaded module, so a deletion at any of those seams
 fails a node instead of surviving.
@@ -1668,6 +1670,111 @@ def test_an_invalid_utf8_assertion_file_is_refused_and_the_target_restored(
     assert list(scratch.iterdir()) == []
     assert [p for p in root.iterdir() if p.name.endswith(module.STAGE_SUFFIX)] == []
     assert expectation.read_bytes() == b"\xff\xfe not utf-8\n"
+
+
+# The startup sweeps remove this harness's leftovers and must leave a link
+# alone: a symlink under one of their name shapes is not a directory or a file
+# this harness wrote.
+
+
+@POSIX_ONLY
+def test_a_symlinked_cache_directory_is_left_alone(tmp_path, monkeypatch, capsys):
+    """Pin the cache sweep's ``is_symlink`` term.
+
+    A stale ``durability-pycache-*`` directory is removed, but a symlink with
+    that prefix is somebody else's entry under this harness's name shape, so
+    the sweep skips it. The real directory is reported removed while the link
+    and its referent survive byte for byte and the link is never named in the
+    output. Deleting the term sends the link to ``shutil.rmtree``, which
+    refuses a symlink and warns, so the node fails on that report.
+    """
+    module = _load_harness()
+    root, scratch = _isolate(module, tmp_path, monkeypatch)
+    real = scratch / f"{module.CACHE_PREFIX}real"
+    real.mkdir()
+    (real / "stale.pyc").write_bytes(b"stale")
+    referent = tmp_path / "precious"
+    referent.mkdir()
+    precious = referent / "keep.txt"
+    precious.write_bytes(UNTOUCHED)
+    link = scratch / f"{module.CACHE_PREFIX}link"
+    link.symlink_to(referent, target_is_directory=True)
+
+    module._sweep_cache_dirs()
+
+    output = capsys.readouterr().out
+    assert f"removed stale cache directory {real}" in output
+    assert not real.exists()
+    assert link.is_symlink()
+    assert link.resolve() == referent.resolve()
+    assert precious.read_bytes() == UNTOUCHED
+    assert link.name not in output
+
+
+@POSIX_ONLY
+def test_a_symlinked_stage_temporary_survives_the_sweep(
+    tmp_path, monkeypatch, capsys
+):
+    """Pin the stage sweep's ``is_symlink`` term.
+
+    A stage sibling is a regular file this harness stages before a rename, so a
+    symlink at that exact name is somebody else's entry under this harness's
+    name shape and is skipped. The link, its referent bytes and the silence
+    about its name are the observable: deleting the term lets ``is_file``
+    follow the link and ``unlink`` remove it, so the node fails.
+    """
+    module = _load_harness()
+    root, scratch = _isolate(module, tmp_path, monkeypatch)
+    scripts = root / "scripts"
+    scripts.mkdir()
+    target = root / "fake.txt"
+    target.write_bytes(ORIGINAL)
+    expectation = root / "fake_test.py"
+    expectation.write_text("assert fake_value == 1\n", encoding="utf-8")
+    referent = tmp_path / "precious.txt"
+    referent.write_bytes(UNTOUCHED)
+    planted = root / ".fake_test.py.321-7.durability-stage.tmp"
+    planted.symlink_to(referent)
+    calls = []
+
+    def stub(interpreter, pycache):
+        calls.append(1)
+        if len(calls) == 1:
+            return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+        return types.SimpleNamespace(
+            returncode=1,
+            stdout="tests/test_docs_contract.py:1: AssertionError\n",
+            stderr="",
+        )
+
+    monkeypatch.setattr(module, "_run", stub)
+    monkeypatch.setattr(module, "TEST", Path("fake_test.py"))
+    monkeypatch.setattr(
+        module,
+        "MUTATIONS",
+        (
+            (
+                "test: the fake line changes",
+                Path("fake.txt"),
+                0,
+                "alpha\nbeta",
+                "ALPHA\ngamma",
+                "assert fake_value == 1",
+            ),
+        ),
+    )
+    previous = signal.getsignal(signal.SIGTERM)
+    try:
+        assert module.main([]) == 0
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+    output = capsys.readouterr().out
+    assert planted.is_symlink()
+    assert planted.resolve() == referent.resolve()
+    assert referent.read_bytes() == UNTOUCHED
+    assert planted.name not in output
+    assert expectation.read_text(encoding="utf-8") == "assert fake_value == 1\n"
 
 
 @POSIX_ONLY
