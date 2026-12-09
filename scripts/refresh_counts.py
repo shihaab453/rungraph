@@ -26,11 +26,14 @@ pytest JUnit XML report (``--record``) and the check enforces
 ``passed + skipped == selected`` so a stale record cannot hide.
 
 A refresh stages every page beside its target and replaces the targets only
-after every write and fsync succeeds. A ``SIGKILL`` cannot be caught, so two
+after every write and fsync succeeds. A ``SIGKILL`` cannot be caught, so three
 residuals remain. A kill between page replacements leaves a mixed page set;
 the next refresh recomputes and rewrites every page, so it heals. A kill after
 several staged pages leaves one temporary per staged page, which a later run's
-sweep removes once that run is gone.
+sweep removes once that run is gone. A kill between a restore's temporary
+creation and its replace leaves a
+``mkstemp`` temporary whose random name the sweep does not match, so it stays
+until someone removes it by hand.
 
 The sweep owns one exact name shape: ``.<page>.<pid>-<serial>.tmp``, that is the
 dot and the page name, a dot, one or more ASCII digits, a hyphen, one or more
@@ -40,15 +43,22 @@ stale when its pid is not alive, probed with signal 0, and this process's own
 pid is never swept, so a concurrent run's temporary survives. A platform without
 that safe probe uses an age rule instead: a temporary is stale only when its
 ``st_mtime`` is older than ``STALE_TEMPORARY_GRACE_SECONDS`` (one hour), so a
-live run's seconds-old temporary survives. Three costs follow. A reused pid can
-retain a dead run's temporary until that pid dies, and a pid outside the
-platform's range is treated as alive. On the age rule a killed run's temporary
-waits out the grace period, so the sweep no longer reclaims it immediately. And
-a killed ``_restore_bytes`` leaves a ``mkstemp`` name whose random suffix this
-shape does not match, so that leftover is never swept and needs a manual
-cleanup. A user file that happens to have the exact ``digits-digits.tmp`` name
-is still swept once the rule calls it stale. A resolved page parent must be
-readable: a directory listing failure exits 2 before any staging or replace.
+live run's seconds-old temporary survives. Five costs follow, each a way the
+rule can keep a file too long or take one too early. A reused pid can retain a
+dead run's temporary until that pid dies, and a pid outside the platform's range
+is treated as alive. On the age rule a temporary is reclaimed only once its
+``st_mtime`` is older than the grace period, so a killed run's fresh temporary
+waits while one already past the grace goes on the first sweep. The age rule's
+other side is the sharper cost: a live run's temporary that is older than the
+grace period is swept while that run still holds it. A killed ``_restore_bytes``
+leaves a ``mkstemp`` name whose random suffix this shape does not match, the one
+residual here that does not heal on the next run, so it needs a manual cleanup.
+A user file whose name has the exact ``.<page>.<pid>-<serial>.tmp`` shape is
+still swept once the rule calls it stale, while a file with any other shape,
+including an unprefixed ``<pid>-<serial>.tmp``, is left alone. Separately from
+those costs, a resolved page
+parent must be readable: a directory listing failure exits 2 before any staging
+or replace.
 
 Usage::
 
@@ -748,15 +758,21 @@ def _sweep_stale_temporaries(target: Path, real: Path) -> bool:
     temporary survives. A removal failure goes through the same write error
     path as staging, and the caller exits 2 before replacing anything.
 
-    The narrowed shape still has limits. A user file whose name happens to have
-    the exact ``<ASCII digits>-<ASCII digits>.tmp`` tail is swept once the rule
-    calls it stale. A reused pid can retain a dead run's temporary until that
-    pid dies. On the age rule a killed run's temporary waits out the grace
-    period before the sweep can reclaim it, so it is no longer removed
-    immediately. A ``_restore_bytes`` leftover from a killed run carries
-    ``mkstemp``'s random suffix, does not match, and stays. A resolved page
-    parent must be readable: a directory listing failure exits 2 before any
-    staging or replace.
+    The narrowed shape still has limits. A user file whose whole name matches
+    ``.<page>.<ASCII digits>-<ASCII digits>.tmp`` is swept once the rule calls
+    it stale. A reused pid can retain a dead run's temporary until that pid
+    dies. On the age rule a temporary is reclaimed only once its ``st_mtime``
+    is older than the grace period, so a killed run's fresh temporary waits
+    while one already past the grace goes on the first sweep, and a live run's
+    temporary older than the grace period is swept while that run still holds
+    it. A ``_restore_bytes`` leftover from a killed run carries ``mkstemp``'s
+    random suffix, does not match, and stays. The sweep runs once per page in
+    ``COUNT_PAGES``, so a temporary for a page this revision no longer writes is
+    left alone; a later sweep reclaims it only if the page returns and the rule
+    then calls that name stale. On the signal-0 path a temporary whose recorded
+    pid is still live survives; the age rule never consults the pid, so an old
+    one can still be swept. A resolved page parent must be readable: a directory
+    listing failure exits 2 before any staging or replace.
     """
     pattern = _temporary_pattern(real)
     try:
