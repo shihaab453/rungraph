@@ -52,6 +52,17 @@ and the run exits 2. The same check on the mutation write means a source that
 changes type between the anchor check and the write is reported instead of
 followed.
 
+That refusal covers the final path component only. ``lstat`` and ``O_NOFOLLOW``
+inspect the copied source name itself, and ``O_NOFOLLOW`` refuses a link only at
+that last name; it does not resolve the parent directories under a held
+descriptor. An intermediate directory replaced by a symlink to a directory
+outside the copy is therefore followed, and so is a hardlink swapped in at the
+source name, because a hardlink is not a link to refuse and its target is not
+named by the path. Either case can redirect a mutation or a restore onto outside
+bytes, and neither is refused. Guarding them needs a descriptor walk from the
+copy root with ``O_DIRECTORY`` and one ``openat``-style step per component,
+which this runner does not do.
+
 The node runs with the tree's own virtualenv interpreter
 (``<tree>/.venv/bin/python``) when that file exists, and with the interpreter
 running this script otherwise, so a fixture tree needs no virtualenv. The child
