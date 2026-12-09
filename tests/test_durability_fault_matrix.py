@@ -355,6 +355,21 @@ def _assert_complete_record(record: Path, root: Path, relative: Path):
     assert base64.b64decode(entry["mutated"]) == MUTATED
 
 
+def _record_temporaries(record: Path) -> list[Path]:
+    """Return the record's own temporaries beside it, wherever it resolves.
+
+    The parent comes from the harness's own record path, so the check follows
+    the record into the system temp directory or into the Git directory beside
+    the run lock instead of assuming either.
+    """
+    prefix = f"{record.name}."
+    return sorted(
+        entry
+        for entry in record.parent.iterdir()
+        if entry.name.startswith(prefix)
+    )
+
+
 def _one_shot(monkeypatch, owner, name: str, fired: dict, factory, key="error"):
     """Replace ``owner.name`` for one call, then delegate to the real one.
 
@@ -898,7 +913,7 @@ def test_one_failure_at_the_record_write_leaves_a_clean_tree(
 ):
     """Fail exactly one call of the record write and prove its contract."""
     module = _load_harness()
-    root, scratch = _isolate(module, tmp_path, monkeypatch)
+    root, _scratch = _isolate(module, tmp_path, monkeypatch)
     relative = Path("fake_test.py")
     target = root / relative
     target.write_bytes(ORIGINAL)
@@ -917,22 +932,22 @@ def test_one_failure_at_the_record_write_leaves_a_clean_tree(
         # The rename is the commit point, so the complete record is the
         # documented result of a failure after it.
         assert record.exists()
-        assert list(scratch.iterdir()) == [record]
+        assert _record_temporaries(record) == []
         _assert_complete_record(record, root, relative)
     elif call == "record-directory-fsync":
         # The rename committed before the directory fsync failed, so the record
         # that remains must be the complete one, and a later run must read it,
         # find the target untouched, restore nothing and clear it.
         assert record.exists()
-        assert list(scratch.iterdir()) == [record]
+        assert _record_temporaries(record) == []
         _assert_complete_record(record, root, relative)
         assert module._recover(record) is True
         assert capsys.readouterr().out == ""
         assert not record.exists()
-        assert list(scratch.iterdir()) == []
+        assert _record_temporaries(record) == []
     else:
         assert not record.exists()
-        assert list(scratch.iterdir()) == []
+        assert _record_temporaries(record) == []
     assert _open_fds() - before_fds == set()
     assert module._ACTIVE_PATH is None
     assert module._ACTIVE_ORIGINAL is None
