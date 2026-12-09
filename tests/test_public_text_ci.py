@@ -11,14 +11,16 @@ required set.
 The job runs the objective rules only: an em dash, an HTML comment and a
 co-author trailer. No name list is passed, so no private vocabulary is involved.
 
-The workflow is read as lines, not parsed as YAML. The standard library has no
-YAML parser, and PyYAML arrives only through the adapter extras, so importing
-it would break a core-only install at collection time. Structure is read from
-stripped non-comment lines, so a commented-out guard or run line can never
-satisfy an assertion. Prose is read from the comment lines on purpose. The job
-block is bounded by indentation and each assertion names the exact line shape
-it wants, so a renamed key fails loudly instead of silently matching a
-neighbouring job.
+The workflow is read as lines and parsed as YAML. The line view pins the exact
+lines: structure is read from stripped non-comment lines, so a commented-out
+guard or run line can never satisfy an assertion, prose is read from the comment
+lines on purpose, and the job block is bounded by indentation, so a renamed key
+fails loudly instead of silently matching a neighbouring job. Beside the line
+view, one node loads the file with `yaml.safe_load` and checks the parsed job,
+because a misindented key leaves every text assertion green while GitHub rejects
+the whole workflow and no check reports at all. PyYAML is installed in every job
+that runs pytest (the test job imports `yaml` after installing the adapters), so
+the module imports it directly.
 """
 
 from __future__ import annotations
@@ -26,12 +28,15 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+import yaml
+
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / ".github" / "workflows" / "ci.yml"
 SCRIPT = ROOT / "scripts" / "check_public_text.py"
 
 JOB = "public-text-advisory"
-JOB_NAME = "name: public text (advisory)"
+JOB_TITLE = "public text (advisory)"
+JOB_NAME = f"name: {JOB_TITLE}"
 
 # The guard sits on the job, which is four spaces in. The run line is the bare
 # script invocation, with no shell fallback after it.
@@ -97,6 +102,42 @@ def on_block() -> list[str]:
             end = index
             break
     return lines[start:end]
+
+
+def test_workflow_parses_as_yaml_and_keeps_the_public_text_job_guarded() -> None:
+    relative = WORKFLOW.relative_to(ROOT)
+    try:
+        document = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+    except yaml.YAMLError as error:
+        raise AssertionError(
+            f"{relative} is not valid YAML, so GitHub rejects the whole workflow "
+            f"and every required check stops reporting. Fix the indentation or "
+            f"syntax at {error}."
+        ) from error
+
+    # The parsed view catches what the line assertions cannot: a key at the
+    # wrong level, which the text still reads as present but GitHub rejects.
+    assert isinstance(document, dict), f"{relative} must parse to a mapping"
+    jobs = document.get("jobs")
+    assert isinstance(jobs, dict), f"{relative} must have a jobs mapping"
+    assert all(isinstance(job, dict) for job in jobs.values()), (
+        f"every key under jobs in {relative} must be a job mapping, so a key "
+        f"misindented to job level fails here"
+    )
+    assert JOB in jobs, f"{relative} must carry the {JOB!r} job"
+    job = jobs[JOB]
+    assert job.get("name") == JOB_TITLE, (
+        f"the parsed {JOB!r} job in {relative} must be named {JOB_TITLE!r}"
+    )
+    assert job.get("if") == "github.event_name == 'pull_request'", (
+        f"the parsed {JOB!r} job in {relative} must keep its pull_request-only "
+        f"condition, found {job.get('if')!r}"
+    )
+
+    # YAML 1.1 reads a bare `on` key as the boolean True, so try both spellings.
+    triggers = document.get("on", document.get(True))
+    assert isinstance(triggers, dict), f"{relative} must have an on mapping"
+    assert "pull_request" in triggers, f"{relative} must subscribe to pull_request"
 
 
 def test_public_text_job_reads_the_event_payload_through_the_environment() -> None:
