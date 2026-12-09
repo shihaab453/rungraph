@@ -1083,6 +1083,54 @@ def test_a_mid_loop_replace_failure_restores_the_replaced_page(tmp_path, monkeyp
     assert _temporaries(tmp_path) == []
 
 
+def test_a_restore_collision_keeps_the_occupant_and_leaves_pages_unchanged(
+    tmp_path, monkeypatch, capsys
+):
+    """A restore that collides with an occupant reports and never unlinks it.
+
+    The first refresh writes the current bytes, so the second refresh's first
+    replace changes no page content. The second replace then fails after a file
+    is planted at the first page's restore name, which is the path this run's
+    staging created and that page's replace consumed. The restore's exclusive
+    create must fail loudly, the planted bytes must survive the cleanup, and
+    every page must keep its bytes.
+    """
+    module = _load_refresh_module()
+    _write_fixture_tree(tmp_path)
+    settled = module.refresh(tmp_path, _fixture_counts(module), _fixture_record(module))
+    assert settled == 0
+    capsys.readouterr()
+    before = _page_snapshot(tmp_path, module)
+    first_page = (tmp_path / module.COUNT_PAGES[0]).resolve()
+    planted = module._temporary_path(first_page, 0)
+    planted_bytes = b"occupant this run does not own\n"
+    real_replace = os.replace
+    replace_calls = []
+
+    def replace_then_plant(source, destination):
+        replace_calls.append(destination)
+        if len(replace_calls) == 2:
+            planted.write_bytes(planted_bytes)
+            raise OSError("injected replace failure")
+        return real_replace(source, destination)
+
+    monkeypatch.setattr(module, "os", _OsProxy(replace=replace_then_plant))
+
+    result = module.refresh(tmp_path, _fixture_counts(module), _fixture_record(module))
+
+    printed = capsys.readouterr().out
+    assert result == 2
+    assert "FAIL: cannot replace" in printed
+    assert "injected replace failure" in printed
+    assert "FAIL: cannot restore" in printed
+    assert "File exists" in printed
+    assert "restored 0 replaced page(s)" in printed
+    assert planted.exists(), "the cleanup must keep an occupant it did not create"
+    assert planted.read_bytes() == planted_bytes
+    assert _page_snapshot(tmp_path, module) == before
+    assert _temporaries(tmp_path) == [planted]
+
+
 @pytest.mark.skipif(os.name != "posix", reason="read-only directory modes are POSIX")
 def test_remove_temporary_reports_a_failure_without_raising(tmp_path, capsys):
     """A leftover the process cannot unlink is reported and exits quiet."""
@@ -1165,30 +1213,27 @@ root = Path(sys.argv[3])
 refresh.COUNT_PAGES = tuple(Path(page) for page in sys.argv[4:])
 real_open = os.open
 real_replace = os.replace
-creates = 0
 replaces = 0
-restore_create = len(refresh.COUNT_PAGES) + 1
+rolled_back = False
 
 
-def kill_at_restore_create(path, flags, *args, **kwargs):
-    global creates
+def kill_in_the_rollback(path, flags, *args, **kwargs):
     descriptor = real_open(path, flags, *args, **kwargs)
-    if flags & os.O_CREAT:
-        creates += 1
-        if creates == restore_create:
-            os.kill(os.getpid(), signal.SIGKILL)
+    if rolled_back and flags & os.O_CREAT:
+        os.kill(os.getpid(), signal.SIGKILL)
     return descriptor
 
 
 def fail_second_replace(source, destination):
-    global replaces
+    global replaces, rolled_back
     replaces += 1
     if replaces == 2:
+        rolled_back = True
         raise OSError("injected replace failure")
     return real_replace(source, destination)
 
 
-refresh.os.open = kill_at_restore_create
+refresh.os.open = kill_in_the_rollback
 refresh.os.replace = fail_second_replace
 raise SystemExit(
     refresh.refresh(root, tests._fixture_counts(refresh), tests._fixture_record(refresh))
@@ -1324,13 +1369,14 @@ def test_a_killed_restore_leaves_a_sweepable_name_and_the_next_run_heals(
 ):
     """A SIGKILL inside a restore leaves the deterministic name a sweep owns.
 
-    The child dies inside the restore's exclusive create, which is the first
-    create after the staging creates, so the first page keeps the bytes already
-    replaced and exactly one restore temporary is left. Its name must be the
-    tool's exact staged shape carrying the child's pid and that page's serial,
-    and the next refresh must reclaim it, because the signal 0 probe finds the
-    writer gone. An anonymous ``mkstemp`` name fails the shape assertion and no
-    later sweep can match it.
+    The child dies on the first exclusive create after the injected replace
+    failure, which is the restore's create, so the first page keeps the bytes
+    already replaced and exactly one restore temporary is left. Its name must be
+    the tool's exact staged shape carrying the child's pid and that page's
+    serial, and the next refresh must reclaim it, because the signal 0 probe
+    finds the writer gone. The child's transcript must carry the replace
+    failure, so the kill is proven to land in the rollback. An anonymous
+    ``mkstemp`` name fails the shape assertion and no later sweep can match it.
     """
     if not hasattr(signal, "SIGKILL"):
         pytest.skip("this platform cannot deliver SIGKILL")
@@ -1343,6 +1389,7 @@ def test_a_killed_restore_leaves_a_sweepable_name_and_the_next_run_heals(
     child = subprocess.Popen(
         [
             sys.executable,
+            "-u",
             str(child_script),
             str(REFRESH_COUNTS),
             str(Path(__file__).resolve()),
@@ -1357,6 +1404,7 @@ def test_a_killed_restore_leaves_a_sweepable_name_and_the_next_run_heals(
     stdout, stderr = child.communicate(timeout=120)
 
     assert child.returncode == -signal.SIGKILL, stdout + stderr
+    assert "FAIL: cannot replace" in stdout, stdout + stderr
     leftovers = _temporaries(tmp_path)
     # The restore temporary and the staged pages after the failed replace are
     # all that a kill can leave; no page was cleaned up by the skipped finally.

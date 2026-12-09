@@ -42,10 +42,13 @@ that safe probe uses an age rule instead: a temporary is stale only when its
 ``st_mtime`` is older than ``STALE_TEMPORARY_GRACE_SECONDS`` (one hour), so a
 live run's seconds-old temporary survives. Three costs follow. A reused pid can
 retain a dead run's temporary until that pid dies, and a pid outside the
-platform's range is treated as alive. On the age rule a killed run's temporary
-waits out the grace period, so the sweep no longer reclaims it immediately. A
-killed ``_restore_bytes`` now leaves the same deterministic name, with the
-creating pid, so the next run sweeps it once that writer is gone. A user file
+platform's range is treated as alive. A leftover whose pid this run reuses is
+kept by the own-pid rule, so the next staging create on that serial fails with
+EEXIST and exits 2 for a manual cleanup. On the age rule a killed run's
+temporary waits out the grace period, so the sweep no longer reclaims it
+immediately. A killed ``_restore_bytes`` now leaves the same deterministic
+name, with the creating pid, so the next run sweeps it once that writer is gone
+on POSIX, while the age rule waits out the grace period for it too. A user file
 that happens to have the exact ``digits-digits.tmp`` name is still swept once
 the rule calls it stale. A resolved page parent must be readable: a directory
 listing failure exits 2 before any staging or replace.
@@ -750,12 +753,15 @@ def _sweep_stale_temporaries(target: Path, real: Path) -> bool:
     The narrowed shape still has limits. A user file whose name happens to have
     the exact ``<ASCII digits>-<ASCII digits>.tmp`` tail is swept once the rule
     calls it stale. A reused pid can retain a dead run's temporary until that
-    pid dies. On the age rule a killed run's temporary waits out the grace
-    period before the sweep can reclaim it, so it is no longer removed
-    immediately. A killed ``_restore_bytes`` leaves the same deterministic
-    name, so a later run's sweep reclaims it once that writer is gone. A
-    resolved page parent must be readable: a directory listing failure exits 2
-    before any staging or replace.
+    pid dies, and a leftover whose pid this run reuses is kept by the own-pid
+    rule, so the next staging create on that serial fails with EEXIST and exits
+    2 for a manual cleanup. On the age rule a killed run's temporary waits out
+    the grace period before the sweep can reclaim it, so it is no longer
+    removed immediately. A killed ``_restore_bytes`` leaves the same
+    deterministic name, so a later run's sweep reclaims it once that writer is
+    gone on POSIX, or after the grace period on the age rule. A resolved page
+    parent must be readable: a directory listing failure exits 2 before any
+    staging or replace.
     """
     pattern = _temporary_pattern(real)
     try:
@@ -785,8 +791,9 @@ def _restore_bytes(real: Path, original: bytes, serial: int) -> None:
 
     The temporary carries the same deterministic name a staged page uses, so a
     kill during the restore leaves a name with this run's pid that a later
-    run's sweep reclaims. The create is exclusive, so an occupied slot is an
-    error rather than a file this call writes through.
+    run's sweep reclaims. The create is exclusive: an occupied slot is an error
+    rather than a file this call writes through, and this call did not create
+    the occupant, so it is never removed here.
     """
     temporary = _temporary_path(real, serial)
     # The create stays outside the try/finally. If it raises we do not own the
@@ -824,7 +831,9 @@ def refresh(root: Path, counts: Counts, record: Record) -> int:
     each resolved page parent first. Each rendered page is registered under a
     deterministic temporary name before its exclusive create, so a kill between
     the create and the cleanup leaves only a name the next run's sweep knows how
-    to remove.
+    to remove. The cleanup unlinks only a path this run still owns: a replace
+    consumes its temporary, and a later restore that finds an occupant at the
+    same name leaves that occupant alone.
     The targets are replaced only once every temporary write has succeeded. A
     failure before that point removes the temporary files and leaves every
     target byte-identical. If a replace fails partway through, the pages already
@@ -889,7 +898,7 @@ def refresh(root: Path, counts: Counts, record: Record) -> int:
     # gets replaced. Resolving first keeps a symlinked page a symlink: the old
     # `write_text` followed the link, while `os.replace` on the link would swap
     # it for a regular file.
-    staged: list[tuple[Path, Path, Path]] = []
+    staged: list[tuple[Path, Path, Path | None]] = []
     try:
         resolved: list[tuple[Path, Path]] = []
         for relative, _ in updated_pages:
@@ -977,6 +986,10 @@ def refresh(root: Path, counts: Counts, record: Record) -> int:
                         restored += 1
                 print(f"restored {restored} replaced page(s)")
                 return 2
+            # The replace consumed the temporary this run created, so this run
+            # no longer owns that path. Releasing the claim here keeps the
+            # cleanup from unlinking an occupant a later restore did not make.
+            staged[index] = (target, real, None)
             replaced.append((index, real, originals[index]))
             # A rename is durable only once the parent directory is fsynced.
             _fsync_directory(real.parent)
@@ -988,7 +1001,8 @@ def refresh(root: Path, counts: Counts, record: Record) -> int:
         return 0
     finally:
         for _, _, temporary in staged:
-            _remove_temporary(temporary)
+            if temporary is not None:
+                _remove_temporary(temporary)
 
 
 def main(argv: list[str] | None = None) -> int:
