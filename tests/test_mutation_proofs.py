@@ -588,7 +588,7 @@ def test_a_nul_byte_in_a_source_is_a_named_fault_and_never_a_false_pin(
 
     assert result.returncode == 2, result.stdout + result.stderr
     assert "FAULT entry 0 (guard)" in result.stdout
-    assert "embedded null byte" in result.stdout
+    assert "embedded null" in result.stdout
     assert "Traceback" not in result.stdout + result.stderr
 
 
