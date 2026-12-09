@@ -28,15 +28,29 @@ cleanup through ``_mutate`` so the mutation site's record and active state are
 pinned, not just the bare writer's.
 
 Activation. The fixed contract is not in every tree this suite runs on. A
-module-level, behavioural probe asks whether the writer opens its stage through
-its own descriptor, and only a writer that does so runs these nodes. The probe
-deliberately does not gate on the refusal succeeding: gating there would turn a
-weakened create, such as a dropped ``O_EXCL``, into a skip instead of the
-failure these nodes exist to produce. The probe drives only ``_write_atomic``,
-the writer under test, so renaming a harness helper cannot switch these
-expectations. It creates and removes a private directory in the user's runtime
-directory, or ``/dev/shm`` where that is absent, so it never touches the
-checkout, the system temp or the harness's recovery record.
+module-level, behavioural probe drives only ``_write_atomic``, the writer under
+test, and classifies its shape into exactly three outcomes:
+
+* ``descriptor``: the writer asks the OS to open a stage sibling through
+  ``module.os.open``, so every node runs. The probe deliberately does not gate
+  on the refusal succeeding: gating there would turn a weakened create, such as
+  a dropped ``O_EXCL``, into a skip instead of the failure these nodes exist to
+  produce.
+* ``direct write``: the writer fills the stage by writing through its path, so
+  a symlink planted at that path is followed and the outside file receives the
+  bytes. That is the known pre-fix shape, and the module skips with a reason
+  that names the unfixed direct write.
+* ``unrecognised``: neither signal appears, such as an exclusive create through
+  ``Path.open`` with ``xb`` or a writer that raises before it opens anything.
+  The module raises at import with a message saying the writer shape is
+  unrecognised and the matrix cannot verify it, so a refactor cannot silently
+  disarm these nodes.
+
+Renaming a harness helper cannot switch an expectation, because the probe reads
+behaviour, not names, and it never branches per node. It creates and removes a
+private directory in the user's runtime directory, or ``/dev/shm`` where that is
+absent, so it never touches the checkout, the system temp or the harness's
+recovery record.
 
 The descriptor check compares the numbers open in this process. A leak that
 reused a number another open already held would be invisible to it, so a clean
@@ -154,55 +168,97 @@ def _probe_root() -> Path:
     )
 
 
-def _stages_through_a_descriptor() -> bool:
-    """Return True when the writer opens its stage through ``os.open``.
+WRITER_SHAPE_DESCRIPTOR = "descriptor"
+WRITER_SHAPE_DIRECT = "direct-write"
+WRITER_SHAPE_UNRECOGNISED = "unrecognised"
 
-    The probe plants a name where the writer's stage will land, by planting
-    inside the writer's own open call, and records whether the writer asked the
-    OS to open that stage path at all. It never asks whether the open was
-    refused, because a weakened create must reach the nodes and fail there.
+
+def _probe_writer_shape() -> str:
+    """Classify the writer by behaviour, never by a helper's name.
+
+    The probe drives ``_write_atomic`` against a private target and watches two
+    signals. A sibling opened through ``module.os.open`` with ``O_CREAT`` is the
+    descriptor shape. A stage written through its path is caught by patching
+    ``Path.write_bytes``, which plants a symlink to an outside file at the exact
+    path the writer is about to write, so the known pre-fix shape follows the
+    link and the outside file receives the bytes. Neither signal means the shape
+    is unrecognised. The refusal itself is never a condition: a weakened create
+    must reach the nodes and fail there, not turn into a skip.
     """
     module = _load_harness()
     workspace = _probe_root()
     try:
         target = workspace / "probe.txt"
+        victim = workspace / "outside.txt"
         target.write_bytes(b"probe original\n")
+        victim.write_bytes(b"probe outside\n")
         real_os = module.os
+        real_write_bytes = Path.write_bytes
         opened: list[Path] = []
+        planted: list[Path] = []
 
-        class _PlantingOS:
-            """The harness's ``os``, with an ``open`` that plants the stage."""
+        class _WatchingOS:
+            """The harness's ``os``, recording a created sibling open."""
 
             def __getattr__(self, name: str):
                 return getattr(real_os, name)
 
             def open(self, path, flags, mode=0o777):
-                stage = Path(path)
-                if _matches_stage(module, target, stage):
-                    stage.write_bytes(b"planted\n")
-                    opened.append(stage)
+                candidate = Path(path)
+                if (
+                    flags & os.O_CREAT
+                    and candidate != target
+                    and candidate.parent == target.parent
+                ):
+                    opened.append(candidate)
                 return real_os.open(path, flags, mode)
 
-        module.os = _PlantingOS()
+        def planting_write_bytes(self, data, *args, **kwargs):
+            stage = Path(self)
+            if stage != target and stage.parent == target.parent:
+                if stage.exists() or stage.is_symlink():
+                    stage.unlink()
+                os.symlink(victim, stage)
+                planted.append(stage)
+            return real_write_bytes(self, data, *args, **kwargs)
+
+        module.os = _WatchingOS()
+        Path.write_bytes = planting_write_bytes
         try:
             module._write_atomic(target, b"probe mutated\n")
-        except Exception:  # noqa: BLE001 - a refusal is allowed here
+        except Exception:  # noqa: BLE001 - either shape may refuse here
             pass
         finally:
+            Path.write_bytes = real_write_bytes
             module.os = real_os
-        return len(opened) == 1
+
+        if opened:
+            return WRITER_SHAPE_DESCRIPTOR
+        if planted and victim.read_bytes() == b"probe mutated\n":
+            return WRITER_SHAPE_DIRECT
+        return WRITER_SHAPE_UNRECOGNISED
     finally:
         shutil.rmtree(workspace, ignore_errors=True)
 
 
-DESCRIPTOR_STAGE_CREATE = (
-    os.name == "posix" and FD_TABLE.is_dir() and _stages_through_a_descriptor()
-)
+_POSIX_ENVIRONMENT = os.name == "posix" and FD_TABLE.is_dir()
+if _POSIX_ENVIRONMENT:
+    WRITER_SHAPE = _probe_writer_shape()
+    if WRITER_SHAPE == WRITER_SHAPE_UNRECOGNISED:
+        raise RuntimeError(
+            "the durability writer shape is unrecognised and the matrix cannot "
+            "verify it: the probe saw no descriptor stage create and no followed "
+            "direct write, so a refactor must not disarm this module silently"
+        )
+else:
+    WRITER_SHAPE = None
+
 pytestmark = pytest.mark.skipif(
-    os.name == "posix" and FD_TABLE.is_dir() and not DESCRIPTOR_STAGE_CREATE,
+    _POSIX_ENVIRONMENT and WRITER_SHAPE == WRITER_SHAPE_DIRECT,
     reason=(
-        "the staged writer does not open its stage through a descriptor, so the "
-        "exclusive stage create this matrix pins is absent"
+        "the writer still fills its stage by writing through the stage path, the "
+        "unfixed direct write, so the exclusive stage create this matrix pins is "
+        "absent"
     ),
 )
 
@@ -561,6 +617,59 @@ def test_one_failure_at_a_staged_write_call_leaves_a_clean_tree(
         assert not leftover[0].exists()
         assert _siblings(module, target) == []
 
+    assert module._ACTIVE_PATH is None
+    assert module._ACTIVE_ORIGINAL is None
+    assert module._ACTIVE_RECORD is None
+
+
+@POSIX_ONLY
+@FD_PROBE
+def test_a_short_stage_fill_is_written_to_the_last_byte(tmp_path, monkeypatch):
+    """A short write in the stage fill is retried until no byte is left.
+
+    The fill loop is what keeps a partial ``os.write`` from truncating the
+    staged bytes. The first write returns a real short count and the later ones
+    run normally, so the node requires the loop to call again with the
+    remainder, the stage name to hold the whole payload before the rename, the
+    renamed target to hold it afterwards, and the call to return normally. A
+    fill that issues one write leaves both the stage and the target truncated,
+    and the target assertion below is the one that fails.
+    """
+    module = _load_harness()
+    scratch, target = _prepare_write(module, monkeypatch, tmp_path)
+    before_fds = _open_fds()
+    real_write = module.os.write
+    real_replace = module.os.replace
+    written: list[bytes] = []
+    staged: dict[str, bytes] = {}
+
+    def short_first_write(descriptor, data):
+        if not _is_stage_fd(module, target, descriptor):
+            return real_write(descriptor, data)
+        chunk = data[: len(data) // 2] if not written else data
+        count = real_write(descriptor, chunk)
+        written.append(chunk[:count])
+        return count
+
+    def capture_stage(source, destination):
+        if _matches_stage(module, target, source):
+            staged["bytes"] = Path(source).read_bytes()
+        return real_replace(source, destination)
+
+    monkeypatch.setattr(module.os, "write", short_first_write)
+    monkeypatch.setattr(module.os, "replace", capture_stage)
+
+    module._write_atomic(target, MUTATED)
+
+    assert target.read_bytes() == MUTATED
+    assert staged.get("bytes") == MUTATED
+    assert len(written) >= 2
+    assert written[0] == MUTATED[: len(MUTATED) // 2]
+    assert b"".join(written) == MUTATED
+    assert _siblings(module, target) == []
+    assert _open_fds() - before_fds == set()
+    assert not module._record_path().exists()
+    assert list(scratch.iterdir()) == []
     assert module._ACTIVE_PATH is None
     assert module._ACTIVE_ORIGINAL is None
     assert module._ACTIVE_RECORD is None
