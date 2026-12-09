@@ -623,3 +623,54 @@ jobs:
           python -m pip install ".[dev]"
       - name: Run durability mutations
         run: python scripts/check_durability_mutations.py
+
+  # Advisory check that runs the public text checker over a pull request title
+  # and body, so the checker has a caller instead of relying on someone
+  # remembering to run it.
+  #
+  # This job is not in the recorded required checks, and a repository change
+  # cannot add it. `main` is protected by the `main-pr-ci-guardrails` ruleset,
+  # so the owner must add "public text (advisory)" to that ruleset's required
+  # status checks by hand; until then a failing check is visible but does not
+  # block a merge. This workflow does not claim the job is required.
+  #
+  # It runs on `pull_request` only. A push to `main` carries no pull request
+  # payload, so there is no title or body to read; the guard below skips the
+  # job on every other event rather than reading a missing field.
+  public-text-advisory:
+    name: public text (advisory)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      # The title and body arrive through the environment and are written by a
+      # program that reads `os.environ`, never through a shell interpolation of
+      # the body. A body containing quotes, backticks or a dollar sign is
+      # therefore data, not part of the command that runs.
+      - name: Write the pull request title and body to files
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import os
+          for name, path in (("PR_TITLE", "pr-title.txt"), ("PR_BODY", "pr-body.txt")):
+              with open(path, "w", encoding="utf-8", newline="\n") as handle:
+                  handle.write(os.environ.get(name) or "")
+          PY
+      # No name list is passed, so only the objective rules run: an em dash, an
+      # HTML comment and a co-author trailer. A flagged line exits 2 and fails
+      # the job.
+      - name: Check the title and body for objective hazards
+        shell: bash
+        run: python scripts/check_public_text.py pr-title.txt pr-body.txt
