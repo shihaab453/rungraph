@@ -1,33 +1,25 @@
 #!/usr/bin/env python3
-"""Reject public text that carries review-process vocabulary or private names.
+"""Check public text for objective hazards.
 
-A pull request body and a squash message are public. They describe what the
-change does, not how it was decided, so the words used to run a review belong in
-the private operating record instead. This checker reads one or more text files,
-line by line, and exits nonzero naming every line that breaks that rule.
+The checker reads one or more text files and flags two things: the em dash
+character anywhere in a line, and a ``co-authored-by`` token anywhere in a
+line, including after a bullet, a quote marker, a note marker or other text.
 
-Three kinds of line are reported:
+A private name list can be supplied with ``--tokens PATH``: one name per line,
+with blank lines and lines starting with ``#`` skipped. A name matches
+case-insensitively as whole words, with hyphens and whitespace acting as word
+separators, and across a hard wrap inside a paragraph. The list is optional,
+and the checker ships no name or word list of its own.
 
-* process vocabulary, matched as whole words and case-insensitively: the
-  phrases and words in ``PROCESS_TERMS``. A term inside a longer hyphenated or
-  underscored word is not a standalone use, so ``delegation-free`` and a word
-  like ``gateway`` pass. Two-word terms accept any whitespace between the words.
-* the em dash character, written here as an escape so this source stays ASCII.
-* a ``Co-authored-by`` trailer, at the start of a line.
+Text is scanned as written. A URL is not treated differently from any other
+text, so a match inside one is reported like any other match.
 
-A private name list is supplied at run time with ``--tokens PATH``: one name per
-line, case-insensitive, matched with the same whole-word rule. Blank lines and
-lines starting with ``#`` are skipped. The checker works without the file, so it
-can run in a clean checkout, and nothing in this source names a person, a model
-or a tool.
+The exit status is 0 when every file is clean, 2 when any line is flagged,
+printed as ``path:line: reason``, and 1 for a usage error. Every input problem,
+including a missing, unreadable, directory or non-UTF-8 file, is reported on
+standard error without a traceback.
 
-A URL is never scanned. A scheme URL, a ``www.`` host and a bare host with an
-optional path are blanked out of the line before the word checks, so a link
-that happens to hold a term does not flag.
-
-The exit status is 0 when every file is clean, 2 when at least one line is
-flagged after the findings are printed as ``path:line: reason``, and 1 for a
-usage error such as a missing argument or an unreadable file.
+The checker is advisory until a workflow invokes it.
 
 Usage::
 
@@ -44,40 +36,14 @@ from pathlib import Path
 
 EM_DASH = "\u2014"
 
-# Process vocabulary, matched as whole words. Two-word terms are listed before
-# any single word they contain, so the report names the phrase that was used.
-PROCESS_TERMS = (
-    "review round",
-    "round of review",
-    "task id",
-    "panel",
-    "seat",
-    "delegate",
-    "delegation",
-    "reviewer",
-    "interrogation",
-    "model",
-    "agent",
-    "assistant",
-    "bot",
-    "foreman",
-)
+# A co-author trailer, wherever it appears in a line. Any list, quote or note
+# marker before it is ordinary text, so the token itself is the whole rule.
+TRAILER = re.compile(r"(?i)(?<!\w)co-authored-by(?!\w)")
 
-# A scheme URL, a `www.` host, or a bare host with an optional path. The match
-# is blanked before the word checks so a URL never flags.
-URL = re.compile(
-    r"(?i)\b(?:(?:https?|ftp)://|www\.)[^\s<>\"'`]*"
-    r"|\b(?:[a-z0-9-]+\.)+[a-z]{2,}(?:/[^\s<>\"'`]*)?",
-)
-
-# The trailer GitHub adds for a second author, at the start of its own line.
-TRAILER = re.compile(r"(?i)^\s*co-authored-by\s*:")
-
-# A whole word: neither neighbour is a letter, digit, underscore or hyphen.
-# Treating the hyphen as part of the word is what leaves `delegation-free` and
-# other compounds alone.
-LEFT_EDGE = r"(?<![\w-])"
-RIGHT_EDGE = r"(?![\w-])"
+# Whole words: neither neighbour is a letter, digit or underscore. A hyphen is
+# a separator, so a hyphenated name is read as its words.
+LEFT_EDGE = r"(?<!\w)"
+RIGHT_EDGE = r"(?!\w)"
 
 
 class UsageError(Exception):
@@ -85,55 +51,100 @@ class UsageError(Exception):
 
 
 class _Parser(argparse.ArgumentParser):
-    """Map argparse's error exit status 2 to this tool's usage status 1."""
+    """Map argparse's error exit status 2 to this checker's usage status 1."""
 
     def error(self, message: str) -> None:
         raise UsageError(message)
 
 
-def _pattern(text: str) -> re.Pattern[str]:
-    """Compile one name or phrase as a whole-word match, any case, any gaps."""
-    words = [re.escape(word) for word in text.split()]
-    joined = r"\s+".join(words)
+def _name_pattern(name: str) -> re.Pattern[str] | None:
+    """Compile one name as whole words, any case, hyphens or gaps between."""
+    parts = [
+        re.escape(part) for part in re.split(r"[\s\-]+", name.strip()) if part
+    ]
+    if not parts:
+        return None
+    joined = r"[\s\-]+".join(parts)
     return re.compile(LEFT_EDGE + joined + RIGHT_EDGE, re.IGNORECASE)
 
 
-PROCESS_PATTERNS = tuple((term, _pattern(term)) for term in PROCESS_TERMS)
-
-
-def _load_tokens(path: Path) -> tuple[tuple[str, re.Pattern[str]], ...]:
+def _load_names(path: Path) -> tuple[tuple[str, re.Pattern[str]], ...]:
     """Read the private name list, one name per line, skipping blanks and notes."""
-    tokens = []
-    for raw in path.read_text(encoding="utf-8").splitlines():
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise UsageError(f"cannot read {path}: {exc}") from exc
+    names = []
+    for raw in text.splitlines():
         name = raw.strip()
         if not name or name.startswith("#"):
             continue
-        tokens.append((name, _pattern(name)))
-    return tuple(tokens)
+        pattern = _name_pattern(name)
+        if pattern is not None:
+            names.append((name, pattern))
+    return tuple(names)
 
 
-def _reasons(
-    line: str, tokens: tuple[tuple[str, re.Pattern[str]], ...]
-) -> list[str]:
-    """Return every reason this line is flagged, in a stable order."""
-    reasons = []
-    visible = URL.sub(" ", line)
-    vocabulary = [
-        term for term, pattern in PROCESS_PATTERNS if pattern.search(visible)
-    ]
-    if vocabulary:
-        reasons.append("process vocabulary: " + ", ".join(vocabulary))
-    names = [name for name, pattern in tokens if pattern.search(visible)]
-    if names:
-        reasons.append("blocked name: " + ", ".join(names))
-    if EM_DASH in visible:
-        reasons.append("em dash")
-    if TRAILER.match(line):
-        reasons.append("co-authored-by trailer")
-    return reasons
+def _paragraphs(lines: list[str]) -> list[list[tuple[int, str]]]:
+    """Group consecutive non-blank lines, keeping each line's number."""
+    groups: list[list[tuple[int, str]]] = []
+    current: list[tuple[int, str]] = []
+    for number, line in enumerate(lines, 1):
+        if line.strip():
+            current.append((number, line))
+        elif current:
+            groups.append(current)
+            current = []
+    if current:
+        groups.append(current)
+    return groups
+
+
+def _add(flagged: dict[int, list[str]], number: int, reason: str) -> None:
+    """Record a reason once for a line."""
+    reasons = flagged.setdefault(number, [])
+    if reason not in reasons:
+        reasons.append(reason)
+
+
+def _name_findings(
+    lines: list[str], names: tuple[tuple[str, re.Pattern[str]], ...]
+) -> dict[int, list[str]]:
+    """Match each name across every paragraph and name the starting line."""
+    flagged: dict[int, list[str]] = {}
+    for group in _paragraphs(lines):
+        joined = " ".join(line for _, line in group)
+        starts = []
+        offset = 0
+        for number, line in group:
+            starts.append((offset, number))
+            offset += len(line) + 1
+        for name, pattern in names:
+            for match in pattern.finditer(joined):
+                number = starts[0][1]
+                for start, candidate in starts:
+                    if start <= match.start():
+                        number = candidate
+                _add(flagged, number, f"blocked name: {name}")
+    return flagged
+
+
+def _scan(
+    text: str, names: tuple[tuple[str, re.Pattern[str]], ...]
+) -> dict[int, list[str]]:
+    """Return every flagged line with its reasons, in a stable order."""
+    lines = text.splitlines()
+    flagged = _name_findings(lines, names)
+    for number, line in enumerate(lines, 1):
+        if EM_DASH in line:
+            _add(flagged, number, "em dash")
+        if TRAILER.search(line):
+            _add(flagged, number, "co-author trailer")
+    return flagged
 
 
 def _read(path: Path) -> str:
+    """Read one text file, turning every read failure into a usage error."""
     try:
         return path.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as exc:
@@ -143,22 +154,22 @@ def _read(path: Path) -> str:
 def main(argv: list[str] | None = None) -> int:
     parser = _Parser(
         description=(
-            "Flag process vocabulary, private names, em dashes and "
-            "Co-authored-by trailers in public text."
+            "Flag em dashes, co-author trailers and optional private names "
+            "in text files."
         )
     )
     parser.add_argument(
         "--tokens",
         type=Path,
         metavar="PATH",
-        help="private name list, one name per line, matched case-insensitively",
+        help="optional private name list, one name per line",
     )
     parser.add_argument(
         "paths", nargs="+", type=Path, metavar="PATH", help="text file to check"
     )
     try:
         args = parser.parse_args(argv)
-        tokens = _load_tokens(args.tokens) if args.tokens is not None else ()
+        names = _load_names(args.tokens) if args.tokens is not None else ()
         texts = [(path, _read(path)) for path in args.paths]
     except UsageError as exc:
         parser.print_usage(sys.stderr)
@@ -166,11 +177,10 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     flagged = 0
     for path, text in texts:
-        for number, line in enumerate(text.splitlines(), 1):
-            reasons = _reasons(line, tokens)
-            if reasons:
-                print(f"{path}:{number}: {'; '.join(reasons)}")
-                flagged += 1
+        findings = _scan(text, names)
+        for number in sorted(findings):
+            print(f"{path}:{number}: {'; '.join(findings[number])}")
+            flagged += 1
     return 2 if flagged else 0
 
 
