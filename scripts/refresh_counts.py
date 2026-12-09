@@ -27,9 +27,17 @@ pytest JUnit XML report (``--record``) and the check enforces
 
 A report is refused unless it is green, uses pytest's flat report shape and
 adds up. A record is refused from a checkout whose tracked files are changed
-outside the generated count pages, or whose untracked files a run would collect
-or read. Root ``AGENTS.md`` and the report path are the two allowed untracked
-files. Because the guard sees an uncommitted tree, the order is commit, run,
+outside the generated count pages, or whose untracked files would change what
+the suite collects. The untracked rule is exact: any ``pytest.ini``,
+``tox.ini`` or ``setup.cfg`` at any level, any ``conftest.py``, any collectable
+test file (``test_*.py`` or ``*_test.py``) anywhere, and anything under a
+``tests/`` directory. The rule is conservative: an unrelated untracked file
+under ``tests/``, such as a fixture data file that pytest would not collect, is
+still refused, because such a file can change what a fixture reads or what the
+run depends on. The report path is excluded from the untracked check. A root
+that is not a Git checkout, or a host without ``git``, cannot run this guard;
+that is reported as a named note on standard error instead of failing in
+silence. Because the guard sees an uncommitted tree, the order is commit, run,
 record, amend: commit the guards and tests, run the suite on that clean tree,
 record the report, then amend the record into the same commit. The amend
 changes the commit and the page bytes, and the recorded counts still describe
@@ -366,38 +374,57 @@ def collect_counts(root: Path) -> Counts:
     )
 
 
+def _suite_count(suite: ElementTree.Element, attribute: str, path: Path) -> int:
+    """Read one testsuite count, refusing a non-integer or negative value."""
+    raw = suite.get(attribute, "0")
+    try:
+        value = int(raw)
+    except ValueError:
+        raise CountError(
+            f"the JUnit report {path} has a non-integer {attribute} {raw!r} on a "
+            f"testsuite; tests, failures, errors, skipped and the derived "
+            f"subtests total must each be a non-negative integer"
+        ) from None
+    if value < 0:
+        raise CountError(
+            f"the JUnit report {path} has a negative {attribute} {value} on a "
+            f"testsuite; tests, failures, errors, skipped and the derived "
+            f"subtests total must each be a non-negative integer"
+        )
+    return value
+
+
 def record_from_junit(path: Path) -> Record:
     """Read passed, skipped and subtests from a green pytest JUnit XML report.
 
     pytest writes one ``testcase`` element per test; ``pytest-subtests`` counts
     each subtest in the suite's ``tests`` attribute but writes no element, so
     ``tests - testcases`` is the subtest total. Only the flat report pytest
-    writes is read: a testsuite inside a testsuite is refused rather than summed
-    twice, and a report carrying any failure or error is refused before its
-    counts are used.
+    writes is read: any testsuite inside another testsuite, however deeply it
+    sits, is refused rather than summed twice, and a report carrying any failure
+    or error is refused before its counts are used. Every declared count is
+    checked as a non-negative integer before the arithmetic, so a malformed
+    report cannot write a page or raise a traceback.
     """
     try:
         root = ElementTree.parse(path).getroot()
     except (OSError, ElementTree.ParseError) as error:
         raise CountError(f"cannot read JUnit report {path}: {error}") from error
-    suites = (
-        [root]
-        if root.tag == "testsuite"
-        else [element for element in root.iter("testsuite")]
-    )
+    suites = list(root.iter("testsuite"))
     for suite in suites:
-        if suite.find("testsuite") is not None:
+        if suite.find(".//testsuite") is not None:
             raise CountError(
                 f"the JUnit report {path} nests a testsuite inside a testsuite; "
                 f"this tool reads pytest's flat report shape only"
             )
-    tests = failures = errors = skipped = cases = 0
-    failure_elements = error_elements = 0
+    tests = failures = errors = skipped = 0
     for suite in suites:
-        tests += int(suite.get("tests", "0"))
-        failures += int(suite.get("failures", "0"))
-        errors += int(suite.get("errors", "0"))
-        skipped += int(suite.get("skipped", "0"))
+        tests += _suite_count(suite, "tests", path)
+        failures += _suite_count(suite, "failures", path)
+        errors += _suite_count(suite, "errors", path)
+        skipped += _suite_count(suite, "skipped", path)
+    failure_elements = error_elements = cases = 0
+    for suite in suites:
         for case in suite.findall("testcase"):
             cases += 1
             if case.find("failure") is not None:
@@ -415,26 +442,46 @@ def record_from_junit(path: Path) -> Record:
         raise CountError(f"the JUnit report {path} has no test cases")
     subtests = tests - cases
     passed = cases - skipped
-    if subtests < 0 or passed < 0:
+    problems: list[str] = []
+    if subtests < 0:
+        problems.append(
+            f"it declares {tests} tests but carries {cases} testcase elements, "
+            f"so the subtest total would be {subtests} and subtests fall outside "
+            f"its testcases"
+        )
+    if passed < 0:
+        problems.append(
+            f"it declares {skipped} skipped but carries only {cases} testcase "
+            f"elements, so the passed total would be {passed}"
+        )
+    if problems:
         raise CountError(
-            f"the JUnit report {path} does not add up: {tests} declared tests, "
-            f"{cases} testcase elements and {skipped} skipped give {passed} "
-            f"passed and {subtests} subtests; a report whose subtests fall "
-            f"outside its testcases cannot be recorded"
+            f"the JUnit report {path} does not add up: "
+            + "; ".join(problems)
+            + "; a report with a negative passed or subtest total cannot be recorded"
         )
     return Record(passed=passed, skipped=skipped, subtests=subtests)
 
 
 def _collectable(relative: str) -> bool:
-    """True when pytest discovery, or a fixture, could read this path."""
+    """True when pytest discovery or a fixture could read this path.
+
+    The rule is exact: any ``pytest.ini``, ``tox.ini`` or ``setup.cfg`` at any
+    level, any ``conftest.py``, any collectable test file (``test_*.py`` or
+    ``*_test.py``) anywhere, and anything under a ``tests/`` directory. Byte
+    caches are never read by discovery. The rule is deliberately conservative:
+    an unrelated untracked file under ``tests/`` is refused even when pytest
+    would not collect it, because a fixture there can still change the run.
+    """
     parts = relative.split("/")
-    if relative == "AGENTS.md" or "__pycache__" in parts:
+    if "__pycache__" in parts:
         return False
     if "tests" in parts[:-1]:
         return True
     name = parts[-1]
     return (
-        name == "conftest.py"
+        name in {"pytest.ini", "tox.ini", "setup.cfg"}
+        or name == "conftest.py"
         or (name.startswith("test_") and name.endswith(".py"))
         or name.endswith("_test.py")
     )
@@ -457,17 +504,70 @@ def _repository_top(root: Path) -> Path | None:
     ).resolve()
 
 
-def _status_problems(root: Path, report: Path) -> tuple[list[str], list[str]]:
+def _status_paths(
+    stdout: bytes, excluded: set[str]
+) -> tuple[list[str], list[str]]:
+    """Split one ``git status --porcelain=v1 -z`` stream into dirty and untracked.
+
+    A rename or copy carries its destination first and its source as the next
+    field, so the source is consumed exactly once. A copy leaves the source
+    untouched, so only its destination is a change. A rename removes the
+    source, so both sides are changes: refusing only the destination would let
+    a rename into an excluded path hide a tracked deletion.
+    """
+    fields = stdout.split(b"\0")
+    dirty: list[str] = []
+    untracked: list[str] = []
+    index = 0
+    while index < len(fields):
+        field = fields[index]
+        index += 1
+        if not field:
+            continue
+        code = field[:2].decode("ascii", "replace")
+        relative = field[3:].decode("utf-8", "surrogateescape")
+        source = None
+        if code[:1] in {"R", "C"}:
+            if index < len(fields):
+                source = fields[index].decode("utf-8", "surrogateescape")
+                index += 1
+        paths = [(relative, code == "??")]
+        if source is not None and code[:1] == "R":
+            paths.append((source, False))
+        for path, is_untracked in paths:
+            if path in excluded:
+                continue
+            if is_untracked:
+                if _collectable(path):
+                    untracked.append(path)
+            else:
+                dirty.append(path)
+    return dirty, untracked
+
+
+def _status_problems(
+    root: Path, report: Path, given_report: Path | None = None
+) -> tuple[list[str], list[str]]:
     """Parse ``git status --porcelain=v1 -z --untracked-files=all``.
 
-    The output is NUL separated, so a path with a newline stays one field. A
-    rename or copy carries its source as the next field; the source is the same
-    change and is not reported twice. ``--untracked-files=all`` lists the files
-    inside an untracked directory instead of hiding them behind the directory.
-    The generated count pages and the report path are excluded.
+    The output is NUL separated, so a path with a newline stays one field; see
+    ``_status_paths`` for the rename and copy rule. The generated count pages
+    and the report path are excluded, and a file is judged by the collection
+    rule in ``_collectable``. ``--untracked-files=all`` lists the files inside
+    an untracked directory instead of hiding them behind the directory, so a
+    new directory holding a test file cannot collapse to one accepted entry.
+
+    A root outside Git, or a host without ``git``, cannot run the guard; that
+    is a named note on standard error, not a silent pass.
     """
     top = _repository_top(root)
     if top is None:
+        print(
+            "note: cannot run the record-time tree guard: "
+            f"{root} is not a git checkout or git is unavailable; untracked and "
+            "dirty files are not checked",
+            file=sys.stderr,
+        )
         return [], []
     completed = subprocess.run(
         [
@@ -493,40 +593,28 @@ def _status_problems(root: Path, report: Path) -> tuple[list[str], list[str]]:
             excluded.add((root / relative).relative_to(top).as_posix())
         except ValueError:
             pass
-    try:
-        excluded.add(report.relative_to(top).as_posix())
-    except ValueError:
-        pass
-    fields = completed.stdout.split(b"\0")
-    dirty: list[str] = []
-    untracked: list[str] = []
-    index = 0
-    while index < len(fields):
-        field = fields[index]
-        index += 1
-        if not field:
-            continue
-        code = field[:2].decode("ascii", "replace")
-        relative = field[3:].decode("utf-8", "surrogateescape")
-        if code[:1] in {"R", "C"}:
-            index += 1
-        if relative in excluded:
-            continue
-        if code == "??":
-            if _collectable(relative):
-                untracked.append(relative)
-        else:
-            dirty.append(relative)
-    return dirty, untracked
+    reports = [report]
+    if given_report is not None:
+        # Resolve the parent only, so a symlinked report keeps the name the
+        # checkout sees and is still recognised as the report it was given.
+        reports.append(given_report.parent.resolve() / given_report.name)
+    for candidate in reports:
+        try:
+            excluded.add(candidate.relative_to(top).as_posix())
+        except ValueError:
+            pass
+    return _status_paths(completed.stdout, excluded)
 
 
-def _refuse_unusable_tree(root: Path, report: Path) -> None:
+def _refuse_unusable_tree(
+    root: Path, report: Path, given_report: Path | None = None
+) -> None:
     """Refuse a record from a tree whose run would not be the recorded one."""
-    dirty, untracked = _status_problems(root, report)
+    dirty, untracked = _status_problems(root, report, given_report)
     if untracked:
         raise CountError(
-            "the working tree has untracked file(s) that a run would collect or "
-            "read: "
+            "the working tree has untracked file(s) that would change what the "
+            "suite collects: "
             + ", ".join(untracked)
             + "; commit them or add them to .gitignore before recording"
         )
@@ -1163,7 +1251,7 @@ def main(argv: list[str] | None = None) -> int:
         report = None
         if arguments.record is not None:
             report = arguments.record.resolve()
-            _refuse_unusable_tree(root, report)
+            _refuse_unusable_tree(root, report, arguments.record)
             record = record_from_junit(report)
         else:
             try:

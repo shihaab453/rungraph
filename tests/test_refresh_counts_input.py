@@ -1,10 +1,13 @@
 """Record-time input validation for ``scripts/refresh_counts.py``.
 
 Each node names one refusal or one allowed case: a red report, a nested
-testsuite, a report whose arithmetic does not hold, a dirty tree, an untracked
-file a run would collect, the two allowed untracked paths, and a green record
-on a clean tree. The tree rule runs in the CLI entry point, so every node drives
-the tool as a child process and checks that no page byte changed on a refusal.
+testsuite (direct or behind a wrapper), a malformed or negative count, a report
+with no test cases, an uncounted failure or error element, a dirty tree, a
+rename into the excluded report path, untracked files inside and outside a new
+directory, every collection config file, a root pytest.ini, the two allowed
+paths and a green record on a clean tree. The tree rule runs in the CLI entry
+point, so every node drives the tool as a child process and checks that no page
+byte changed on a refusal.
 """
 
 from __future__ import annotations
@@ -14,6 +17,8 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+
+import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 REFRESH_COUNTS = ROOT / "scripts" / "refresh_counts.py"
@@ -51,11 +56,63 @@ NESTED_REPORT = """\
 </testsuites>
 """
 
+WRAPPED_NESTED_REPORT = """\
+<?xml version="1.0" encoding="utf-8"?>
+<testsuites>
+  <testsuite name="pytest" tests="1" failures="0" errors="0" skipped="0">
+    <testcase classname="outer" name="a"/>
+    <wrapper>
+      <testsuite name="inner" tests="1" failures="0" errors="0" skipped="0">
+        <testcase classname="inner" name="b"/>
+      </testsuite>
+    </wrapper>
+  </testsuite>
+</testsuites>
+"""
+
 SUBTEST_OUTSIDE_REPORT = """\
 <?xml version="1.0" encoding="utf-8"?>
 <testsuites>
   <testsuite name="pytest" tests="0" failures="0" errors="0" skipped="0">
     <testcase classname="tests.test_scale_memory" name="test_one_plain"/>
+  </testsuite>
+</testsuites>
+"""
+
+SKIPPED_OUTSIDE_REPORT = """\
+<?xml version="1.0" encoding="utf-8"?>
+<testsuites>
+  <testsuite name="pytest" tests="1" failures="0" errors="0" skipped="2">
+    <testcase classname="tests.test_scale_memory" name="test_one_plain"/>
+  </testsuite>
+</testsuites>
+"""
+
+EMPTY_SUITE_REPORT = """\
+<?xml version="1.0" encoding="utf-8"?>
+<testsuites>
+  <testsuite name="pytest" tests="0" failures="0" errors="0" skipped="0"/>
+</testsuites>
+"""
+
+ELEMENT_FAILURE_REPORT = """\
+<?xml version="1.0" encoding="utf-8"?>
+<testsuites>
+  <testsuite name="pytest" tests="1" failures="0" errors="0" skipped="0">
+    <testcase classname="tests.test_scale_memory" name="test_one_plain">
+      <failure message="uncounted"/>
+    </testcase>
+  </testsuite>
+</testsuites>
+"""
+
+ELEMENT_ERROR_REPORT = """\
+<?xml version="1.0" encoding="utf-8"?>
+<testsuites>
+  <testsuite name="pytest" tests="1" failures="0" errors="0" skipped="0">
+    <testcase classname="tests.test_scale_memory" name="test_one_plain">
+      <error message="uncounted"/>
+    </testcase>
   </testsuite>
 </testsuites>
 """
@@ -113,10 +170,7 @@ def _write_fixture_tree(root: Path) -> None:
     _load("docs_contract_input", DOCS_CONTRACT)._write_fixture_tree(root)
 
 
-def _write_checkout(root: Path) -> None:
-    """A fixture tree committed as one checkout, with no inherited hooks."""
-    _write_fixture_tree(root)
-    _git(root, "init", "-q")
+def _commit(root: Path, message: str = "fixture") -> None:
     _git(root, "add", "-A")
     committed = _git(
         root,
@@ -128,9 +182,16 @@ def _write_checkout(root: Path) -> None:
         "core.hooksPath=",
         "commit",
         "-qm",
-        "fixture",
+        message,
     )
     assert committed.returncode == 0, committed.stdout + committed.stderr
+
+
+def _write_checkout(root: Path) -> None:
+    """A fixture tree committed as one checkout, with no inherited hooks."""
+    _write_fixture_tree(root)
+    _git(root, "init", "-q")
+    _commit(root)
 
 
 def _pages(root: Path) -> dict[Path, bytes]:
@@ -179,8 +240,89 @@ def test_a_nested_testsuite_is_refused_by_the_flat_report_rule(tmp_path):
     assert _pages(root) == before
 
 
+def test_a_nested_testsuite_behind_a_wrapper_is_still_refused(tmp_path):
+    """A non-testsuite wrapper must not hide a descendant testsuite."""
+    root = tmp_path / "repo"
+    root.mkdir()
+    _write_fixture_tree(root)
+    report = _report(root, WRAPPED_NESTED_REPORT)
+    before = _pages(root)
+
+    result = _run(root, "--record", str(report))
+
+    assert result.returncode == 2
+    assert "nests a testsuite inside a testsuite" in result.stdout
+    assert _pages(root) == before
+
+
+def test_a_report_with_no_testcase_elements_is_refused(tmp_path):
+    """A testsuite with no testcase children has no run to record."""
+    root = tmp_path / "repo"
+    root.mkdir()
+    _write_fixture_tree(root)
+    report = _report(root, EMPTY_SUITE_REPORT)
+    before = _pages(root)
+
+    result = _run(root, "--record", str(report))
+
+    assert result.returncode == 2
+    assert "has no test cases" in result.stdout
+    assert _pages(root) == before
+
+
+def test_a_non_integer_or_negative_count_is_refused(tmp_path):
+    """Every declared count refuses when it is malformed or below zero."""
+    root = tmp_path / "repo"
+    root.mkdir()
+    _write_fixture_tree(root)
+    report = tmp_path / "counts.xml"
+    before = _pages(root)
+    cases = (
+        ("tests", "abc", "non-integer"),
+        ("tests", "-1", "negative"),
+        ("failures", "many", "non-integer"),
+        ("failures", "-2", "negative"),
+        ("errors", "nope", "non-integer"),
+        ("errors", "-3", "negative"),
+        ("skipped", "a few", "non-integer"),
+        ("skipped", "-4", "negative"),
+    )
+    for attribute, value, kind in cases:
+        counts = {
+            "tests": "1",
+            "failures": "0",
+            "errors": "0",
+            "skipped": "0",
+            attribute: value,
+        }
+        report.write_text(
+            '<?xml version="1.0" encoding="utf-8"?>\n'
+            "<testsuites>\n"
+            f'  <testsuite name="pytest" tests="{counts["tests"]}" '
+            f'failures="{counts["failures"]}" errors="{counts["errors"]}" '
+            f'skipped="{counts["skipped"]}">\n'
+            '    <testcase classname="tests.test_scale_memory" '
+            'name="test_one_plain"/>\n'
+            "  </testsuite>\n"
+            "</testsuites>\n",
+            encoding="utf-8",
+        )
+
+        result = _run(root, "--record", str(report))
+
+        assert result.returncode == 2, (attribute, value)
+        assert f"{kind} {attribute}" in result.stdout, (
+            attribute,
+            value,
+            result.stdout,
+        )
+        assert value in result.stdout
+        assert "must each be a non-negative integer" in result.stdout
+        assert _pages(root) == before
+
+
 def test_a_report_whose_arithmetic_does_not_hold_is_refused(tmp_path):
-    """A negative subtests total and a total that misses selected both refuse."""
+    """A negative subtest or passed total refuses and names the real culprit."""
     root = tmp_path / "repo"
     root.mkdir()
     _write_fixture_tree(root)
@@ -194,12 +336,45 @@ def test_a_report_whose_arithmetic_does_not_hold_is_refused(tmp_path):
     assert "subtests fall outside its testcases" in result.stdout
     assert _pages(root) == before
 
+    skipped_outside = _report(root, SKIPPED_OUTSIDE_REPORT, "skipped.xml")
+    result = _run(root, "--record", str(skipped_outside))
+
+    assert result.returncode == 2
+    assert "does not add up" in result.stdout
+    assert "it declares 2 skipped but carries only 1 testcase" in result.stdout
+    assert "subtests fall outside" not in result.stdout
+    assert _pages(root) == before
+
     mismatch = _report(root, TWO_CASES_REPORT, "mismatch.xml")
     result = _run(root, "--record", str(mismatch))
 
     assert result.returncode == 2
     assert "records 2 passed + 0 skipped = 2" in result.stdout
     assert "the tree selects 1" in result.stdout
+    assert _pages(root) == before
+
+
+def test_an_uncounted_failure_or_error_element_is_refused(tmp_path):
+    """The element scan refuses what the suite attributes do not declare."""
+    root = tmp_path / "repo"
+    root.mkdir()
+    _write_fixture_tree(root)
+    before = _pages(root)
+
+    failure = _report(root, ELEMENT_FAILURE_REPORT, "failure.xml")
+    result = _run(root, "--record", str(failure))
+
+    assert result.returncode == 2
+    assert "is not green" in result.stdout
+    assert "1 failure and 0 error element(s) present" in result.stdout
+    assert _pages(root) == before
+
+    error = _report(root, ELEMENT_ERROR_REPORT, "error.xml")
+    result = _run(root, "--record", str(error))
+
+    assert result.returncode == 2
+    assert "is not green" in result.stdout
+    assert "0 failure and 1 error element(s) present" in result.stdout
     assert _pages(root) == before
 
 
@@ -224,6 +399,41 @@ def test_a_dirty_tree_is_refused_at_record_time(tmp_path):
     assert _pages(root) == before
 
 
+def test_a_staged_rename_into_the_report_path_is_refused(tmp_path):
+    """A rename's source is a tracked deletion even when its destination is excluded."""
+    root = tmp_path / "repo"
+    root.mkdir()
+    _write_checkout(root)
+    real_code = root / "real_code.py"
+    real_code.write_text(GREEN_REPORT, encoding="utf-8")
+    _commit(root, "real code")
+    before = _pages(root)
+    moved = _git(root, "mv", "real_code.py", "report.xml")
+    assert moved.returncode == 0, moved.stdout + moved.stderr
+
+    result = _run(root, "--record", str(root / "report.xml"))
+
+    assert result.returncode == 2
+    assert "has changes outside the generated count pages" in result.stdout
+    assert "real_code.py" in result.stdout
+    assert _pages(root) == before
+
+
+def test_the_status_parser_consumes_a_rename_source_once():
+    """A rename source is read once; a copy source is not a change at all."""
+    module = _load("refresh_counts_status", REFRESH_COUNTS)
+    stream = (
+        b"C  copy.py\0source.py\0"
+        b"R  report.xml\0real_code.py\0"
+        b"?? test_kept.py\0"
+    )
+
+    dirty, untracked = module._status_paths(stream, {"report.xml"})
+
+    assert dirty == ["copy.py", "real_code.py"]
+    assert untracked == ["test_kept.py"]
+
+
 def test_an_untracked_collectable_file_is_refused_at_record_time(tmp_path):
     """A new file under tests/ refuses and is named with the commit rule."""
     root = tmp_path / "repo"
@@ -237,20 +447,77 @@ def test_an_untracked_collectable_file_is_refused_at_record_time(tmp_path):
     result = _run(root, "--record", str(report))
 
     assert result.returncode == 2
-    assert "untracked file(s) that a run would collect or read" in result.stdout
+    assert "untracked file(s) that would change what the suite collects" in result.stdout
     assert "tests/test_unseen.py" in result.stdout
     assert "commit them or add them to .gitignore before recording" in result.stdout
     assert _pages(root) == before
 
 
+def test_a_test_file_in_an_untracked_directory_outside_tests_is_refused(tmp_path):
+    """The all-files mode lists a new directory's contents instead of collapsing it."""
+    root = tmp_path / "repo"
+    root.mkdir()
+    _write_checkout(root)
+    report = _report(tmp_path, GREEN_REPORT)
+    helpers = root / "newdir" / "test_helpers.py"
+    helpers.parent.mkdir()
+    helpers.write_text("def test_helper():\n    assert True\n", encoding="utf-8")
+    before = _pages(root)
+
+    result = _run(root, "--record", str(report))
+
+    assert result.returncode == 2
+    assert "untracked file(s) that would change what the suite collects" in result.stdout
+    assert "newdir/test_helpers.py" in result.stdout
+    assert _pages(root) == before
+
+
+def test_an_untracked_root_pytest_ini_is_refused(tmp_path):
+    """A root pytest.ini changes discovery and refuses by the config rule."""
+    root = tmp_path / "repo"
+    root.mkdir()
+    _write_checkout(root)
+    report = _report(tmp_path, GREEN_REPORT)
+    (root / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
+    before = _pages(root)
+
+    result = _run(root, "--record", str(report))
+
+    assert result.returncode == 2
+    assert "untracked file(s) that would change what the suite collects" in result.stdout
+    assert "pytest.ini" in result.stdout
+    assert _pages(root) == before
+
+
+def test_an_untracked_config_or_conftest_at_any_level_is_refused(tmp_path):
+    """Every collection config name refuses wherever it sits."""
+    root = tmp_path / "repo"
+    root.mkdir()
+    _write_checkout(root)
+    report = _report(tmp_path, GREEN_REPORT)
+    before = _pages(root)
+    nested = root / "packages" / "adapter"
+    nested.mkdir(parents=True)
+    for name in ("tox.ini", "setup.cfg", "conftest.py"):
+        path = nested / name
+        path.write_text("", encoding="utf-8")
+
+        result = _run(root, "--record", str(report))
+
+        assert result.returncode == 2, name
+        assert f"packages/adapter/{name}" in result.stdout, (name, result.stdout)
+        path.unlink()
+    assert _pages(root) == before
+
+
 def test_agents_md_and_a_report_in_the_root_do_not_block_a_record(tmp_path):
-    """The two allowed paths record, whether the report is new or changed."""
+    """A root note is not collectable, and the report path is excluded."""
     root = tmp_path / "repo"
     root.mkdir()
     _write_checkout(root)
     (root / "AGENTS.md").write_text("local agent notes\n", encoding="utf-8")
     # The report sits under tests/, where the untracked rule would otherwise
-    # refuse it. The path exception is what lets it through.
+    # refuse it. The report path exclusion is what lets it through.
     report = _report(root, GREEN_REPORT, "tests/report.xml")
 
     result = _run(root, "--record", str(report))
@@ -264,25 +531,104 @@ def test_agents_md_and_a_report_in_the_root_do_not_block_a_record(tmp_path):
 
     # Track the report, then change it. A tracked change at the report path
     # must not be mistaken for a code change the record would describe.
-    _git(root, "add", "tests/report.xml")
-    committed = _git(
-        root,
-        "-c",
-        "user.name=Shihaab Alam",
-        "-c",
-        "user.email=shihaabxd3@gmail.com",
-        "-c",
-        "core.hooksPath=",
-        "commit",
-        "-qm",
-        "report",
-    )
-    assert committed.returncode == 0, committed.stdout + committed.stderr
+    _commit(root, "report")
     report.write_text(GREEN_REPORT + "\n", encoding="utf-8")
 
     changed = _run(root, "--record", str(report))
 
     assert changed.returncode == 0, changed.stdout + changed.stderr
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs POSIX symlinks")
+def test_a_symlinked_report_under_tests_is_allowed(tmp_path):
+    """A report symlink is excluded by the path it names, not its target."""
+    root = tmp_path / "repo"
+    root.mkdir()
+    _write_checkout(root)
+    target = _report(tmp_path, GREEN_REPORT, "outside.xml")
+    link = root / "tests" / "report.xml"
+    os.symlink(target, link)
+    before = _pages(root)
+
+    result = _run(root, "--record", str(link))
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert _pages(root) != before
+    page = (root / "docs" / "qualification.md").read_text(encoding="utf-8")
+    assert "1 passed, 0 skipped" in page
+
+
+def test_a_crlf_report_still_records(tmp_path):
+    """The XML parser accepts a report written with CRLF line endings."""
+    root = tmp_path / "repo"
+    root.mkdir()
+    _write_checkout(root)
+    report = _report(tmp_path, GREEN_REPORT.replace("\n", "\r\n"))
+
+    result = _run(root, "--record", str(report))
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    page = (root / "docs" / "qualification.md").read_text(encoding="utf-8")
+    assert "1 passed, 0 skipped" in page
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows forbids control characters")
+def test_a_path_with_a_newline_is_named_whole(tmp_path):
+    """NUL separation keeps a path with a newline in one field."""
+    root = tmp_path / "repo"
+    root.mkdir()
+    _write_checkout(root)
+    report = _report(tmp_path, GREEN_REPORT)
+    odd = root / "tests" / "test_line\nbreak.py"
+    odd.write_text("def test_odd():\n    assert True\n", encoding="utf-8")
+    before = _pages(root)
+
+    result = _run(root, "--record", str(report))
+
+    assert result.returncode == 2
+    assert "tests/test_line\nbreak.py" in result.stdout
+    assert _pages(root) == before
+
+
+def test_a_clean_submodule_does_not_block_a_record(tmp_path):
+    """A clean submodule is not an untracked or dirty entry."""
+    root = tmp_path / "repo"
+    root.mkdir()
+    _write_checkout(root)
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    (sub / "README.md").write_text("submodule content\n", encoding="utf-8")
+    _git(sub, "init", "-q")
+    _commit(sub, "sub")
+    added = _git(
+        root, "-c", "protocol.file.allow=always", "submodule", "add", str(sub), "sub"
+    )
+    assert added.returncode == 0, added.stdout + added.stderr
+    _commit(root, "submodule")
+    report = _report(tmp_path, GREEN_REPORT)
+
+    result = _run(root, "--record", str(report))
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "cannot run the record-time tree guard" not in result.stderr
+    page = (root / "docs" / "qualification.md").read_text(encoding="utf-8")
+    assert "1 passed, 0 skipped" in page
+
+
+def test_a_non_git_root_records_with_a_named_note(tmp_path):
+    """A root outside Git reports the skipped guard instead of passing silently."""
+    root = tmp_path / "repo"
+    root.mkdir()
+    _write_fixture_tree(root)
+    report = _report(tmp_path, GREEN_REPORT)
+
+    result = _run(root, "--record", str(report))
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "note: cannot run the record-time tree guard" in result.stderr
+    assert "is not a git checkout or git is unavailable" in result.stderr
+    page = (root / "docs" / "qualification.md").read_text(encoding="utf-8")
+    assert "1 passed, 0 skipped" in page
 
 
 def test_a_green_report_on_a_clean_tree_still_records(tmp_path):
