@@ -25,7 +25,12 @@ Limits are recorded with the design and are not closed here:
   caught;
 * ``--noconftest`` and ``PYTEST_ADDOPTS=--noconftest`` skip the conftest, so
   the guard is absent with no error. The meta-test's subprocess summary-line
-  assertion is the only enforcement until a CI log check is approved.
+  assertion is the only enforcement until a CI log check is approved;
+* a signal or interruption that raises from ``Thread.start`` after the operating
+  system launched the thread but before its first trace event leaves that child
+  untracked, so its assertions are unproven and never fail a node. Reaching this
+  window needs a caught interruption inside ``start``, or a concurrent
+  ``start`` on one ``Thread``, which is already a race in the interpreter.
 
 The runtime rebind limit is the behavioral backstop for the static reader's
 binding analysis: a module name rebound at runtime through ``global``,

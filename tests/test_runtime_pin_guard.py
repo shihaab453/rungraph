@@ -51,10 +51,12 @@ design. Both arms deselect tests/test_runtime_pin_guard.py. Pairs
 alternate: pair 1 untraced then traced, pair 2 traced then untraced,
 and so on. Suite and scale rows were measured at b5c7e3dd; the
 decomposition row was re-measured at 3fc30f7e after the start-failure
-purge. The record and its meta-test were added after those runs, and the
+purge. Changes after the measured commits touch only the start-failure
+path and worker-thread call events; the sixty pins are single-threaded
+and execute neither, so the module row stands (design section 11). The
 qualification counts were refreshed to 8,406 collected and 8,170
-selected. The branch head differs from the measured commits by this
-record, its meta-test, the purge refinement and the refreshed counts.
+selected, and this record, its meta-test and that refresh were added
+after the runs.
 
 Commands, run from the arm root with the Python 3.14 venv interpreter:
 - decomposition: -m pytest -q -p no:cacheprovider
