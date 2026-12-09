@@ -917,22 +917,24 @@ def test_one_failure_at_the_record_write_leaves_a_clean_tree(
         # The rename is the commit point, so the complete record is the
         # documented result of a failure after it.
         assert record.exists()
-        assert list(scratch.iterdir()) == [record]
+        assert sorted(record.parent.iterdir()) == sorted([record, target])
         _assert_complete_record(record, root, relative)
     elif call == "record-directory-fsync":
         # The rename committed before the directory fsync failed, so the record
         # that remains must be the complete one, and a later run must read it,
         # find the target untouched, restore nothing and clear it.
         assert record.exists()
-        assert list(scratch.iterdir()) == [record]
+        assert sorted(record.parent.iterdir()) == sorted([record, target])
         _assert_complete_record(record, root, relative)
         assert module._recover(record) is True
         assert capsys.readouterr().out == ""
         assert not record.exists()
-        assert list(scratch.iterdir()) == []
+        assert sorted(record.parent.iterdir()) == [target]
     else:
+        # The record and its temporary sibling live beside the record in the
+        # checkout itself, not in the temporary directory.
         assert not record.exists()
-        assert list(scratch.iterdir()) == []
+        assert sorted(record.parent.iterdir()) == [target]
     assert _open_fds() - before_fds == set()
     assert module._ACTIVE_PATH is None
     assert module._ACTIVE_ORIGINAL is None
