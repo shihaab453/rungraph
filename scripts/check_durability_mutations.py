@@ -94,7 +94,10 @@ not a failed close: it can land on the call before the call runs, so a flag set
 before it would claim a close that never happened and leave the descriptor open.
 The cleanup probes the number with ``fstat`` instead, so the close in it runs
 only while the number is still open, and a close that returned or failed is
-never repeated.
+never repeated. The close runs before the stage removal, so a removal the file
+system refuses, such as one beside a parent that stopped being writable, cannot
+leave the descriptor open: the refused sibling stays for the startup sweep and
+the error that stopped the write is still the one raised.
 
 The restore is the default at a mutation site, not a consequence of the write
 returning. A ``KeyboardInterrupt`` delivered just after ``os.replace`` returns is
@@ -524,7 +527,11 @@ def _write_atomic(path: Path, data: bytes) -> None:
     that never happened. The cleanup probes the number with ``fstat`` instead,
     closes the descriptor once only while it is still open, and never repeats a
     close that returned or failed. An error from the fill, the fsync or the
-    ``fchmod`` leaves the number open and is closed the same way.
+    ``fchmod`` leaves the number open and is closed the same way. The close runs
+    before the removal, so a removal that the file system refuses, such as one
+    beside a parent that is no longer writable, cannot leave the descriptor
+    open: the refused sibling waits for the startup sweep, and the error that
+    stopped the write is still the one raised.
     """
     mode = _require_mutation_target(path)
     stage = path.with_name(_stage_name(path))
@@ -553,18 +560,24 @@ def _write_atomic(path: Path, data: bytes) -> None:
             close_failed = True
             raise
     except BaseException:
-        # The stage goes first, so no exit from this block leaves the sibling
-        # behind. An interrupt can land on the close itself, before the call
-        # runs, so a flag set before the call would claim a close that never
-        # happened and the descriptor would stay open. The probe answers what
-        # that flag cannot, so the close runs here only when the number is
-        # still open, and a close that returned or failed is never repeated.
-        stage.unlink(missing_ok=True)
+        # The close runs before the removal, so a removal the file system
+        # refuses cannot keep the descriptor open. An interrupt can land on the
+        # close itself, before the call runs, so a flag set before the call
+        # would claim a close that never happened and the descriptor would stay
+        # open. The probe answers what that flag cannot, so the close runs here
+        # only when the number is still open, and a close that returned or
+        # failed is never repeated. The removal still runs on every exit, and a
+        # refused one leaves its sibling for the startup sweep without
+        # replacing the error that stopped the write.
         if not close_failed and _descriptor_is_open(descriptor):
             try:
                 os.close(descriptor)
             except OSError:
                 pass
+        try:
+            stage.unlink(missing_ok=True)
+        except OSError:
+            pass
         raise
     try:
         os.replace(stage, path)

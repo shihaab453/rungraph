@@ -49,7 +49,10 @@ close error at the staged write unlinking the stage after exactly one close
 attempt with the target and its inode untouched, an interrupt delivered on the
 close itself leaving the stage descriptor closed, the stage gone and the target
 restored because the cleanup probes the number with ``fstat`` rather than
-trusting a flag set before the call, a refused restore inside the SIGTERM handler
+trusting a flag set before the call, a fill error beside a parent that is made
+read-only after the create leaving the stage descriptor closed even though the
+removal is refused, with the target unchanged and the sibling left for the
+sweep, a refused restore inside the SIGTERM handler
 warning that it was refused and exiting 2 with the record kept while the mutation
 site's own refused restore leaves it for the next run, which recovers the
 mutation, an ordinary staged run completing with the target's mode preserved,
@@ -2609,6 +2612,68 @@ def test_an_interrupt_before_the_close_still_closes_the_stage(
     assert module._ACTIVE_PATH is None
     assert module._ACTIVE_ORIGINAL is None
     assert module._ACTIVE_RECORD is None
+
+
+# A refused stage removal cannot leave the stage descriptor open.
+
+
+@POSIX_ONLY
+def test_a_refused_stage_removal_still_closes_the_stage(tmp_path, monkeypatch):
+    """Pin that the cleanup closes the stage before it removes the sibling.
+
+    The cleanup used to remove the sibling first, so a fill error beside a
+    parent that is not writable made ``unlink`` raise ``PermissionError``
+    before the probe and the close, and the stage descriptor stayed open. The
+    close now runs first, so the interrupted write leaves no descriptor open
+    even when the removal is refused. This node chmods the parent to ``0500``
+    after the exclusive create and raises from the fill, then probes the stage
+    number with ``fstat`` before anything else opens a file here, so a leaked
+    number is reported rather than hidden by reuse. The refused sibling waits
+    for the startup sweep, which removes it once the parent is writable again,
+    the target keeps its bytes, inode, mode and mtime, and the fill error is
+    still the one raised. Root ignores the mode bits, so the node skips there.
+    """
+    if os.geteuid() == 0:
+        pytest.skip("root ignores the parent's mode bits")
+    module = _load_harness()
+    root, scratch = _isolate(module, tmp_path, monkeypatch)
+    target = root / "data.txt"
+    target.write_bytes(ORIGINAL)
+    target.chmod(0o640)
+    before = target.stat()
+    monkeypatch.setattr(module, "TEST", Path("data.txt"))
+    monkeypatch.setattr(module, "_STAGE_SERIAL", itertools.count(4))
+    stage = target.with_name(f".{target.name}.{os.getpid()}-4{module.STAGE_SUFFIX}")
+    opened = []
+
+    def refusing_fill(staged, descriptor, data):
+        opened.append(descriptor)
+        root.chmod(0o500)
+        raise OSError("simulated fill failure")
+
+    monkeypatch.setattr(module, "_fill_stage", refusing_fill)
+
+    with pytest.raises(OSError, match="simulated fill failure"):
+        module._write_atomic(target, MUTATED)
+
+    # The probe runs before any other open here, so the number is the stage's.
+    assert len(opened) == 1
+    with pytest.raises(OSError) as released:
+        os.fstat(opened[0])
+    assert released.value.errno == errno.EBADF
+    # The refused removal cannot touch the target and writes no record.
+    assert target.read_bytes() == ORIGINAL
+    after = target.stat()
+    assert stat.S_IMODE(after.st_mode) == stat.S_IMODE(before.st_mode)
+    assert after.st_ino == before.st_ino
+    assert after.st_mtime_ns == before.st_mtime_ns
+    assert not module._record_path().exists()
+    # The removal really was refused, and the sweep clears what it left.
+    assert stage.exists()
+    root.chmod(0o700)
+    module._sweep_stage_temporaries()
+    assert [p for p in root.iterdir() if p.name.endswith(module.STAGE_SUFFIX)] == []
+    assert list(scratch.iterdir()) == []
 
 
 @POSIX_ONLY
