@@ -1,18 +1,29 @@
 #!/usr/bin/env python3
 """Check public text for objective hazards.
 
-The checker reads one or more text files and flags two things: the em dash
-character anywhere in a line, and a ``co-authored-by`` token anywhere in a
-line, including after a bullet, a quote marker, a note marker or other text.
+The checker reads one or more text files and flags three things: an em dash,
+written either as the character itself or as an HTML entity form of it; a
+comment written in HTML comment syntax; and a co-author trailer, meaning the
+phrase that names a co-author followed by a colon, wherever it appears in a
+line, including after a bullet, a quote marker, a note marker, an indent or
+other text. The words of that phrase may be separated by a space, an ASCII
+hyphen, a non-breaking hyphen, a middle dot or a non-breaking space, and benign
+prose that does not end the phrase with a colon is clean.
 
 A private name list can be supplied with ``--tokens PATH``: one name per line,
-with blank lines and lines starting with ``#`` skipped. A name matches
-case-insensitively as whole words, with hyphens and whitespace acting as word
-separators, and across a hard wrap inside a paragraph. The list is optional,
+read as UTF-8 with an optional byte order mark, with blank lines and lines
+starting with ``#`` skipped. A name therefore cannot start with ``#``, because
+such a line is a comment. A file that supplies no name, whether it is empty, a
+comment only or separators only, is a usage error rather than a silent empty
+list. A name matches case-insensitively as whole words, with hyphens and
+whitespace acting as word separators, and across a hard wrap inside a paragraph.
+A list item, a quote, a table row or a heading ends a paragraph, so separate
+names on separate list items are not read as one name. The list is optional,
 and the checker ships no name or word list of its own.
 
-Text is scanned as written. A URL is not treated differently from any other
-text, so a match inside one is reported like any other match.
+Text is scanned as written. A URL, a code span and a fenced code block are not
+treated differently from any other text, so a match inside one is reported like
+any other match.
 
 The exit status is 0 when every file is clean, 2 when any line is flagged,
 printed as ``path:line: reason``, and 1 for a usage error. Every input problem,
@@ -36,14 +47,39 @@ from pathlib import Path
 
 EM_DASH = "\u2014"
 
-# A co-author trailer, wherever it appears in a line. Any list, quote or note
-# marker before it is ordinary text, so the token itself is the whole rule.
-TRAILER = re.compile(r"(?i)(?<!\w)co-authored-by(?!\w)")
+# The entity and numeric spellings of the em dash count as the character. A
+# hexadecimal reference may use either case, and a reference may pad with
+# leading zeroes.
+EM_DASH_ENTITY = re.compile(r"(?i)&(?:mdash|#0*8212|#x0*2014);")
+
+# An HTML comment, written as the opening marker anywhere in a line. The marker
+# is assembled from its two halves so that this source stays clean when the
+# checker is run over itself.
+COMMENT_OPEN = "<!" + "--"
+
+# A co-author trailer: the phrase naming a co-author, then a colon. Any list,
+# quote or note marker before it is ordinary text, so the phrase itself is the
+# whole rule. Both edges are word boundaries, and the words of the phrase may
+# be joined by a space, an ASCII hyphen, a non-breaking hyphen, a middle dot or
+# a non-breaking space.
+_SEPARATOR = r"[\s\-\u2011\u00b7\u00a0]+"
+TRAILER = re.compile(
+    r"(?i)(?<!\w)co" + _SEPARATOR + r"authored" + _SEPARATOR + r"by\s*:"
+)
 
 # Whole words: neither neighbour is a letter, digit or underscore. A hyphen is
 # a separator, so a hyphenated name is read as its words.
 LEFT_EDGE = r"(?<!\w)"
 RIGHT_EDGE = r"(?!\w)"
+
+# A paragraph ends at a list item, a quote, a table row or a heading. Each of
+# these begins its own paragraph, so a name cannot span two list items.
+_PARAGRAPH_BREAK = re.compile(
+    r"^\s*(?:[-*+]|\d+[.)])\s+"  # a list item
+    r"|^\s*>"  # a quote marker
+    r"|^\s*\|"  # a table row
+    r"|^\s{0,3}#{1,6}(?:\s|$)"  # a heading
+)
 
 
 class UsageError(Exception):
@@ -69,9 +105,14 @@ def _name_pattern(name: str) -> re.Pattern[str] | None:
 
 
 def _load_names(path: Path) -> tuple[tuple[str, re.Pattern[str]], ...]:
-    """Read the private name list, one name per line, skipping blanks and notes."""
+    """Read the private name list, one name per line, skipping blanks and notes.
+
+    The file is read as UTF-8 with an optional byte order mark, so a mark
+    cannot hide the first name. A list that names nothing is a usage error,
+    because an operator who supplies a list expects it to guard something.
+    """
     try:
-        text = path.read_text(encoding="utf-8")
+        text = path.read_text(encoding="utf-8-sig")
     except (OSError, UnicodeDecodeError) as exc:
         raise UsageError(f"cannot read {path}: {exc}") from exc
     names = []
@@ -82,19 +123,33 @@ def _load_names(path: Path) -> tuple[tuple[str, re.Pattern[str]], ...]:
         pattern = _name_pattern(name)
         if pattern is not None:
             names.append((name, pattern))
+    if not names:
+        raise UsageError(f"{path} names nothing, so the list would guard nothing")
     return tuple(names)
 
 
 def _paragraphs(lines: list[str]) -> list[list[tuple[int, str]]]:
-    """Group consecutive non-blank lines, keeping each line's number."""
+    """Group lines into paragraphs, keeping each line's number.
+
+    A blank line ends a paragraph. A list item, quote, table row or heading is
+    a paragraph of its own, so a list of separate names never reads as one
+    multi-word name.
+    """
     groups: list[list[tuple[int, str]]] = []
     current: list[tuple[int, str]] = []
     for number, line in enumerate(lines, 1):
-        if line.strip():
-            current.append((number, line))
-        elif current:
-            groups.append(current)
-            current = []
+        if not line.strip():
+            if current:
+                groups.append(current)
+                current = []
+            continue
+        if _PARAGRAPH_BREAK.match(line):
+            if current:
+                groups.append(current)
+                current = []
+            groups.append([(number, line)])
+            continue
+        current.append((number, line))
     if current:
         groups.append(current)
     return groups
@@ -136,8 +191,10 @@ def _scan(
     lines = text.splitlines()
     flagged = _name_findings(lines, names)
     for number, line in enumerate(lines, 1):
-        if EM_DASH in line:
+        if EM_DASH in line or EM_DASH_ENTITY.search(line):
             _add(flagged, number, "em dash")
+        if COMMENT_OPEN in line:
+            _add(flagged, number, "HTML comment")
         if TRAILER.search(line):
             _add(flagged, number, "co-author trailer")
     return flagged
@@ -154,8 +211,8 @@ def _read(path: Path) -> str:
 def main(argv: list[str] | None = None) -> int:
     parser = _Parser(
         description=(
-            "Flag em dashes, co-author trailers and optional private names "
-            "in text files."
+            "Flag em dashes, HTML comments, co-author trailers and optional "
+            "private names in text files."
         )
     )
     parser.add_argument(
