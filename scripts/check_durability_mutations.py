@@ -383,7 +383,7 @@ MUTATIONS = (
         "source: a repeated directory fsync is skipped", SOURCE, 12,
         FSYNC,
         """\
-        seen = {entry[0].parent for entry in replaced[:-1]}
+        seen = {entry[1].parent for entry in replaced[:-1]}
         if real.parent not in seen:
             _fsync_directory(real.parent)
         """,

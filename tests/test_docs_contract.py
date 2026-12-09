@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import importlib.util
 import json
@@ -1083,6 +1084,322 @@ def test_a_mid_loop_replace_failure_restores_the_replaced_page(tmp_path, monkeyp
     assert _temporaries(tmp_path) == []
 
 
+def test_a_restore_collision_keeps_the_occupant_and_leaves_pages_unchanged(
+    tmp_path, monkeypatch, capsys
+):
+    """A restore that collides with an occupant reports and never unlinks it.
+
+    The first refresh writes the current bytes, so the second refresh's first
+    replace changes no page content. The second replace then fails after a file
+    is planted at the first page's restore name, which is the path this run's
+    staging created and that page's replace consumed. The restore's exclusive
+    create must fail loudly, the cleanup must leave the planted bytes for a
+    later sweep, and every page must keep its bytes.
+    """
+    module = _load_refresh_module()
+    _write_fixture_tree(tmp_path)
+    settled = module.refresh(tmp_path, _fixture_counts(module), _fixture_record(module))
+    assert settled == 0
+    capsys.readouterr()
+    before = _page_snapshot(tmp_path, module)
+    first_page = (tmp_path / module.COUNT_PAGES[0]).resolve()
+    planted = module._temporary_path(first_page, 0)
+    planted_bytes = b"occupant this run does not own\n"
+    real_replace = os.replace
+    replace_calls = []
+
+    def replace_then_plant(source, destination):
+        replace_calls.append(destination)
+        if len(replace_calls) == 2:
+            planted.write_bytes(planted_bytes)
+            raise OSError("injected replace failure")
+        return real_replace(source, destination)
+
+    monkeypatch.setattr(module, "os", _OsProxy(replace=replace_then_plant))
+
+    result = module.refresh(tmp_path, _fixture_counts(module), _fixture_record(module))
+
+    printed = capsys.readouterr().out
+    assert result == 2
+    assert "FAIL: cannot replace" in printed
+    assert "injected replace failure" in printed
+    assert "FAIL: cannot restore" in printed
+    assert "File exists" in printed
+    assert "restored 0 replaced page(s)" in printed
+    assert planted.exists(), "the cleanup must keep an occupant it did not create"
+    assert planted.read_bytes() == planted_bytes
+    assert _page_snapshot(tmp_path, module) == before
+    assert _temporaries(tmp_path) == [planted]
+
+
+@pytest.mark.skipif(
+    os.name != "posix", reason="the cleanup uses a parent descriptor on POSIX"
+)
+def test_a_transient_cleanup_failure_is_retried_and_leaves_no_temporary(
+    tmp_path, monkeypatch, capsys
+):
+    """A transient unlink failure is retried, so this run's restore file goes.
+
+    The second replace fails, the restore of the first page fails at its own
+    replace, and the first cleanup unlink raises a transient PermissionError.
+    The retry must remove this run's restore temporary, leaving no ``.tmp``
+    behind and still exiting 2.
+    """
+    module = _load_refresh_module()
+    _write_fixture_tree(tmp_path)
+    first_page = (tmp_path / module.COUNT_PAGES[0]).resolve()
+    restore_temporary = module._temporary_path(first_page, 0)
+    real_replace = os.replace
+    real_unlink = os.unlink
+    replace_calls = []
+    unlink_calls = []
+
+    def replace_then_fail_again(source, destination):
+        replace_calls.append(destination)
+        if len(replace_calls) == 2:
+            raise OSError("injected replace failure")
+        if len(replace_calls) == 3:
+            raise OSError("injected restore replace failure")
+        return real_replace(source, destination)
+
+    def unlink_then_fail_once(name, *args, **kwargs):
+        unlink_calls.append((name, kwargs.get("dir_fd")))
+        if len(unlink_calls) == 1:
+            raise PermissionError("transient unlink failure")
+        return real_unlink(name, *args, **kwargs)
+
+    monkeypatch.setattr(
+        module,
+        "os",
+        _OsProxy(
+            replace=replace_then_fail_again, unlink=unlink_then_fail_once
+        ),
+    )
+
+    result = module.refresh(
+        tmp_path, _fixture_counts(module), _fixture_record(module)
+    )
+
+    printed = capsys.readouterr().out
+    assert result == 2
+    assert "FAIL: cannot replace" in printed
+    assert "injected replace failure" in printed
+    assert "FAIL: cannot restore" in printed
+    assert "injected restore replace failure" in printed
+    assert "restored 0 replaced page(s)" in printed
+    assert "FAIL: cannot remove" not in printed
+    assert unlink_calls[0][0] == restore_temporary.name
+    assert unlink_calls[0][1] is not None
+    assert _temporaries(tmp_path) == []
+
+
+def test_an_occupant_after_a_successful_restore_replace_survives(
+    tmp_path, monkeypatch, capsys
+):
+    """A file created at the restored temporary's name after its replace stays.
+
+    The second replace fails, the restore of the first page succeeds, and a new
+    occupant is created at the restore temporary's name before the finally
+    runs. The replace consumed this run's temporary, so the cleanup must not
+    unlink the occupant, and every page must return to its earlier bytes. The
+    occupant is left for a later sweep, not kept as this run's file.
+    """
+    module = _load_refresh_module()
+    _write_fixture_tree(tmp_path)
+    before = _page_snapshot(tmp_path, module)
+    first_page = (tmp_path / module.COUNT_PAGES[0]).resolve()
+    occupant = module._temporary_path(first_page, 0)
+    occupant_bytes = b"created after the restore replace\n"
+    real_replace = os.replace
+    replace_calls = []
+
+    def replace_then_create_occupant(source, destination):
+        replace_calls.append(destination)
+        if len(replace_calls) == 2:
+            raise OSError("injected replace failure")
+        replaced = real_replace(source, destination)
+        if len(replace_calls) == 3:
+            occupant.write_bytes(occupant_bytes)
+        return replaced
+
+    monkeypatch.setattr(
+        module, "os", _OsProxy(replace=replace_then_create_occupant)
+    )
+
+    result = module.refresh(
+        tmp_path, _fixture_counts(module), _fixture_record(module)
+    )
+
+    printed = capsys.readouterr().out
+    assert result == 2
+    assert "FAIL: cannot replace" in printed
+    assert "injected replace failure" in printed
+    assert "restored 1 replaced page(s)" in printed
+    assert occupant.exists(), (
+        "a file created after the replace must not be unlinked"
+    )
+    assert occupant.read_bytes() == occupant_bytes
+    assert _page_snapshot(tmp_path, module) == before
+    assert _temporaries(tmp_path) == [occupant]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="symlinks and dir_fd are POSIX")
+def test_a_symlink_at_a_claimed_name_is_left_alone(tmp_path, capsys):
+    """A symlink whose target matches the claim is not removed or followed.
+
+    The claim is the target's identity, so a check that followed the link would
+    authorise the unlink. The cleanup must compare the link's own identity,
+    leave the link and its target in place, and drop the claim. The link is
+    left for a later sweep, not kept as this run's file.
+    """
+    module = _load_refresh_module()
+    target = tmp_path / "target.md"
+    target.write_text("the target bytes", encoding="utf-8")
+    planted_link = tmp_path / ".qualification.md.1-0.tmp"
+    planted_link.symlink_to(target)
+    descriptor = os.open(target, os.O_RDONLY)
+    try:
+        claims = {planted_link: module._temporary_identity(descriptor)}
+    finally:
+        os.close(descriptor)
+
+    module._remove_owned_temporary(claims, planted_link)
+
+    printed = capsys.readouterr().out
+    assert "FAIL: cannot remove" not in printed
+    assert claims.get(planted_link) is None
+    assert planted_link.is_symlink()
+    assert os.readlink(planted_link) == str(target)
+    assert target.read_text(encoding="utf-8") == "the target bytes"
+
+
+def test_a_staging_identity_failure_refuses_and_leaves_nothing(
+    tmp_path, monkeypatch, capsys
+):
+    """A failed fstat during staging exits 2 and keeps no descriptor or file.
+
+    The first staging create succeeds, the identity read fails, and the refusal
+    must close that descriptor, remove the new name, and report the reason with
+    exit 2 instead of letting the exception escape.
+    """
+    module = _load_refresh_module()
+    _write_fixture_tree(tmp_path)
+    real_open = os.open
+    real_close = os.close
+    opened: list[tuple[int, Path]] = []
+    closed: list[int] = []
+
+    def record_open(path, flags, *args, **kwargs):
+        descriptor = real_open(path, flags, *args, **kwargs)
+        opened.append((descriptor, Path(path)))
+        return descriptor
+
+    def record_close(descriptor):
+        closed.append(descriptor)
+        return real_close(descriptor)
+
+    def fail_identity(descriptor):
+        raise OSError("injected fstat failure")
+
+    monkeypatch.setattr(
+        module, "os", _OsProxy(open=record_open, close=record_close)
+    )
+    monkeypatch.setattr(module, "_temporary_identity", fail_identity)
+
+    result = module.refresh(
+        tmp_path, _fixture_counts(module), _fixture_record(module)
+    )
+
+    printed = capsys.readouterr().out
+    first_page = (tmp_path / module.COUNT_PAGES[0]).resolve()
+    staged_name = module._temporary_path(first_page, 0)
+    assert result == 2
+    assert f"FAIL: cannot write {tmp_path / module.COUNT_PAGES[0]}:" in printed
+    assert "injected fstat failure" in printed
+    staged_opens = [
+        descriptor for descriptor, path in opened if path == staged_name
+    ]
+    assert len(staged_opens) == 1
+    assert staged_opens[0] in closed
+    assert _temporaries(tmp_path) == []
+
+
+def test_a_rollback_identity_failure_refuses_and_leaves_nothing(
+    tmp_path, monkeypatch, capsys
+):
+    """A failed rollback fstat exits 2 and keeps no descriptor or file.
+
+    The second replace fails, the restore create succeeds, and its identity
+    read fails. The refusal must close that descriptor, remove the new name,
+    report both the replace failure and the restore failure, and leave no
+    temporary behind.
+    """
+    module = _load_refresh_module()
+    _write_fixture_tree(tmp_path)
+    real_identity = module._temporary_identity
+    real_open = os.open
+    real_replace = os.replace
+    opened: list[tuple[int, Path]] = []
+    replace_calls = []
+    failed = False
+
+    def record_open(path, flags, *args, **kwargs):
+        descriptor = real_open(path, flags, *args, **kwargs)
+        opened.append((descriptor, Path(path)))
+        return descriptor
+
+    def fail_identity_after_the_replace(descriptor):
+        if failed:
+            raise OSError("injected fstat failure")
+        return real_identity(descriptor)
+
+    def replace_then_fail(source, destination):
+        nonlocal failed
+        replace_calls.append(destination)
+        if len(replace_calls) == 2:
+            failed = True
+            raise OSError("injected replace failure")
+        return real_replace(source, destination)
+
+    monkeypatch.setattr(
+        module,
+        "os",
+        _OsProxy(
+            open=record_open,
+            replace=replace_then_fail,
+        ),
+    )
+    monkeypatch.setattr(
+        module, "_temporary_identity", fail_identity_after_the_replace
+    )
+
+    result = module.refresh(
+        tmp_path, _fixture_counts(module), _fixture_record(module)
+    )
+
+    printed = capsys.readouterr().out
+    first_page = (tmp_path / module.COUNT_PAGES[0]).resolve()
+    restore_name = module._temporary_path(first_page, 0)
+    assert result == 2
+    assert "FAIL: cannot replace" in printed
+    assert "injected replace failure" in printed
+    assert "FAIL: cannot restore" in printed
+    assert "injected fstat failure" in printed
+    assert "restored 0 replaced page(s)" in printed
+    # The staging create and the restore create share this name; the last open
+    # at it is the restore's. The number can be reused after a close, so the
+    # liveness check below names the descriptor the restore actually opened:
+    # a leaked one still answers fstat, while a closed one is EBADF.
+    restore_opens = [
+        descriptor for descriptor, path in opened if path == restore_name
+    ]
+    assert len(restore_opens) == 2
+    with pytest.raises(OSError) as closed_error:
+        os.fstat(restore_opens[-1])
+    assert closed_error.value.errno == errno.EBADF
+    assert _temporaries(tmp_path) == []
+
+
 @pytest.mark.skipif(os.name != "posix", reason="read-only directory modes are POSIX")
 def test_remove_temporary_reports_a_failure_without_raising(tmp_path, capsys):
     """A leftover the process cannot unlink is reported and exits quiet."""
@@ -1138,6 +1455,55 @@ def kill_after_second_create(path, flags, *args, **kwargs):
 
 
 refresh.os.open = kill_after_second_create
+raise SystemExit(
+    refresh.refresh(root, tests._fixture_counts(refresh), tests._fixture_record(refresh))
+)
+'''
+
+_KILL_AT_RESTORE_CHILD = '''\
+import importlib.util
+import os
+import signal
+import sys
+from pathlib import Path
+
+
+def load(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+refresh = load("refresh_counts_restore_child", sys.argv[1])
+tests = load("docs_contract_restore_child", sys.argv[2])
+root = Path(sys.argv[3])
+refresh.COUNT_PAGES = tuple(Path(page) for page in sys.argv[4:])
+real_open = os.open
+real_replace = os.replace
+replaces = 0
+rolled_back = False
+
+
+def kill_in_the_rollback(path, flags, *args, **kwargs):
+    descriptor = real_open(path, flags, *args, **kwargs)
+    if rolled_back and flags & os.O_CREAT:
+        os.kill(os.getpid(), signal.SIGKILL)
+    return descriptor
+
+
+def fail_second_replace(source, destination):
+    global replaces, rolled_back
+    replaces += 1
+    if replaces == 2:
+        rolled_back = True
+        raise OSError("injected replace failure")
+    return real_replace(source, destination)
+
+
+refresh.os.open = kill_in_the_rollback
+refresh.os.replace = fail_second_replace
 raise SystemExit(
     refresh.refresh(root, tests._fixture_counts(refresh), tests._fixture_record(refresh))
 )
@@ -1264,6 +1630,78 @@ def test_a_successful_refresh_writes_three_pages_and_leaves_no_temporary(
     assert _temporaries(order_root) == []
 
 
+@pytest.mark.skipif(
+    os.name != "posix", reason="SIGKILL and the pid probe are POSIX"
+)
+def test_a_killed_restore_leaves_a_sweepable_name_and_the_next_run_heals(
+    tmp_path, monkeypatch, capsys
+):
+    """A SIGKILL inside a restore leaves the deterministic name a sweep owns.
+
+    The child dies on the first exclusive create after the injected replace
+    failure, which is the restore's create, so the first page keeps the bytes
+    already replaced and exactly one restore temporary is left. Its name must be
+    the tool's exact staged shape carrying the child's pid and that page's
+    serial, and the next refresh must reclaim it, because the signal 0 probe
+    finds the writer gone. The child's transcript must carry the replace
+    failure, so the kill is proven to land in the rollback. An anonymous
+    ``mkstemp`` name fails the shape assertion and no later sweep can match it.
+    """
+    if not hasattr(signal, "SIGKILL"):
+        pytest.skip("this platform cannot deliver SIGKILL")
+    module = _load_refresh_module()
+    _write_fixture_tree(tmp_path)
+    child_script = tmp_path / "kill_at_restore_child.py"
+    child_script.write_text(_KILL_AT_RESTORE_CHILD, encoding="utf-8")
+    first_page = (tmp_path / module.COUNT_PAGES[0]).resolve()
+
+    child = subprocess.Popen(
+        [
+            sys.executable,
+            "-u",
+            str(child_script),
+            str(REFRESH_COUNTS),
+            str(Path(__file__).resolve()),
+            str(tmp_path),
+            *(str(page) for page in module.COUNT_PAGES),
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=_nested_env(),
+    )
+    stdout, stderr = child.communicate(timeout=120)
+
+    assert child.returncode == -signal.SIGKILL, stdout + stderr
+    assert "FAIL: cannot replace" in stdout, stdout + stderr
+    leftovers = _temporaries(tmp_path)
+    # The restore temporary and the staged pages after the failed replace are
+    # all that a kill can leave; no page was cleaned up by the skipped finally.
+    assert len(leftovers) == len(module.COUNT_PAGES), leftovers
+    first_leftovers = [
+        leftover
+        for leftover in leftovers
+        if module._temporary_pattern(first_page).fullmatch(leftover.name)
+    ]
+    assert len(first_leftovers) == 1, leftovers
+    leftover = first_leftovers[0]
+    assert leftover.parent == first_page.parent
+    match = module._temporary_pattern(first_page).fullmatch(leftover.name)
+    assert match is not None, leftover.name
+    assert int(match.group(1)) == child.pid, leftover.name
+    assert int(match.group(2)) == 0, leftover.name
+
+    healed = module.refresh(
+        tmp_path, _fixture_counts(module), _fixture_record(module)
+    )
+    printed = capsys.readouterr().out
+    assert healed == 0
+    assert f"removed stale temporary {leftover}" in printed
+    assert _temporaries(tmp_path) == []
+    for relative in module.COUNT_PAGES:
+        assert f"wrote {tmp_path / relative}:" in printed
+
+
 def test_a_staging_fdopen_failure_reports_the_original_error(
     tmp_path, monkeypatch, capsys
 ):
@@ -1319,7 +1757,9 @@ def test_a_staging_fdopen_failure_reports_the_original_error(
     assert result == 2
     assert f"FAIL: cannot write {tmp_path / module.DOC}:" in printed
     assert "injected open staging fdopen failure" in printed
-    assert seen and closed == seen
+    # The guard closes the descriptor first. A later close of the same number
+    # is the cleanup's parent directory, which may reuse the freed number.
+    assert seen and closed[0] == seen[0]
     with pytest.raises(OSError):
         os.fstat(seen[0])
     assert _page_snapshot(tmp_path, module) == before

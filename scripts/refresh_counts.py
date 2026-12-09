@@ -26,14 +26,11 @@ pytest JUnit XML report (``--record``) and the check enforces
 ``passed + skipped == selected`` so a stale record cannot hide.
 
 A refresh stages every page beside its target and replaces the targets only
-after every write and fsync succeeds. A ``SIGKILL`` cannot be caught, so three
+after every write and fsync succeeds. A ``SIGKILL`` cannot be caught, so two
 residuals remain. A kill between page replacements leaves a mixed page set;
 the next refresh recomputes and rewrites every page, so it heals. A kill after
 several staged pages leaves one temporary per staged page, which a later run's
-sweep removes once that run is gone. A kill between a restore's temporary
-creation and its replace leaves a
-``mkstemp`` temporary whose random name the sweep does not match, so it stays
-until someone removes it by hand.
+sweep removes once that run is gone.
 
 The sweep owns one exact name shape: ``.<page>.<pid>-<serial>.tmp``, that is the
 dot and the page name, a dot, one or more ASCII digits, a hyphen, one or more
@@ -43,22 +40,27 @@ stale when its pid is not alive, probed with signal 0, and this process's own
 pid is never swept, so a concurrent run's temporary survives. A platform without
 that safe probe uses an age rule instead: a temporary is stale only when its
 ``st_mtime`` is older than ``STALE_TEMPORARY_GRACE_SECONDS`` (one hour), so a
-live run's seconds-old temporary survives. Five costs follow, each a way the
+live run's seconds-old temporary survives. Some costs follow, each a way the
 rule can keep a file too long or take one too early. A reused pid can retain a
 dead run's temporary until that pid dies, and a pid outside the platform's range
-is treated as alive. On the age rule a temporary is reclaimed only once its
+is treated as alive. A leftover whose pid this run reuses is kept by the own-pid
+rule, so the next staging create on that serial fails with EEXIST and exits 2 for
+a manual cleanup. On the age rule a temporary is reclaimed only once its
 ``st_mtime`` is older than the grace period, so a killed run's fresh temporary
-waits while one already past the grace goes on the first sweep. The age rule's
-other side is the sharper cost: a live run's temporary that is older than the
-grace period is swept while that run still holds it. A killed ``_restore_bytes``
-leaves a ``mkstemp`` name whose random suffix this shape does not match, the one
-residual here that does not heal on the next run, so it needs a manual cleanup.
-A user file whose name has the exact ``.<page>.<pid>-<serial>.tmp`` shape is
-still swept once the rule calls it stale, while a file with any other shape,
-including an unprefixed ``<pid>-<serial>.tmp``, is left alone. Separately from
-those costs, a resolved page
-parent must be readable: a directory listing failure exits 2 before any staging
-or replace.
+waits, and the sharper cost is that a live run's temporary older than the grace
+period is swept while that run still holds it. A killed ``_restore_bytes`` now
+leaves the same deterministic name as staging, so a later run's sweep reclaims
+it once that writer is gone on POSIX, or after the grace period on the age rule.
+A user file whose whole name is exactly
+``.<page>.<ASCII digits>-<ASCII digits>.tmp`` is swept once the rule calls it
+stale, while a file with any other shape, including an unprefixed
+``<pid>-<serial>.tmp``, is left alone. The sweep runs once per page in
+``COUNT_PAGES``, so a temporary for a page this revision no longer writes is
+left alone until the page returns and the rule then calls that name stale. On
+the signal-0 path a temporary whose recorded pid is still live survives, while
+the age rule never consults the pid, so an old one can still be swept.
+Separately, a resolved page parent must be readable: a directory listing failure
+exits 2 before any staging or replace.
 
 Usage::
 
@@ -76,7 +78,6 @@ import re
 import stat
 import subprocess
 import sys
-import tempfile
 import textwrap
 import time
 import xml.etree.ElementTree as ElementTree
@@ -671,12 +672,162 @@ def _fsync_directory(directory: Path) -> None:
             pass
 
 
-def _remove_temporary(temporary: Path) -> None:
-    """Remove a staged file, reporting a failure without masking the cause."""
+def _remove_temporary(temporary: Path, parent: int | None = None) -> bool:
+    """Remove a staged file, retrying a transient failure once.
+
+    Returns True once the path is gone, and reports only after the retry, so a
+    transient error does not leave this run's own temporary behind. A failure
+    that survives the retry leaves the name to a later sweep.
+
+    With ``parent``, the name is removed inside that already opened directory,
+    which is how the caller avoids following a symlink at the parent or at the
+    temporary's own name.
+
+    One residual is recorded here rather than fixed. The caller's identity
+    check and this unlink are separate steps, so a same-pid, same-parent name
+    swap in the microseconds between them can point the unlink at a file this
+    run did not create. That is a hostile local racer and is out of scope for
+    this tool. O_TMPFILE was rejected because it still needs linkat plus a
+    name-based unlink, so the same gap returns, and it is Linux only. A random
+    nonce was rejected because it would break the deterministic pid-carrying
+    name that lets a later sweep heal a killed run's leftover.
+    """
+    error = None
+    for _ in range(2):
+        try:
+            if parent is None:
+                temporary.unlink(missing_ok=True)
+            else:
+                os.unlink(temporary.name, dir_fd=parent)
+        except FileNotFoundError:
+            return True
+        except OSError as failure:
+            error = failure
+        else:
+            return True
+    print(f"FAIL: cannot remove {temporary}: {error}")
+    return False
+
+
+def _temporary_identity(descriptor: int) -> tuple[int, int]:
+    """The device and inode that name the file behind an open descriptor."""
+    stats = os.fstat(descriptor)
+    return (stats.st_dev, stats.st_ino)
+
+
+def _create_owned_temporary(
+    claims: dict[Path, tuple[int, int]], temporary: Path
+) -> int:
+    """Create a temporary exclusively, claim it, and return its descriptor.
+
+    The descriptor is closed and the name removed if the new file cannot be
+    identified or claimed, so a failed stat or claim leaves neither an open
+    handle nor a file for the caller to clean up.
+    """
+    descriptor = os.open(
+        temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600
+    )
+    claimed = False
     try:
-        temporary.unlink(missing_ok=True)
+        claims[temporary] = _temporary_identity(descriptor)
+        claimed = True
+    finally:
+        if not claimed:
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
+            _remove_temporary(temporary)
+    return descriptor
+
+
+def _open_temporary_parent(temporary: Path) -> int | None:
+    """Open a temporary's parent without following a symlink at its path."""
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    flags |= getattr(os, "O_NOFOLLOW", 0)
+    try:
+        return os.open(temporary.parent, flags)
     except OSError as error:
         print(f"FAIL: cannot remove {temporary}: {error}")
+        return None
+
+
+def _remove_owned_temporary_at(
+    claims: dict[Path, tuple[int, int]],
+    parent: int,
+    temporary: Path,
+    identity: tuple[int, int],
+) -> None:
+    """Remove a name inside an opened parent only if it is still this run's."""
+    try:
+        current = os.stat(
+            temporary.name, dir_fd=parent, follow_symlinks=False
+        )
+    except FileNotFoundError:
+        claims.pop(temporary, None)
+        return
+    except OSError as error:
+        print(f"FAIL: cannot remove {temporary}: {error}")
+        return
+    if (current.st_dev, current.st_ino) != identity:
+        # A symlink or another file now sits at the name. Leave it alone.
+        claims.pop(temporary, None)
+        return
+    if _remove_temporary(temporary, parent):
+        claims.pop(temporary, None)
+
+
+def _remove_owned_temporary_by_path(
+    claims: dict[Path, tuple[int, int]],
+    temporary: Path,
+    identity: tuple[int, int],
+) -> None:
+    """Remove a temporary where the platform has no directory descriptors."""
+    try:
+        current = os.stat(temporary, follow_symlinks=False)
+    except FileNotFoundError:
+        claims.pop(temporary, None)
+        return
+    except OSError as error:
+        print(f"FAIL: cannot remove {temporary}: {error}")
+        return
+    if (current.st_dev, current.st_ino) != identity:
+        # A symlink or another file now sits at the name. Leave it alone.
+        claims.pop(temporary, None)
+        return
+    if _remove_temporary(temporary):
+        claims.pop(temporary, None)
+
+
+def _remove_owned_temporary(
+    claims: dict[Path, tuple[int, int]], temporary: Path
+) -> None:
+    """Remove a temporary only while the name refers to this run's file.
+
+    The claim is the identity of the file this run created from its open
+    descriptor. The name is checked without following a symlink, so a link
+    whose target matches cannot authorise removing the link or its target. A
+    replace consumes that file, and a later occupant at the same name has a
+    different identity, so it survives here. A transient unlink failure keeps
+    the claim until a later removal attempt succeeds; a failure that survives
+    is reported and the name is left for a later sweep.
+    """
+    identity = claims.get(temporary)
+    if identity is None:
+        return
+    if os.name == "nt":
+        _remove_owned_temporary_by_path(claims, temporary, identity)
+        return
+    parent = _open_temporary_parent(temporary)
+    if parent is None:
+        return
+    try:
+        _remove_owned_temporary_at(claims, parent, temporary, identity)
+    finally:
+        try:
+            os.close(parent)
+        except OSError:
+            pass
 
 
 def _register_staged(staged, target, real, temporary):
@@ -760,19 +911,23 @@ def _sweep_stale_temporaries(target: Path, real: Path) -> bool:
 
     The narrowed shape still has limits. A user file whose whole name matches
     ``.<page>.<ASCII digits>-<ASCII digits>.tmp`` is swept once the rule calls
-    it stale. A reused pid can retain a dead run's temporary until that pid
-    dies. On the age rule a temporary is reclaimed only once its ``st_mtime``
-    is older than the grace period, so a killed run's fresh temporary waits
-    while one already past the grace goes on the first sweep, and a live run's
-    temporary older than the grace period is swept while that run still holds
-    it. A ``_restore_bytes`` leftover from a killed run carries ``mkstemp``'s
-    random suffix, does not match, and stays. The sweep runs once per page in
+    it stale, while a name of any other shape survives. A reused pid can retain
+    a dead run's temporary until that pid dies, and a pid outside the platform's
+    range is treated as alive. A leftover whose pid this run reuses is kept by
+    the own-pid rule, so the next staging create on that serial fails with
+    EEXIST and exits 2 for a manual cleanup. On the age rule a temporary is
+    reclaimed only once its ``st_mtime`` is older than the grace period, so a
+    killed run's fresh temporary waits, and a live run's temporary older than
+    the grace period is swept while that run still holds it. A killed
+    ``_restore_bytes`` leaves the same deterministic name as staging, so a later
+    run's sweep reclaims it once that writer is gone on POSIX, or after the
+    grace period on the age rule. The sweep runs once per page in
     ``COUNT_PAGES``, so a temporary for a page this revision no longer writes is
-    left alone; a later sweep reclaims it only if the page returns and the rule
-    then calls that name stale. On the signal-0 path a temporary whose recorded
-    pid is still live survives; the age rule never consults the pid, so an old
-    one can still be swept. A resolved page parent must be readable: a directory
-    listing failure exits 2 before any staging or replace.
+    left alone until the page returns and the rule then calls that name stale.
+    On the signal-0 path a temporary whose recorded pid is still live survives,
+    while the age rule never consults the pid, so an old one can still be
+    swept. A resolved page parent must be readable: a directory listing failure
+    exits 2 before any staging or replace.
     """
     pattern = _temporary_pattern(real)
     try:
@@ -797,12 +952,26 @@ def _sweep_stale_temporaries(target: Path, real: Path) -> bool:
     return True
 
 
-def _restore_bytes(real: Path, original: bytes) -> None:
-    """Put the original bytes back through a temporary file and a rename."""
-    descriptor, name = tempfile.mkstemp(
-        dir=real.parent, prefix=f".{real.name}.", suffix=".tmp"
-    )
-    temporary = Path(name)
+def _restore_bytes(
+    real: Path, original: bytes, serial: int, claims: dict[Path, tuple[int, int]]
+) -> None:
+    """Put the original bytes back through a temporary file and a rename.
+
+    The temporary carries the same deterministic name a staged page uses, so a
+    kill during the restore leaves a name with this run's pid that a later
+    run's sweep reclaims. The create is exclusive: an occupied slot is an error
+    rather than a file this call writes through, and this call did not create
+    the occupant, so it is never removed here. The claim records this call's own
+    file, so the cleanup removes the temporary only while the name, checked
+    without following a symlink, still refers to it: a replace consumes it, and
+    a later occupant at the same name survives.
+    """
+    temporary = _temporary_path(real, serial)
+    # The create stays outside the try/finally. If it raises, the helper has
+    # already closed and removed anything it made, so the finally must not
+    # unlink a name this call does not own.
+    descriptor = _create_owned_temporary(claims, temporary)
+    consumed = False
     try:
         try:
             handle = os.fdopen(descriptor, "wb")
@@ -821,9 +990,12 @@ def _restore_bytes(real: Path, original: bytes) -> None:
         if os.name != "nt":
             os.chmod(temporary, stat.S_IMODE(real.stat().st_mode))
         os.replace(temporary, real)
+        consumed = True
+        claims.pop(temporary, None)
         _fsync_directory(real.parent)
     finally:
-        _remove_temporary(temporary)
+        if not consumed:
+            _remove_owned_temporary(claims, temporary)
 
 
 def refresh(root: Path, counts: Counts, record: Record) -> int:
@@ -833,7 +1005,11 @@ def refresh(root: Path, counts: Counts, record: Record) -> int:
     each resolved page parent first. Each rendered page is registered under a
     deterministic temporary name before its exclusive create, so a kill between
     the create and the cleanup leaves only a name the next run's sweep knows how
-    to remove.
+    to remove. The cleanup unlinks a temporary only while the name, checked
+    without following a symlink, still names the file this run created, and it
+    retries a transient failure once: a replace consumes its temporary, a later
+    restore that finds an occupant at the same name leaves that occupant alone,
+    and a restore's own temporary is removed only by its own identity.
     The targets are replaced only once every temporary write has succeeded. A
     failure before that point removes the temporary files and leaves every
     target byte-identical. If a replace fails partway through, the pages already
@@ -899,6 +1075,7 @@ def refresh(root: Path, counts: Counts, record: Record) -> int:
     # `write_text` followed the link, while `os.replace` on the link would swap
     # it for a regular file.
     staged: list[tuple[Path, Path, Path]] = []
+    claims: dict[Path, tuple[int, int]] = {}
     try:
         resolved: list[tuple[Path, Path]] = []
         for relative, _ in updated_pages:
@@ -924,13 +1101,11 @@ def refresh(root: Path, counts: Counts, record: Record) -> int:
             # next run's sweep knows how to remove.
             _register_staged(staged, target, real, temporary)
             try:
-                descriptor = os.open(
-                    temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600
-                )
+                descriptor = _create_owned_temporary(claims, temporary)
             except OSError as error:
-                # The exclusive create did not make this path. Drop the
-                # registration so the cleanup cannot unlink a file that was
-                # already there under the same name.
+                # The exclusive create or the claim failed after cleaning up
+                # after itself. Drop the registration so the cleanup cannot
+                # unlink anything this run does not own.
                 staged.pop()
                 print(f"FAIL: cannot write {target}: {error}")
                 return 2
@@ -966,23 +1141,33 @@ def refresh(root: Path, counts: Counts, record: Record) -> int:
             except OSError as error:
                 print(f"FAIL: cannot read {target}: {error}")
                 return 2
-        replaced: list[tuple[Path, bytes]] = []
+        replaced: list[tuple[int, Path, bytes]] = []
         for index, (target, real, temporary) in enumerate(staged):
             try:
                 os.replace(temporary, real)
             except OSError as error:
                 print(f"FAIL: cannot replace {real}: {error}")
                 restored = 0
-                for done_real, original in reversed(replaced):
+                # Each restored page reuses the slot its own staging create
+                # proved free: this run created that exact name exclusively for
+                # this page, and this page's replace consumed it, so the
+                # rollback can take the name again without a race.
+                for done_index, done_real, original in reversed(replaced):
                     try:
-                        _restore_bytes(done_real, original)
+                        _restore_bytes(
+                            done_real, original, done_index, claims
+                        )
                     except OSError as restore_error:
                         print(f"FAIL: cannot restore {done_real}: {restore_error}")
                     else:
                         restored += 1
                 print(f"restored {restored} replaced page(s)")
                 return 2
-            replaced.append((real, originals[index]))
+            # The replace moved this run's file to the target, so the path is
+            # free and this run owns nothing there. A restore that recreates
+            # the name claims it again with its own identity.
+            claims.pop(temporary, None)
+            replaced.append((index, real, originals[index]))
             # A rename is durable only once the parent directory is fsynced.
             _fsync_directory(real.parent)
             print(
@@ -993,7 +1178,7 @@ def refresh(root: Path, counts: Counts, record: Record) -> int:
         return 0
     finally:
         for _, _, temporary in staged:
-            _remove_temporary(temporary)
+            _remove_owned_temporary(claims, temporary)
 
 
 def main(argv: list[str] | None = None) -> int:
