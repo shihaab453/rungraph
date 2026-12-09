@@ -769,8 +769,9 @@ def _sweep_stale_temporaries(target: Path, real: Path) -> bool:
     random suffix, does not match, and stays. The sweep runs once per page in
     ``COUNT_PAGES``, so a temporary for a page this revision no longer writes is
     left alone; a later sweep reclaims it only if the page returns and the rule
-    then calls that name stale, so a temporary whose recorded pid is still live
-    survives. A resolved page parent must be readable: a directory
+    then calls that name stale. On the signal-0 path a temporary whose recorded
+    pid is still live survives; the age rule never consults the pid, so an old
+    one can still be swept. A resolved page parent must be readable: a directory
     listing failure exits 2 before any staging or replace.
     """
     pattern = _temporary_pattern(real)
