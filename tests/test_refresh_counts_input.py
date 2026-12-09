@@ -4,12 +4,15 @@ Each node names one refusal or one allowed case: a red report, a nested
 testsuite (direct or behind a wrapper), a malformed or negative count, a report
 with no test cases, an uncounted failure or error element, a dirty tree, a
 rename into the excluded report path, untracked files inside and outside a new
-directory, every collection config file including ``pytest.toml`` and an
-untracked ``pyproject.toml``, an ignored test file and an ignored directory
-holding one, the allowed caches and coverage output, a root pytest.ini, a change
-outside the ``--root`` directory, the two allowed paths and a green record on a
-clean tree. The tree rule runs in the CLI entry point, so every node drives the
-tool as a child process and checks that no page byte changed on a refusal.
+directory, a non-test file under ``tests/``, a ``*_test.py`` file outside
+``tests/``, an untracked nested repository and an ignored one, every collection
+config file including ``pytest.toml`` and an untracked ``pyproject.toml``, an
+ignored test file and an ignored directory holding one, the allowed caches and
+coverage output including a vendored repository inside ``.venv``, a root
+pytest.ini, a change outside the ``--root`` directory, the two allowed paths and
+a green record on a clean tree. The tree rule runs in the CLI entry point, so
+every node drives the tool as a child process and checks that no page byte
+changed on a refusal.
 """
 
 from __future__ import annotations
@@ -194,6 +197,16 @@ def _write_checkout(root: Path) -> None:
     _write_fixture_tree(root)
     _git(root, "init", "-q")
     _commit(root)
+
+
+def _nested_repository(path: Path, relative: str) -> None:
+    """A committed nested repository, whose files git reports as one entry."""
+    path.mkdir(parents=True)
+    _git(path, "init", "-q")
+    file = path / relative
+    file.parent.mkdir(parents=True, exist_ok=True)
+    file.write_text("def test_sneaky():\n    assert True\n", encoding="utf-8")
+    _commit(path, "nested")
 
 
 def _pages(root: Path) -> dict[Path, bytes]:
@@ -457,6 +470,43 @@ def test_an_untracked_collectable_file_is_refused_at_record_time(tmp_path):
     assert _pages(root) == before
 
 
+def test_an_untracked_non_test_file_under_tests_is_refused(tmp_path):
+    """Any path under tests/ refuses, even one pytest would never collect."""
+    root = tmp_path / "repo"
+    root.mkdir()
+    _write_checkout(root)
+    report = _report(tmp_path, GREEN_REPORT)
+    data = root / "tests" / "data.json"
+    data.write_text("{}\n", encoding="utf-8")
+    before = _pages(root)
+
+    result = _run(root, "--record", str(report))
+
+    assert result.returncode == 2
+    assert "untracked file(s) that would change what the suite collects" in result.stdout
+    assert "tests/data.json" in result.stdout
+    assert _pages(root) == before
+
+
+def test_an_untracked_suffix_test_file_outside_tests_is_refused(tmp_path):
+    """The suffix rule refuses a ``*_test.py`` that the prefix rule misses."""
+    root = tmp_path / "repo"
+    root.mkdir()
+    _write_checkout(root)
+    report = _report(tmp_path, GREEN_REPORT)
+    suffix = root / "pkg" / "foo_test.py"
+    suffix.parent.mkdir()
+    suffix.write_text("def test_foo():\n    assert True\n", encoding="utf-8")
+    before = _pages(root)
+
+    result = _run(root, "--record", str(report))
+
+    assert result.returncode == 2
+    assert "untracked file(s) that would change what the suite collects" in result.stdout
+    assert "pkg/foo_test.py" in result.stdout
+    assert _pages(root) == before
+
+
 def test_a_test_file_in_an_untracked_directory_outside_tests_is_refused(tmp_path):
     """The all-files mode lists a new directory's contents instead of collapsing it."""
     root = tmp_path / "repo"
@@ -473,6 +523,46 @@ def test_a_test_file_in_an_untracked_directory_outside_tests_is_refused(tmp_path
     assert result.returncode == 2
     assert "untracked file(s) that would change what the suite collects" in result.stdout
     assert "newdir/test_helpers.py" in result.stdout
+    assert _pages(root) == before
+
+
+def test_an_untracked_nested_repository_hiding_a_test_is_refused(tmp_path):
+    """Git names a nested repository as one directory entry, so it is refused."""
+    root = tmp_path / "repo"
+    root.mkdir()
+    _write_checkout(root)
+    report = _report(tmp_path, GREEN_REPORT)
+    _nested_repository(root / "nested", "tests/test_sneaky.py")
+    before = _pages(root)
+
+    result = _run(root, "--record", str(report))
+
+    assert result.returncode == 2
+    assert "untracked file(s) that would change what the suite collects" in result.stdout
+    assert "nested/" in result.stdout
+    # The hidden file is never named, because git does not list it at all.
+    assert "test_sneaky.py" not in result.stdout
+    assert _pages(root) == before
+
+
+def test_an_ignored_nested_repository_hiding_a_test_is_refused(tmp_path):
+    """An ignored nested repository is one directory entry in the ignored listing."""
+    root = tmp_path / "repo"
+    root.mkdir()
+    _write_checkout(root)
+    (root / ".gitignore").write_text("nested/\n", encoding="utf-8")
+    _commit(root, "ignore")
+    report = _report(tmp_path, GREEN_REPORT)
+    _nested_repository(root / "nested", "tests/test_sneaky.py")
+    before = _pages(root)
+
+    result = _run(root, "--record", str(report))
+
+    assert result.returncode == 2
+    assert "ignored file(s) that would change what the suite collects" in result.stdout
+    assert "nested/" in result.stdout
+    assert "test_sneaky.py" not in result.stdout
+    assert "untracked file(s)" not in result.stdout
     assert _pages(root) == before
 
 
@@ -627,6 +717,19 @@ def test_ignored_caches_and_coverage_output_do_not_block_a_record(tmp_path):
         path = root / relative
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text, encoding="utf-8")
+    # An installed adapter can be a checkout of its own, which git reports as
+    # one directory entry inside the allowed ``.venv``. The skip rule keeps it
+    # allowed, because discovery never enters that name.
+    _nested_repository(
+        root
+        / ".venv"
+        / "lib"
+        / "python3.12"
+        / "site-packages"
+        / "adapter"
+        / "vendored",
+        "tests/test_vendored.py",
+    )
     report = _report(tmp_path, GREEN_REPORT)
 
     result = _run(root, "--record", str(report))

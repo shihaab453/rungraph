@@ -41,7 +41,13 @@ paths are read with
 ``git ls-files --others --ignored --exclude-standard``, which recurses into an
 ignored directory; ``git status --ignored=matching`` reports such a directory
 but not the files inside it, so a test hidden behind an ignored directory would
-be missed. What discovery never reads is allowed instead of refused: a
+be missed. A path that git reports as a directory entry, which ends in a slash,
+is refused whatever else it is: that is how git names a nested repository, and
+the files inside it are not listed at all, so a committed test there would
+otherwise be collected unnoticed. A tracked submodule is not this shape,
+because a submodule is a gitlink with a named entry, and neither is a directory
+entry whose every component discovery never enters, such as a vendored checkout
+inside ``.venv``. What discovery never reads is allowed instead of refused: a
 directory pytest's default ``norecursedirs`` skips (``*.egg``, ``.*``,
 ``_darcs``, ``build``, ``CVS``, ``dist``, ``node_modules``, ``venv`` and
 ``{arch}``) and ``__pycache__``, which holds only byte caches. Coverage output
@@ -541,10 +547,19 @@ def _collectable(relative: str) -> bool:
     deliberately conservative: an unrelated file under ``tests/`` is refused
     even when pytest would not collect it, because a fixture there can still
     change the run.
+
+    A path ending in a slash is a directory entry, which is what git reports
+    for a nested repository instead of the files inside it. Its contents are
+    hidden, so it is always refused unless every component is one of the
+    directories discovery never enters. Such a repository is not a submodule:
+    a submodule is a tracked gitlink and is listed as a named entry, and this
+    rule never sees it.
     """
     parts = [part for part in relative.split("/") if part]
     if not parts:
         return False
+    if relative.endswith("/"):
+        return not any(_skipped_directory(part) for part in parts)
     directories, name = parts[:-1], parts[-1]
     if any(_skipped_directory(part) for part in directories):
         return False
@@ -624,13 +639,18 @@ def _status_problems(
     field; see ``_status_paths`` for the rename and copy rule.
     ``--untracked-files=all`` lists the files inside an untracked directory
     instead of hiding them behind the directory, so a new directory holding a
-    test file cannot collapse to one accepted entry. Ignored paths are read
+    test file cannot collapse to one accepted entry. A nested repository is the
+    exception: git reports it as one directory entry with a trailing slash
+    whatever this flag says, so those entries are refused by name in
+    ``_collectable``. Ignored paths are read
     separately with ``git ls-files --others --ignored --exclude-standard``,
     which recurses into an ignored directory: ``git status --ignored=matching``
     names such a directory and not the files inside it, so an ignored
     ``tests/test_hidden.py`` reached through an ignored parent would be missed.
-    The generated count pages and the report path are excluded, and a path is
-    judged by the collection rule in ``_collectable``.
+    A nested repository inside an ignored directory is again a single
+    trailing-slash entry, so it goes through the same rule. The generated count
+    pages and the report path are excluded, and a path is judged by the
+    collection rule in ``_collectable``.
 
     A root outside Git, or a host without ``git``, cannot run the guard; that
     is a named note on standard error, not a silent pass.
@@ -687,7 +707,9 @@ def _ignored_paths(top: Path, root: Path, excluded: set[str]) -> list[str]:
 
     ``git ls-files --others --ignored --exclude-standard`` lists every ignored
     file, including the files inside an ignored directory, so a collectable test
-    cannot hide behind one. Every entry goes through ``_collectable``, which is
+    cannot hide behind one. A nested repository is the exception, because git
+    names it as one trailing-slash entry, and ``_collectable`` refuses that
+    entry. Every entry goes through ``_collectable``, which is
     what keeps ``__pycache__``, the build directories pytest skips and coverage
     output from refusing a record.
     """
