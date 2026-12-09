@@ -663,17 +663,35 @@ def _fsync_directory(directory: Path) -> None:
             pass
 
 
-def _remove_temporary(temporary: Path) -> bool:
+def _remove_temporary(temporary: Path, parent: int | None = None) -> bool:
     """Remove a staged file, retrying a transient failure once.
 
     Returns True once the path is gone, and reports only after the retry, so a
     transient error does not leave this run's own temporary behind. A failure
     that survives the retry leaves the name to a later sweep.
+
+    With ``parent``, the name is removed inside that already opened directory,
+    which is how the caller avoids following a symlink at the parent or at the
+    temporary's own name.
+
+    One residual is recorded here rather than fixed. The caller's identity
+    check and this unlink are separate steps, so a same-pid, same-parent name
+    swap in the microseconds between them can point the unlink at a file this
+    run did not create. That is a hostile local racer and is out of scope for
+    this tool. O_TMPFILE was rejected because it still needs linkat plus a
+    name-based unlink, so the same gap returns, and it is Linux only. A random
+    nonce was rejected because it would break the deterministic pid-carrying
+    name that lets a later sweep heal a killed run's leftover.
     """
     error = None
     for _ in range(2):
         try:
-            temporary.unlink(missing_ok=True)
+            if parent is None:
+                temporary.unlink(missing_ok=True)
+            else:
+                os.unlink(temporary.name, dir_fd=parent)
+        except FileNotFoundError:
+            return True
         except OSError as failure:
             error = failure
         else:
@@ -688,22 +706,54 @@ def _temporary_identity(descriptor: int) -> tuple[int, int]:
     return (stats.st_dev, stats.st_ino)
 
 
-def _remove_owned_temporary(
+def _create_owned_temporary(
     claims: dict[Path, tuple[int, int]], temporary: Path
-) -> None:
-    """Remove a temporary only while the path still names this run's file.
+) -> int:
+    """Create a temporary exclusively, claim it, and return its descriptor.
 
-    The claim is the identity of the file this run created from its open
-    descriptor. A replace consumes that file, and a later occupant at the same
-    name has a different identity, so it survives here. A transient unlink
-    failure keeps the claim, so the outer cleanup makes another attempt, and a
-    failure that survives it is reported and left for a later sweep.
+    The descriptor is closed and the name removed if the new file cannot be
+    identified or claimed, so a failed stat or claim leaves neither an open
+    handle nor a file for the caller to clean up.
     """
-    identity = claims.get(temporary)
-    if identity is None:
-        return
+    descriptor = os.open(
+        temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600
+    )
+    claimed = False
     try:
-        current = temporary.stat()
+        claims[temporary] = _temporary_identity(descriptor)
+        claimed = True
+    finally:
+        if not claimed:
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
+            _remove_temporary(temporary)
+    return descriptor
+
+
+def _open_temporary_parent(temporary: Path) -> int | None:
+    """Open a temporary's parent without following a symlink at its path."""
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    flags |= getattr(os, "O_NOFOLLOW", 0)
+    try:
+        return os.open(temporary.parent, flags)
+    except OSError as error:
+        print(f"FAIL: cannot remove {temporary}: {error}")
+        return None
+
+
+def _remove_owned_temporary_at(
+    claims: dict[Path, tuple[int, int]],
+    parent: int,
+    temporary: Path,
+    identity: tuple[int, int],
+) -> None:
+    """Remove a name inside an opened parent only if it is still this run's."""
+    try:
+        current = os.stat(
+            temporary.name, dir_fd=parent, follow_symlinks=False
+        )
     except FileNotFoundError:
         claims.pop(temporary, None)
         return
@@ -711,11 +761,64 @@ def _remove_owned_temporary(
         print(f"FAIL: cannot remove {temporary}: {error}")
         return
     if (current.st_dev, current.st_ino) != identity:
-        # The path now names a file this run did not create.
+        # A symlink or another file now sits at the name. Leave it alone.
+        claims.pop(temporary, None)
+        return
+    if _remove_temporary(temporary, parent):
+        claims.pop(temporary, None)
+
+
+def _remove_owned_temporary_by_path(
+    claims: dict[Path, tuple[int, int]],
+    temporary: Path,
+    identity: tuple[int, int],
+) -> None:
+    """Remove a temporary where the platform has no directory descriptors."""
+    try:
+        current = os.stat(temporary, follow_symlinks=False)
+    except FileNotFoundError:
+        claims.pop(temporary, None)
+        return
+    except OSError as error:
+        print(f"FAIL: cannot remove {temporary}: {error}")
+        return
+    if (current.st_dev, current.st_ino) != identity:
+        # A symlink or another file now sits at the name. Leave it alone.
         claims.pop(temporary, None)
         return
     if _remove_temporary(temporary):
         claims.pop(temporary, None)
+
+
+def _remove_owned_temporary(
+    claims: dict[Path, tuple[int, int]], temporary: Path
+) -> None:
+    """Remove a temporary only while the name refers to this run's file.
+
+    The claim is the identity of the file this run created from its open
+    descriptor. The name is checked without following a symlink, so a link
+    whose target matches cannot authorise removing the link or its target. A
+    replace consumes that file, and a later occupant at the same name has a
+    different identity, so it survives here. A transient unlink failure keeps
+    the claim until a later removal attempt succeeds; a failure that survives
+    is reported and the name is left for a later sweep.
+    """
+    identity = claims.get(temporary)
+    if identity is None:
+        return
+    if os.name == "nt":
+        _remove_owned_temporary_by_path(claims, temporary, identity)
+        return
+    parent = _open_temporary_parent(temporary)
+    if parent is None:
+        return
+    try:
+        _remove_owned_temporary_at(claims, parent, temporary, identity)
+    finally:
+        try:
+            os.close(parent)
+        except OSError:
+            pass
 
 
 def _register_staged(staged, target, real, temporary):
@@ -843,16 +946,15 @@ def _restore_bytes(
     run's sweep reclaims. The create is exclusive: an occupied slot is an error
     rather than a file this call writes through, and this call did not create
     the occupant, so it is never removed here. The claim records this call's own
-    file, so the cleanup removes the temporary only while the path still names
-    it: a replace consumes it, and a later occupant at the same name survives.
+    file, so the cleanup removes the temporary only while the name, checked
+    without following a symlink, still refers to it: a replace consumes it, and
+    a later occupant at the same name survives.
     """
     temporary = _temporary_path(real, serial)
-    # The create stays outside the try/finally. If it raises we do not own the
-    # name, so the cleanup must not unlink a file that was already there.
-    descriptor = os.open(
-        temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600
-    )
-    claims[temporary] = _temporary_identity(descriptor)
+    # The create stays outside the try/finally. If it raises, the helper has
+    # already closed and removed anything it made, so the finally must not
+    # unlink a name this call does not own.
+    descriptor = _create_owned_temporary(claims, temporary)
     consumed = False
     try:
         try:
@@ -887,11 +989,11 @@ def refresh(root: Path, counts: Counts, record: Record) -> int:
     each resolved page parent first. Each rendered page is registered under a
     deterministic temporary name before its exclusive create, so a kill between
     the create and the cleanup leaves only a name the next run's sweep knows how
-    to remove. The cleanup unlinks a temporary only while the path still names
-    the file this run created, and retries a transient failure once: a replace
-    consumes its temporary, a later restore that finds an occupant at the same
-    name leaves that occupant alone, and a restore's own temporary is removed
-    only by its own identity.
+    to remove. The cleanup unlinks a temporary only while the name, checked
+    without following a symlink, still names the file this run created, and it
+    retries a transient failure once: a replace consumes its temporary, a later
+    restore that finds an occupant at the same name leaves that occupant alone,
+    and a restore's own temporary is removed only by its own identity.
     The targets are replaced only once every temporary write has succeeded. A
     failure before that point removes the temporary files and leaves every
     target byte-identical. If a replace fails partway through, the pages already
@@ -983,17 +1085,14 @@ def refresh(root: Path, counts: Counts, record: Record) -> int:
             # next run's sweep knows how to remove.
             _register_staged(staged, target, real, temporary)
             try:
-                descriptor = os.open(
-                    temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600
-                )
+                descriptor = _create_owned_temporary(claims, temporary)
             except OSError as error:
-                # The exclusive create did not make this path. Drop the
-                # registration so the cleanup cannot unlink a file that was
-                # already there under the same name.
+                # The exclusive create or the claim failed after cleaning up
+                # after itself. Drop the registration so the cleanup cannot
+                # unlink anything this run does not own.
                 staged.pop()
                 print(f"FAIL: cannot write {target}: {error}")
                 return 2
-            claims[temporary] = _temporary_identity(descriptor)
             try:
                 try:
                     handle = os.fdopen(
