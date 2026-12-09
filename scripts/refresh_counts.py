@@ -28,24 +28,26 @@ pytest JUnit XML report (``--record``) and the check enforces
 A report is refused unless it is green, uses pytest's flat report shape and
 adds up. A record is refused from a checkout whose tracked files are changed
 outside the generated count pages, or whose untracked or ignored files would
-change what the suite collects. The rule is exact: four kinds of path can change
-collection or how it reads the tree, and one of them refuses the record whether
-it is untracked or ignored. First, every config file pytest discovers by name
-at any level, which is pytest 9.2's own loader table: ``pytest.toml``,
-``.pytest.toml``, ``pytest.ini``, ``.pytest.ini``, ``pyproject.toml``,
-``tox.ini`` and ``setup.cfg``. A ``pytest.toml`` or an untracked
-``pyproject.toml`` sets ``testpaths`` and changes what the suite walks, so it is
-in the set. Second, every ``conftest.py``. Third, every collectable test file
-(``test_*.py`` or ``*_test.py``) anywhere. Fourth, anything under a ``tests/``
-directory. Ignored paths are read with
+change what the suite collects. The rule is exact: a path refuses the record,
+whether it is untracked or ignored, when it is one of these four. First, every
+config file pytest discovers by name at any level, which is pytest 9.2's own
+loader table: ``pytest.toml``, ``.pytest.toml``, ``pytest.ini``,
+``.pytest.ini``, ``pyproject.toml``, ``tox.ini`` and ``setup.cfg``. A
+``pytest.toml`` or an untracked ``pyproject.toml`` sets ``testpaths`` and
+changes what the suite walks, so it is in the set. Second, every
+``conftest.py``. Third, every collectable test file (``test_*.py`` or
+``*_test.py``) anywhere. Fourth, anything under a ``tests/`` directory. Ignored
+paths are read with
 ``git ls-files --others --ignored --exclude-standard``, which recurses into an
 ignored directory; ``git status --ignored=matching`` reports such a directory
 but not the files inside it, so a test hidden behind an ignored directory would
-be missed. What discovery never reads is allowed instead of refused:
-``__pycache__``, bytecode files, coverage output (``.coverage``, ``.coverage.*``,
-``coverage.xml``, ``coverage.json``, ``coverage.lcov`` and ``htmlcov``), and the
-directories pytest skips by default through its ``norecursedirs`` of ``*.egg``,
-``.*``, ``_darcs``, ``build``, ``CVS``, ``dist``, ``node_modules`` and ``venv``.
+be missed. What discovery never reads is allowed instead of refused: a
+directory pytest's default ``norecursedirs`` skips (``*.egg``, ``.*``,
+``_darcs``, ``build``, ``CVS``, ``dist``, ``node_modules``, ``venv`` and
+``{arch}``) and ``__pycache__``, which holds only byte caches. Coverage output
+needs no rule of its own, because none of its names is collectable:
+``.coverage``, ``.coverage.*``, ``coverage.xml``, ``coverage.json`` and
+``coverage.lcov`` are not test modules, and ``htmlcov`` holds only report pages.
 The rule is conservative: an unrelated untracked file under ``tests/``, such as
 a fixture data file that pytest would not collect, is still refused, because
 such a file can change what a fixture reads or what the run depends on. The
@@ -503,23 +505,25 @@ def record_from_junit(path: Path) -> Record:
 
 
 def _skipped_directory(part: str) -> bool:
-    """True for a directory pytest's default ``norecursedirs`` never enters."""
+    """True for a directory pytest's default ``norecursedirs`` never enters.
+
+    ``__pycache__`` is added because it holds only byte caches, so no test
+    module can be collected from it.
+    """
     return (
         part.startswith(".")
-        or part in {"build", "dist", "node_modules", "venv", "_darcs"}
+        or part
+        in {
+            "build",
+            "dist",
+            "node_modules",
+            "venv",
+            "CVS",
+            "_darcs",
+            "{arch}",
+            "__pycache__",
+        }
         or part.endswith(".egg")
-    )
-
-
-def _artifact_name(name: str) -> bool:
-    """True for a byte cache or coverage output that discovery never reads."""
-    return (
-        name == "__pycache__"
-        or name.endswith((".pyc", ".pyo", ".pyd"))
-        or name in {".coverage", "coverage.xml", "coverage.json", "coverage.lcov"}
-        or name.startswith(".coverage.")
-        or name == "htmlcov"
-        or name.endswith(".egg-info")
     )
 
 
@@ -529,11 +533,10 @@ def _collectable(relative: str) -> bool:
     The rule is exact: every config file pytest discovers by name (see
     ``CONFIG_FILES``) at any level, any ``conftest.py``, any collectable test
     file (``test_*.py`` or ``*_test.py``) anywhere, and anything under a
-    ``tests/`` directory. What discovery never reads is allowed: a directory
-    pytest's default ``norecursedirs`` skips, and a byte cache or coverage
-    output (see ``_artifact_name``). The artifact rule is applied to the
-    directory part first, so a ``pytest.ini`` inside an installed ``.venv`` and
-    a ``.pyc`` inside ``tests/__pycache__`` are both allowed, and then to the
+    ``tests/`` directory. A directory pytest's default ``norecursedirs`` skips
+    is allowed, and so is one path component inside it, so a ``pytest.ini``
+    installed in a ``.venv`` and a ``.pyc`` in ``tests/__pycache__`` are both
+    allowed. The skip is applied to the directory part only, and then to the
     last name, so ``.pytest.ini`` at the root is still refused. The rule is
     deliberately conservative: an unrelated file under ``tests/`` is refused
     even when pytest would not collect it, because a fixture there can still
@@ -543,9 +546,7 @@ def _collectable(relative: str) -> bool:
     if not parts:
         return False
     directories, name = parts[:-1], parts[-1]
-    if any(_skipped_directory(part) or _artifact_name(part) for part in directories):
-        return False
-    if _artifact_name(name):
+    if any(_skipped_directory(part) for part in directories):
         return False
     if name in CONFIG_FILES or name == "conftest.py":
         return True

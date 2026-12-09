@@ -601,12 +601,13 @@ def test_an_ignored_directory_holding_a_test_file_is_refused(tmp_path):
 
 
 def test_ignored_caches_and_coverage_output_do_not_block_a_record(tmp_path):
-    """Byte caches, pytest's skipped directories and coverage output are allowed."""
+    """Caches, coverage output and pytest's skipped directories are allowed."""
     root = tmp_path / "repo"
     root.mkdir()
     _write_checkout(root)
     (root / ".gitignore").write_text(
-        ".pytest_cache/\n__pycache__/\nhtmlcov/\n.coverage\ncoverage.xml\n.venv/\n",
+        ".pytest_cache/\n__pycache__/\nhtmlcov/\n.coverage\ncoverage.xml\n"
+        ".venv/\nbuild/\n*.egg/\n",
         encoding="utf-8",
     )
     _commit(root, "ignore")
@@ -620,6 +621,8 @@ def test_ignored_caches_and_coverage_output_do_not_block_a_record(tmp_path):
             ".venv/lib/python3.12/site-packages/adapter/tests/test_installed.py",
             "def test_installed():\n    assert True\n",
         ),
+        ("build/vendored/test_built.py", "def test_built():\n    assert True\n"),
+        ("pkg.egg/tests/test_shipped.py", "def test_shipped():\n    assert True\n"),
     ):
         path = root / relative
         path.parent.mkdir(parents=True, exist_ok=True)
