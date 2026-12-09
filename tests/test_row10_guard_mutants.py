@@ -11,19 +11,24 @@ Each arm writes a JUnit report into the copy, and the decision reads that
 report's exact testcase for the registered node instead of the process exit
 code. The exit code alone has two false passes: a run whose only node was
 skipped exits 0, and a setup error exits 1 without ever entering the test body.
-So the control must record ``passed`` with no ``skipped``, ``failure`` or
-``error`` child, and the mutated arm must record ``failure``, which pytest writes
-for a call-phase failure and not for a setup or teardown ``error``. A missing
-testcase, a skipped node, a green node or an error in either arm fails this
-module loudly and prints that report line. So does a surviving mutant, a
-timeout or crash, an anchor that is missing or ambiguous, and an anchor that no
-longer sits on its registered line. None of them skips, so a refactor cannot
-quietly retire a guard or move it out from under the line the registry claims.
+So the control must exit 0 and record exactly one entry, ``passed`` with no
+``skipped``, ``failure`` or ``error`` child, and the mutated arm must exit 1 and
+record exactly one entry, ``failure``, which pytest writes for a call-phase
+failure and not for a setup or teardown ``error``. A node whose body fails and
+whose fixture then errors gets two entries, so the reader keeps every entry and
+refuses anything but one. A child killed after it wrote the report is refused on
+its exit status, which the JUnit file cannot show. A missing testcase, a skipped
+node, a green node or an error in either arm fails this module loudly and prints
+the report lines. So does a surviving mutant, a timeout or crash, an anchor that
+is missing or ambiguous, and an anchor that no longer sits on its registered
+line. None of them skips, so a refactor cannot quietly retire a guard or move it
+out from under the line the registry claims.
 
-Two regression nodes build a throwaway tree with one deliberately skipped test
-and one test whose fixture raises, and require the decision to reject both. They
-are the two false passes above, kept as nodes so the exit-code shortcut cannot
-come back.
+Four regression nodes build a throwaway tree with one deliberately skipped
+test, one test whose fixture raises in setup, one whose body fails and whose
+teardown also raises, and one whose child kills itself after the report is
+written, and require the decision to reject all four. They are the false passes
+above, kept as nodes so the shortcuts cannot come back.
 
 The copy is mutated in place and discarded, so the working tree is never
 written. Each run is capped with a memory limit and a timeout, and the child
@@ -56,7 +61,7 @@ ROOT = Path(__file__).resolve().parents[1]
 PYTHON = sys.executable
 
 # The durability harness, its fixtures and the ``ulimit``/``timeout`` cap are
-# POSIX only, so this module is too. On Windows it reports five skips.
+# POSIX only, so this module is too. On Windows it reports seven skips.
 pytestmark = pytest.mark.skipif(
     os.name != "posix", reason="the durability harness and its caps are POSIX only"
 )
@@ -114,7 +119,7 @@ MUTATED_REPORT = "row10-mutated.xml"
 
 @dataclass(frozen=True)
 class Outcome:
-    """One node's own result from a JUnit report, never the process exit code."""
+    """One result entry for a node in a JUnit report."""
 
     node: str
     status: str
@@ -124,6 +129,17 @@ class Outcome:
         if self.detail:
             return f"{self.node}: {self.status} ({self.detail})"
         return f"{self.node}: {self.status}"
+
+
+@dataclass(frozen=True)
+class Arm:
+    """One arm's child status and every result entry the report holds."""
+
+    entries: tuple[Outcome, ...]
+    exit_code: int
+
+    def lines(self) -> str:
+        return "\n".join(entry.line() for entry in self.entries)
 
 
 def test_the_registry_is_not_empty() -> None:
@@ -143,7 +159,7 @@ def _copy_tree(destination: Path) -> None:
     )
 
 
-def _run_node(tree: Path, node: str, report: Path) -> None:
+def _run_node(tree: Path, node: str, report: Path) -> int:
     """Run one pytest node in ``tree`` under the pinned interpreter and caps."""
     if not Path(PYTHON).is_file():
         pytest.fail(f"the pinned interpreter {PYTHON} is not a file")
@@ -173,7 +189,7 @@ def _run_node(tree: Path, node: str, report: Path) -> None:
         "PYTHONHASHSEED": "0",
         "PYTHONPATH": str(tree / "src"),
     }
-    subprocess.run(
+    completed = subprocess.run(
         ["/bin/sh", "-c", command],
         cwd=tree,
         env=environment,
@@ -182,6 +198,7 @@ def _run_node(tree: Path, node: str, report: Path) -> None:
         timeout=TIMEOUT_SECONDS + 30,
         check=False,
     )
+    return completed.returncode
 
 
 def _case_node(case: ElementTree.Element) -> str:
@@ -200,38 +217,71 @@ def _case_detail(element: ElementTree.Element) -> str:
     return text[0] if text else ""
 
 
-def _read_outcome(report: Path, node: str) -> Outcome:
-    """Read ``node``'s own outcome from a JUnit report, or report it missing."""
+STATUS = {"skipped": "skipped", "failure": "failed", "error": "error"}
+
+
+def _read_entries(report: Path, node: str) -> tuple[Outcome, ...]:
+    """Return every result entry a JUnit report holds for ``node``.
+
+    A node whose body fails and whose fixture then errors in teardown gets two
+    testcase entries, so this keeps them all rather than returning the first.
+    A report that cannot be read, or that names no testcase for the node, is
+    one ``missing`` entry so the caller can still print a report line.
+    """
     try:
         suite = ElementTree.parse(report).getroot()
     except (OSError, ElementTree.ParseError) as error:
-        return Outcome(node, "missing", f"no usable JUnit report at {report}: {error}")
+        return (
+            Outcome(node, "missing", f"no usable JUnit report at {report}: {error}"),
+        )
+    entries = []
     for case in suite.iter("testcase"):
         if _case_node(case) != node:
             continue
+        found = None
         for child in case:
-            status = {"skipped": "skipped", "failure": "failed", "error": "error"}
-            if child.tag in status:
-                return Outcome(node, status[child.tag], _case_detail(child))
-        return Outcome(node, "passed", "")
-    return Outcome(node, "missing", f"no testcase for {node} in {report}")
+            if child.tag in STATUS:
+                found = Outcome(node, STATUS[child.tag], _case_detail(child))
+                break
+        entries.append(found or Outcome(node, "passed", ""))
+    if not entries:
+        return (Outcome(node, "missing", f"no testcase for {node} in {report}"),)
+    return tuple(entries)
 
 
-def _arm(tree: Path, seam: Seam, report_name: str, label: str) -> Outcome:
-    """Run one arm of a seam and return its named node's own outcome."""
+def _arm(tree: Path, seam: Seam, report_name: str, label: str) -> Arm:
+    """Run one arm and return its child status and every result entry."""
     report = tree / report_name
     try:
-        _run_node(tree, seam.node, report)
+        exit_code = _run_node(tree, seam.node, report)
     except subprocess.TimeoutExpired:
         pytest.fail(
             f"seam {seam.name}: the {label} arm of {seam.node} exceeded "
             f"{TIMEOUT_SECONDS} seconds and wrote no report"
         )
-    return _read_outcome(report, seam.node)
+    return Arm(_read_entries(report, seam.node), exit_code)
 
 
-def _require_control(outcome: Outcome, seam: Seam) -> None:
-    """Fail unless the control recorded a real pass for the named node."""
+def _require_single(arm: Arm, seam: Seam, role: str) -> Outcome:
+    """Fail unless the arm holds exactly one result entry for the node."""
+    if len(arm.entries) != 1:
+        pytest.fail(
+            f"seam {seam.name}: the {role} arm holds {len(arm.entries)} result "
+            f"entries for {seam.node}, not one; a failure plus a teardown error "
+            "must not pass on whichever entry is listed first; report lines:\n"
+            + arm.lines()
+        )
+    return arm.entries[0]
+
+
+def _require_control(arm: Arm, seam: Seam) -> None:
+    """Fail unless the control child exited 0 and recorded a real pass."""
+    if arm.exit_code != 0:
+        pytest.fail(
+            f"seam {seam.name}: the control child exited {arm.exit_code}, not "
+            f"0; report lines:\n{arm.lines()}"
+        )
+    outcome = _require_single(arm, seam, "control")
     if outcome.status != "passed":
         pytest.fail(
             f"seam {seam.name}: the control arm did not pass {seam.node}; "
@@ -240,8 +290,15 @@ def _require_control(outcome: Outcome, seam: Seam) -> None:
         )
 
 
-def _require_mutant(outcome: Outcome, seam: Seam) -> None:
-    """Fail unless the mutant recorded a call-phase failure for the node."""
+def _require_mutant(arm: Arm, seam: Seam) -> None:
+    """Fail unless the mutant child exited 1 with a call-phase failure."""
+    if arm.exit_code != 1:
+        pytest.fail(
+            f"seam {seam.name}: the mutated child exited {arm.exit_code}, not "
+            f"1; a killed child that already wrote its report still proves "
+            f"nothing; report lines:\n{arm.lines()}"
+        )
+    outcome = _require_single(arm, seam, "mutated")
     if outcome.status != "failed":
         pytest.fail(
             f"seam {seam.name}: the mutated arm did not fail {seam.node} in its "
@@ -309,10 +366,10 @@ def test_a_skipped_control_is_not_a_pass(tmp_path: Path) -> None:
         "    assert False\n",
     )
     seam = Seam("skipped-control", Path("unused.py"), 1, "", "", node)
-    outcome = _arm(tree, seam, CONTROL_REPORT, "control")
-    assert outcome.status == "skipped"
+    arm = _arm(tree, seam, CONTROL_REPORT, "control")
+    assert [entry.status for entry in arm.entries] == ["skipped"]
     with pytest.raises(pytest.fail.Exception) as raised:
-        _require_control(outcome, seam)
+        _require_control(arm, seam)
     assert "skipped" in str(raised.value)
     assert "deliberately skipped" in str(raised.value)
 
@@ -334,9 +391,65 @@ def test_a_setup_error_is_not_a_call_phase_failure(tmp_path: Path) -> None:
         "    assert True\n",
     )
     seam = Seam("erroring-mutant", Path("unused.py"), 1, "", "", node)
-    outcome = _arm(tree, seam, MUTATED_REPORT, "mutated")
-    assert outcome.status == "error"
+    arm = _arm(tree, seam, MUTATED_REPORT, "mutated")
+    assert [entry.status for entry in arm.entries] == ["error"]
     with pytest.raises(pytest.fail.Exception) as raised:
-        _require_mutant(outcome, seam)
+        _require_mutant(arm, seam)
     assert "error" in str(raised.value)
     assert "setup exploded" in str(raised.value)
+
+
+def test_a_duplicated_result_is_rejected(tmp_path: Path) -> None:
+    """A body failure plus a teardown error lists two entries; reject both."""
+    tree = tmp_path / "tree"
+    node = _write_regression_tree(
+        tree,
+        "import pytest\n"
+        "\n"
+        "\n"
+        "@pytest.fixture\n"
+        "def boom():\n"
+        "    yield\n"
+        "    raise RuntimeError('teardown exploded')\n"
+        "\n"
+        "\n"
+        "def test_regression_pin(boom):\n"
+        "    assert 1 == 2\n",
+    )
+    seam = Seam("duplicated-result", Path("unused.py"), 1, "", "", node)
+    arm = _arm(tree, seam, MUTATED_REPORT, "mutated")
+    assert arm.exit_code == 1
+    assert [entry.status for entry in arm.entries] == ["failed", "error"]
+    with pytest.raises(pytest.fail.Exception) as raised:
+        _require_mutant(arm, seam)
+    message = str(raised.value)
+    assert "2 result entries" in message
+    for entry in arm.entries:
+        assert entry.line() in message
+
+
+def test_a_child_killed_after_its_report_is_rejected(tmp_path: Path) -> None:
+    """A SIGTERM after the report leaves a failure and exit 143; reject it."""
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    (tree / "conftest.py").write_text(
+        "import os\n"
+        "import signal\n"
+        "\n"
+        "\n"
+        "def pytest_unconfigure(config):\n"
+        "    os.kill(os.getpid(), signal.SIGTERM)\n",
+        encoding="utf-8",
+    )
+    node = _write_regression_tree(
+        tree,
+        "def test_regression_pin():\n"
+        "    assert 1 == 2\n",
+    )
+    seam = Seam("killed-child", Path("unused.py"), 1, "", "", node)
+    arm = _arm(tree, seam, MUTATED_REPORT, "mutated")
+    assert arm.exit_code == 143
+    assert [entry.status for entry in arm.entries] == ["failed"]
+    with pytest.raises(pytest.fail.Exception) as raised:
+        _require_mutant(arm, seam)
+    assert "143" in str(raised.value)
