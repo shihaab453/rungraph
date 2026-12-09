@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import importlib.util
 import json
@@ -1337,10 +1338,8 @@ def test_a_rollback_identity_failure_refuses_and_leaves_nothing(
     _write_fixture_tree(tmp_path)
     real_identity = module._temporary_identity
     real_open = os.open
-    real_close = os.close
     real_replace = os.replace
     opened: list[tuple[int, Path]] = []
-    closed: list[int] = []
     replace_calls = []
     failed = False
 
@@ -1348,10 +1347,6 @@ def test_a_rollback_identity_failure_refuses_and_leaves_nothing(
         descriptor = real_open(path, flags, *args, **kwargs)
         opened.append((descriptor, Path(path)))
         return descriptor
-
-    def record_close(descriptor):
-        closed.append(descriptor)
-        return real_close(descriptor)
 
     def fail_identity_after_the_replace(descriptor):
         if failed:
@@ -1371,7 +1366,6 @@ def test_a_rollback_identity_failure_refuses_and_leaves_nothing(
         "os",
         _OsProxy(
             open=record_open,
-            close=record_close,
             replace=replace_then_fail,
         ),
     )
@@ -1393,12 +1387,16 @@ def test_a_rollback_identity_failure_refuses_and_leaves_nothing(
     assert "injected fstat failure" in printed
     assert "restored 0 replaced page(s)" in printed
     # The staging create and the restore create share this name; the last open
-    # at it is the restore's, which must be the one the refusal closed.
+    # at it is the restore's. The number can be reused after a close, so the
+    # liveness check below names the descriptor the restore actually opened:
+    # a leaked one still answers fstat, while a closed one is EBADF.
     restore_opens = [
         descriptor for descriptor, path in opened if path == restore_name
     ]
     assert len(restore_opens) == 2
-    assert restore_opens[-1] in closed
+    with pytest.raises(OSError) as closed_error:
+        os.fstat(restore_opens[-1])
+    assert closed_error.value.errno == errno.EBADF
     assert _temporaries(tmp_path) == []
 
 
