@@ -6,9 +6,11 @@ written either as the character itself or as an HTML entity form of it; a
 comment written in HTML comment syntax; and a co-author trailer, meaning the
 phrase that names a co-author followed by a colon, wherever it appears in a
 line, including after a bullet, a quote marker, a note marker, an indent or
-other text. The words of that phrase may be separated by a space, an ASCII
-hyphen, a non-breaking hyphen, a middle dot or a non-breaking space, and benign
-prose that does not end the phrase with a colon is clean.
+other text. The words of that phrase may be separated by whitespace, including
+a non-breaking space, an ASCII hyphen, an underscore, a non-breaking hyphen, a
+Unicode hyphen, an en dash or a middle dot. The phrase must then be followed by
+a colon, written either in its ASCII form or as the fullwidth character, and
+benign prose that does not end the phrase with a colon is clean.
 
 A private name list can be supplied with ``--tokens PATH``: one name per line,
 read as UTF-8 with an optional byte order mark, with blank lines and lines
@@ -19,7 +21,11 @@ list. A name matches case-insensitively as whole words, with hyphens and
 whitespace acting as word separators, and across a hard wrap inside a paragraph.
 A list item, a quote, a table row or a heading ends a paragraph, so separate
 names on separate list items are not read as one name. The list is optional,
-and the checker ships no name or word list of its own.
+and the checker adds no vocabulary of its own: it ships objective checks only.
+Whether a later change adds a name list or a word alternation is a review
+property rather than something this file can prove, because a vocabulary can be
+spelled in shapes that a source scan cannot enumerate. That limit is recorded
+here, not enforced by the checker.
 
 Text is scanned as written. A URL, a code span and a fenced code block are not
 treated differently from any other text, so a match inside one is reported like
@@ -60,11 +66,13 @@ COMMENT_OPEN = "<!" + "--"
 # A co-author trailer: the phrase naming a co-author, then a colon. Any list,
 # quote or note marker before it is ordinary text, so the phrase itself is the
 # whole rule. Both edges are word boundaries, and the words of the phrase may
-# be joined by a space, an ASCII hyphen, a non-breaking hyphen, a middle dot or
-# a non-breaking space.
-_SEPARATOR = r"[\s\-\u2011\u00b7\u00a0]+"
+# be joined by whitespace, an ASCII hyphen, an underscore, a non-breaking
+# hyphen, a Unicode hyphen, an en dash or a middle dot. ``\s`` already matches
+# the non-breaking space, so it is not named a second time here. The colon may
+# be written in its ASCII form or as the fullwidth character.
+_SEPARATOR = r"[\s\-_\u2010\u2011\u2013\u00b7]+"
 TRAILER = re.compile(
-    r"(?i)(?<!\w)co" + _SEPARATOR + r"authored" + _SEPARATOR + r"by\s*:"
+    r"(?i)(?<!\w)co" + _SEPARATOR + r"authored" + _SEPARATOR + r"by\s*[:\uff1a]"
 )
 
 # Whole words: neither neighbour is a letter, digit or underscore. A hyphen is
