@@ -1143,6 +1143,58 @@ raise SystemExit(
 )
 '''
 
+_KILL_AT_RESTORE_CHILD = '''\
+import importlib.util
+import os
+import signal
+import sys
+from pathlib import Path
+
+
+def load(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+refresh = load("refresh_counts_restore_child", sys.argv[1])
+tests = load("docs_contract_restore_child", sys.argv[2])
+root = Path(sys.argv[3])
+refresh.COUNT_PAGES = tuple(Path(page) for page in sys.argv[4:])
+real_open = os.open
+real_replace = os.replace
+creates = 0
+replaces = 0
+restore_create = len(refresh.COUNT_PAGES) + 1
+
+
+def kill_at_restore_create(path, flags, *args, **kwargs):
+    global creates
+    descriptor = real_open(path, flags, *args, **kwargs)
+    if flags & os.O_CREAT:
+        creates += 1
+        if creates == restore_create:
+            os.kill(os.getpid(), signal.SIGKILL)
+    return descriptor
+
+
+def fail_second_replace(source, destination):
+    global replaces
+    replaces += 1
+    if replaces == 2:
+        raise OSError("injected replace failure")
+    return real_replace(source, destination)
+
+
+refresh.os.open = kill_at_restore_create
+refresh.os.replace = fail_second_replace
+raise SystemExit(
+    refresh.refresh(root, tests._fixture_counts(refresh), tests._fixture_record(refresh))
+)
+'''
+
 _WAITING_CHILD = """\
 import sys
 
@@ -1262,6 +1314,75 @@ def test_a_successful_refresh_writes_three_pages_and_leaves_no_temporary(
         ), name
         assert existed is False
     assert _temporaries(order_root) == []
+
+
+@pytest.mark.skipif(
+    os.name != "posix", reason="SIGKILL and the pid probe are POSIX"
+)
+def test_a_killed_restore_leaves_a_sweepable_name_and_the_next_run_heals(
+    tmp_path, monkeypatch, capsys
+):
+    """A SIGKILL inside a restore leaves the deterministic name a sweep owns.
+
+    The child dies inside the restore's exclusive create, which is the first
+    create after the staging creates, so the first page keeps the bytes already
+    replaced and exactly one restore temporary is left. Its name must be the
+    tool's exact staged shape carrying the child's pid and that page's serial,
+    and the next refresh must reclaim it, because the signal 0 probe finds the
+    writer gone. An anonymous ``mkstemp`` name fails the shape assertion and no
+    later sweep can match it.
+    """
+    if not hasattr(signal, "SIGKILL"):
+        pytest.skip("this platform cannot deliver SIGKILL")
+    module = _load_refresh_module()
+    _write_fixture_tree(tmp_path)
+    child_script = tmp_path / "kill_at_restore_child.py"
+    child_script.write_text(_KILL_AT_RESTORE_CHILD, encoding="utf-8")
+    first_page = (tmp_path / module.COUNT_PAGES[0]).resolve()
+
+    child = subprocess.Popen(
+        [
+            sys.executable,
+            str(child_script),
+            str(REFRESH_COUNTS),
+            str(Path(__file__).resolve()),
+            str(tmp_path),
+            *(str(page) for page in module.COUNT_PAGES),
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=_nested_env(),
+    )
+    stdout, stderr = child.communicate(timeout=120)
+
+    assert child.returncode == -signal.SIGKILL, stdout + stderr
+    leftovers = _temporaries(tmp_path)
+    # The restore temporary and the staged pages after the failed replace are
+    # all that a kill can leave; no page was cleaned up by the skipped finally.
+    assert len(leftovers) == len(module.COUNT_PAGES), leftovers
+    first_leftovers = [
+        leftover
+        for leftover in leftovers
+        if module._temporary_pattern(first_page).fullmatch(leftover.name)
+    ]
+    assert len(first_leftovers) == 1, leftovers
+    leftover = first_leftovers[0]
+    assert leftover.parent == first_page.parent
+    match = module._temporary_pattern(first_page).fullmatch(leftover.name)
+    assert match is not None, leftover.name
+    assert int(match.group(1)) == child.pid, leftover.name
+    assert int(match.group(2)) == 0, leftover.name
+
+    healed = module.refresh(
+        tmp_path, _fixture_counts(module), _fixture_record(module)
+    )
+    printed = capsys.readouterr().out
+    assert healed == 0
+    assert f"removed stale temporary {leftover}" in printed
+    assert _temporaries(tmp_path) == []
+    for relative in module.COUNT_PAGES:
+        assert f"wrote {tmp_path / relative}:" in printed
 
 
 def test_a_staging_fdopen_failure_reports_the_original_error(

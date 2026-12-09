@@ -43,12 +43,12 @@ that safe probe uses an age rule instead: a temporary is stale only when its
 live run's seconds-old temporary survives. Three costs follow. A reused pid can
 retain a dead run's temporary until that pid dies, and a pid outside the
 platform's range is treated as alive. On the age rule a killed run's temporary
-waits out the grace period, so the sweep no longer reclaims it immediately. And
-a killed ``_restore_bytes`` leaves a ``mkstemp`` name whose random suffix this
-shape does not match, so that leftover is never swept and needs a manual
-cleanup. A user file that happens to have the exact ``digits-digits.tmp`` name
-is still swept once the rule calls it stale. A resolved page parent must be
-readable: a directory listing failure exits 2 before any staging or replace.
+waits out the grace period, so the sweep no longer reclaims it immediately. A
+killed ``_restore_bytes`` now leaves the same deterministic name, with the
+creating pid, so the next run sweeps it once that writer is gone. A user file
+that happens to have the exact ``digits-digits.tmp`` name is still swept once
+the rule calls it stale. A resolved page parent must be readable: a directory
+listing failure exits 2 before any staging or replace.
 
 Usage::
 
@@ -66,7 +66,6 @@ import re
 import stat
 import subprocess
 import sys
-import tempfile
 import textwrap
 import time
 import xml.etree.ElementTree as ElementTree
@@ -753,10 +752,10 @@ def _sweep_stale_temporaries(target: Path, real: Path) -> bool:
     calls it stale. A reused pid can retain a dead run's temporary until that
     pid dies. On the age rule a killed run's temporary waits out the grace
     period before the sweep can reclaim it, so it is no longer removed
-    immediately. A ``_restore_bytes`` leftover from a killed run carries
-    ``mkstemp``'s random suffix, does not match, and stays. A resolved page
-    parent must be readable: a directory listing failure exits 2 before any
-    staging or replace.
+    immediately. A killed ``_restore_bytes`` leaves the same deterministic
+    name, so a later run's sweep reclaims it once that writer is gone. A
+    resolved page parent must be readable: a directory listing failure exits 2
+    before any staging or replace.
     """
     pattern = _temporary_pattern(real)
     try:
@@ -781,12 +780,20 @@ def _sweep_stale_temporaries(target: Path, real: Path) -> bool:
     return True
 
 
-def _restore_bytes(real: Path, original: bytes) -> None:
-    """Put the original bytes back through a temporary file and a rename."""
-    descriptor, name = tempfile.mkstemp(
-        dir=real.parent, prefix=f".{real.name}.", suffix=".tmp"
+def _restore_bytes(real: Path, original: bytes, serial: int) -> None:
+    """Put the original bytes back through a temporary file and a rename.
+
+    The temporary carries the same deterministic name a staged page uses, so a
+    kill during the restore leaves a name with this run's pid that a later
+    run's sweep reclaims. The create is exclusive, so an occupied slot is an
+    error rather than a file this call writes through.
+    """
+    temporary = _temporary_path(real, serial)
+    # The create stays outside the try/finally. If it raises we do not own the
+    # name, so the cleanup must not unlink a file that was already there.
+    descriptor = os.open(
+        temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600
     )
-    temporary = Path(name)
     try:
         try:
             handle = os.fdopen(descriptor, "wb")
@@ -950,23 +957,27 @@ def refresh(root: Path, counts: Counts, record: Record) -> int:
             except OSError as error:
                 print(f"FAIL: cannot read {target}: {error}")
                 return 2
-        replaced: list[tuple[Path, bytes]] = []
+        replaced: list[tuple[int, Path, bytes]] = []
         for index, (target, real, temporary) in enumerate(staged):
             try:
                 os.replace(temporary, real)
             except OSError as error:
                 print(f"FAIL: cannot replace {real}: {error}")
                 restored = 0
-                for done_real, original in reversed(replaced):
+                # Each restored page reuses the slot its own staging create
+                # proved free: this run created that exact name exclusively for
+                # this page, and this page's replace consumed it, so the
+                # rollback can take the name again without a race.
+                for done_index, done_real, original in reversed(replaced):
                     try:
-                        _restore_bytes(done_real, original)
+                        _restore_bytes(done_real, original, done_index)
                     except OSError as restore_error:
                         print(f"FAIL: cannot restore {done_real}: {restore_error}")
                     else:
                         restored += 1
                 print(f"restored {restored} replaced page(s)")
                 return 2
-            replaced.append((real, originals[index]))
+            replaced.append((index, real, originals[index]))
             # A rename is durable only once the parent directory is fsynced.
             _fsync_directory(real.parent)
             print(
