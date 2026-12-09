@@ -43,6 +43,15 @@ the recovery entry's uid check and the writer's own uid check, each reached by
 patching ``os.getuid`` on the loaded module, so a deletion at any of those seams
 fails a node instead of surviving.
 
+Three nodes pin the run lock. A live holder is a real child process, not this
+one, holding the lock with its own pid; ``main`` must refuse with exit 2 and a
+``FAIL:`` line naming the lock and that pid, and must write no record and no
+cache directory. A lock whose pid comes from a reaped child must be reclaimed,
+reported, and the run must reach its mutation loop. A real ``SIGTERM`` delivered
+to a child running ``main`` mid-mutation must leave neither the record nor the
+lock, and the child reports whether both were on disk while the mutation was
+live, so the node shows the lock was held and not merely removed afterwards.
+
 The harness has three ``status.st_uid != os.getuid()`` terms: the write path's
 target check in ``_require_mutation_target``, the recovery record's own check
 and the per-entry check inside recovery. It reads ``os.getuid()`` when each
@@ -61,7 +70,7 @@ record itself is never checked for a single link; the mutation target and every
 recorded entry are, and the linked-target and refused-entry nodes pin those link
 terms.
 
-Five limits remain. First, the handler node reads ``signal.getsignal`` after
+Six limits remain. First, the handler node reads ``signal.getsignal`` after
 ``main`` returns, so no node shows that the install precedes the first
 ``_recover`` call or the baseline, only that it happened before ``main``
 returned. Second, the active node stubs ``_run``, so no node shows that
@@ -83,7 +92,10 @@ refuse the same run, so only the message changes. Only the write node has no
 next guard behind it, so deleting its term changes the outcome and fails that
 node. Fifth, the drift node compares the recomputed line with the pre-flight
 line, so an edit that leaves the expected assertion on the same line is not
-refused by it.
+refused by it. Sixth, the lock is created and its pid written as two steps, so a
+kill between them leaves a lock with no readable pid, which every later run
+refuses until a person removes it, and a recorded pid reused by an unrelated
+live process refuses the run the same way.
 
 This module loads the harness by path, the way the docs-contract check loads the
 counts tool, and points its ``REPO_ROOT`` and temp directory at each test's
@@ -2314,3 +2326,240 @@ def test_a_real_kill_leaves_a_record_and_the_next_run_restores(
         "recovered data.txt from an interrupted mutation"
         in capsys.readouterr().out
     )
+
+
+# The run lock: one run per checkout.
+
+_CHILD_ENVIRONMENT = os.environ | {"PYTHONDONTWRITEBYTECODE": "1"}
+
+
+def _hold_the_lock(lock):
+    """Start a real child process that takes ``lock`` and keeps it.
+
+    The harness never reclaims a lock naming its own pid, so the holder is a
+    separate process, and the child writes its pid with the same exclusive
+    create the harness uses. The returned process has printed ``holding``, so
+    the lock is on disk and its owner is alive.
+    """
+    holder = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import os, sys, time\n"
+                "descriptor = os.open(\n"
+                "    sys.argv[1], os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600\n"
+                ")\n"
+                "with os.fdopen(descriptor, 'w', encoding='ascii') as handle:\n"
+                "    handle.write(f'{os.getpid()}\\n')\n"
+                "print('holding', flush=True)\n"
+                "time.sleep(120)\n"
+            ),
+            str(lock),
+        ],
+        stdout=subprocess.PIPE,
+        text=True,
+        env=_CHILD_ENVIRONMENT,
+    )
+    assert holder.stdout is not None
+    assert holder.stdout.readline().strip() == "holding"
+    return holder
+
+
+@POSIX_ONLY
+def test_a_live_holder_refuses_the_run_with_exit_two(tmp_path, monkeypatch, capsys):
+    """A live holder's lock refuses a second run instead of making it wait.
+
+    The refusal must come before the recovery, the sweeps and the baseline, so
+    nothing is restored, no cache directory is made and no record is written:
+    the holder's lock is the only file left in the scratch directory. The
+    message names both the lock path and the holder's pid.
+    """
+    module = _load_harness()
+    root, scratch = _isolate(module, tmp_path, monkeypatch)
+    lock = module._lock_path()
+    holder = _hold_the_lock(lock)
+    try:
+        previous = signal.getsignal(signal.SIGTERM)
+        try:
+            assert module.main([]) == 2
+        finally:
+            signal.signal(signal.SIGTERM, previous)
+
+        output = capsys.readouterr().out
+        assert (
+            f"FAIL: another durability run holds the run lock {lock} as pid "
+            f"{holder.pid}" in output
+        )
+        assert list(scratch.iterdir()) == [lock]
+        assert not module._record_path().exists()
+        assert lock.read_text(encoding="ascii") == f"{holder.pid}\n"
+    finally:
+        holder.kill()
+        holder.wait()
+
+
+@POSIX_ONLY
+def test_a_dead_holder_lock_is_reclaimed_and_the_run_completes(
+    tmp_path, monkeypatch, capsys
+):
+    """A lock a killed run left behind is reclaimed once its pid is gone.
+
+    The recorded pid comes from a child this node starts and reaps, so signal 0
+    raises ``ProcessLookupError`` for it. The run must remove the lock, report
+    the pid it came from, and finish its mutation loop, which the stubbed
+    runner lets it do without a real pytest.
+    """
+    module = _load_harness()
+    root, scratch = _isolate(module, tmp_path, monkeypatch)
+    reaped = subprocess.run(
+        [sys.executable, "-c", "import os; print(os.getpid())"],
+        capture_output=True,
+        text=True,
+        env=_CHILD_ENVIRONMENT,
+        check=True,
+    )
+    dead = int(reaped.stdout)
+    lock = module._lock_path()
+    lock.write_text(f"{dead}\n", encoding="ascii")
+    target = root / "fake.txt"
+    target.write_bytes(ORIGINAL)
+    (root / "fake_test.py").write_text("alpha\nbeta\ngamma\n", encoding="utf-8")
+    monkeypatch.setattr(module, "TEST", Path("fake_test.py"))
+    monkeypatch.setattr(
+        module,
+        "MUTATIONS",
+        (
+            (
+                "test: the fake line changes",
+                Path("fake.txt"),
+                0,
+                "alpha\nbeta",
+                "ALPHA\ngamma",
+                "gamma",
+            ),
+        ),
+    )
+    calls = []
+
+    def stub(interpreter, pycache):
+        calls.append(1)
+        if len(calls) == 1:
+            return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+        return types.SimpleNamespace(
+            returncode=1,
+            stdout="tests/test_docs_contract.py:3: AssertionError\n",
+            stderr="",
+        )
+
+    monkeypatch.setattr(module, "_run", stub)
+    previous = signal.getsignal(signal.SIGTERM)
+    try:
+        assert module.main([]) == 0
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+    output = capsys.readouterr().out
+    assert f"reclaimed the stale run lock {lock} from dead pid {dead}" in output
+    assert "baseline: green" in output
+    assert "tests/test_docs_contract.py:3" in output
+    # The baseline and the one mutation ran, so the run reached the loop and was
+    # not refused.
+    assert len(calls) == 2
+    assert target.read_bytes() == ORIGINAL
+    assert not lock.exists()
+    assert list(scratch.iterdir()) == []
+
+
+@POSIX_ONLY
+def test_a_sigterm_during_a_run_leaves_neither_a_record_nor_a_lock(tmp_path):
+    """A real ``SIGTERM`` mid-mutation releases the lock and removes the record.
+
+    The child runs ``main``, so the lock and the handler are the harness's own
+    and the release is the ``finally`` the handler's ``SystemExit`` passes
+    through. Its stubbed runner first reports whether the lock and the record
+    are on disk while the mutation is live, then sends the child a real
+    ``SIGTERM``. Both files must be gone when the process has exited, and the
+    target must hold the original.
+    """
+    root = tmp_path / "repo"
+    scratch = tmp_path / "scratch"
+    root.mkdir()
+    scratch.mkdir()
+    target = root / "fake.txt"
+    target.write_bytes(ORIGINAL)
+    (root / "fake_test.py").write_text("alpha\nbeta\ngamma\n", encoding="utf-8")
+    script = tmp_path / "sigterm_child.py"
+    script.write_text(
+        textwrap.dedent(
+            f"""\
+            import importlib.util
+            import os
+            import signal
+            import sys
+            import tempfile
+            import types
+            from pathlib import Path
+
+            HARNESS = {str(DURABILITY)!r}
+            ROOT = {str(root)!r}
+            SCRATCH = {str(scratch)!r}
+
+            spec = importlib.util.spec_from_file_location("durability_child", HARNESS)
+            assert spec is not None and spec.loader is not None
+            harness = importlib.util.module_from_spec(spec)
+            sys.modules["durability_child"] = harness
+            spec.loader.exec_module(harness)
+            harness.REPO_ROOT = Path(ROOT)
+            harness.TEST = Path("fake_test.py")
+            tempfile.tempdir = SCRATCH
+            harness.MUTATIONS = (
+                (
+                    "test: the fake line changes",
+                    Path("fake.txt"),
+                    0,
+                    "alpha\\nbeta",
+                    "ALPHA\\ngamma",
+                    "gamma",
+                ),
+            )
+
+            def runner(interpreter, pycache):
+                if harness._ACTIVE_RECORD is None:
+                    return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+                lock = getattr(harness, "_lock_path", None)
+                print(
+                    "in flight: lock="
+                    f"{{bool(lock and lock().exists())}} "
+                    f"record={{harness._record_path().exists()}}",
+                    flush=True,
+                )
+                os.kill(os.getpid(), signal.SIGTERM)
+                print("the handler returned instead of exiting")
+
+            harness._run = runner
+            harness.main([])
+            print("the run returned instead of exiting")
+            """
+        ),
+        encoding="utf-8",
+    )
+
+    result = subprocess.run(
+        [sys.executable, str(script)],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        env=_CHILD_ENVIRONMENT,
+        check=False,
+    )
+
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert "in flight: lock=True record=True" in result.stdout
+    assert (
+        f"FAIL: terminated during a mutation; restored {target} byte for byte"
+        in result.stdout
+    )
+    assert "returned instead of exiting" not in result.stdout
+    assert target.read_bytes() == ORIGINAL
+    assert list(scratch.iterdir()) == []

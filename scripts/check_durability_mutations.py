@@ -45,6 +45,22 @@ that window, because the record is written before the target is touched, so the
 next run has nothing to restore from that attempt and removes the record itself
 if one is present. The leftover sibling needs a manual cleanup.
 
+Two concurrent runs in one checkout are excluded by a lock beside the record,
+named ``durability-recovery-<same digest>.lock``. A run creates it with
+``O_EXCL``, writes its pid, and holds it from before the startup recovery until
+it exits, so a second run cannot restore or unrecord the first run's live
+mutation, and cannot sweep its stage sibling or its cache directory either. A
+lock whose recorded pid is provably dead is reclaimed and the run continues,
+which is how a run after a ``SIGKILL`` proceeds. A live holder is refused, not
+waited on: the run prints a ``FAIL:`` line naming the lock and the pid and exits
+2. The liveness probe is the rule ``scripts/refresh_counts.py`` already uses,
+signal 0 with ``ProcessLookupError`` the only proof of death, so a pid reused by
+an unrelated live process refuses the run until a person removes the lock, and a
+lock with no readable pid is refused the same way because it cannot be proven
+dead. The lock is per checkout: the cache sweep still removes every
+``durability-pycache-*`` directory, including another checkout's, so that
+warning stands and this lock is not a guarantee beyond one checkout.
+
 The mutation is staged as well. The complete mutated bytes land in a sibling
 named ``.<target>.<pid>-<serial>.durability-stage.tmp`` and are renamed onto
 the target with ``os.replace``, so a kill leaves either the complete original
@@ -95,12 +111,12 @@ raw byte reads, because a truncated write can cut a multi-byte character and
 that prefix must still be recognised and restored rather than refused for not
 decoding.
 
-Four limits follow. The sweep does not probe the pid in the name, so a second
-run in the same checkout can remove a sibling a live run is about to rename in.
-Two concurrent runs already share one record path, so concurrent runs in one
-checkout are unsupported. The target check and the rename are separate steps,
-so the linked-target guarantee is narrowed rather than absolute: a target
-swapped to a symlink, or linked again, after the check and before the
+Four limits follow. The sweep does not probe the pid in the name, so only the
+run lock keeps a second run in the same checkout from removing a sibling a live
+run is about to rename in: the lock refuses that run before the sweep, so the
+gap is unreachable while the lock holds. The target check and the rename are
+separate steps, so the linked-target guarantee is narrowed rather than absolute:
+a target swapped to a symlink, or linked again, after the check and before the
 ``os.replace`` still has its link swapped or its pair broken, because only the
 state the check read is refused. The drift check compares line numbers only,
 so an edit between pre-flight and the bite that leaves the expected assertion
@@ -200,6 +216,7 @@ FOCUSED_TEST = (
 TIMEOUT = 180
 CACHE_PREFIX = "durability-pycache-"
 RECORD_PREFIX = "durability-recovery-"
+LOCK_SUFFIX = ".lock"
 STAGE_SUFFIX = ".durability-stage.tmp"
 KILL_AFTER_WRITE = "DURABILITY_MUTATION_KILL_AFTER_WRITE"
 ASSERTION = re.compile(
@@ -311,14 +328,35 @@ class HarnessError(RuntimeError):
     """A mutation anchor is missing, or the file could not be restored."""
 
 
+def _root_digest() -> str:
+    """Return the digest the record and the lock names are both built from.
+
+    One expression for both names keeps them beside each other. A record and a
+    lock that drifted apart would let two runs in one checkout hold the record
+    and the lock separately, which is the collision the lock closes.
+    """
+    return hashlib.sha256(str(REPO_ROOT).encode("utf-8")).hexdigest()[:16]
+
+
 def _record_path() -> Path:
     """Return the recovery record path for this repository root.
 
     The name is derived from the root alone, so each checkout gets its own
     record and a run finds the record a killed earlier run left behind.
     """
-    digest = hashlib.sha256(str(REPO_ROOT).encode("utf-8")).hexdigest()[:16]
-    return Path(tempfile.gettempdir()) / f"{RECORD_PREFIX}{digest}.json"
+    return Path(tempfile.gettempdir()) / f"{RECORD_PREFIX}{_root_digest()}.json"
+
+
+def _lock_path() -> Path:
+    """Return the run-lock path for this repository root.
+
+    The name shares the record's prefix and digest, so the lock always sits
+    beside the record it protects and a person inspecting one finds the other.
+    """
+    return (
+        Path(tempfile.gettempdir())
+        / f"{RECORD_PREFIX}{_root_digest()}{LOCK_SUFFIX}"
+    )
 
 
 def _fsync_directory(path: Path) -> None:
@@ -327,6 +365,119 @@ def _fsync_directory(path: Path) -> None:
         os.fsync(descriptor)
     finally:
         os.close(descriptor)
+
+
+def _process_is_alive(pid: int) -> bool:
+    """Whether ``pid`` names a live process, probed with POSIX signal 0.
+
+    This is a copy, not an import, of ``_process_is_alive`` in
+    ``scripts/refresh_counts.py``: these standalone scripts do not import each
+    other, so the rule has to be edited in both places, and keeping the original
+    named here makes a change to one visibly a change to both.
+
+    ``ProcessLookupError`` is the only answer that proves the process is gone.
+    ``PermissionError`` means the process exists but belongs to another user.
+    Any other error, including an out-of-range pid that cannot name a live
+    process, is treated as alive, because guessing dead would take the lock from
+    a live run and reopen the collision the lock closes.
+    """
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except (OSError, OverflowError):
+        return True
+    return True
+
+
+def _create_lock(lock_path: Path) -> int:
+    """Create ``lock_path`` exclusively and return its writable descriptor."""
+    return os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+
+
+def _lock_pid(lock_path: Path) -> int | None:
+    """Return the pid a lock records, or None when it holds no usable pid.
+
+    A value that is not a positive integer is refused rather than probed: a
+    negative pid names a process group for ``os.kill``, and an unreadable lock
+    cannot be proven dead.
+    """
+    try:
+        text = lock_path.read_bytes().decode("ascii").strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+    try:
+        pid = int(text)
+    except ValueError:
+        return None
+    return pid if pid > 0 else None
+
+
+def _acquire_lock(lock_path: Path) -> None:
+    """Take this checkout's run lock, reclaiming one whose holder is dead.
+
+    The lock is created with ``O_EXCL`` and holds this process's pid, so two
+    runs in one checkout cannot both get past it. A lock whose recorded pid is
+    provably dead is removed and the create is retried once, which is how a run
+    after a ``SIGKILL`` proceeds. A live holder is refused rather than waited
+    on, and the caller turns that ``HarnessError`` into a ``FAIL:`` line and
+    exit 2. A lock with no readable pid is refused too, because it cannot be
+    proven dead, and this process never reclaims a lock that already names its
+    own pid.
+    """
+    try:
+        descriptor = _create_lock(lock_path)
+    except FileExistsError:
+        holder = _lock_pid(lock_path)
+        if holder is None:
+            raise HarnessError(
+                f"the run lock {lock_path} holds no readable pid, so another "
+                "run may hold it; inspect it by hand"
+            )
+        if holder == os.getpid():
+            raise HarnessError(
+                f"the run lock {lock_path} names this process's own pid "
+                f"{holder}, so it cannot be reclaimed; remove it by hand"
+            )
+        if _process_is_alive(holder):
+            raise HarnessError(
+                f"another durability run holds the run lock {lock_path} as pid "
+                f"{holder}; wait for that run to finish, or inspect the lock and "
+                "remove it by hand if no such run exists"
+            )
+        lock_path.unlink(missing_ok=True)
+        print(f"reclaimed the stale run lock {lock_path} from dead pid {holder}")
+        try:
+            descriptor = _create_lock(lock_path)
+        except FileExistsError as error:
+            raise HarnessError(
+                f"the run lock {lock_path} was reclaimed from dead pid {holder} "
+                "and another run took it in between; inspect it by hand"
+            ) from error
+    try:
+        with os.fdopen(descriptor, "w", encoding="ascii") as handle:
+            handle.write(f"{os.getpid()}\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+    except BaseException:
+        # A lock with no pid would be refused by every later run, so remove the
+        # one this process just created instead of leaving it behind.
+        lock_path.unlink(missing_ok=True)
+        raise
+
+
+def _release_lock(lock_path: Path) -> None:
+    """Remove this process's run lock, warning rather than raising.
+
+    The caller releases in a ``finally``, including on the ``SIGTERM`` handler's
+    ``SystemExit``, so an interrupt mid-mutation leaves neither a record nor a
+    lock. A removal failure is reported and skipped: a leftover lock is
+    reclaimed by the next run once this pid is gone.
+    """
+    try:
+        lock_path.unlink(missing_ok=True)
+    except OSError as error:
+        print(f"warning: cannot remove the run lock {lock_path}: {error}")
 
 
 _STAGE_SERIAL = itertools.count()
@@ -674,8 +825,9 @@ def _sweep_stage_temporaries() -> None:
     target tuple this sweep reads, even if its parent is already visited,
     because the name shape comes from the target. A near miss or any foreign
     file survives too. A removal failure is reported and skipped: a leftover
-    sibling must not stop this run. The pid in the name is not probed, so a
-    second run in the same checkout can remove a live sibling.
+    sibling must not stop this run. The pid in the name is not probed, because
+    this sweep only runs while this checkout's run lock is held, and that lock
+    has already refused any second run in the same checkout.
     """
     per_parent: dict[Path, list[re.Pattern[str]]] = {}
     for target in (REPO_ROOT / TEST, REPO_ROOT / SOURCE):
@@ -948,14 +1100,8 @@ def _mutate(
             raise HarnessError(f"{label}: could not restore {relative} byte for byte")
 
 
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--pytest", default=sys.executable)
-    arguments = parser.parse_args(argv)
-    if os.name != "posix":
-        print("FAIL: the durability mutation harness is POSIX-only")
-        return 2
-    signal.signal(signal.SIGTERM, _on_sigterm)
+def _run_locked(pytest: str) -> int:
+    """Recover, sweep and mutate, with this checkout's run lock already held."""
     try:
         if not _recover(_record_path()):
             return 2
@@ -975,7 +1121,7 @@ def main(argv: list[str] | None = None) -> int:
     expected_lines = {label: line for line, label in resolved.items()}
     pycache = Path(tempfile.mkdtemp(prefix=CACHE_PREFIX))
     try:
-        baseline = _run(arguments.pytest, pycache)
+        baseline = _run(pytest, pycache)
         if baseline.returncode != 0:
             print("FAIL: the unmutated durability test is not green")
             print(_tail(baseline))
@@ -985,7 +1131,7 @@ def main(argv: list[str] | None = None) -> int:
             for mutation in MUTATIONS:
                 result, expected_line = _mutate(
                     mutation,
-                    arguments.pytest,
+                    pytest,
                     pycache,
                     expected_lines[mutation[0]],
                 )
@@ -1012,6 +1158,28 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     finally:
         shutil.rmtree(pycache, ignore_errors=True)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--pytest", default=sys.executable)
+    arguments = parser.parse_args(argv)
+    if os.name != "posix":
+        print("FAIL: the durability mutation harness is POSIX-only")
+        return 2
+    signal.signal(signal.SIGTERM, _on_sigterm)
+    lock_path = _lock_path()
+    try:
+        _acquire_lock(lock_path)
+    except (HarnessError, OSError) as error:
+        print(f"FAIL: {error}")
+        return 2
+    try:
+        return _run_locked(arguments.pytest)
+    finally:
+        # The ``SIGTERM`` handler raises ``SystemExit``, so this release also
+        # runs when the harness is interrupted mid-mutation.
+        _release_lock(lock_path)
 
 
 if __name__ == "__main__":
