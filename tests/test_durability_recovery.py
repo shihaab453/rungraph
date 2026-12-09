@@ -97,6 +97,7 @@ record states that.
 from __future__ import annotations
 
 import base64
+import errno
 import importlib.util
 import json
 import os
@@ -1752,7 +1753,7 @@ def test_a_target_that_cannot_be_inspected_is_refused_with_a_fail_line(tmp_path)
         "test: the fake line changes: the mutation target blocker/fake.txt "
         "cannot be inspected: " in output
     )
-    assert "Not a directory" in output
+    assert f"[Errno {errno.ENOTDIR}]" in output
     assert "inspect it by hand" in output
     assert blocker.read_text(encoding="utf-8") == (
         "a regular file where a directory is needed\n"
