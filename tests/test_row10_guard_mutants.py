@@ -34,18 +34,20 @@ quietly retire a guard or move it out from under the line the registry claims.
 
 Six regression nodes build a throwaway tree with one deliberately skipped test,
 one test whose fixture raises in setup, one whose body fails and whose teardown
-also raises, one whose child kills itself after the report is written, one
-strict xfail that passes, and one whose control writes a home cache file that
-would poison a shared mutant, and require the decision to reject or isolate each
-case. They are the false passes above, kept as nodes so the shortcuts cannot
+also raises, one whose child kills itself after the report is written and one
+that hangs past the deadline, one strict xfail that passes, and one whose
+control writes a home cache file that would poison a shared mutant, and require
+the decision to reject or isolate each case. They are the false passes above, kept as nodes so the shortcuts cannot
 come back.
 
 The copies are mutated in place and discarded, so the working tree is never
-written. Each run is capped with a memory limit and a timeout, and the child
-gets no bytecode cache, no Git configuration and no lazy fetch, so it is
-offline and cannot be masked by a stale ``.pyc``. The interpreter is the one
-running this module, passed explicitly, so a different ``python`` on ``PATH``
-cannot decide the result.
+written. Each run is capped with a wall-clock deadline that the runner enforces
+by killing the child's process group, so a hung child fails its arm loudly and
+no external tool is needed on any POSIX platform. The child gets no bytecode
+cache, no Git configuration and no lazy fetch, so it is offline and cannot be
+masked by a stale ``.pyc``. The interpreter is the one running this module,
+passed explicitly, so a different ``python`` on ``PATH`` cannot decide the
+result.
 
 Only seams that genuinely survive are registered. At this base the three
 ``st_uid`` terms are already killed by their own nodes, so they are recorded in
@@ -57,10 +59,11 @@ change, which is why they are the registry.
 from __future__ import annotations
 
 import os
-import shlex
 import shutil
+import signal
 import subprocess
 import sys
+import time
 import xml.etree.ElementTree as ElementTree
 from dataclasses import dataclass
 from pathlib import Path
@@ -70,15 +73,13 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 PYTHON = sys.executable
 
-# The durability harness, its fixtures and the ``ulimit``/``timeout`` cap are
-# POSIX only, so this module is too. On Windows it reports nine skips.
+# The durability harness and its fixtures are POSIX only, so this module is
+# too. On Windows it reports nine skips.
 pytestmark = pytest.mark.skipif(
     os.name != "posix", reason="the durability harness and its caps are POSIX only"
 )
 
-# The cap the harness rules name, in kilobytes (2.5 GB of address space), and a
-# timeout that is generous for one node and still bounds a hung run.
-MEMORY_LIMIT_KB = 2_500_000
+# A deadline that is generous for one node and still bounds a hung run.
 TIMEOUT_SECONDS = 60
 
 CONTROL_REPORT = "row10-control.xml"
@@ -232,8 +233,16 @@ def _discard_pair(*workspaces: Workspace) -> None:
         shutil.rmtree(workspace.root, ignore_errors=True)
 
 
-def _run_node(workspace: Workspace, node: str, report: Path) -> int:
-    """Run one pytest node in one arm under the pinned interpreter and caps."""
+def _run_node(
+    workspace: Workspace, node: str, report: Path, timeout: float
+) -> int:
+    """Run one pytest node in one arm under the pinned interpreter and deadline.
+
+    The deadline is enforced by this process, and an expiry kills the child's
+    whole process group before the timeout is raised. That keeps the runner
+    free of any external tool, so the same code path works on every POSIX
+    platform.
+    """
     if not Path(PYTHON).is_file():
         pytest.fail(f"the pinned interpreter {PYTHON} is not a file")
     argv = [
@@ -246,12 +255,6 @@ def _run_node(workspace: Workspace, node: str, report: Path) -> int:
         "no:cacheprovider",
         f"--junitxml={report}",
     ]
-    command = (
-        f"(ulimit -v {MEMORY_LIMIT_KB}; "
-        f"timeout -k 10 {TIMEOUT_SECONDS} "
-        + " ".join(shlex.quote(part) for part in argv)
-        + ")"
-    )
     environment = {
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
         "HOME": str(workspace.home),
@@ -265,16 +268,25 @@ def _run_node(workspace: Workspace, node: str, report: Path) -> int:
         "PYTHONHASHSEED": "0",
         "PYTHONPATH": str(workspace.tree / "src"),
     }
-    completed = subprocess.run(
-        ["/bin/sh", "-c", command],
+    process = subprocess.Popen(
+        argv,
         cwd=workspace.tree,
         env=environment,
-        capture_output=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         text=True,
-        timeout=TIMEOUT_SECONDS + 30,
-        check=False,
+        start_new_session=True,
     )
-    return completed.returncode
+    try:
+        process.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(os.getpgid(process.pid), signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        process.communicate()
+        raise
+    return process.returncode
 
 
 def _case_node(case: ElementTree.Element) -> str:
@@ -325,15 +337,21 @@ def _read_entries(report: Path, node: str) -> tuple[Outcome, ...]:
     return tuple(entries)
 
 
-def _arm(workspace: Workspace, seam: Seam, report_name: str, label: str) -> Arm:
+def _arm(
+    workspace: Workspace,
+    seam: Seam,
+    report_name: str,
+    label: str,
+    timeout: float = TIMEOUT_SECONDS,
+) -> Arm:
     """Run one arm and return its child status and every result entry."""
     report = workspace.root / report_name
     try:
-        exit_code = _run_node(workspace, seam.node, report)
+        exit_code = _run_node(workspace, seam.node, report, timeout)
     except subprocess.TimeoutExpired:
         pytest.fail(
             f"seam {seam.name}: the {label} arm of {seam.node} exceeded "
-            f"{TIMEOUT_SECONDS} seconds and wrote no report"
+            f"{timeout} seconds and wrote no report"
         )
     return Arm(_read_entries(report, seam.node), exit_code)
 
@@ -531,8 +549,8 @@ def test_a_duplicated_result_is_rejected(tmp_path: Path) -> None:
         assert entry.line() in message
 
 
-def test_a_child_killed_after_its_report_is_rejected(tmp_path: Path) -> None:
-    """A SIGTERM after the report leaves a failure and exit 143; reject it."""
+def test_a_child_that_does_not_finish_normally_is_rejected(tmp_path: Path) -> None:
+    """A SIGTERM after the report or a hang past the deadline is no bite."""
     tree = tmp_path / "source"
     tree.mkdir()
     (tree / "conftest.py").write_text(
@@ -555,11 +573,32 @@ def test_a_child_killed_after_its_report_is_rejected(tmp_path: Path) -> None:
         arm = _arm(workspace, seam, MUTATED_REPORT, "mutated")
     finally:
         _discard_pair(workspace)
-    assert arm.exit_code == 143
+    assert arm.exit_code == -signal.SIGTERM
     assert [entry.status for entry in arm.entries] == ["failed"]
     with pytest.raises(pytest.fail.Exception) as raised:
         _require_mutant(arm, seam)
-    assert "143" in str(raised.value)
+    assert f"exited {-signal.SIGTERM}" in str(raised.value)
+
+    hang = tmp_path / "hang-source"
+    hang_node = _write_regression_tree(
+        hang,
+        "import time\n"
+        "\n"
+        "\n"
+        "def test_regression_pin():\n"
+        "    time.sleep(30)\n",
+    )
+    hang_seam = Seam("hung-child", Path("unused.py"), 1, "", "", hang_node)
+    hang_workspace = _prepare_workspace(tmp_path / "hang-arm", hang)
+    started = time.monotonic()
+    try:
+        with pytest.raises(pytest.fail.Exception) as raised:
+            _arm(hang_workspace, hang_seam, MUTATED_REPORT, "mutated", timeout=1)
+    finally:
+        _discard_pair(hang_workspace)
+    assert time.monotonic() - started < 15
+    assert "exceeded 1 seconds" in str(raised.value)
+    assert "mutated" in str(raised.value)
 
 
 def test_a_strict_xpass_is_not_a_bite(tmp_path: Path) -> None:
