@@ -3,11 +3,17 @@
 Row 10 says a check's fixture must bite. A suite can look complete and still
 pass when a guard is deleted, because no node's fixture ever reaches the branch
 the guard protects. This module is the named check for that row on the
-durability harness: for each registered seam it copies the tree to a temporary
-directory, runs the named node unmutated as a control, then deletes exactly the
-claimed guard term in the copy and runs the same node again.
+durability harness: for each registered seam it prepares a control arm and a
+mutant arm, runs the named node in the control, deletes exactly the claimed
+guard term in the mutant's copy, and runs the same node there.
 
-Each arm writes a JUnit report into the copy, and the decision reads that
+Each arm owns a fresh copy of the tree plus its own HOME, TMPDIR and bytecode
+cache prefix, all siblings under the test's scratch root, and both are asserted
+disjoint before anything runs. They are deleted together after the pair, so a
+cache or home file the control writes cannot make the mutant fail on leftover
+state instead of the mutation.
+
+Each arm writes a JUnit report into its own root, and the decision reads that
 report's exact testcase for the registered node instead of the process exit
 code. The exit code alone has two false passes: a run whose only node was
 skipped exits 0, and a setup error exits 1 without ever entering the test body.
@@ -17,20 +23,24 @@ record exactly one entry, ``failure``, which pytest writes for a call-phase
 failure and not for a setup or teardown ``error``. A node whose body fails and
 whose fixture then errors gets two entries, so the reader keeps every entry and
 refuses anything but one. A child killed after it wrote the report is refused on
-its exit status, which the JUnit file cannot show. A missing testcase, a skipped
-node, a green node or an error in either arm fails this module loudly and prints
-the report lines. So does a surviving mutant, a timeout or crash, an anchor that
-is missing or ambiguous, and an anchor that no longer sits on its registered
-line. None of them skips, so a refactor cannot quietly retire a guard or move it
-out from under the line the registry claims.
+its exit status, which the JUnit file cannot show. A strict XPASS is written as
+a ``failure`` with exit 1 even though the body passed, so any entry whose
+message or type mentions XPASS, a deselection or a rerun is refused as well. A
+missing testcase, a skipped node, a green node or an error in either arm fails
+this module loudly and prints the report lines. So does a surviving mutant, a
+timeout or crash, an anchor that is missing or ambiguous, and an anchor that no
+longer sits on its registered line. None of them skips, so a refactor cannot
+quietly retire a guard or move it out from under the line the registry claims.
 
-Four regression nodes build a throwaway tree with one deliberately skipped
-test, one test whose fixture raises in setup, one whose body fails and whose
-teardown also raises, and one whose child kills itself after the report is
-written, and require the decision to reject all four. They are the false passes
-above, kept as nodes so the shortcuts cannot come back.
+Six regression nodes build a throwaway tree with one deliberately skipped test,
+one test whose fixture raises in setup, one whose body fails and whose teardown
+also raises, one whose child kills itself after the report is written, one
+strict xfail that passes, and one whose control writes a home cache file that
+would poison a shared mutant, and require the decision to reject or isolate each
+case. They are the false passes above, kept as nodes so the shortcuts cannot
+come back.
 
-The copy is mutated in place and discarded, so the working tree is never
+The copies are mutated in place and discarded, so the working tree is never
 written. Each run is capped with a memory limit and a timeout, and the child
 gets no bytecode cache, no Git configuration and no lazy fetch, so it is
 offline and cannot be masked by a stale ``.pyc``. The interpreter is the one
@@ -61,7 +71,7 @@ ROOT = Path(__file__).resolve().parents[1]
 PYTHON = sys.executable
 
 # The durability harness, its fixtures and the ``ulimit``/``timeout`` cap are
-# POSIX only, so this module is too. On Windows it reports seven skips.
+# POSIX only, so this module is too. On Windows it reports nine skips.
 pytestmark = pytest.mark.skipif(
     os.name != "posix", reason="the durability harness and its caps are POSIX only"
 )
@@ -70,6 +80,14 @@ pytestmark = pytest.mark.skipif(
 # timeout that is generous for one node and still bounds a hung run.
 MEMORY_LIMIT_KB = 2_500_000
 TIMEOUT_SECONDS = 60
+
+CONTROL_REPORT = "row10-control.xml"
+MUTATED_REPORT = "row10-mutated.xml"
+
+# A JUnit ``failure`` can stand for something other than a failed assertion.
+# A strict XPASS is written as a failure with exit 1, and a deselection or a
+# rerun report can reuse the same shape. None of them proves the guard bites.
+NOT_A_BITE = ("xpass", "deselected", "rerun")
 
 
 @dataclass(frozen=True)
@@ -113,9 +131,6 @@ SEAMS = (
     ),
 )
 
-CONTROL_REPORT = "row10-control.xml"
-MUTATED_REPORT = "row10-mutated.xml"
-
 
 @dataclass(frozen=True)
 class Outcome:
@@ -142,15 +157,29 @@ class Arm:
         return "\n".join(entry.line() for entry in self.entries)
 
 
+@dataclass(frozen=True)
+class Workspace:
+    """One arm's fresh copy of the tree and its own home and caches."""
+
+    root: Path
+    tree: Path
+    home: Path
+    tmp: Path
+    pycache: Path
+
+    def paths(self) -> tuple[Path, ...]:
+        return (self.root, self.tree, self.home, self.tmp, self.pycache)
+
+
 def test_the_registry_is_not_empty() -> None:
     """An empty registry would make this module pass without checking anything."""
     assert SEAMS, "row 10 registers no seam, so nothing is enforced"
 
 
-def _copy_tree(destination: Path) -> None:
-    """Copy the checkout this module runs in, without Git or a virtualenv."""
+def _copy_tree(source: Path, destination: Path) -> None:
+    """Copy a tree, without Git or a virtualenv."""
     shutil.copytree(
-        ROOT,
+        source,
         destination,
         symlinks=True,
         ignore=shutil.ignore_patterns(
@@ -159,8 +188,52 @@ def _copy_tree(destination: Path) -> None:
     )
 
 
-def _run_node(tree: Path, node: str, report: Path) -> int:
-    """Run one pytest node in ``tree`` under the pinned interpreter and caps."""
+def _prepare_workspace(root: Path, source: Path) -> Workspace:
+    """Give one arm a fresh copy and its own home, temp and cache prefix."""
+    root.mkdir(parents=True)
+    workspace = Workspace(
+        root=root,
+        tree=root / "tree",
+        home=root / "home",
+        tmp=root / "tmp",
+        pycache=root / "pycache",
+    )
+    _copy_tree(source, workspace.tree)
+    for path in (workspace.home, workspace.tmp, workspace.pycache):
+        path.mkdir(parents=True)
+    (workspace.home / ".cache").mkdir()
+    return workspace
+
+
+def _assert_isolated(control: Workspace, mutant: Workspace) -> None:
+    """Fail before running if one arm's root holds any of the other's paths."""
+    assert control.root != mutant.root
+    assert not control.root.is_relative_to(mutant.root)
+    assert not mutant.root.is_relative_to(control.root)
+    assert set(control.paths()).isdisjoint(mutant.paths())
+    for arm, other in ((control, mutant), (mutant, control)):
+        for path in (other.tree, other.home, other.tmp, other.pycache):
+            assert not path.is_relative_to(arm.root), f"{path} is inside {arm.root}"
+
+
+def _prepare_pair(
+    scratch: Path, source: Path = ROOT
+) -> tuple[Workspace, Workspace]:
+    """Build a control and a mutant workspace under ``scratch`` and prove them apart."""
+    control = _prepare_workspace(scratch / "control", source)
+    mutant = _prepare_workspace(scratch / "mutant", source)
+    _assert_isolated(control, mutant)
+    return control, mutant
+
+
+def _discard_pair(*workspaces: Workspace) -> None:
+    """Delete every arm root after the pair has run."""
+    for workspace in workspaces:
+        shutil.rmtree(workspace.root, ignore_errors=True)
+
+
+def _run_node(workspace: Workspace, node: str, report: Path) -> int:
+    """Run one pytest node in one arm under the pinned interpreter and caps."""
     if not Path(PYTHON).is_file():
         pytest.fail(f"the pinned interpreter {PYTHON} is not a file")
     argv = [
@@ -181,17 +254,20 @@ def _run_node(tree: Path, node: str, report: Path) -> int:
     )
     environment = {
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-        "HOME": str(tree),
+        "HOME": str(workspace.home),
+        "TMPDIR": str(workspace.tmp),
+        "XDG_CACHE_HOME": str(workspace.home / ".cache"),
+        "PYTHONPYCACHEPREFIX": str(workspace.pycache),
         "LANG": "C.UTF-8",
         "PYTHONDONTWRITEBYTECODE": "1",
         "GIT_CONFIG_GLOBAL": os.devnull,
         "GIT_NO_LAZY_FETCH": "1",
         "PYTHONHASHSEED": "0",
-        "PYTHONPATH": str(tree / "src"),
+        "PYTHONPATH": str(workspace.tree / "src"),
     }
     completed = subprocess.run(
         ["/bin/sh", "-c", command],
-        cwd=tree,
+        cwd=workspace.tree,
         env=environment,
         capture_output=True,
         text=True,
@@ -249,11 +325,11 @@ def _read_entries(report: Path, node: str) -> tuple[Outcome, ...]:
     return tuple(entries)
 
 
-def _arm(tree: Path, seam: Seam, report_name: str, label: str) -> Arm:
+def _arm(workspace: Workspace, seam: Seam, report_name: str, label: str) -> Arm:
     """Run one arm and return its child status and every result entry."""
-    report = tree / report_name
+    report = workspace.root / report_name
     try:
-        exit_code = _run_node(tree, seam.node, report)
+        exit_code = _run_node(workspace, seam.node, report)
     except subprocess.TimeoutExpired:
         pytest.fail(
             f"seam {seam.name}: the {label} arm of {seam.node} exceeded "
@@ -274,6 +350,19 @@ def _require_single(arm: Arm, seam: Seam, role: str) -> Outcome:
     return arm.entries[0]
 
 
+def _require_not_a_disguise(arm: Arm, seam: Seam, role: str) -> None:
+    """Fail on an XPASS, deselection or rerun report that looks like a bite."""
+    for entry in arm.entries:
+        lowered = entry.detail.lower()
+        for marker in NOT_A_BITE:
+            if marker in lowered:
+                pytest.fail(
+                    f"seam {seam.name}: the {role} arm's result for {seam.node} "
+                    f"carries {marker!r}, which is not a real test outcome and "
+                    f"cannot stand in for a bite; report line: {entry.line()}"
+                )
+
+
 def _require_control(arm: Arm, seam: Seam) -> None:
     """Fail unless the control child exited 0 and recorded a real pass."""
     if arm.exit_code != 0:
@@ -282,6 +371,7 @@ def _require_control(arm: Arm, seam: Seam) -> None:
             f"0; report lines:\n{arm.lines()}"
         )
     outcome = _require_single(arm, seam, "control")
+    _require_not_a_disguise(arm, seam, "control")
     if outcome.status != "passed":
         pytest.fail(
             f"seam {seam.name}: the control arm did not pass {seam.node}; "
@@ -299,6 +389,7 @@ def _require_mutant(arm: Arm, seam: Seam) -> None:
             f"nothing; report lines:\n{arm.lines()}"
         )
     outcome = _require_single(arm, seam, "mutated")
+    _require_not_a_disguise(arm, seam, "mutated")
     if outcome.status != "failed":
         pytest.fail(
             f"seam {seam.name}: the mutated arm did not fail {seam.node} in its "
@@ -334,7 +425,7 @@ def _mutate(tree: Path, seam: Seam) -> None:
 def _write_regression_tree(root: Path, source: str) -> str:
     """Write a one-test tree and return its node id."""
     tests = root / "tests"
-    tests.mkdir(parents=True)
+    tests.mkdir(parents=True, exist_ok=True)
     (tests / "test_regression_pin.py").write_text(source, encoding="utf-8")
     return "tests/test_regression_pin.py::test_regression_pin"
 
@@ -342,20 +433,20 @@ def _write_regression_tree(root: Path, source: str) -> str:
 @pytest.mark.parametrize("seam", SEAMS, ids=[seam.name for seam in SEAMS])
 def test_each_registered_seam_bites(seam: Seam, tmp_path: Path) -> None:
     """The control passes and the mutated run fails at the named node."""
-    tree = tmp_path / "tree"
-    _copy_tree(tree)
-
-    control = _arm(tree, seam, CONTROL_REPORT, "control")
-    _require_control(control, seam)
-
-    _mutate(tree, seam)
-    mutated = _arm(tree, seam, MUTATED_REPORT, "mutated")
-    _require_mutant(mutated, seam)
+    control, mutant = _prepare_pair(tmp_path / "scratch")
+    try:
+        control_arm = _arm(control, seam, CONTROL_REPORT, "control")
+        _require_control(control_arm, seam)
+        _mutate(mutant.tree, seam)
+        mutated = _arm(mutant, seam, MUTATED_REPORT, "mutated")
+        _require_mutant(mutated, seam)
+    finally:
+        _discard_pair(control, mutant)
 
 
 def test_a_skipped_control_is_not_a_pass(tmp_path: Path) -> None:
     """A control that skips exits 0 and used to pass; it must fail loudly."""
-    tree = tmp_path / "tree"
+    tree = tmp_path / "source"
     node = _write_regression_tree(
         tree,
         "import pytest\n"
@@ -366,7 +457,11 @@ def test_a_skipped_control_is_not_a_pass(tmp_path: Path) -> None:
         "    assert False\n",
     )
     seam = Seam("skipped-control", Path("unused.py"), 1, "", "", node)
-    arm = _arm(tree, seam, CONTROL_REPORT, "control")
+    workspace = _prepare_workspace(tmp_path / "arm", tree)
+    try:
+        arm = _arm(workspace, seam, CONTROL_REPORT, "control")
+    finally:
+        _discard_pair(workspace)
     assert [entry.status for entry in arm.entries] == ["skipped"]
     with pytest.raises(pytest.fail.Exception) as raised:
         _require_control(arm, seam)
@@ -376,7 +471,7 @@ def test_a_skipped_control_is_not_a_pass(tmp_path: Path) -> None:
 
 def test_a_setup_error_is_not_a_call_phase_failure(tmp_path: Path) -> None:
     """A setup error exits 1 without the body; it must not count as a bite."""
-    tree = tmp_path / "tree"
+    tree = tmp_path / "source"
     node = _write_regression_tree(
         tree,
         "import pytest\n"
@@ -391,7 +486,11 @@ def test_a_setup_error_is_not_a_call_phase_failure(tmp_path: Path) -> None:
         "    assert True\n",
     )
     seam = Seam("erroring-mutant", Path("unused.py"), 1, "", "", node)
-    arm = _arm(tree, seam, MUTATED_REPORT, "mutated")
+    workspace = _prepare_workspace(tmp_path / "arm", tree)
+    try:
+        arm = _arm(workspace, seam, MUTATED_REPORT, "mutated")
+    finally:
+        _discard_pair(workspace)
     assert [entry.status for entry in arm.entries] == ["error"]
     with pytest.raises(pytest.fail.Exception) as raised:
         _require_mutant(arm, seam)
@@ -401,7 +500,7 @@ def test_a_setup_error_is_not_a_call_phase_failure(tmp_path: Path) -> None:
 
 def test_a_duplicated_result_is_rejected(tmp_path: Path) -> None:
     """A body failure plus a teardown error lists two entries; reject both."""
-    tree = tmp_path / "tree"
+    tree = tmp_path / "source"
     node = _write_regression_tree(
         tree,
         "import pytest\n"
@@ -417,7 +516,11 @@ def test_a_duplicated_result_is_rejected(tmp_path: Path) -> None:
         "    assert 1 == 2\n",
     )
     seam = Seam("duplicated-result", Path("unused.py"), 1, "", "", node)
-    arm = _arm(tree, seam, MUTATED_REPORT, "mutated")
+    workspace = _prepare_workspace(tmp_path / "arm", tree)
+    try:
+        arm = _arm(workspace, seam, MUTATED_REPORT, "mutated")
+    finally:
+        _discard_pair(workspace)
     assert arm.exit_code == 1
     assert [entry.status for entry in arm.entries] == ["failed", "error"]
     with pytest.raises(pytest.fail.Exception) as raised:
@@ -430,7 +533,7 @@ def test_a_duplicated_result_is_rejected(tmp_path: Path) -> None:
 
 def test_a_child_killed_after_its_report_is_rejected(tmp_path: Path) -> None:
     """A SIGTERM after the report leaves a failure and exit 143; reject it."""
-    tree = tmp_path / "tree"
+    tree = tmp_path / "source"
     tree.mkdir()
     (tree / "conftest.py").write_text(
         "import os\n"
@@ -447,9 +550,82 @@ def test_a_child_killed_after_its_report_is_rejected(tmp_path: Path) -> None:
         "    assert 1 == 2\n",
     )
     seam = Seam("killed-child", Path("unused.py"), 1, "", "", node)
-    arm = _arm(tree, seam, MUTATED_REPORT, "mutated")
+    workspace = _prepare_workspace(tmp_path / "arm", tree)
+    try:
+        arm = _arm(workspace, seam, MUTATED_REPORT, "mutated")
+    finally:
+        _discard_pair(workspace)
     assert arm.exit_code == 143
     assert [entry.status for entry in arm.entries] == ["failed"]
     with pytest.raises(pytest.fail.Exception) as raised:
         _require_mutant(arm, seam)
     assert "143" in str(raised.value)
+
+
+def test_a_strict_xpass_is_not_a_bite(tmp_path: Path) -> None:
+    """A strict xfail that passes is a JUnit failure with exit 1; reject it."""
+    tree = tmp_path / "source"
+    node = _write_regression_tree(
+        tree,
+        "import pytest\n"
+        "\n"
+        "\n"
+        "@pytest.mark.xfail(strict=True, reason='must fail')\n"
+        "def test_regression_pin():\n"
+        "    assert True\n",
+    )
+    seam = Seam("strict-xpass", Path("unused.py"), 1, "", "", node)
+    workspace = _prepare_workspace(tmp_path / "arm", tree)
+    try:
+        arm = _arm(workspace, seam, MUTATED_REPORT, "mutated")
+    finally:
+        _discard_pair(workspace)
+    assert arm.exit_code == 1
+    assert [entry.status for entry in arm.entries] == ["failed"]
+    assert "xpass" in arm.entries[0].detail.lower()
+    with pytest.raises(pytest.fail.Exception) as raised:
+        _require_mutant(arm, seam)
+    assert "xpass" in str(raised.value).lower()
+
+
+def test_a_control_home_cache_does_not_decide_the_mutant(tmp_path: Path) -> None:
+    """Each arm gets its own HOME, so control leftovers cannot fail the mutant."""
+    tree = tmp_path / "source"
+    (tree / "tests").mkdir(parents=True)
+    (tree / "tests" / "guard.py").write_text('GUARD = "on"\n', encoding="utf-8")
+    node = _write_regression_tree(
+        tree,
+        "import os\n"
+        "from pathlib import Path\n"
+        "\n"
+        "from guard import GUARD\n"
+        "\n"
+        "\n"
+        "def test_regression_pin():\n"
+        "    marker = Path(os.environ['HOME']) / 'cache-marker'\n"
+        "    if marker.exists():\n"
+        "        raise AssertionError('home cache leaked between arms')\n"
+        "    marker.write_text('cached', encoding='utf-8')\n"
+        "    assert GUARD == 'on'\n",
+    )
+    seam = Seam(
+        "shared-home",
+        Path("tests") / "guard.py",
+        1,
+        'GUARD = "on"\n',
+        'GUARD = "off"\n',
+        node,
+    )
+    control, mutant = _prepare_pair(tmp_path / "scratch", source=tree)
+    try:
+        control_arm = _arm(control, seam, CONTROL_REPORT, "control")
+        _require_control(control_arm, seam)
+        _mutate(mutant.tree, seam)
+        mutated = _arm(mutant, seam, MUTATED_REPORT, "mutated")
+        _require_mutant(mutated, seam)
+    finally:
+        _discard_pair(control, mutant)
+    assert "cache leaked" not in mutated.entries[0].detail
+    assert "off" in mutated.entries[0].detail
+    assert not control.root.exists()
+    assert not mutant.root.exists()
