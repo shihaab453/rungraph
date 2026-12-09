@@ -378,30 +378,30 @@ def _git_dir() -> Path:
             "gitdir file; inspect it by hand"
         )
     try:
-        text = marker.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError) as error:
+        raw = marker.read_bytes()
+    except OSError as error:
         raise HarnessError(
             f"cannot read the .git file at {marker}: {error}; inspect it by hand"
         ) from error
-    line = text.split("\n", 1)[0]
-    # Git's prefix is exactly ``gitdir: `` including its one space, and only
-    # trailing whitespace is trimmed, so a path that begins with a space keeps
-    # it. Stripping the path would resolve a real worktree to the wrong
-    # directory. An empty marker is refused rather than read as the checkout
-    # root, which would silently lock somewhere no other run looks.
-    prefix = "gitdir: "
-    if not line.startswith(prefix):
+    # Git's prefix is exactly ``gitdir: `` including its one space, and the path
+    # is every byte after it with only terminal CR and LF characters removed, so
+    # a path that begins with a space keeps it and a path with an interior
+    # newline stays whole. Splitting on a newline would truncate such a path and
+    # lock a directory Git never names. An empty marker is refused rather than
+    # read as the checkout root, which would lock somewhere no other run looks.
+    prefix = b"gitdir: "
+    if not raw.startswith(prefix):
         raise HarnessError(
             f"the .git file at {marker} does not begin with 'gitdir: '; "
             "inspect it by hand"
         )
-    target_text = line[len(prefix):].rstrip()
-    if not target_text:
+    payload = raw[len(prefix):].rstrip(b"\r\n")
+    if not payload:
         raise HarnessError(
             f"the .git file at {marker} names an empty Git directory; "
             "inspect it by hand"
         )
-    target = Path(target_text)
+    target = Path(os.fsdecode(payload))
     if not target.is_absolute():
         target = REPO_ROOT / target
     return target

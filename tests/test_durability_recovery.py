@@ -43,7 +43,7 @@ the recovery entry's uid check and the writer's own uid check, each reached by
 patching ``os.getuid`` on the loaded module, so a deletion at any of those seams
 fails a node instead of surviving.
 
-Seven nodes pin the run lock. Two real runs in one checkout, started together
+Eight nodes pin the run lock. Two real runs in one checkout, started together
 under different ``TMPDIR`` values, must leave exactly one run and one refusal
 naming the lock path, so the lock cannot depend on the temp directory. A FIFO at
 the lock path must be refused by type without hanging. A real child holding the
@@ -55,7 +55,10 @@ leave no record and a free lock, with the lock file still in place. A second
 descriptor's failed ``flock`` must show the lock held at the recovery and again
 at the baseline, in that order, and free before and after the run. The lock and
 the record must follow a ``.git`` directory, a linked worktree's ``gitdir:``
-file, and a bare fixture root.
+file, a bare fixture root, and a separate Git directory whose name holds a
+newline, with its space runs kept. A descriptor taken for a run must not be
+inheritable, and a failure while it is inspected must close it, so the refusal
+names the lock and no descriptor is leaked.
 
 The harness has three ``status.st_uid != os.getuid()`` terms: the write path's
 target check in ``_require_mutation_target``, the recovery record's own check
@@ -2848,8 +2851,18 @@ def test_the_lock_and_record_follow_the_git_dir_file_or_bare_root(tmp_path, monk
     monkeypatch.setattr(module, "REPO_ROOT", spaced)
     assert module._lock_path() == spaced / " spaced" / module.LOCK_NAME
 
+    # Trailing spaces belong to the path and are kept: only terminal CR and LF
+    # bytes are removed.
+    trailing = tmp_path / "trailing"
+    trailing.mkdir()
+    (trailing / " spaced  ").mkdir()
+    (trailing / ".git").write_text("gitdir:  spaced  \n", encoding="utf-8")
+    monkeypatch.setattr(module, "REPO_ROOT", trailing)
+    assert module._lock_path() == trailing / " spaced  " / module.LOCK_NAME
+
     # An empty marker, an empty path and a missing space are refused, not read
     # as the checkout root.
+    monkeypatch.setattr(module, "REPO_ROOT", spaced)
     for marker_text in ("gitdir:\n", "gitdir: \n", "gitdir:/nowhere\n"):
         (spaced / ".git").write_text(marker_text, encoding="utf-8")
         with pytest.raises(module.HarnessError) as raised:
@@ -2911,18 +2924,80 @@ def test_the_lock_descriptor_is_not_inherited_and_a_setup_failure_frees_it(
     assert _lock_is_held(lock) is False
 
     class FailingFstat:
-        """The harness's own ``os``, with ``fstat`` made to fail."""
+        """The harness's own ``os``, with ``fstat`` failing and ``close`` recorded."""
+
+        def __init__(self):
+            self.opened = []
+            self.closed = []
 
         def __getattr__(self, name):
             return getattr(os, name)
 
+        def open(self, *args, **kwargs):
+            descriptor = os.open(*args, **kwargs)
+            self.opened.append(descriptor)
+            return descriptor
+
         def fstat(self, descriptor):
             raise OSError("the descriptor cannot be inspected")
 
+        def close(self, descriptor):
+            self.closed.append(descriptor)
+            os.close(descriptor)
+
     # The proxy replaces the harness module's ``os`` only. Patching the real
     # module would also break pytest's capture teardown, which calls ``fstat``.
-    monkeypatch.setattr(module, "os", FailingFstat())
+    proxy = FailingFstat()
+    monkeypatch.setattr(module, "os", proxy)
     with pytest.raises(module.HarnessError) as raised:
         module._acquire_lock(lock)
     assert f"the run lock {lock} cannot be inspected" in str(raised.value)
+    # The descriptor opened before the failure is closed, not leaked, so the
+    # refusal cannot leave a lock behind or lose a descriptor.
+    assert proxy.opened
+    assert proxy.closed == proxy.opened
     assert _lock_is_held(lock) is False
+
+
+@POSIX_ONLY
+def test_a_separate_git_dir_with_an_embedded_newline_resolves_like_git(
+    tmp_path, monkeypatch
+):
+    """A gitdir path with an interior newline is kept whole, as Git keeps it.
+
+    ``git init --separate-git-dir`` can name a directory with a newline in it.
+    The marker then holds that newline inside the path and one more at the end,
+    so only the terminal CR and LF bytes may be removed. Git is asked for the
+    directory it resolves so the assertion is against Git's own answer.
+    """
+    module = _load_harness()
+    gitdir = tmp_path / "line\nbreak"
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    environment = os.environ | {
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_CONFIG_NOSYSTEM": "1",
+    }
+    subprocess.run(
+        ["git", "init", "--separate-git-dir", str(gitdir), str(checkout)],
+        capture_output=True,
+        text=True,
+        check=True,
+        env=environment,
+    )
+    marker = (checkout / ".git").read_bytes()
+    assert b"\n" in marker[len(b"gitdir: "):].rstrip(b"\r\n")
+
+    discovered = subprocess.run(
+        ["git", "-C", str(checkout), "rev-parse", "--absolute-git-dir"],
+        capture_output=True,
+        text=True,
+        check=True,
+        env=environment,
+    )
+    expected = Path(discovered.stdout.rstrip("\r\n"))
+    assert "\n" in expected.name
+
+    monkeypatch.setattr(module, "REPO_ROOT", checkout)
+    assert module._lock_path() == expected / module.LOCK_NAME
+    assert module._record_path() == expected / module.RECORD_NAME
