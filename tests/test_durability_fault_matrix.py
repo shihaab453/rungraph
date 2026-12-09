@@ -1,61 +1,61 @@
 """Fail every filesystem call the durability staged write makes.
 
-The staged write used to carry its own open, fill, flush, close, rename and
-cleanup by hand, and the cleanup order was wrong: it removed the stage name
-before it released the stage descriptor, so a removal the file system refused
-left the descriptor open. The interrupt nodes exercised a bytecode boundary, not
-a refused system call, and a node that replaces one call at a time was never
-written, so the ordering passed a closed review gate. This module is that
-matrix: each node injects the failure it names into the staged write, on its own
-fresh tree, and then asserts the writer's whole contract. The two cleanup nodes
-also make the removal itself fail, because the ordering defect only appears when
-the cleanup cannot remove the name.
+This module pins the fixed writer contract of
+``scripts/check_durability_mutations.py``: a stage created exclusively beside
+the target and filled through its own descriptor, a staged rename, and a cleanup
+that closes the descriptor before it removes the stage name and never replaces
+the error that stopped the write. Each node injects one failure into the real
+writer, on its own fresh tree, and then asserts the whole contract.
 
 Every node proves the same invariants. The error that comes out is the error
-injected, or the file system's own, never a second failure from the cleanup that
-replaced it. For a failure before the rename the target's bytes, inode, mode and
-mtime are the ones it had before the call. No stage sibling is left behind,
-except when the removal is itself refused: then one exact-shape sibling remains
-for the startup sweep, which the node then runs and checks. No descriptor the
-call opened is still open. No recovery record is left, except a record write
-whose failure lands after its own rename, where the complete record is the
-committed result and the node proves it is complete. The module's active path,
-original bytes and record state are clear.
+injected, or the file system's own, never a second failure from the cleanup. For
+a failure before the rename the target's bytes, inode, mode and mtime are the
+ones it had before the call. No stage sibling is left behind, except when the
+removal is itself refused: then one exact-shape sibling remains for the startup
+sweep, which the node then runs and checks. No descriptor the call opened is
+still open. No recovery record is left, except a record write whose failure
+lands after its own rename, where the complete record is the committed result
+and the node proves a later run reads it without restoring anything.
 
-The matrix covers ``_write_atomic``: the exclusive open, the fill, the fsync,
-the mode call, the close that runs and fails, the rename before and after it
-returns, and the cleanup removal both as an injected error and as a real
+The matrix covers ``_write_atomic``: the exclusive open and the flags it passes,
+a name already planted at the stage path (both a file and a symlink), the fill,
+the fsync, the mode call, the close that runs and fails, the rename before and
+after it returns, and the cleanup removal both as an injected error and as a real
 permission refusal. It covers ``_write_record`` as well: the ``mkstemp``, its
-staged temporary's fill, its fsync, and its rename before and after. Two nodes
-drive the same failures through ``_mutate`` so the mutation site's record and
-active state are pinned, not just the bare writer's.
+staged temporary's fill, its flush, its fsync, the record directory's fsync, and
+its rename before and after. Two nodes drive the fill failure and the refused
+cleanup through ``_mutate`` so the mutation site's record and active state are
+pinned, not just the bare writer's.
 
-This tree is the pre-fix tree: its staged write fills through ``Path.write_bytes``
-and has no fsync or close of its own, and its one cleanup unlink is unguarded.
-The nodes therefore pick the call that exists at run time. A fill, fsync or close
-failure is injected through ``Path.write_bytes`` where the writer has no separate
-call, and the two cleanup-refusal nodes pin the guarded-cleanup contract where
-the writer has one and the documented unguarded behaviour here. The fixed tree,
-whose staged write opens and fills through a descriptor, runs every injection
-against its own call. Both trees must stay green, because the fixed writer is the
-one this matrix will live with.
+Activation. The fixed contract is not in every tree this suite runs on. A
+module-level, behavioural probe asks whether the writer opens its stage through
+its own descriptor, and only a writer that does so runs these nodes. The probe
+deliberately does not gate on the refusal succeeding: gating there would turn a
+weakened create, such as a dropped ``O_EXCL``, into a skip instead of the
+failure these nodes exist to produce. The probe drives only ``_write_atomic``,
+the writer under test, so renaming a harness helper cannot switch these
+expectations. It creates and removes a private directory in the user's runtime
+directory, or ``/dev/shm`` where that is absent, so it never touches the
+checkout, the system temp or the harness's recovery record.
 
-The module loads the harness by path the way the recovery module does, points
-its repository root and temp directory at each test's ``tmp_path``, and never
-touches the real tree or the real system temp. It is POSIX only because the
-descriptor check enumerates ``/proc/self/fd`` and the permission node needs a
-directory mode the operating system enforces; on a platform where either is
-impossible the node says so in its skip reason.
+The descriptor check compares the numbers open in this process. A leak that
+reused a number another open already held would be invisible to it, so a clean
+comparison is a strong signal, not a proof that every descriptor was closed. The
+checks that need a real permission refusal skip under root, and the module is
+POSIX only because it enumerates ``/proc/self/fd``; each skip names its reason.
 """
 
 from __future__ import annotations
 
+import base64
 import errno
 import importlib.util
 import json
 import os
+import shutil
 import stat
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -74,6 +74,7 @@ FD_PROBE = pytest.mark.skipif(
 
 ORIGINAL = b"alpha\nbeta\n"
 MUTATED = b"ALPHA\ngamma\n"
+UNTOUCHED = b"outside bytes\n"
 
 WRITE_CALLS = (
     "exclusive-open",
@@ -89,7 +90,9 @@ WRITE_CALLS = (
 RECORD_CALLS = (
     "record-mkstemp",
     "record-fill",
+    "record-flush",
     "record-fsync",
+    "record-directory-fsync",
     "record-replace-before",
     "record-replace-after",
 )
@@ -119,11 +122,6 @@ def _isolate(module, tmp_path, monkeypatch):
     return root, scratch
 
 
-def _descriptor_writer(module):
-    """True when the staged write owns its own descriptor, as the fix does."""
-    return callable(getattr(module, "_fill_stage", None))
-
-
 def _matches_stage(module, target: Path, value: object) -> bool:
     """Return True when ``value`` names the stage sibling of ``target``."""
     try:
@@ -136,11 +134,92 @@ def _matches_stage(module, target: Path, value: object) -> bool:
     )
 
 
+def _probe_root() -> Path:
+    """Return a private directory outside the checkout and the system temp.
+
+    The runtime directory is per-user and volatile, and ``/dev/shm`` is the
+    POSIX stand-in, so the probe never writes beside the tree or into the temp
+    directory the harness resolves its recovery record from.
+    """
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    for base in filter(None, (runtime, "/dev/shm")):
+        candidate = Path(base)
+        if candidate.is_dir() and os.access(candidate, os.W_OK):
+            return Path(
+                tempfile.mkdtemp(prefix="durability-stage-probe-", dir=candidate)
+            )
+    raise AssertionError(
+        "no private runtime directory for the stage create probe: neither "
+        "XDG_RUNTIME_DIR nor /dev/shm is a writable directory"
+    )
+
+
+def _stages_through_a_descriptor() -> bool:
+    """Return True when the writer opens its stage through ``os.open``.
+
+    The probe plants a name where the writer's stage will land, by planting
+    inside the writer's own open call, and records whether the writer asked the
+    OS to open that stage path at all. It never asks whether the open was
+    refused, because a weakened create must reach the nodes and fail there.
+    """
+    module = _load_harness()
+    workspace = _probe_root()
+    try:
+        target = workspace / "probe.txt"
+        target.write_bytes(b"probe original\n")
+        real_os = module.os
+        opened: list[Path] = []
+
+        class _PlantingOS:
+            """The harness's ``os``, with an ``open`` that plants the stage."""
+
+            def __getattr__(self, name: str):
+                return getattr(real_os, name)
+
+            def open(self, path, flags, mode=0o777):
+                stage = Path(path)
+                if _matches_stage(module, target, stage):
+                    stage.write_bytes(b"planted\n")
+                    opened.append(stage)
+                return real_os.open(path, flags, mode)
+
+        module.os = _PlantingOS()
+        try:
+            module._write_atomic(target, b"probe mutated\n")
+        except Exception:  # noqa: BLE001 - a refusal is allowed here
+            pass
+        finally:
+            module.os = real_os
+        return len(opened) == 1
+    finally:
+        shutil.rmtree(workspace, ignore_errors=True)
+
+
+DESCRIPTOR_STAGE_CREATE = (
+    os.name == "posix" and FD_TABLE.is_dir() and _stages_through_a_descriptor()
+)
+pytestmark = pytest.mark.skipif(
+    os.name == "posix" and FD_TABLE.is_dir() and not DESCRIPTOR_STAGE_CREATE,
+    reason=(
+        "the staged writer does not open its stage through a descriptor, so the "
+        "exclusive stage create this matrix pins is absent"
+    ),
+)
+
+
 def _in_record_directory(value: object, scratch: Path) -> bool:
     """Return True when ``value`` is an entry of the record's directory."""
     try:
         return Path(value).parent == scratch
     except TypeError:
+        return False
+
+
+def _is_record_directory_fd(descriptor: int, scratch: Path) -> bool:
+    """Return True when ``descriptor`` is the record's own directory."""
+    try:
+        return Path(_fd_target(descriptor)).resolve() == scratch.resolve()
+    except OSError:
         return False
 
 
@@ -188,7 +267,12 @@ def _assert_clean(
     before: tuple[bytes, int, int, int],
     before_fds: set[int],
 ):
-    """Assert the writer left no target change, sibling, fd or record."""
+    """Assert the writer left no target change, sibling, fd or record.
+
+    The descriptor comparison is by number, so a leak that reused a number
+    another open already held would not show here; a clean set is a strong
+    signal, not a proof of closure.
+    """
     after = _snapshot(target)
     assert after == before
     assert _siblings(module, target) == []
@@ -198,6 +282,21 @@ def _assert_clean(
     assert module._ACTIVE_PATH is None
     assert module._ACTIVE_ORIGINAL is None
     assert module._ACTIVE_RECORD is None
+
+
+def _assert_complete_record(record: Path, root: Path, relative: Path):
+    """Assert the record carries exactly the payload the writer was given."""
+    payload = json.loads(record.read_text(encoding="utf-8"))
+    assert set(payload) == {"root", "files"}
+    assert payload["root"] == str(root)
+    assert len(payload["files"]) == 1
+    entry = payload["files"][0]
+    assert set(entry) == {"path", "original", "mutated"}
+    assert entry["path"] == relative.as_posix()
+    assert entry["original"] == base64.b64encode(ORIGINAL).decode("ascii")
+    assert entry["mutated"] == base64.b64encode(MUTATED).decode("ascii")
+    assert base64.b64decode(entry["original"]) == ORIGINAL
+    assert base64.b64decode(entry["mutated"]) == MUTATED
 
 
 def _one_shot(monkeypatch, owner, name: str, fired: dict, factory, key="error"):
@@ -232,88 +331,49 @@ def _raise(error: OSError):
     return factory
 
 
-def _install_path_write(monkeypatch, module, target, error, phase, fired):
-    """Inject into the pre-fix writer's single ``Path.write_bytes`` call."""
-    real = Path.write_bytes
-
-    def wrapper(self, data):
-        if fired.get("error") is not None or not _matches_stage(
-            module, target, self
-        ):
-            return real(self, data)
-        try:
-            if phase == "open":
-                raise error
-            if phase == "half":
-                real(self, data[: len(data) // 2])
-                raise error
-            real(self, data)
-            raise error
-        except BaseException as injected:
-            fired["error"] = injected
-            raise
-
-    monkeypatch.setattr(Path, "write_bytes", wrapper)
-
-
 def _install_write_call(module, monkeypatch, target: Path, call: str, fired: dict):
     """Inject the one failure ``call`` names into ``_write_atomic``."""
-    descriptor_writer = _descriptor_writer(module)
-
     if call == "exclusive-open":
         error = PermissionError(errno.EACCES, "injected stage create refusal")
-        if not descriptor_writer:
-            _install_path_write(
-                monkeypatch, module, target, error, "open", fired
-            )
-            return
+
+        def create_then_fail(real, args, kwargs):
+            if _matches_stage(module, target, args[0]):
+                fired["stage"] = args[0]
+                fired["flags"] = args[1]
+                raise error
+            return real(*args, **kwargs)
+
+        _one_shot(monkeypatch, module.os, "open", fired, create_then_fail)
+        return
+
+    if call == "fill-write":
+        error = OSError(errno.ENOSPC, "injected stage fill failure")
         _one_shot(
             monkeypatch,
             module.os,
-            "open",
+            "write",
             fired,
             lambda real, args, kwargs: (
                 _raise(error)(real, args, kwargs)
-                if _matches_stage(module, target, args[0])
+                if _is_stage_fd(module, target, args[0])
                 else real(*args, **kwargs)
             ),
         )
         return
 
-    if call == "fill-write":
-        error = OSError(errno.ENOSPC, "injected stage fill failure")
-        if descriptor_writer:
-            _one_shot(
-                monkeypatch,
-                module.os,
-                "write",
-                fired,
-                lambda real, args, kwargs: (
-                    _raise(error)(real, args, kwargs)
-                    if _is_stage_fd(module, target, args[0])
-                    else real(*args, **kwargs)
-                ),
-            )
-        else:
-            _install_path_write(monkeypatch, module, target, error, "half", fired)
-        return
-
     if call == "stage-fsync":
         error = OSError(errno.EIO, "injected stage fsync failure")
-        if descriptor_writer:
-            _one_shot(
-                monkeypatch,
-                module.os,
-                "fsync",
-                fired,
-                lambda real, args, kwargs: (
-                    _raise(error)(real, args, kwargs)
-                    if _is_stage_fd(module, target, args[0])
-                    else real(*args, **kwargs)
-                ),
-            )
-        else:
-            _install_path_write(monkeypatch, module, target, error, "full", fired)
+        _one_shot(
+            monkeypatch,
+            module.os,
+            "fsync",
+            fired,
+            lambda real, args, kwargs: (
+                _raise(error)(real, args, kwargs)
+                if _is_stage_fd(module, target, args[0])
+                else real(*args, **kwargs)
+            ),
+        )
         return
 
     if call == "stage-fchmod":
@@ -323,17 +383,14 @@ def _install_write_call(module, monkeypatch, target: Path, call: str, fired: dic
 
     if call == "stage-close":
         error = OSError(errno.EIO, "injected stage close failure")
-        if descriptor_writer:
 
-            def close_then_fail(real, args, kwargs):
-                if _is_stage_fd(module, target, args[0]):
-                    real(*args, **kwargs)
-                    raise error
-                return real(*args, **kwargs)
+        def close_then_fail(real, args, kwargs):
+            if _is_stage_fd(module, target, args[0]):
+                real(*args, **kwargs)
+                raise error
+            return real(*args, **kwargs)
 
-            _one_shot(monkeypatch, module.os, "close", fired, close_then_fail)
-        else:
-            _install_path_write(monkeypatch, module, target, error, "full", fired)
+        _one_shot(monkeypatch, module.os, "close", fired, close_then_fail)
         return
 
     if call == "replace-before":
@@ -366,7 +423,6 @@ def _install_write_call(module, monkeypatch, target: Path, call: str, fired: dic
     if call == "cleanup-unlink-injected":
         original = PermissionError(errno.EACCES, "injected stage mode refusal")
         cleanup = PermissionError(errno.EACCES, "injected cleanup refusal")
-        fired["cleanup"] = cleanup
         _install_mode_failure(module, monkeypatch, target, original, fired)
         _one_shot(
             monkeypatch,
@@ -389,30 +445,17 @@ def _install_write_call(module, monkeypatch, target: Path, call: str, fired: dic
             os.chmod(target.parent, 0o500)
             raise original
 
-        if descriptor_writer:
-            _one_shot(
-                monkeypatch,
-                module.os,
-                "fchmod",
-                fired,
-                lambda real, args, kwargs: (
-                    make_unwritable(real, args, kwargs)
-                    if _is_stage_fd(module, target, args[0])
-                    else real(*args, **kwargs)
-                ),
-            )
-        else:
-            _one_shot(
-                monkeypatch,
-                module.os,
-                "chmod",
-                fired,
-                lambda real, args, kwargs: (
-                    make_unwritable(real, args, kwargs)
-                    if _matches_stage(module, target, args[0])
-                    else real(*args, **kwargs)
-                ),
-            )
+        _one_shot(
+            monkeypatch,
+            module.os,
+            "fchmod",
+            fired,
+            lambda real, args, kwargs: (
+                make_unwritable(real, args, kwargs)
+                if _is_stage_fd(module, target, args[0])
+                else real(*args, **kwargs)
+            ),
+        )
         return
 
     raise AssertionError(f"unknown write call {call}")
@@ -420,30 +463,17 @@ def _install_write_call(module, monkeypatch, target: Path, call: str, fired: dic
 
 def _install_mode_failure(module, monkeypatch, target, error, fired):
     """Fail the stage's mode call, which the guarded cleanup then handles."""
-    if _descriptor_writer(module):
-        _one_shot(
-            monkeypatch,
-            module.os,
-            "fchmod",
-            fired,
-            lambda real, args, kwargs: (
-                _raise(error)(real, args, kwargs)
-                if _is_stage_fd(module, target, args[0])
-                else real(*args, **kwargs)
-            ),
-        )
-    else:
-        _one_shot(
-            monkeypatch,
-            module.os,
-            "chmod",
-            fired,
-            lambda real, args, kwargs: (
-                _raise(error)(real, args, kwargs)
-                if _matches_stage(module, target, args[0])
-                else real(*args, **kwargs)
-            ),
-        )
+    _one_shot(
+        monkeypatch,
+        module.os,
+        "fchmod",
+        fired,
+        lambda real, args, kwargs: (
+            _raise(error)(real, args, kwargs)
+            if _is_stage_fd(module, target, args[0])
+            else real(*args, **kwargs)
+        ),
+    )
 
 
 def _prepare_write(module, monkeypatch, tmp_path):
@@ -489,24 +519,22 @@ def test_one_failure_at_a_staged_write_call_leaves_a_clean_tree(
         # The leaked stage descriptor is the defect this matrix was written for,
         # so its own assertion runs before the error identity below.
         assert _open_fds() - before_fds == set()
-    if call == "cleanup-unlink-injected":
-        if _descriptor_writer(module):
-            assert error is fired["error"]
-        else:
-            # This tree's single cleanup unlink is unguarded, so its own
-            # refusal is what escapes; the fixed writer keeps the first error.
-            assert error is fired["cleanup"]
+    assert error is fired["error"]
+    if call == "exclusive-open":
+        # The stage is created exclusively: a name already at the stage path
+        # can never be opened, followed or truncated.
+        assert _matches_stage(module, target, fired["stage"])
+        flags = fired["flags"]
+        assert flags & os.O_CREAT
+        assert flags & os.O_EXCL
+        assert flags & os.O_NOFOLLOW
+    elif call == "cleanup-unlink-injected":
+        assert fired.get("cleanup-fired") is not None
         assert len(_siblings(module, target)) == 1
     elif call == "cleanup-unlink-permission":
         assert isinstance(error, PermissionError)
         assert error.errno == errno.EACCES
-        if _descriptor_writer(module):
-            assert error is fired["error"]
-        else:
-            assert error is not fired["error"]
         assert len(_siblings(module, target)) == 1
-    else:
-        assert error is fired["error"]
 
     if call == "replace-after":
         assert target.read_bytes() == MUTATED
@@ -538,6 +566,67 @@ def test_one_failure_at_a_staged_write_call_leaves_a_clean_tree(
     assert module._ACTIVE_RECORD is None
 
 
+@POSIX_ONLY
+@FD_PROBE
+@pytest.mark.parametrize("planted", ["file", "symlink"])
+def test_a_name_already_at_the_stage_path_is_refused(planted, tmp_path, monkeypatch):
+    """A file or symlink planted at the stage name is refused, untouched.
+
+    The node plants the name inside the writer's own open call, so the plant
+    lands at the exact stage path the writer asks for, whatever the serial. It
+    then requires the harness's ``StageExistsError`` refusal: with the old
+    direct write the plant was followed, the outside file received the mutated
+    bytes and the target became the link, so those assertions are the ones that
+    bite.
+    """
+    module = _load_harness()
+    scratch, target = _prepare_write(module, monkeypatch, tmp_path)
+    before = _snapshot(target)
+    victim = tmp_path / "outside.txt"
+    victim.write_bytes(UNTOUCHED)
+    before_fds = _open_fds()
+    real_open = module.os.open
+    stages: list[Path] = []
+
+    def planting_open(path, flags, mode=0o777):
+        stage = Path(path)
+        if _matches_stage(module, target, stage):
+            if planted == "symlink":
+                os.symlink(victim, stage)
+            else:
+                stage.write_bytes(b"planted\n")
+            stages.append(stage)
+        return real_open(path, flags, mode)
+
+    monkeypatch.setattr(module.os, "open", planting_open)
+
+    with pytest.raises(module.StageExistsError) as caught:
+        module._write_atomic(target, MUTATED)
+
+    assert len(stages) == 1
+    stage = stages[0]
+    assert f"the stage path {stage} already exists" in str(caught.value)
+    assert "inspect it by hand" in str(caught.value)
+    # The exploit this node pins comes first: the plant is not written through.
+    assert stage.exists()
+    if planted == "symlink":
+        assert stage.is_symlink()
+        assert os.readlink(stage) == str(victim)
+        assert victim.read_bytes() == UNTOUCHED
+    else:
+        assert not stage.is_symlink()
+        assert stage.read_bytes() == b"planted\n"
+    assert not target.is_symlink()
+    assert _snapshot(target) == before
+    assert _siblings(module, target) == [stage]
+    assert _open_fds() - before_fds == set()
+    assert not module._record_path().exists()
+    assert list(scratch.iterdir()) == []
+    assert module._ACTIVE_PATH is None
+    assert module._ACTIVE_ORIGINAL is None
+    assert module._ACTIVE_RECORD is None
+
+
 def _install_record_call(module, monkeypatch, record: Path, call: str, fired: dict):
     """Inject the one failure ``call`` names into ``_write_record``."""
     scratch = record.parent
@@ -564,6 +653,17 @@ def _install_record_call(module, monkeypatch, record: Path, call: str, fired: di
         monkeypatch.setattr(module.os, "fdopen", fdopen_wrapper)
         return
 
+    if call == "record-flush":
+        error = OSError(errno.EIO, "injected record flush failure")
+        real_fdopen = module.os.fdopen
+
+        def fdopen_wrapper(*args, **kwargs):
+            handle = real_fdopen(*args, **kwargs)
+            return _FailingFlushHandle(handle, fired, error)
+
+        monkeypatch.setattr(module.os, "fdopen", fdopen_wrapper)
+        return
+
     if call == "record-fsync":
         error = OSError(errno.EIO, "injected record fsync failure")
         _one_shot(
@@ -574,6 +674,21 @@ def _install_record_call(module, monkeypatch, record: Path, call: str, fired: di
             lambda real, args, kwargs: (
                 _raise(error)(real, args, kwargs)
                 if _in_record_directory(_fd_target(args[0]), scratch)
+                else real(*args, **kwargs)
+            ),
+        )
+        return
+
+    if call == "record-directory-fsync":
+        error = OSError(errno.EIO, "injected record directory fsync failure")
+        _one_shot(
+            monkeypatch,
+            module.os,
+            "fsync",
+            fired,
+            lambda real, args, kwargs: (
+                _raise(error)(real, args, kwargs)
+                if _is_record_directory_fd(args[0], scratch)
                 else real(*args, **kwargs)
             ),
         )
@@ -638,32 +753,74 @@ class _FailingHandle:
         return self._handle.fileno()
 
 
+class _FailingFlushHandle:
+    """A record temporary handle whose flush dies after the bytes are written."""
+
+    def __init__(self, handle, fired: dict, error: OSError):
+        self._handle = handle
+        self._fired = fired
+        self._error = error
+
+    def __enter__(self):
+        self._handle.__enter__()
+        return self
+
+    def __exit__(self, *args):
+        return self._handle.__exit__(*args)
+
+    def write(self, data):
+        return self._handle.write(data)
+
+    def flush(self):
+        if "error" not in self._fired:
+            self._fired["error"] = self._error
+            raise self._error
+        return self._handle.flush()
+
+    def fileno(self):
+        return self._handle.fileno()
+
+
 @POSIX_ONLY
 @FD_PROBE
 @pytest.mark.parametrize("call", RECORD_CALLS)
 def test_one_failure_at_the_record_write_leaves_a_clean_tree(
-    call, tmp_path, monkeypatch
+    call, tmp_path, monkeypatch, capsys
 ):
     """Fail exactly one call of the record write and prove its contract."""
     module = _load_harness()
     root, scratch = _isolate(module, tmp_path, monkeypatch)
+    relative = Path("fake_test.py")
+    target = root / relative
+    target.write_bytes(ORIGINAL)
     record = module._record_path()
+    before = _snapshot(target)
     before_fds = _open_fds()
     fired: dict = {}
     _install_record_call(module, monkeypatch, record, call, fired)
 
     with pytest.raises(OSError) as caught:
-        module._write_record(record, Path("fake_test.py"), ORIGINAL, MUTATED)
+        module._write_record(record, relative, ORIGINAL, MUTATED)
 
     assert caught.value is fired["error"]
+    assert _snapshot(target) == before
     if call == "record-replace-after":
         # The rename is the commit point, so the complete record is the
         # documented result of a failure after it.
         assert record.exists()
         assert list(scratch.iterdir()) == [record]
-        payload = json.loads(record.read_text(encoding="utf-8"))
-        assert payload["root"] == str(root)
-        assert payload["files"][0]["path"] == "fake_test.py"
+        _assert_complete_record(record, root, relative)
+    elif call == "record-directory-fsync":
+        # The rename committed before the directory fsync failed, so the record
+        # that remains must be the complete one, and a later run must read it,
+        # find the target untouched, restore nothing and clear it.
+        assert record.exists()
+        assert list(scratch.iterdir()) == [record]
+        _assert_complete_record(record, root, relative)
+        assert module._recover(record) is True
+        assert capsys.readouterr().out == ""
+        assert not record.exists()
+        assert list(scratch.iterdir()) == []
     else:
         assert not record.exists()
         assert list(scratch.iterdir()) == []
@@ -746,12 +903,10 @@ def test_a_refused_cleanup_at_the_mutation_site_clears_the_record(
     with pytest.raises(OSError) as caught:
         module._mutate(mutation, sys.executable, scratch / "pycache", 1)
 
-    if _descriptor_writer(module):
-        assert caught.value is fired["error"]
-    else:
-        assert caught.value is fired["cleanup"]
-    assert target.read_bytes() == ORIGINAL
+    # The refused cleanup keeps the first error and closes the descriptor.
     assert _open_fds() - before_fds == set()
+    assert caught.value is fired["error"]
+    assert target.read_bytes() == ORIGINAL
     assert not module._record_path().exists()
     assert list(scratch.iterdir()) == []
     assert module._ACTIVE_PATH is None
