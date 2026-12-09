@@ -29,15 +29,21 @@ A report is refused unless it is green, uses pytest's flat report shape and
 adds up. A record is refused from a checkout whose tracked files are changed
 outside the generated count pages, or whose untracked or ignored files would
 change what the suite collects. The rule is exact: a path refuses the record,
-whether it is untracked or ignored, when it is one of these four. First, every
+whether it is untracked or ignored, when it is one of these five. First, every
 config file pytest discovers by name at any level, which is pytest 9.2's own
 loader table: ``pytest.toml``, ``.pytest.toml``, ``pytest.ini``,
 ``.pytest.ini``, ``pyproject.toml``, ``tox.ini`` and ``setup.cfg``. A
 ``pytest.toml`` or an untracked ``pyproject.toml`` sets ``testpaths`` and
 changes what the suite walks, so it is in the set. Second, every
 ``conftest.py``. Third, every collectable test file (``test_*.py`` or
-``*_test.py``) anywhere. Fourth, anything under a ``tests/`` directory. Ignored
-paths are read with
+``*_test.py``) anywhere. Fourth, anything under a ``tests/`` directory. Fifth,
+a symlink entry: git lists a symlink to a directory as one ordinary file entry
+and lists nothing inside the target, while pytest follows the link and collects
+the tests there under a name git never reported, so an untracked or ignored
+symlink refuses by its own name. The target is never read to decide this; the
+entry is refused whether or not it resolves. The report path is the exception,
+because it is excluded before the entry is judged, so a report symlink still
+records. Ignored paths are read with
 ``git ls-files --others --ignored --exclude-standard``, which recurses into an
 ignored directory; ``git status --ignored=matching`` reports such a directory
 but not the files inside it, so a test hidden behind an ignored directory would
@@ -50,8 +56,10 @@ entry whose every component discovery never enters, such as a vendored checkout
 inside ``.venv``. What discovery never reads is allowed instead of refused: a
 directory pytest's default ``norecursedirs`` skips (``*.egg``, ``.*``,
 ``_darcs``, ``build``, ``CVS``, ``dist``, ``node_modules``, ``venv`` and
-``{arch}``) and ``__pycache__``, which holds only byte caches. Coverage output
-needs no rule of its own, because none of its names is collectable:
+``{arch}``) and ``__pycache__``, which holds only byte caches. The same skip
+allows a symlink inside such a directory, which is why an installed package's
+links under ``.venv`` do not refuse a record. Coverage output needs no rule of
+its own, because none of its names is collectable:
 ``.coverage``, ``.coverage.*``, ``coverage.xml``, ``coverage.json`` and
 ``coverage.lcov`` are not test modules, and ``htmlcov`` holds only report pages.
 The rule is conservative: an unrelated untracked file under ``tests/``, such as
@@ -533,6 +541,28 @@ def _skipped_directory(part: str) -> bool:
     )
 
 
+def _discovery_enters(relative: str) -> bool:
+    """True when pytest discovery could enter the directory path of ``relative``.
+
+    Every component is read, so a path inside ``.venv``, ``build`` or any other
+    name on pytest's default ``norecursedirs`` is never entered, and nothing
+    beneath it is collected, whatever the entry itself is called.
+    """
+    return not any(
+        _skipped_directory(part) for part in relative.split("/") if part
+    )
+
+
+def _symlink_entry(top: Path, relative: str) -> bool:
+    """True when the entry itself is a symlink, read without following it.
+
+    ``Path.is_symlink`` is an ``lstat``, so the target is never touched, and a
+    path that vanished between the status read and this call reports False
+    rather than raising.
+    """
+    return (top / relative).is_symlink()
+
+
 def _collectable(relative: str) -> bool:
     """True when pytest discovery or a fixture could read this path.
 
@@ -554,12 +584,16 @@ def _collectable(relative: str) -> bool:
     directories discovery never enters. Such a repository is not a submodule:
     a submodule is a tracked gitlink and is listed as a named entry, and this
     rule never sees it.
+
+    This rule reads names only. A symlink entry is refused by the readers that
+    can ``lstat`` it, because its name may be collection-neutral while its
+    target holds tests; see ``_status_paths`` and ``_ignored_paths``.
     """
     parts = [part for part in relative.split("/") if part]
     if not parts:
         return False
     if relative.endswith("/"):
-        return not any(_skipped_directory(part) for part in parts)
+        return _discovery_enters(relative)
     directories, name = parts[:-1], parts[-1]
     if any(_skipped_directory(part) for part in directories):
         return False
@@ -590,19 +624,29 @@ def _repository_top(root: Path) -> Path | None:
 
 
 def _status_paths(
-    stdout: bytes, excluded: set[str]
-) -> tuple[list[str], list[str]]:
-    """Split one ``git status --porcelain=v1 -z`` stream into dirty and untracked.
+    stdout: bytes, excluded: set[str], top: Path
+) -> tuple[list[str], list[str], list[str]]:
+    """Split one ``git status --porcelain=v1 -z`` stream into three lists.
 
     A rename or copy carries its destination first and its source as the next
     field, so the source is consumed exactly once. A copy leaves the source
     untouched, so only its destination is a change. A rename removes the
     source, so both sides are changes: refusing only the destination would let
     a rename into an excluded path hide a tracked deletion.
+
+    The three lists are the tracked changes, the untracked paths whose names
+    are collectable, and the untracked paths that are symlink entries. The last
+    list is separate because a symlink is refused by its own entry: git lists a
+    link to a directory as one plain file entry, so its name need not look
+    collectable while pytest still collects the target's tests through it. A
+    link inside a directory discovery never enters is allowed with that
+    directory, and an excluded path is skipped before either judgement, which
+    is what keeps a report symlink allowed.
     """
     fields = stdout.split(b"\0")
     dirty: list[str] = []
     untracked: list[str] = []
+    links: list[str] = []
     index = 0
     while index < len(fields):
         field = fields[index]
@@ -623,16 +667,35 @@ def _status_paths(
             if path in excluded:
                 continue
             if is_untracked:
-                if _collectable(path):
+                if _symlink_entry(top, path) and _discovery_enters(path):
+                    links.append(path)
+                elif _collectable(path):
                     untracked.append(path)
             else:
                 dirty.append(path)
-    return dirty, untracked
+    return dirty, untracked, links
+
+
+@dataclasses.dataclass(frozen=True)
+class TreeStatus:
+    """What ``git status`` and the ignored listing say about one checkout.
+
+    ``untracked`` and ``ignored`` hold the paths whose own names make them
+    collectable. ``untracked_links`` and ``ignored_links`` hold the symlink
+    entries, which refuse on the entry because the target is never read.
+    ``dirty`` holds the tracked changes outside the excluded paths.
+    """
+
+    dirty: list[str]
+    untracked: list[str]
+    untracked_links: list[str]
+    ignored: list[str]
+    ignored_links: list[str]
 
 
 def _status_problems(
     root: Path, report: Path, given_report: Path | None = None
-) -> tuple[list[str], list[str], list[str]]:
+) -> TreeStatus:
     """Read ``git status`` and the ignored listing for one checkout.
 
     The status output is NUL separated, so a path with a newline stays one
@@ -642,15 +705,19 @@ def _status_problems(
     test file cannot collapse to one accepted entry. A nested repository is the
     exception: git reports it as one directory entry with a trailing slash
     whatever this flag says, so those entries are refused by name in
-    ``_collectable``. Ignored paths are read
-    separately with ``git ls-files --others --ignored --exclude-standard``,
+    ``_collectable``. A symlink to a directory is another exception, and the
+    opposite one: git reports it as a plain file entry and never lists the
+    target, while pytest follows it, so it is refused as an entry by
+    ``_status_paths``. Ignored paths are read separately with
+    ``git ls-files --others --ignored --exclude-standard``,
     which recurses into an ignored directory: ``git status --ignored=matching``
     names such a directory and not the files inside it, so an ignored
     ``tests/test_hidden.py`` reached through an ignored parent would be missed.
     A nested repository inside an ignored directory is again a single
-    trailing-slash entry, so it goes through the same rule. The generated count
-    pages and the report path are excluded, and a path is judged by the
-    collection rule in ``_collectable``.
+    trailing-slash entry, so it goes through the same rule, and an ignored
+    symlink is refused by the same entry rule. The generated count
+    pages and the report path are excluded, so an excluded path is never judged
+    by either rule.
 
     A root outside Git, or a host without ``git``, cannot run the guard; that
     is a named note on standard error, not a silent pass.
@@ -663,7 +730,7 @@ def _status_problems(
             "dirty files are not checked",
             file=sys.stderr,
         )
-        return [], [], []
+        return TreeStatus([], [], [], [], [])
     completed = subprocess.run(
         [
             "git",
@@ -698,18 +765,32 @@ def _status_problems(
             excluded.add(candidate.relative_to(top).as_posix())
         except ValueError:
             pass
-    dirty, untracked = _status_paths(completed.stdout, excluded)
-    return dirty, untracked, _ignored_paths(top, root, excluded)
+    dirty, untracked, untracked_links = _status_paths(
+        completed.stdout, excluded, top
+    )
+    ignored, ignored_links = _ignored_paths(top, root, excluded)
+    return TreeStatus(
+        dirty=dirty,
+        untracked=untracked,
+        untracked_links=untracked_links,
+        ignored=ignored,
+        ignored_links=ignored_links,
+    )
 
 
-def _ignored_paths(top: Path, root: Path, excluded: set[str]) -> list[str]:
+def _ignored_paths(
+    top: Path, root: Path, excluded: set[str]
+) -> tuple[list[str], list[str]]:
     """Ignored files that would change what the suite collects, by name.
 
     ``git ls-files --others --ignored --exclude-standard`` lists every ignored
     file, including the files inside an ignored directory, so a collectable test
     cannot hide behind one. A nested repository is the exception, because git
     names it as one trailing-slash entry, and ``_collectable`` refuses that
-    entry. Every entry goes through ``_collectable``, which is
+    entry. A symlink entry is the other exception, and the second list: it is
+    refused on the entry by the same rule ``_status_paths`` applies, so a
+    hidden link to a directory of tests cannot be collected either. Every entry
+    goes through one of those two judgements, which is
     what keeps ``__pycache__``, the build directories pytest skips and coverage
     output from refusing a record.
     """
@@ -732,37 +813,60 @@ def _ignored_paths(top: Path, root: Path, excluded: set[str]) -> list[str]:
             f"cannot read the ignored files in {root}: "
             f"{completed.stderr.decode('utf-8', 'replace').strip()}"
         )
-    return [
-        path
-        for path in completed.stdout.decode("utf-8", "surrogateescape").split("\0")
-        if path and path not in excluded and _collectable(path)
-    ]
+    ignored: list[str] = []
+    links: list[str] = []
+    for path in completed.stdout.decode("utf-8", "surrogateescape").split("\0"):
+        if not path or path in excluded:
+            continue
+        if _symlink_entry(top, path):
+            if _discovery_enters(path):
+                links.append(path)
+        elif _collectable(path):
+            ignored.append(path)
+    return ignored, links
 
 
 def _refuse_unusable_tree(
     root: Path, report: Path, given_report: Path | None = None
 ) -> None:
     """Refuse a record from a tree whose run would not be the recorded one."""
-    dirty, untracked, ignored = _status_problems(root, report, given_report)
-    if untracked:
+    status = _status_problems(root, report, given_report)
+    if status.untracked_links:
+        raise CountError(
+            "the working tree has untracked symlink(s) that pytest would collect "
+            "through: "
+            + ", ".join(status.untracked_links)
+            + "; git lists a link to a directory as one file entry and never "
+            "names the files behind it, so commit the target or remove the link "
+            "before recording"
+        )
+    if status.untracked:
         raise CountError(
             "the working tree has untracked file(s) that would change what the "
             "suite collects: "
-            + ", ".join(untracked)
+            + ", ".join(status.untracked)
             + "; commit them or add them to .gitignore before recording"
         )
-    if ignored:
+    if status.ignored_links:
+        raise CountError(
+            "the working tree has ignored symlink(s) that pytest would collect "
+            "through: "
+            + ", ".join(status.ignored_links)
+            + "; git status hides them, so commit the target or remove the link "
+            "before recording"
+        )
+    if status.ignored:
         raise CountError(
             "the working tree has ignored file(s) that would change what the "
             "suite collects: "
-            + ", ".join(ignored)
+            + ", ".join(status.ignored)
             + "; git status hides them, so commit them or delete them before "
             "recording"
         )
-    if dirty:
+    if status.dirty:
         raise CountError(
             "the working tree has changes outside the generated count pages: "
-            + ", ".join(dirty)
+            + ", ".join(status.dirty)
             + "; commit them so the record names what ran"
         )
 

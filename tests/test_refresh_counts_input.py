@@ -5,12 +5,13 @@ testsuite (direct or behind a wrapper), a malformed or negative count, a report
 with no test cases, an uncounted failure or error element, a dirty tree, a
 rename into the excluded report path, untracked files inside and outside a new
 directory, a non-test file under ``tests/``, a ``*_test.py`` file outside
-``tests/``, an untracked nested repository and an ignored one, every collection
+``tests/``, an untracked nested repository and an ignored one, an untracked
+symlink to an outside directory of tests and an ignored one, every collection
 config file including ``pytest.toml`` and an untracked ``pyproject.toml``, an
 ignored test file and an ignored directory holding one, the allowed caches and
-coverage output including a vendored repository inside ``.venv``, a root
-pytest.ini, a change outside the ``--root`` directory, the two allowed paths and
-a green record on a clean tree. The tree rule runs in the CLI entry point, so
+coverage output including a vendored repository and a link inside ``.venv``, a
+root pytest.ini, a change outside the ``--root`` directory, the two allowed paths
+and a green record on a clean tree. The tree rule runs in the CLI entry point, so
 every node drives the tool as a child process and checks that no page byte
 changed on a refusal.
 """
@@ -436,7 +437,7 @@ def test_a_staged_rename_into_the_report_path_is_refused(tmp_path):
     assert _pages(root) == before
 
 
-def test_the_status_parser_consumes_a_rename_source_once():
+def test_the_status_parser_consumes_a_rename_source_once(tmp_path):
     """A rename source is read once; a copy source is not a change at all."""
     module = _load("refresh_counts_status", REFRESH_COUNTS)
     stream = (
@@ -445,10 +446,13 @@ def test_the_status_parser_consumes_a_rename_source_once():
         b"?? test_kept.py\0"
     )
 
-    dirty, untracked = module._status_paths(stream, {"report.xml"})
+    dirty, untracked, links = module._status_paths(
+        stream, {"report.xml"}, tmp_path
+    )
 
     assert dirty == ["copy.py", "real_code.py"]
     assert untracked == ["test_kept.py"]
+    assert links == []
 
 
 def test_an_untracked_collectable_file_is_refused_at_record_time(tmp_path):
@@ -563,6 +567,70 @@ def test_an_ignored_nested_repository_hiding_a_test_is_refused(tmp_path):
     assert "nested/" in result.stdout
     assert "test_sneaky.py" not in result.stdout
     assert "untracked file(s)" not in result.stdout
+    assert _pages(root) == before
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs POSIX symlinks")
+def test_an_untracked_symlink_to_an_outside_test_directory_is_refused(tmp_path):
+    """A link to a directory is one file entry to git and a walk to pytest."""
+    root = tmp_path / "repo"
+    root.mkdir()
+    _write_checkout(root)
+    outside = tmp_path / "outside"
+    linked_test = outside / "tests" / "test_x.py"
+    linked_test.parent.mkdir(parents=True)
+    linked_test.write_text("def test_x():\n    assert True\n", encoding="utf-8")
+    os.symlink(outside, root / "linked")
+    report = _report(tmp_path, GREEN_REPORT)
+    before = _pages(root)
+
+    # The hole the refusal closes: git names the link as one plain file entry,
+    # because the name is not collectable, while collection still reaches the
+    # test outside the checkout.
+    collected = subprocess.run(
+        [sys.executable, "-m", "pytest", "--collect-only", "-q", "-o", "addopts="],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        timeout=300,
+        check=False,
+        env=_env(),
+    )
+    assert collected.returncode == 0, collected.stdout + collected.stderr
+    assert "linked/tests/test_x.py" in collected.stdout
+
+    result = _run(root, "--record", str(report))
+
+    assert result.returncode == 2
+    assert "untracked symlink(s) that pytest would collect through" in result.stdout
+    assert "linked" in result.stdout
+    assert "commit the target or remove the link" in result.stdout
+    assert _pages(root) == before
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs POSIX symlinks")
+def test_an_ignored_symlink_to_an_outside_test_directory_is_refused(tmp_path):
+    """An ignored link is not in git status, so the ignored listing names it."""
+    root = tmp_path / "repo"
+    root.mkdir()
+    _write_checkout(root)
+    (root / ".gitignore").write_text("linked\n", encoding="utf-8")
+    _commit(root, "ignore")
+    outside = tmp_path / "outside"
+    linked_test = outside / "tests" / "test_x.py"
+    linked_test.parent.mkdir(parents=True)
+    linked_test.write_text("def test_x():\n    assert True\n", encoding="utf-8")
+    os.symlink(outside, root / "linked")
+    report = _report(tmp_path, GREEN_REPORT)
+    before = _pages(root)
+
+    result = _run(root, "--record", str(report))
+
+    assert result.returncode == 2
+    assert "ignored symlink(s) that pytest would collect through" in result.stdout
+    assert "linked" in result.stdout
+    assert "untracked symlink(s)" not in result.stdout
+    assert "commit the target or remove the link" in result.stdout
     assert _pages(root) == before
 
 
@@ -691,7 +759,7 @@ def test_an_ignored_directory_holding_a_test_file_is_refused(tmp_path):
 
 
 def test_ignored_caches_and_coverage_output_do_not_block_a_record(tmp_path):
-    """Caches, coverage output and pytest's skipped directories are allowed."""
+    """Caches, coverage output, skipped directories and a link inside one pass."""
     root = tmp_path / "repo"
     root.mkdir()
     _write_checkout(root)
@@ -730,6 +798,17 @@ def test_ignored_caches_and_coverage_output_do_not_block_a_record(tmp_path):
         / "vendored",
         "tests/test_vendored.py",
     )
+    if os.name != "nt":
+        # An installed environment also holds symlinks of its own, including a
+        # link to a directory of tests. Discovery never enters ``.venv``, so the
+        # entry rule allows the link with the directory holding it.
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        (outside / "test_linked.py").write_text(
+            "def test_linked():\n    assert True\n", encoding="utf-8"
+        )
+        (root / ".venv" / "bin").mkdir(parents=True, exist_ok=True)
+        os.symlink(outside, root / ".venv" / "bin" / "linked")
     report = _report(tmp_path, GREEN_REPORT)
 
     result = _run(root, "--record", str(report))
