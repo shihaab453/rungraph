@@ -578,18 +578,28 @@ def test_a_real_adapter_entry_bites_from_the_copy(tmp_path: Path) -> None:
 def test_a_nul_byte_in_a_source_is_a_named_fault_and_never_a_false_pin(
     tmp_path: Path,
 ) -> None:
-    """An unexpected exception exits 2 with a named fault, not 1 with a traceback."""
+    """A NUL byte is refused by name on every platform, never counted as a pin.
+
+    The refusing branch differs by platform, and both named refusals are
+    accepted. Where the path helpers raise on the bad name, the per-entry catch
+    prints a ``FAULT`` naming the embedded null; where they swallow it, the
+    source fails the regular-file check as a ``MALFORMED ENTRY``. Only the parts
+    that do not move are pinned: exit 2, the entry id, and no traceback.
+    """
     tree = _make_tree(tmp_path / "tree")
     registry = _registry(
         tmp_path / "registry.json", [_entry(source="src/guardmod.py\x00")]
     )
 
     result = _run(tree, registry)
+    output = result.stdout + result.stderr
 
-    assert result.returncode == 2, result.stdout + result.stderr
-    assert "FAULT entry 0 (guard)" in result.stdout
-    assert "embedded null" in result.stdout
-    assert "Traceback" not in result.stdout + result.stderr
+    assert result.returncode == 2, output
+    assert "entry 0 (guard)" in output
+    assert "Traceback" not in output
+    fault = "FAULT entry 0 (guard)" in output and "embedded null" in output
+    malformed = "MALFORMED ENTRY entry 0 (guard)" in output
+    assert fault or malformed, output
 
 
 def test_a_node_path_that_collects_nothing_is_refused_at_exit_five(
