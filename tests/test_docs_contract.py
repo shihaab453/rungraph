@@ -1131,6 +1131,109 @@ def test_a_restore_collision_keeps_the_occupant_and_leaves_pages_unchanged(
     assert _temporaries(tmp_path) == [planted]
 
 
+def test_a_transient_cleanup_failure_is_retried_and_leaves_no_temporary(
+    tmp_path, monkeypatch, capsys
+):
+    """A transient unlink failure is retried, so this run's restore file goes.
+
+    The second replace fails, the restore of the first page fails at its own
+    replace, and the first cleanup unlink raises a transient PermissionError.
+    The retry must remove this run's restore temporary, leaving no ``.tmp``
+    behind and still exiting 2.
+    """
+    module = _load_refresh_module()
+    _write_fixture_tree(tmp_path)
+    first_page = (tmp_path / module.COUNT_PAGES[0]).resolve()
+    restore_temporary = module._temporary_path(first_page, 0)
+    real_replace = os.replace
+    real_unlink = Path.unlink
+    replace_calls = []
+    unlink_calls = []
+
+    def replace_then_fail_again(source, destination):
+        replace_calls.append(destination)
+        if len(replace_calls) == 2:
+            raise OSError("injected replace failure")
+        if len(replace_calls) == 3:
+            raise OSError("injected restore replace failure")
+        return real_replace(source, destination)
+
+    def unlink_then_fail_once(path, *args, **kwargs):
+        unlink_calls.append(path)
+        if len(unlink_calls) == 1:
+            raise PermissionError("transient unlink failure")
+        return real_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(
+        module, "os", _OsProxy(replace=replace_then_fail_again)
+    )
+    monkeypatch.setattr(Path, "unlink", unlink_then_fail_once)
+    try:
+        result = module.refresh(
+            tmp_path, _fixture_counts(module), _fixture_record(module)
+        )
+        printed = capsys.readouterr().out
+    finally:
+        monkeypatch.undo()
+
+    assert result == 2
+    assert "FAIL: cannot replace" in printed
+    assert "injected replace failure" in printed
+    assert "FAIL: cannot restore" in printed
+    assert "injected restore replace failure" in printed
+    assert "restored 0 replaced page(s)" in printed
+    assert "FAIL: cannot remove" not in printed
+    assert unlink_calls[0] == restore_temporary
+    assert _temporaries(tmp_path) == []
+
+
+def test_an_occupant_after_a_successful_restore_replace_survives(
+    tmp_path, monkeypatch, capsys
+):
+    """A file created at the restored temporary's name after its replace stays.
+
+    The second replace fails, the restore of the first page succeeds, and a new
+    occupant is created at the restore temporary's name before the finally
+    runs. The replace consumed this run's temporary, so the cleanup must not
+    unlink the occupant, and every page must return to its earlier bytes.
+    """
+    module = _load_refresh_module()
+    _write_fixture_tree(tmp_path)
+    before = _page_snapshot(tmp_path, module)
+    first_page = (tmp_path / module.COUNT_PAGES[0]).resolve()
+    occupant = module._temporary_path(first_page, 0)
+    occupant_bytes = b"created after the restore replace\n"
+    real_replace = os.replace
+    replace_calls = []
+
+    def replace_then_create_occupant(source, destination):
+        replace_calls.append(destination)
+        if len(replace_calls) == 2:
+            raise OSError("injected replace failure")
+        replaced = real_replace(source, destination)
+        if len(replace_calls) == 3:
+            occupant.write_bytes(occupant_bytes)
+        return replaced
+
+    monkeypatch.setattr(
+        module, "os", _OsProxy(replace=replace_then_create_occupant)
+    )
+
+    result = module.refresh(
+        tmp_path, _fixture_counts(module), _fixture_record(module)
+    )
+
+    printed = capsys.readouterr().out
+    assert result == 2
+    assert "FAIL: cannot replace" in printed
+    assert "injected replace failure" in printed
+    assert "restored 1 replaced page(s)" in printed
+    assert occupant.exists(), "a file created after the replace must survive"
+    assert occupant.read_bytes() == occupant_bytes
+    assert _page_snapshot(tmp_path, module) == before
+    assert _temporaries(tmp_path) == [occupant]
+
+
 @pytest.mark.skipif(os.name != "posix", reason="read-only directory modes are POSIX")
 def test_remove_temporary_reports_a_failure_without_raising(tmp_path, capsys):
     """A leftover the process cannot unlink is reported and exits quiet."""

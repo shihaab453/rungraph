@@ -663,12 +663,59 @@ def _fsync_directory(directory: Path) -> None:
             pass
 
 
-def _remove_temporary(temporary: Path) -> None:
-    """Remove a staged file, reporting a failure without masking the cause."""
+def _remove_temporary(temporary: Path) -> bool:
+    """Remove a staged file, retrying a transient failure once.
+
+    Returns True once the path is gone, and reports only after the retry, so a
+    transient error does not leave this run's own temporary behind. A failure
+    that survives the retry leaves the name to a later sweep.
+    """
+    error = None
+    for _ in range(2):
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError as failure:
+            error = failure
+        else:
+            return True
+    print(f"FAIL: cannot remove {temporary}: {error}")
+    return False
+
+
+def _temporary_identity(descriptor: int) -> tuple[int, int]:
+    """The device and inode that name the file behind an open descriptor."""
+    stats = os.fstat(descriptor)
+    return (stats.st_dev, stats.st_ino)
+
+
+def _remove_owned_temporary(
+    claims: dict[Path, tuple[int, int]], temporary: Path
+) -> None:
+    """Remove a temporary only while the path still names this run's file.
+
+    The claim is the identity of the file this run created from its open
+    descriptor. A replace consumes that file, and a later occupant at the same
+    name has a different identity, so it survives here. A transient unlink
+    failure keeps the claim, so the outer cleanup makes another attempt, and a
+    failure that survives it is reported and left for a later sweep.
+    """
+    identity = claims.get(temporary)
+    if identity is None:
+        return
     try:
-        temporary.unlink(missing_ok=True)
+        current = temporary.stat()
+    except FileNotFoundError:
+        claims.pop(temporary, None)
+        return
     except OSError as error:
         print(f"FAIL: cannot remove {temporary}: {error}")
+        return
+    if (current.st_dev, current.st_ino) != identity:
+        # The path now names a file this run did not create.
+        claims.pop(temporary, None)
+        return
+    if _remove_temporary(temporary):
+        claims.pop(temporary, None)
 
 
 def _register_staged(staged, target, real, temporary):
@@ -786,14 +833,18 @@ def _sweep_stale_temporaries(target: Path, real: Path) -> bool:
     return True
 
 
-def _restore_bytes(real: Path, original: bytes, serial: int) -> None:
+def _restore_bytes(
+    real: Path, original: bytes, serial: int, claims: dict[Path, tuple[int, int]]
+) -> None:
     """Put the original bytes back through a temporary file and a rename.
 
     The temporary carries the same deterministic name a staged page uses, so a
     kill during the restore leaves a name with this run's pid that a later
     run's sweep reclaims. The create is exclusive: an occupied slot is an error
     rather than a file this call writes through, and this call did not create
-    the occupant, so it is never removed here.
+    the occupant, so it is never removed here. The claim records this call's own
+    file, so the cleanup removes the temporary only while the path still names
+    it: a replace consumes it, and a later occupant at the same name survives.
     """
     temporary = _temporary_path(real, serial)
     # The create stays outside the try/finally. If it raises we do not own the
@@ -801,6 +852,8 @@ def _restore_bytes(real: Path, original: bytes, serial: int) -> None:
     descriptor = os.open(
         temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600
     )
+    claims[temporary] = _temporary_identity(descriptor)
+    consumed = False
     try:
         try:
             handle = os.fdopen(descriptor, "wb")
@@ -819,9 +872,12 @@ def _restore_bytes(real: Path, original: bytes, serial: int) -> None:
         if os.name != "nt":
             os.chmod(temporary, stat.S_IMODE(real.stat().st_mode))
         os.replace(temporary, real)
+        consumed = True
+        claims.pop(temporary, None)
         _fsync_directory(real.parent)
     finally:
-        _remove_temporary(temporary)
+        if not consumed:
+            _remove_owned_temporary(claims, temporary)
 
 
 def refresh(root: Path, counts: Counts, record: Record) -> int:
@@ -831,9 +887,11 @@ def refresh(root: Path, counts: Counts, record: Record) -> int:
     each resolved page parent first. Each rendered page is registered under a
     deterministic temporary name before its exclusive create, so a kill between
     the create and the cleanup leaves only a name the next run's sweep knows how
-    to remove. The cleanup unlinks only a path this run still owns: a replace
-    consumes its temporary, and a later restore that finds an occupant at the
-    same name leaves that occupant alone.
+    to remove. The cleanup unlinks a temporary only while the path still names
+    the file this run created, and retries a transient failure once: a replace
+    consumes its temporary, a later restore that finds an occupant at the same
+    name leaves that occupant alone, and a restore's own temporary is removed
+    only by its own identity.
     The targets are replaced only once every temporary write has succeeded. A
     failure before that point removes the temporary files and leaves every
     target byte-identical. If a replace fails partway through, the pages already
@@ -898,7 +956,8 @@ def refresh(root: Path, counts: Counts, record: Record) -> int:
     # gets replaced. Resolving first keeps a symlinked page a symlink: the old
     # `write_text` followed the link, while `os.replace` on the link would swap
     # it for a regular file.
-    staged: list[tuple[Path, Path, Path | None]] = []
+    staged: list[tuple[Path, Path, Path]] = []
+    claims: dict[Path, tuple[int, int]] = {}
     try:
         resolved: list[tuple[Path, Path]] = []
         for relative, _ in updated_pages:
@@ -934,6 +993,7 @@ def refresh(root: Path, counts: Counts, record: Record) -> int:
                 staged.pop()
                 print(f"FAIL: cannot write {target}: {error}")
                 return 2
+            claims[temporary] = _temporary_identity(descriptor)
             try:
                 try:
                     handle = os.fdopen(
@@ -979,17 +1039,19 @@ def refresh(root: Path, counts: Counts, record: Record) -> int:
                 # rollback can take the name again without a race.
                 for done_index, done_real, original in reversed(replaced):
                     try:
-                        _restore_bytes(done_real, original, done_index)
+                        _restore_bytes(
+                            done_real, original, done_index, claims
+                        )
                     except OSError as restore_error:
                         print(f"FAIL: cannot restore {done_real}: {restore_error}")
                     else:
                         restored += 1
                 print(f"restored {restored} replaced page(s)")
                 return 2
-            # The replace consumed the temporary this run created, so this run
-            # no longer owns that path. Releasing the claim here keeps the
-            # cleanup from unlinking an occupant a later restore did not make.
-            staged[index] = (target, real, None)
+            # The replace moved this run's file to the target, so the path is
+            # free and this run owns nothing there. A restore that recreates
+            # the name claims it again with its own identity.
+            claims.pop(temporary, None)
             replaced.append((index, real, originals[index]))
             # A rename is durable only once the parent directory is fsynced.
             _fsync_directory(real.parent)
@@ -1001,8 +1063,7 @@ def refresh(root: Path, counts: Counts, record: Record) -> int:
         return 0
     finally:
         for _, _, temporary in staged:
-            if temporary is not None:
-                _remove_temporary(temporary)
+            _remove_owned_temporary(claims, temporary)
 
 
 def main(argv: list[str] | None = None) -> int:
