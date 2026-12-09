@@ -666,10 +666,8 @@ jobs:
               with open(path, "w", encoding="utf-8", newline="\n") as handle:
                   handle.write(os.environ.get(name) or "")
           PY
-      # No name list is passed, so only the objective rules run: an em dash and
-      # a co-author trailer. A flagged line exits 2 and fails the job.
+      # No name list is passed, so only the objective rules run: an em dash, an
+      # HTML comment and a co-author trailer. A flagged line exits 2 and fails
+      # the job.
       - name: Check the title and body for objective hazards
-        shell: bash
-        run: |
-          set -euo pipefail
-          python scripts/check_public_text.py pr-title.txt pr-body.txt
+        run: python scripts/check_public_text.py pr-title.txt pr-body.txt
