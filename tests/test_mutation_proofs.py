@@ -349,6 +349,108 @@ def test_an_empty_registry_is_refused_by_name(tmp_path: Path) -> None:
     assert "EMPTY REGISTRY" in result.stdout
 
 
+def test_a_registry_that_is_not_utf8_is_refused_by_name(tmp_path: Path) -> None:
+    """A registry that is not valid UTF-8 is a named refusal, not a traceback.
+
+    ``read_text`` raises ``UnicodeDecodeError`` on the first bad byte, and that
+    is a ``ValueError``, not the ``OSError`` the reader caught, so the process
+    used to die with a traceback and exit 1. The refusal names the registry path,
+    exits 2 and leaves the named tree untouched. Only the named prefix and the
+    path are pinned: the decoder's own wording moves between Python versions and
+    between platforms, so a phrase like ``invalid start byte`` would make this
+    node fail on an interpreter that words the same refusal differently.
+    """
+    tree = _make_tree(tmp_path / "tree")
+    registry = tmp_path / "registry.json"
+    registry.write_bytes(json.dumps([_entry()]).encode("utf-8") + b"\xff\xfe")
+    before = _tree_state(tree)
+
+    result = _run(tree, registry)
+    output = result.stdout + result.stderr
+
+    assert result.returncode == 2, output
+    assert "REGISTRY NOT UTF-8" in result.stdout
+    assert "is not valid UTF-8" in result.stdout
+    assert str(registry) in result.stdout
+    assert "Traceback" not in output
+    after = _tree_state(tree)
+    assert after == before, _changed_paths(before, after)
+
+
+def test_a_lone_surrogate_in_an_anchor_is_refused_by_name(tmp_path: Path) -> None:
+    """An anchor that JSON can hold but UTF-8 cannot encode is refused by name.
+
+    ``json.dumps`` escapes a lone surrogate as ``\\ud800``, so the registry file
+    stays valid UTF-8 and loads cleanly; the crash came later, when the anchor
+    was encoded to bytes to match the source. The refusal names the entry and
+    the source, exits 2, prints no traceback and leaves the named tree
+    untouched.
+    """
+    tree = _make_tree(tmp_path / "tree")
+    anchor = '    if value < 0:\n        return "negative' + chr(0xD800) + '"\n'
+    registry = _registry(tmp_path / "registry.json", [_entry(anchor=anchor)])
+    before = _tree_state(tree)
+
+    result = _run(tree, registry)
+    output = result.stdout + result.stderr
+
+    assert result.returncode == 2, output
+    assert "ANCHOR NOT UTF-8 guard" in result.stdout
+    assert "src/guardmod.py" in result.stdout
+    assert "Traceback" not in output
+    after = _tree_state(tree)
+    assert after == before, _changed_paths(before, after)
+
+
+def test_a_lone_surrogate_in_an_id_is_refused_by_name(tmp_path: Path) -> None:
+    """An id that JSON can hold but UTF-8 cannot encode is refused by name.
+
+    ``json.dumps`` escapes a lone surrogate as ``\\ud800``, so the registry file
+    stays valid UTF-8 and loads cleanly. The id is printed on every result line,
+    so the crash came later, when stdout encoded it, with a traceback and exit 1.
+    The refusal names the field and the entry index, because the id itself
+    cannot be printed, exits 2 and leaves the named tree untouched.
+    """
+    tree = _make_tree(tmp_path / "tree")
+    registry = _registry(
+        tmp_path / "registry.json", [_entry(id="guard" + chr(0xD800))]
+    )
+    before = _tree_state(tree)
+
+    result = _run(tree, registry)
+    output = result.stdout + result.stderr
+
+    assert result.returncode == 2, output
+    assert "ENTRY NOT UTF-8 id entry 0" in result.stdout
+    assert "Traceback" not in output
+    after = _tree_state(tree)
+    assert after == before, _changed_paths(before, after)
+
+
+def test_a_lone_surrogate_in_a_node_is_refused_by_name(tmp_path: Path) -> None:
+    """A node that JSON can hold but UTF-8 cannot encode is refused by name.
+
+    The node is printed on a false-pin line and passed to the child process as
+    an argument, so the crash came later than the decode and the anchor check,
+    with a traceback and exit 1. The refusal names the field, the entry index and
+    its id, exits 2 and leaves the named tree untouched.
+    """
+    tree = _make_tree(tmp_path / "tree")
+    registry = _registry(
+        tmp_path / "registry.json", [_entry(node=NODE + chr(0xD800))]
+    )
+    before = _tree_state(tree)
+
+    result = _run(tree, registry)
+    output = result.stdout + result.stderr
+
+    assert result.returncode == 2, output
+    assert "ENTRY NOT UTF-8 node entry 0 (guard)" in result.stdout
+    assert "Traceback" not in output
+    after = _tree_state(tree)
+    assert after == before, _changed_paths(before, after)
+
+
 def test_a_tree_that_is_not_a_directory_is_refused_by_name(
     tmp_path: Path,
 ) -> None:
