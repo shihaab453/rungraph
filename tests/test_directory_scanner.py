@@ -216,7 +216,7 @@ def _native_root_filesystem_gate(request, directory_scanner_test_policy):
     """Skip a real Linux scan when any ancestor is outside the effective policy."""
     if not request.node.name.startswith("test_native_"):
         return
-    reason = _native_root_gate_reason(request.getfixturevalue("tmp_path"))
+    reason = _native_root_gate_reason(request.getfixturevalue("scan_root"))
     if reason:
         pytest.skip(reason)
     if "committed_fixture" in request.node.name:
@@ -1490,11 +1490,11 @@ def test_valid_statx_mount_id_is_accepted_when_fdinfo_does_not_prove(scan_root, 
 
 
 @linux
-def test_no_mount_id_source_at_scan_time_is_unsupported_platform(tmp_path, monkeypatch):
-    reason = _native_root_gate_reason(tmp_path)
+def test_no_mount_id_source_at_scan_time_is_unsupported_platform(scan_root, monkeypatch):
+    reason = _native_root_gate_reason(scan_root)
     if reason:
         pytest.skip(reason)
-    root = tmp_path / "root"
+    root = scan_root / "root"
     root.mkdir()
     monkeypatch.setattr(ds, "_mount_id_from_fdinfo", lambda fd: None)
     monkeypatch.setattr(ds, "_mount_id_from_statx", lambda fd: None)
