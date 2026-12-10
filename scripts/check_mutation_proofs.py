@@ -117,7 +117,7 @@ entry, an anchor that is missing or duplicated, an empty, unreadable or
 non-UTF-8 registry, an id, node, anchor or replacement that cannot be encoded as
 UTF-8, a tree that is not a directory, a node that collects nothing, a timeout,
 an unexpected exception, or a copy, mutation, restore or cleanup failure. Each
-refusal prints a named message and names the file it refused.
+refusal prints a named message and names the file or entry it refused.
 """
 
 from __future__ import annotations
