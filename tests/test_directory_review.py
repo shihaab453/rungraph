@@ -243,6 +243,14 @@ def test_native_no_records_and_explicit_empty_batch_are_distinct(tmp_path, monke
 
 
 @native
+@pytest.mark.skipif(
+    not sys.platform.startswith("linux"),
+    reason=(
+        "the pipeline seam selects a gate tree only on Linux: on other platforms it "
+        "returns before the root-filesystem gate, so it pulls no tree and there is no "
+        "selection to pin"
+    ),
+)
 def test_native_fixtureless_gate_follows_its_own_tree(request):
     """A native node without ``scan_root`` is gated on ``tmp_path``.
 
@@ -253,6 +261,11 @@ def test_native_fixtureless_gate_follows_its_own_tree(request):
     filesystem would then skip a node whose own tree is supported. This host
     cannot show that skip in-suite because its scan root and basetemp are both
     ext4, so the selection is pinned here instead.
+
+    The seam is Linux-only, so this pin is too. On Windows the seam yields
+    before the ancestor-aware root gate, which never runs there, and it
+    therefore pulls no tree at all; a ready Windows gate would otherwise reach
+    this assertion with neither name present.
     """
     assert "tmp_path" in request.fixturenames
     assert "scan_root" not in request.fixturenames
