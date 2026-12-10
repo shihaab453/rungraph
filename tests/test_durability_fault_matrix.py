@@ -692,6 +692,74 @@ def test_a_short_stage_fill_is_written_to_the_last_byte(tmp_path, monkeypatch):
 
 @POSIX_ONLY
 @FD_PROBE
+def test_a_close_that_released_the_number_is_not_closed_again(
+    tmp_path, monkeypatch
+):
+    """An interrupt after the stage close must not close that number twice.
+
+    The stage close can release the descriptor number and still be interrupted:
+    the call runs, the number is gone, and the interrupt lands before the
+    ``try`` can see a return. The failed-close flag is only set by an ``OSError``
+    from the call, so on this path it stays clear and the cleanup's decision
+    rests on the ``fstat`` probe. The number is already released, so the probe
+    must answer closed and the cleanup must not call ``close`` again, where a
+    number another open in this process has since reused could be closed in its
+    place.
+
+    The wrapper closes the stage descriptor for real and then raises
+    ``KeyboardInterrupt``, which is exactly the state the probe answers. The
+    node counts the close attempts on that one number: a probe forced to claim
+    the number is open makes the cleanup call ``close`` a second time and the
+    count below becomes two. It also requires ``fstat`` on the number to report
+    ``EBADF``, the target to keep its bytes, inode, mode and mtime, and no stage
+    sibling, descriptor or recovery record to survive.
+    """
+    module = _load_harness()
+    scratch, target = _prepare_write(module, monkeypatch, tmp_path)
+    before = _snapshot(target)
+    before_fds = _open_fds()
+    real_open = module.os.open
+    real_close = module.os.close
+    stage_numbers: list[int] = []
+    attempts: list[int] = []
+
+    def recording_open(path, flags, mode=0o777):
+        descriptor = real_open(path, flags, mode)
+        if _matches_stage(module, target, path):
+            stage_numbers.append(descriptor)
+        return descriptor
+
+    def close_then_interrupt(descriptor):
+        if descriptor not in stage_numbers:
+            return real_close(descriptor)
+        attempts.append(descriptor)
+        real_close(descriptor)
+        raise KeyboardInterrupt("simulated interrupt after the stage close")
+
+    monkeypatch.setattr(module.os, "open", recording_open)
+    monkeypatch.setattr(module.os, "close", close_then_interrupt)
+
+    with pytest.raises(KeyboardInterrupt):
+        module._write_atomic(target, MUTATED)
+
+    assert len(stage_numbers) == 1
+    descriptor = stage_numbers[0]
+    assert attempts == [descriptor]
+    with pytest.raises(OSError) as caught:
+        os.fstat(descriptor)
+    assert caught.value.errno == errno.EBADF
+    assert _snapshot(target) == before
+    assert _siblings(module, target) == []
+    assert _open_fds() - before_fds == set()
+    assert not module._record_path().exists()
+    assert list(scratch.iterdir()) == []
+    assert module._ACTIVE_PATH is None
+    assert module._ACTIVE_ORIGINAL is None
+    assert module._ACTIVE_RECORD is None
+
+
+@POSIX_ONLY
+@FD_PROBE
 @pytest.mark.parametrize("planted", ["file", "symlink"])
 def test_a_name_already_at_the_stage_path_is_refused(planted, tmp_path, monkeypatch):
     """A file or symlink planted at the stage name is refused, untouched.
