@@ -54,7 +54,7 @@ decomposition row was re-measured at 3fc30f7e after the start-failure
 purge. Changes after the measured commits touch only the start-failure
 path and worker-thread call events; the sixty pins are single-threaded
 and execute neither, so the module row stands (design section 11). The
-qualification counts were refreshed to 8,621 collected and 8,385
+qualification counts were refreshed to 8,625 collected and 8,389
 selected, and this record, its meta-test and that refresh were added
 after the runs.
 
