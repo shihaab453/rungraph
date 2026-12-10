@@ -1,8 +1,8 @@
 """The public text check is one caller away from mattering.
 
 `scripts/check_public_text.py` exits 0 on a clean file and 2 on a flagged one,
-but nothing invokes it, so on its own it cannot fail a review. This module pins
-the CI job that calls it on a pull request title and body, and pins the four
+but on its own it cannot fail a build until a job invokes it. This module pins
+the CI job that calls it on a pull request title and body, and pins the
 properties that make the call trustworthy: the job is guarded to the
 `pull_request` event by one job-level key on its own exact line, the payload
 reaches the script through the two environment values and through no other
