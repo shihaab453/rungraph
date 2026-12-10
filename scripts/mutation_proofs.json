@@ -1,0 +1,9 @@
+[
+  {
+    "id": "duplicate-run-id",
+    "source": "src/runevidence/authoring.py",
+    "anchor": "    _text(entry, \"id\", \"a run\")\n    if entry[\"id\"] in _ids(raw):\n        raise AuthoringError(f\"ID {entry['id']!r} is already used\")\n",
+    "replacement": "    _text(entry, \"id\", \"a run\")\n    if False:  # mutation: the duplicate-id refusal is removed\n        raise AuthoringError(f\"ID {entry['id']!r} is already used\")\n",
+    "node": "tests/test_run_authoring.py::test_add_refuses_duplicate_and_read_detail_still_works"
+  }
+]
