@@ -677,8 +677,9 @@ comparison.
 
 ### Exit codes
 
-Exit codes are how scripts and CI (automated checks that run on every push)
-know whether something passed without reading the text.
+Exit codes are how scripts and CI (automated checks that run on a push to main
+and on every pull request) know whether something passed without reading the
+text.
 
 | Code | Meaning |
 | --- | --- |
