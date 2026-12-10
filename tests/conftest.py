@@ -247,6 +247,25 @@ def short_socket_dir():
 
 
 @pytest.fixture
+def scan_root():
+    """A scan root whose ancestor chain leaves out pytest's session base.
+
+    The directory scanner requires the exact on-disk spelling of every
+    ancestor and raises ``limit-exceeded`` once one of them holds 4096
+    entries. ``tmp_path`` lives under the session base, which gains one
+    directory for every test that requests it, so in a full run the guard can
+    fire on the session base for reasons that have nothing to do with the scan
+    under test. A private directory under the system temp keeps the ancestor
+    chain short and is removed even when the test fails.
+
+    The yielded path is resolved: a symlinked ``TMPDIR`` would otherwise give
+    the scanner a spelling it refuses as ``unsafe``.
+    """
+    with tempfile.TemporaryDirectory(prefix="rv-scan-root-") as directory:
+        yield Path(directory).resolve()
+
+
+@pytest.fixture
 def experiment(tmp_path: Path) -> Path:
     """A fresh, writable copy of the generic example experiment.
 

@@ -157,15 +157,15 @@ CASES = [
 
 
 @pytest.mark.parametrize("case", CASES, ids=lambda case: "-".join(str(part) for part in case))
-def test_locator_cannot_remove_artifact_findings(tmp_path, case):
+def test_locator_cannot_remove_artifact_findings(scan_root, case):
     kind, digest, size, volatile, state, path_form, flag = case
     if state == "unreadable" and (os.name != "posix" or os.geteuid() == 0):
         pytest.skip("permission fixtures need a non-root POSIX user")
 
-    without_root = tmp_path / "without"
-    with_root = tmp_path / "with"
-    outside_without = tmp_path / "outside-without"
-    outside_with = tmp_path / "outside-with"
+    without_root = scan_root / "without"
+    with_root = scan_root / "with"
+    outside_without = scan_root / "outside-without"
+    outside_with = scan_root / "outside-with"
     actual_without = _build(
         without_root, outside_without,
         kind=kind, digest_present=digest, size_mode=size, volatile=volatile,
