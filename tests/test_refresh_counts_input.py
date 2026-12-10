@@ -13,8 +13,8 @@ every collection config file including ``pytest.toml`` and an untracked
 the allowed caches and coverage output including a vendored repository and a
 link inside ``.venv``, a root pytest.ini, an ignored root config file and an
 ignored root config link under a skipped directory, the allowed link and
-ignored build file below and outside that root, an ignored config file and an
-ignored conftest above the root and an ignored non-config file above it
+ignored build file below and outside that root, an ignored config file, config
+link and conftest above the root and an ignored non-config file above it
 allowed, a change outside the ``--root``
 directory, the two allowed paths and a green record on a clean tree. The tree
 rule runs in the CLI entry point, so every node drives the tool as a child
@@ -924,8 +924,60 @@ def test_an_ignored_pytest_ini_above_the_root_is_refused(tmp_path):
     assert _pages(root) == before
 
 
+@pytest.mark.skipif(os.name == "nt", reason="needs POSIX symlinks")
+def test_an_ignored_pytest_ini_symlink_above_the_root_is_refused(tmp_path):
+    """A config link above the root refuses by its own entry, not by its ids."""
+    checkout = tmp_path / "checkout"
+    root = checkout / "build" / "pkg"
+    root.mkdir(parents=True)
+    _write_fixture_tree(root)
+    # Without this the root carries a config, discovery stops there, and the
+    # ancestor link is never loaded. That shape is the recorded over-refusal.
+    (root / "pyproject.toml").unlink()
+    (checkout / ".gitignore").write_text(".pytest.ini\n", encoding="utf-8")
+    _git(checkout, "init", "-q")
+    _commit(checkout)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "config").write_text("[pytest]\n", encoding="utf-8")
+    os.symlink(outside / "config", checkout / "build" / ".pytest.ini")
+    report = _report(tmp_path, GREEN_REPORT)
+    before = _pages(root)
+
+    loaded = subprocess.run(
+        [sys.executable, "-m", "pytest", "--collect-only", "-o", "addopts="],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        timeout=300,
+        check=False,
+        env=_env(),
+    )
+    assert loaded.returncode == 0, loaded.stdout + loaded.stderr
+    assert "configfile: .pytest.ini" in loaded.stdout, loaded.stdout
+
+    result = _run(root, "--record", str(report))
+
+    # The link message, not the id-parse refusal the record falls back to when
+    # the path rule misses this entry: the two outcomes are both exit 2, so
+    # only the named message pins the link arm of the ancestor rule.
+    assert result.returncode == 2
+    assert "ignored symlink(s) that the record rule refuses" in result.stdout
+    assert "refuses: build/.pytest.ini;" in result.stdout
+    assert "ignored file(s)" not in result.stdout
+    assert "test_scale_memory" not in result.stdout
+    assert "Traceback" not in result.stdout + result.stderr
+    assert _pages(root) == before
+
+
 def test_an_ignored_conftest_above_the_root_is_refused(tmp_path):
-    """A conftest on the root's ancestor chain is judged without the skip list."""
+    """The conftest arm is conservative: it refuses a file never imported.
+
+    ``confcutdir`` defaults to ``rootdir``, and the fixture root carries its own
+    ``pyproject.toml``, so ``rootdir`` sits at the root and an ignored
+    ``build/conftest.py`` above it is never imported. The record refuses it
+    anyway, which is the safe direction.
+    """
     checkout = tmp_path / "checkout"
     root = checkout / "build" / "pkg"
     root.mkdir(parents=True)
@@ -933,11 +985,26 @@ def test_an_ignored_conftest_above_the_root_is_refused(tmp_path):
     (checkout / ".gitignore").write_text("build/conftest.py\n", encoding="utf-8")
     _git(checkout, "init", "-q")
     _commit(checkout)
+    imported = tmp_path / "imported"
     (checkout / "build" / "conftest.py").write_text(
-        "collect_ignore = ['nothing']\n", encoding="utf-8"
+        f"from pathlib import Path\n\nPath({str(imported)!r}).write_text('x')\n",
+        encoding="utf-8",
     )
     report = _report(tmp_path, GREEN_REPORT)
     before = _pages(root)
+
+    collected = subprocess.run(
+        [sys.executable, "-m", "pytest", "--collect-only", "-o", "addopts="],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        timeout=300,
+        check=False,
+        env=_env(),
+    )
+    assert collected.returncode == 0, collected.stdout + collected.stderr
+    assert f"rootdir: {root}" in collected.stdout, collected.stdout
+    assert not imported.exists(), collected.stdout
 
     result = _run(root, "--record", str(report))
 

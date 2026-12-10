@@ -80,13 +80,16 @@ root's own components are not treated as skipped. A path outside the root
 keeps the whole-checkout form, so an installed environment elsewhere in the
 checkout still records. The one exception on the ancestor chain between the
 checkout top and the root is a config file pytest discovers by name or a
-``conftest.py``, which config discovery reads on that chain and which is
+``conftest.py``, which config discovery walks on that chain and which is
 therefore judged without the skip list, so ``--root build/pkg`` also refuses an
-ignored ``build/.pytest.ini``. Because the guard sees an uncommitted tree, the
-order is commit, run, record, amend: commit the guards and tests, run the suite on
-that clean tree, record the report, then amend the record into the same commit.
-The amend changes the commit and the page bytes, and the recorded counts still
-describe the code that ran.
+ignored ``build/.pytest.ini``. The ``conftest.py`` arm there is conservative
+rather than a demonstrated load: ``confcutdir`` defaults to ``rootdir``, so
+when the root carries a config of its own an ignored ``build/conftest.py``
+above it is never imported. Because the guard sees an uncommitted tree, the
+order is commit, run, record, amend: commit the guards and tests, run the
+suite on that clean tree, record the report, then amend the record into the
+same commit. The amend changes the commit and the page bytes, and the recorded
+counts still describe the code that ran.
 
 A refresh stages every page beside its target and replaces the targets only
 after every write and fsync succeeds. A ``SIGKILL`` cannot be caught, so two
@@ -573,17 +576,26 @@ def _root_relative(path: str, root_prefix: str) -> str:
 
 
 def _ancestor_config(path: str, root_prefix: str) -> bool:
-    """True for a config file or ``conftest.py`` above the recorded root.
+    """True for a config file or ``conftest.py`` strictly above the record root.
 
     pytest starts config discovery at the recorded root and walks the ancestor
     chain up to the checkout top, so a config file on that chain is read even
     when one of its own components is a directory the default ``norecursedirs``
-    skips below the root, and a ``conftest.py`` on the same chain sits in a
-    directory config discovery already considers. With ``--root build/pkg``, an
-    ignored ``build/.pytest.ini`` there is loaded and an ignored
-    ``build/conftest.py`` is on the same chain; both are judged without the
-    skip list. A non-config path on the chain keeps the whole-checkout
-    judgement, and a path below the root keeps the ``_root_relative`` form.
+    skips below the root. With ``--root build/pkg``, an ignored
+    ``build/.pytest.ini`` there is loaded, so it is judged without the skip
+    list. A ``conftest.py`` on the chain is judged the same way, which is
+    conservative rather than a demonstrated load: ``confcutdir`` defaults to
+    ``rootdir``, so when the root carries a config of its own an ignored
+    ``build/conftest.py`` above it is never imported. A non-config path on the
+    chain keeps the whole-checkout judgement, and a path below the root keeps
+    the ``_root_relative`` form.
+
+    Only a strict ancestor of the root needs this arm. A config file at the
+    root itself is judged by ``_root_relative``, whose relative form has no
+    directory component left to skip, and a config file at the checkout top is
+    outside the root prefix, so it keeps the whole-checkout form with no
+    directory component either. Neither can be hidden by a skipped name, so an
+    arm for either of them could not change an outcome.
     """
     if not root_prefix:
         return False
@@ -591,11 +603,7 @@ def _ancestor_config(path: str, root_prefix: str) -> bool:
     if name not in CONFIG_FILES and name != "conftest.py":
         return False
     parent = path.rsplit("/", 1)[0] if "/" in path else ""
-    return (
-        parent == ""
-        or root_prefix == parent
-        or root_prefix.startswith(parent + "/")
-    )
+    return root_prefix.startswith(parent + "/")
 
 
 def _discovery_enters(relative: str) -> bool:
@@ -905,8 +913,8 @@ def _ignored_paths(
     what keeps ``__pycache__``, the build directories pytest skips and coverage
     output from refusing a record. The exception is a config name or
     ``conftest.py`` on the recorded root's ancestor chain, which pytest's
-    config discovery reads, so the skip list is not applied to it; see
-    ``_ancestor_config``.
+    config discovery walks, so the skip list is not applied to it; the
+    ``conftest.py`` arm is conservative there, see ``_ancestor_config``.
     """
     completed = subprocess.run(
         [
