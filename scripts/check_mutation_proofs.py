@@ -103,10 +103,11 @@ virtualenv, so a node that needs either does not belong in a registry.
 
 Exit codes: 0 when every node fails under its mutation; 1 when at least one node
 still passes, which is a false pin named by id and node; 2 for a malformed
-entry, an anchor that is missing or duplicated, an empty or unreadable registry,
-a tree that is not a directory, a node that collects nothing, a timeout, an
-unexpected exception, or a copy, mutation, restore or cleanup failure. Each
-refusal prints a named message.
+entry, an anchor that is missing or duplicated, an empty, unreadable or
+non-UTF-8 registry, an anchor that cannot be encoded as UTF-8, a tree that is
+not a directory, a node that collects nothing, a timeout, an unexpected
+exception, or a copy, mutation, restore or cleanup failure. Each refusal prints
+a named message and names the file it refused.
 """
 
 from __future__ import annotations
@@ -218,6 +219,8 @@ def _load_registry(path_text: str) -> tuple[Optional[list[Any]], Optional[str]]:
         text = path.read_text(encoding="utf-8")
     except OSError as exc:
         return None, f"REGISTRY UNREADABLE: {path}: {exc}"
+    except UnicodeDecodeError as exc:
+        return None, f"REGISTRY NOT UTF-8: {path} is not valid UTF-8: {exc}"
     try:
         document = json.loads(text)
     except json.JSONDecodeError as exc:
@@ -346,7 +349,14 @@ def _check_anchors(
                 f"SOURCE ESCAPES COPY {entry_id}: {source} resolves outside the copy"
             )
             continue
-        anchor = entry["anchor"].encode("utf-8")
+        try:
+            anchor = entry["anchor"].encode("utf-8")
+        except UnicodeEncodeError:
+            problems.append(
+                f"ANCHOR NOT UTF-8 {entry_id}: the anchor in {source} cannot "
+                "be encoded as UTF-8, so it cannot match the file's bytes"
+            )
+            continue
         count = data.count(anchor)
         if count == 0:
             problems.append(
