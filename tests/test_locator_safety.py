@@ -197,7 +197,7 @@ def test_symlinked_parent_has_its_own_fixed_message(tmp_path):
 
 @pytest.mark.skipif(not hasattr(os, "symlink"), reason="symbolic links are unsupported")
 def test_parent_link_with_an_outside_loop_keeps_path_escapes_root(tmp_path):
-    """Blocker A + symlinked-parent precision, exact fixture.
+    """Containment plus symlinked-parent precision, exact fixture.
 
     ``root/sub -> outside`` is a parent link, but its loop entry lives outside
     the folder: that is containment, never the generic mid-read text and never
@@ -352,7 +352,7 @@ def test_in_root_dotdot_spelling_is_a_distinct_refusal(tmp_path):
 
 @skip_if_no_symlinks
 def test_in_root_dotdot_with_symlinked_sub_is_not_normalised(tmp_path):
-    """Review counterexample: `sub -> deep/inner` makes normalisation lie.
+    """Counterexample: `sub -> deep/inner` makes normalisation lie.
 
     The kernel opens `deep/x.jsonl` for `sub/../x.jsonl`; normpath would pick
     root `x.jsonl`, a different file with a different value. The reader must
@@ -380,8 +380,8 @@ def test_in_root_dotdot_with_symlinked_sub_is_not_normalised(tmp_path):
 
 # ---------------------------------------------------------------- leaf alias dotdot
 #
-# Round-4 blocker (review panel, foreman): `..` in a leaf-alias target, or in an
-# absolute artifact spelling, was popped lexically. When a component before the
+# A leaf-alias target carrying `..`, or an absolute artifact spelling carrying
+# one, was popped lexically. When a component before the
 # `..` is a link, the kernel opens a different file than the normalised
 # spelling names, so the reader verified the wrong bytes. All three spellings
 # below must fail closed, and the two legal shapes must stay accepted.
@@ -944,7 +944,7 @@ def test_refusal_paths_release_the_snapshot_before_the_next_artifact(tmp_path, m
 
 # ------------------------------------------------- host-absolute alias targets
 #
-# Round-5 blocker (review panel): `_is_absolute` used Windows syntax, so on POSIX
+# `_is_absolute` used Windows syntax, so on POSIX
 # a drive/UNC-shaped link target was classified absolute and sent to
 # `os.path.relpath`, which resolves it against the process cwd. The kernel
 # reads a relative target against the link's own directory, so validation
@@ -1163,7 +1163,7 @@ def test_unc_artifact_spelling_is_normalised_and_never_read_literally(tmp_path, 
 
 # --------------------------------------- legacy Windows-absolute diagnostics
 #
-# Round-6 blocker (review): after absoluteness followed the host, a Windows-
+# After absoluteness followed the host, a Windows-
 # written 0.1/0.2 manifest lost the `absolute-path` warning and the
 # "(folder looks relocated)" hint. Resolution must stay host-native -- never
 # Path(raw) or the cwd -- but the legacy diagnostics must still recognise a
@@ -1209,7 +1209,7 @@ def _report_from(root: Path, monkeypatch, cwd: Path):
 def test_legacy_windows_absolute_keeps_the_old_diagnostics(
     tmp_path, monkeypatch, spelling, expected
 ):
-    """The exact round-6 reproducer, at cwd=root and cwd=elsewhere."""
+    """The exact legacy-diagnostics reproducer, at cwd=root and cwd=elsewhere."""
     root = tmp_path / "exp"
     (root / "data").mkdir(parents=True)
     (root / "data" / "train.csv").write_bytes(LEGACY_DATA)
@@ -1286,7 +1286,7 @@ def test_targeted_drive_spelling_that_only_matches_a_suffix_fails_closed(
 
 # ------------------------------------ Windows-shaped targets with a real file
 #
-# The round-5 fixtures never created `<parents>/C:` or the literal UNC file,
+# The host-absolute fixtures never created `<parents>/C:` or the literal UNC file,
 # so they could only assert missing-file. With the kernel's file present, the
 # same targets must verify (or report the mismatch) identically at both cwds;
 # a blanket refusal would fail these.
