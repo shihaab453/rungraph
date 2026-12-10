@@ -399,10 +399,10 @@ def test_no_command_or_other_module_uses_the_authoring_module():
 
 @native
 @pytest.mark.parametrize("vector", VECTORS, ids=[v["name"] for v in VECTORS])
-def test_native_add_matches_pinned_vectors(tmp_path, vector):
-    build(tmp_path / "data", vector["layout"])
+def test_native_add_matches_pinned_vectors(scan_root, vector):
+    build(scan_root / "data", vector["layout"])
     raw = base_raw()
-    proposal = add(tmp_path, raw, run_id="run", kind="dataset")
+    proposal = add(scan_root, raw, run_id="run", kind="dataset")
     assert (proposal.new_sha256, proposal.new_size, proposal.members) == (
         vector["sha256"], vector["size_bytes"], len(vector["layout"]))
     assert proposal.operation == "add" and proposal.changed
@@ -419,24 +419,24 @@ def test_native_add_matches_pinned_vectors(tmp_path, vector):
     rest = {**proposal.raw, "artifacts": proposal.raw["artifacts"][:-1]}
     assert frozen(rest) == frozen(raw) == frozen(base_raw())
     Manifest.model_validate(proposal.raw)
-    assert dump_raw(add(tmp_path, raw, run_id="run", kind="dataset").raw) == dump_raw(proposal.raw)
-    report = run_checks(loaded_for(tmp_path, proposal.raw), enable_directory_artifacts=True)
+    assert dump_raw(add(scan_root, raw, run_id="run", kind="dataset").raw) == dump_raw(proposal.raw)
+    report = run_checks(loaded_for(scan_root, proposal.raw), enable_directory_artifacts=True)
     assert [f for f in report.findings if f.subject == "data"] == []
 
 
 @native
-def test_native_rehash_after_a_real_change(tmp_path):
+def test_native_rehash_after_a_real_change(scan_root):
     vector = VECTORS[2]
-    build(tmp_path / "data", vector["layout"])
-    recorded = add(tmp_path, base_raw()).raw
+    build(scan_root / "data", vector["layout"])
+    recorded = add(scan_root, base_raw()).raw
     new_bytes = b"\x00\x01\x02\xff\x10"
-    (tmp_path / "data" / "n" / "x.bin").write_bytes(new_bytes)
-    stale = run_checks(loaded_for(tmp_path, recorded), enable_directory_artifacts=True)
+    (scan_root / "data" / "n" / "x.bin").write_bytes(new_bytes)
+    stale = run_checks(loaded_for(scan_root, recorded), enable_directory_artifacts=True)
     assert {f.code for f in stale.findings if f.subject == "data"} == {
         Code.directory_hash_mismatch, Code.directory_size_mismatch}
 
     before = frozen(recorded)
-    proposal = rehash(tmp_path, recorded)
+    proposal = rehash(scan_root, recorded)
     expected_digest = directory_digest([
         DirectoryRecord(DIRECTORY, "empty"), DirectoryRecord(DIRECTORY, "n"),
         DirectoryRecord(FILE, "n/x.bin", hashlib.sha256(new_bytes).digest(), len(new_bytes)),
@@ -447,107 +447,107 @@ def test_native_rehash_after_a_real_change(tmp_path):
     expected["artifacts"][-1].update(sha256=expected_digest.sha256, size_bytes=5)
     assert frozen(proposal.raw) == frozen(expected)
     assert frozen(recorded) == before
-    report = run_checks(loaded_for(tmp_path, proposal.raw), enable_directory_artifacts=True)
+    report = run_checks(loaded_for(scan_root, proposal.raw), enable_directory_artifacts=True)
     assert [f for f in report.findings if f.subject == "data"] == []
 
-    again = rehash(tmp_path, proposal.raw)
+    again = rehash(scan_root, proposal.raw)
     assert not again.changed and frozen(again.raw) == frozen(proposal.raw)
 
 
 @native
-def test_native_missing_or_file_root_is_refused(tmp_path):
+def test_native_missing_or_file_root_is_refused(scan_root):
     raw = base_raw()
-    assert refused("scan-failed", lambda: add(tmp_path, raw), raw).scan_reason == "missing"
-    (tmp_path / "data").write_bytes(b"not a folder")
-    assert refused("scan-failed", lambda: add(tmp_path, raw), raw).scan_reason == "not-a-directory"
+    assert refused("scan-failed", lambda: add(scan_root, raw), raw).scan_reason == "missing"
+    (scan_root / "data").write_bytes(b"not a folder")
+    assert refused("scan-failed", lambda: add(scan_root, raw), raw).scan_reason == "not-a-directory"
 
 
 @native
-def test_native_junction_root_or_ancestor_is_refused(tmp_path):
-    real = tmp_path / "real"
+def test_native_junction_root_or_ancestor_is_refused(scan_root):
+    real = scan_root / "real"
     real.mkdir()
     build(real / "inner", VECTORS[1]["layout"])
-    link = tmp_path / "data"
+    link = scan_root / "data"
     if not make_dir_link(link, real):
         pytest.skip("this platform refused to create a directory link")
     try:
         raw = base_raw()
-        assert refused("scan-failed", lambda: add(tmp_path, raw), raw).scan_reason == "unsafe"
-        assert refused("scan-failed", lambda: add(tmp_path, raw, path="data/inner"), raw).scan_reason == "unsafe"
+        assert refused("scan-failed", lambda: add(scan_root, raw), raw).scan_reason == "unsafe"
+        assert refused("scan-failed", lambda: add(scan_root, raw, path="data/inner"), raw).scan_reason == "unsafe"
         raw = base_raw(dir_entry())
-        assert refused("scan-failed", lambda: rehash(tmp_path, raw), raw).scan_reason == "unsafe"
+        assert refused("scan-failed", lambda: rehash(scan_root, raw), raw).scan_reason == "unsafe"
     finally:
         remove_dir_link(link)
 
 
 @native
-def test_native_junction_member_is_refused(tmp_path):
-    outside = tmp_path / "outside"
+def test_native_junction_member_is_refused(scan_root):
+    outside = scan_root / "outside"
     outside.mkdir()
     (outside / "secret").write_bytes(b"not part of the artifact")
-    build(tmp_path / "data", VECTORS[1]["layout"])
-    link = tmp_path / "data" / "linked"
+    build(scan_root / "data", VECTORS[1]["layout"])
+    link = scan_root / "data" / "linked"
     if not make_dir_link(link, outside):
         pytest.skip("this platform refused to create a directory link")
     try:
         raw = base_raw()
-        assert refused("scan-failed", lambda: add(tmp_path, raw), raw).scan_reason == "unsafe"
+        assert refused("scan-failed", lambda: add(scan_root, raw), raw).scan_reason == "unsafe"
     finally:
         remove_dir_link(link)
 
 
 @native
-def test_native_hardlinked_member_is_refused(tmp_path):
-    build(tmp_path / "data", VECTORS[1]["layout"])
-    outside = tmp_path / "outside"
+def test_native_hardlinked_member_is_refused(scan_root):
+    build(scan_root / "data", VECTORS[1]["layout"])
+    outside = scan_root / "outside"
     outside.write_bytes(b"shared bytes")
     try:
-        os.link(outside, tmp_path / "data" / "alias")
+        os.link(outside, scan_root / "data" / "alias")
     except OSError as exc:
         pytest.skip(f"cannot create a hard link here: {exc}")
     raw = base_raw()
-    assert refused("scan-failed", lambda: add(tmp_path, raw), raw).scan_reason == "unsafe"
+    assert refused("scan-failed", lambda: add(scan_root, raw), raw).scan_reason == "unsafe"
 
 
 @native
 @pytest.mark.parametrize("target_is_directory", [False, True], ids=["file", "directory"])
-def test_native_symbolic_link_member_is_refused(tmp_path, target_is_directory):
-    target = tmp_path / "outside"
+def test_native_symbolic_link_member_is_refused(scan_root, target_is_directory):
+    target = scan_root / "outside"
     if target_is_directory:
         target.mkdir()
     else:
         target.write_bytes(b"outside")
-    build(tmp_path / "data", VECTORS[1]["layout"])
+    build(scan_root / "data", VECTORS[1]["layout"])
     try:
-        os.symlink(target, tmp_path / "data" / "link", target_is_directory=target_is_directory)
+        os.symlink(target, scan_root / "data" / "link", target_is_directory=target_is_directory)
     except OSError as exc:  # WinError 1314 without Developer Mode or elevation
         pytest.skip(f"cannot create a symbolic link here: {exc}")
     raw = base_raw()
-    assert refused("scan-failed", lambda: add(tmp_path, raw), raw).scan_reason == "unsafe"
+    assert refused("scan-failed", lambda: add(scan_root, raw), raw).scan_reason == "unsafe"
 
 
 @native
 @pytest.mark.parametrize("name", [".git", "__pycache__", "runevidence.json"])
-def test_native_disallowed_member_name_is_refused(tmp_path, name):
-    build(tmp_path / "data", VECTORS[1]["layout"])
-    target = tmp_path / "data" / name
+def test_native_disallowed_member_name_is_refused(scan_root, name):
+    build(scan_root / "data", VECTORS[1]["layout"])
+    target = scan_root / "data" / name
     if name == "runevidence.json":
         target.write_bytes(b"{}")
     else:
         target.mkdir()
     raw = base_raw()
-    assert refused("scan-failed", lambda: add(tmp_path, raw), raw).scan_reason == "unsafe"
+    assert refused("scan-failed", lambda: add(scan_root, raw), raw).scan_reason == "unsafe"
 
 
 @native
-def test_native_child_file_artifact_stays_independently_checked(tmp_path):
-    build(tmp_path / "data", VECTORS[1]["layout"])  # data/a holds b"hello"
+def test_native_child_file_artifact_stays_independently_checked(scan_root):
+    build(scan_root / "data", VECTORS[1]["layout"])  # data/a holds b"hello"
     child = {"id": "child", "path": "data/a", "sha256": hashlib.sha256(b"hello").hexdigest(), "size_bytes": 5}
-    proposal = add(tmp_path, base_raw(child))
+    proposal = add(scan_root, base_raw(child))
     assert proposal.overlapping_files == ("child",) and proposal.new_sha256 == VECTORS[1]["sha256"]
 
     def findings(raw):
-        report = run_checks(loaded_for(tmp_path, raw), enable_directory_artifacts=True)
+        report = run_checks(loaded_for(scan_root, raw), enable_directory_artifacts=True)
         return [(f.subject, f.code) for f in report.findings if f.subject in ("data", "child")]
 
     assert findings(proposal.raw) == []
@@ -613,17 +613,17 @@ def _xattrs(path: Path) -> tuple:
 
 
 @native
-def test_native_proposals_read_only_through_the_scanner_and_write_nothing(tmp_path, monkeypatch):
-    build(tmp_path / "data", VECTORS[2]["layout"])
-    (tmp_path / MANIFEST_FILENAME).write_text(dump_raw(base_raw()), encoding="utf-8", newline="\n")
-    loaded = load_manifest(tmp_path)
+def test_native_proposals_read_only_through_the_scanner_and_write_nothing(scan_root, monkeypatch):
+    build(scan_root / "data", VECTORS[2]["layout"])
+    (scan_root / MANIFEST_FILENAME).write_text(dump_raw(base_raw()), encoding="utf-8", newline="\n")
+    loaded = load_manifest(scan_root)
     raw = load_raw(loaded)
-    root_stat = (tmp_path / "data").stat()
+    root_stat = (scan_root / "data").stat()
 
     def snapshot():
         return sorted(
             (
-                p.relative_to(tmp_path).as_posix(),
+                p.relative_to(scan_root).as_posix(),
                 p.read_bytes() if p.is_file() else None,
                 p.lstat().st_mtime_ns,
                 stat.S_IMODE(p.lstat().st_mode),
@@ -631,12 +631,12 @@ def test_native_proposals_read_only_through_the_scanner_and_write_nothing(tmp_pa
                 p.lstat().st_gid,
                 _xattrs(p),
             )
-            for p in tmp_path.rglob("*")
+            for p in scan_root.rglob("*")
         )
 
     before = snapshot()
     first = propose_add_directory(loaded, raw, path="data", artifact_id="data")  # warm any lazy imports
-    recorded = loaded_for(tmp_path, first.raw)
+    recorded = loaded_for(scan_root, first.raw)
     used = []
     read_only_opens = []
 
@@ -709,5 +709,5 @@ def test_native_proposals_read_only_through_the_scanner_and_write_nothing(tmp_pa
         assert all(not record["flags"] & WRITE_OPEN_FLAGS for record in read_only_opens)
     assert frozen(added.raw) == frozen(first.raw) and not rehashed.changed
     assert snapshot() == before
-    assert (tmp_path / MANIFEST_FILENAME).read_bytes() == loaded.source_bytes
+    assert (scan_root / MANIFEST_FILENAME).read_bytes() == loaded.source_bytes
     assert frozen(raw) == frozen(load_raw(loaded))

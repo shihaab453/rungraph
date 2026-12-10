@@ -91,18 +91,18 @@ def _ioctl_available(path: Path) -> bool:
 
 
 @pytest.fixture
-def ext4(tmp_path: Path) -> Path:
-    fstype = _host_fstype(tmp_path)
+def ext4(scan_root: Path) -> Path:
+    fstype = _host_fstype(scan_root)
     if fstype != "ext4":
         pytest.skip(f"host temp is {fstype!r}, not ext4: real-write evidence missing")
-    probe = tmp_path / ".flags-probe"
+    probe = scan_root / ".flags-probe"
     probe.write_bytes(b"probe")
     try:
         if not _ioctl_available(probe):
             pytest.skip("FS_IOC_GETFLAGS unavailable: metadata preflight evidence missing")
     finally:
         probe.unlink()
-    return tmp_path
+    return scan_root
 
 
 def make_exp(

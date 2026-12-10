@@ -133,15 +133,15 @@ class TrackingBackend:
 
 @native
 @linux
-def test_native_file_replaced_after_probe_before_read_returns_no_partial_digest(tmp_path, monkeypatch):
-    root = tmp_path / "root"
+def test_native_file_replaced_after_probe_before_read_returns_no_partial_digest(scan_root, monkeypatch):
+    root = scan_root / "root"
     root.mkdir()
     (root / "a").write_bytes(b"old content")
     (root / "keep").write_bytes(b"stable sibling")
     replacement = b"new content with another length"
 
     def replace_name():
-        (root / "a").rename(tmp_path / "old-a")
+        (root / "a").rename(scan_root / "old-a")
         (root / "a").write_bytes(replacement)
 
     backend = BackendAtCall(ds._native_backend(), "read", replace_name)
@@ -162,7 +162,7 @@ def test_native_file_replaced_after_probe_before_read_returns_no_partial_digest(
     # listing notices, so no digest is ever built from the changed tree.
     assert backend.calls.get("read", 0) >= 1
     assert digest_calls == []
-    assert (tmp_path / "old-a").read_bytes() == b"old content"
+    assert (scan_root / "old-a").read_bytes() == b"old content"
     assert (root / "a").read_bytes() == replacement
 
 
@@ -178,24 +178,24 @@ def test_native_file_replaced_after_probe_before_read_returns_no_partial_digest(
     ],
 )
 def test_native_root_error_at_the_second_pass_is_reported_without_a_digest(
-    tmp_path, monkeypatch, case, reason
+    scan_root, monkeypatch, case, reason
 ):
     if case == "unreadable" and os.geteuid() == 0:
         pytest.skip("root ignores permission bits")
-    root = tmp_path / "root"
+    root = scan_root / "root"
     root.mkdir()
     (root / "a").write_bytes(b"x")
     mode = stat.S_IMODE(root.lstat().st_mode)
 
     def break_root():
         if case == "missing":
-            root.rename(tmp_path / "gone")
+            root.rename(scan_root / "gone")
         elif case == "file":
-            root.rename(tmp_path / "gone")
+            root.rename(scan_root / "gone")
             root.write_bytes(b"not a directory")
         elif case == "link":
-            root.rename(tmp_path / "gone")
-            os.symlink(tmp_path / "gone", root)
+            root.rename(scan_root / "gone")
+            os.symlink(scan_root / "gone", root)
         else:
             root.chmod(0)
 
@@ -221,16 +221,16 @@ def test_native_root_error_at_the_second_pass_is_reported_without_a_digest(
 
 @native
 @linux
-def test_native_directory_renamed_out_and_back_between_passes_is_unstable(tmp_path):
+def test_native_directory_renamed_out_and_back_between_passes_is_unstable(scan_root):
     # A rename changes ctime, so the child directory's second-pass metadata
     # differs. A rename that returns within a single coarse timestamp tick can
     # restore every compared field and is invisible by design (documented
     # residual); this test synchronizes to a new tick. A fully forged ABA
     # (restored identity, times and content) remains out of scope.
-    root = tmp_path / "root"
+    root = scan_root / "root"
     (root / "d").mkdir(parents=True)
     (root / "d" / "a").write_bytes(b"inside")
-    away_from_root = tmp_path / "away"
+    away_from_root = scan_root / "away"
     away_from_root.mkdir()
 
     def rename_out_and_back():
@@ -266,8 +266,8 @@ def test_native_directory_renamed_out_and_back_between_passes_is_unstable(tmp_pa
 
 @native
 @linux
-def test_native_concurrent_mutation_is_unstable_and_returns_no_partial_digest(tmp_path, monkeypatch):
-    root = tmp_path / "root"
+def test_native_concurrent_mutation_is_unstable_and_returns_no_partial_digest(scan_root, monkeypatch):
+    root = scan_root / "root"
     root.mkdir()
     for index in range(200):
         (root / f"f{index:03d}").write_bytes(b"x" * 64)
@@ -322,8 +322,8 @@ def test_native_concurrent_mutation_is_unstable_and_returns_no_partial_digest(tm
 
 @native
 @linux
-def test_native_root_mount_type_change_before_the_second_pass_is_refused(tmp_path, monkeypatch):
-    root = tmp_path / "root"
+def test_native_root_mount_type_change_before_the_second_pass_is_refused(scan_root, monkeypatch):
+    root = scan_root / "root"
     root.mkdir()
     (root / "a").write_bytes(b"x")
     table = ds._mountinfo()
@@ -347,8 +347,8 @@ def test_native_root_mount_type_change_before_the_second_pass_is_refused(tmp_pat
 
 @native
 @linux
-def test_native_repeated_scans_are_deterministic_and_stable_in_descriptors(tmp_path):
-    root = nested(tmp_path / "root")
+def test_native_repeated_scans_are_deterministic_and_stable_in_descriptors(scan_root):
+    root = nested(scan_root / "root")
 
     def descriptor_count():
         return len(os.listdir("/proc/self/fd"))

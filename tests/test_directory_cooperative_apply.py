@@ -234,23 +234,23 @@ def expected_after(loaded: LoadedManifest, proposal) -> bytes:
 
 @native
 @pytest.mark.parametrize("operation", ["add", "rehash"])
-def test_native_changed_proposal_takes_the_lock_once_and_removes_it(tmp_path, applies, locks, operation):
+def test_native_changed_proposal_takes_the_lock_once_and_removes_it(scan_root, applies, locks, operation):
     if operation == "add":
-        loaded = experiment(tmp_path)
+        loaded = experiment(scan_root)
         proposal = add(loaded, run_id="run", kind="dataset")
     else:
-        recorded(tmp_path)
-        (tmp_path / "data" / "n" / "x.bin").write_bytes(b"\x00\x01\x02\xff\x10")
-        loaded = load_manifest(tmp_path)
+        recorded(scan_root)
+        (scan_root / "data" / "n" / "x.bin").write_bytes(b"\x00\x01\x02\xff\x10")
+        loaded = load_manifest(scan_root)
         proposal = rehash(loaded)
     assert proposal.changed
-    others = [s for s in snapshot(tmp_path) if s[0] != MANIFEST_FILENAME]
+    others = [s for s in snapshot(scan_root) if s[0] != MANIFEST_FILENAME]
     before = state(proposal)
     seen = []
     real = module.apply_directory_proposal
 
     def look(loaded_, proposal_, *, dry_run):
-        seen.append((dry_run, lock_of(tmp_path).exists()))
+        seen.append((dry_run, lock_of(scan_root).exists()))
         return real(loaded_, proposal_, dry_run=dry_run)
 
     with pytest.MonkeyPatch.context() as m:
@@ -260,22 +260,22 @@ def test_native_changed_proposal_takes_the_lock_once_and_removes_it(tmp_path, ap
     assert type(result) is DirectoryApplyResult and result.status == "written" and result.manifest_path == loaded.path
     assert seen == [(True, False), (False, True)]  # checked without the lock, saved holding it
     assert applies == [True, False]
-    assert len(locks) == 1 and locks[0].path == lock_of(tmp_path)
-    assert manifest_bytes(tmp_path) == expected_after(loaded, proposal) == result.text.encode("utf-8")
-    assert leftovers(tmp_path) == []  # lock removed, no staged copy left
-    assert [s for s in snapshot(tmp_path) if s[0] != MANIFEST_FILENAME] == others
+    assert len(locks) == 1 and locks[0].path == lock_of(scan_root)
+    assert manifest_bytes(scan_root) == expected_after(loaded, proposal) == result.text.encode("utf-8")
+    assert leftovers(scan_root) == []  # lock removed, no staged copy left
+    assert [s for s in snapshot(scan_root) if s[0] != MANIFEST_FILENAME] == others
     assert state(proposal) == before
 
 
 @native
-def test_native_lock_holds_a_token_and_is_open_only_during_the_save(tmp_path, monkeypatch, locks):
-    loaded = experiment(tmp_path)
+def test_native_lock_holds_a_token_and_is_open_only_during_the_save(scan_root, monkeypatch, locks):
+    loaded = experiment(scan_root)
     seen = {}
     real = module.apply_directory_proposal
 
     def look(loaded_, proposal_, *, dry_run):
         if not dry_run:
-            seen["content"] = lock_of(tmp_path).read_bytes()
+            seen["content"] = lock_of(scan_root).read_bytes()
         return real(loaded_, proposal_, dry_run=dry_run)
 
     monkeypatch.setattr(module, "apply_directory_proposal", look)
@@ -283,7 +283,7 @@ def test_native_lock_holds_a_token_and_is_open_only_during_the_save(tmp_path, mo
     lines = seen["content"].decode("ascii").splitlines()
     assert lines[0] == "runevidence cooperative writer lock v1" and lines[2] == f"pid {os.getpid()}"
     assert lines[1].startswith("token ") and len(lines[1]) == len("token ") + 32
-    assert seen["content"] == locks[0].content and not lock_of(tmp_path).exists()
+    assert seen["content"] == locks[0].content and not lock_of(scan_root).exists()
 
 
 # --- nothing written: no lock either --------------------------------------------------
@@ -291,63 +291,63 @@ def test_native_lock_holds_a_token_and_is_open_only_during_the_save(tmp_path, mo
 
 @native
 @pytest.mark.parametrize("case", ["add-dry-run", "rehash-dry-run", "unchanged-write", "unchanged-dry-run"])
-def test_native_dry_run_and_unchanged_never_touch_a_lock(tmp_path, monkeypatch, applies, case):
+def test_native_dry_run_and_unchanged_never_touch_a_lock(scan_root, monkeypatch, applies, case):
     if case == "add-dry-run":
-        loaded = experiment(tmp_path)
+        loaded = experiment(scan_root)
         proposal = add(loaded)
     else:
-        recorded(tmp_path)
+        recorded(scan_root)
         if case == "rehash-dry-run":
-            (tmp_path / "data" / "n" / "x.bin").write_bytes(b"changed")
-        loaded = load_manifest(tmp_path)
+            (scan_root / "data" / "n" / "x.bin").write_bytes(b"changed")
+        loaded = load_manifest(scan_root)
         proposal = rehash(loaded)
     dry_run = case.endswith("dry-run")
-    before = snapshot(tmp_path)
+    before = snapshot(scan_root)
     with no_writes(monkeypatch) as used:
         result = apply_directory_proposal_cooperatively(loaded, proposal, dry_run=dry_run)
     assert result.status == ("unchanged" if case.startswith("unchanged") else "dry-run")
     assert result == apply_directory_proposal(loaded, proposal, dry_run=True)
     assert applies == [True]  # always the full check; never a save
-    assert used == [] and snapshot(tmp_path) == before and leftovers(tmp_path) == []
+    assert used == [] and snapshot(scan_root) == before and leftovers(scan_root) == []
 
     # Still checked like a real save: a stale folder is refused, with no lock.
-    (tmp_path / "data" / "late.txt").write_bytes(b"late")
-    refused(DirectoryApplyError, "stale-tree", loaded, proposal, tmp_path, monkeypatch, dry_run=dry_run)
+    (scan_root / "data" / "late.txt").write_bytes(b"late")
+    refused(DirectoryApplyError, "stale-tree", loaded, proposal, scan_root, monkeypatch, dry_run=dry_run)
 
 
 @native
 @pytest.mark.parametrize("dry_run", [False, True])
 @pytest.mark.parametrize("forgery", ["add-claims-unchanged", "rehash-claims-unchanged", "entry-kind"])
-def test_native_forged_or_corrupted_proposal_is_refused_without_a_lock(tmp_path, monkeypatch, dry_run, forgery):
+def test_native_forged_or_corrupted_proposal_is_refused_without_a_lock(scan_root, monkeypatch, dry_run, forgery):
     if forgery == "rehash-claims-unchanged":
-        recorded(tmp_path)
-        (tmp_path / "data" / "n" / "x.bin").write_bytes(b"changed")
-        loaded = load_manifest(tmp_path)
+        recorded(scan_root)
+        (scan_root / "data" / "n" / "x.bin").write_bytes(b"changed")
+        loaded = load_manifest(scan_root)
         proposal = rehash(loaded)
         object.__setattr__(proposal, "changed", False)
     else:
-        loaded = experiment(tmp_path)
+        loaded = experiment(scan_root)
         proposal = add(loaded, kind="dataset")
         if forgery == "add-claims-unchanged":
             object.__setattr__(proposal, "changed", False)
         else:
             proposal.entry["kind"] = proposal.raw["artifacts"][-1]["kind"] = "other"
-    refused(DirectoryApplyError, "proposal-mismatch", loaded, proposal, tmp_path, monkeypatch, dry_run=dry_run)
+    refused(DirectoryApplyError, "proposal-mismatch", loaded, proposal, scan_root, monkeypatch, dry_run=dry_run)
 
 
 @native
 @pytest.mark.parametrize("dry_run", [0, 1, None, "no"])
-def test_native_dry_run_must_be_a_bool(tmp_path, monkeypatch, dry_run):
-    loaded = experiment(tmp_path)
-    refused(DirectoryApplyError, "invalid-request", loaded, add(loaded), tmp_path, monkeypatch, dry_run=dry_run)
+def test_native_dry_run_must_be_a_bool(scan_root, monkeypatch, dry_run):
+    loaded = experiment(scan_root)
+    refused(DirectoryApplyError, "invalid-request", loaded, add(loaded), scan_root, monkeypatch, dry_run=dry_run)
 
 
 @native
-def test_native_loaded_must_be_a_loaded_manifest(tmp_path, monkeypatch, scans):
-    loaded = experiment(tmp_path)
+def test_native_loaded_must_be_a_loaded_manifest(scan_root, monkeypatch, scans):
+    loaded = experiment(scan_root)
     proposal = add(loaded)
     scans.clear()
-    err = refused(CooperativeApplyError, "invalid-request", None, proposal, tmp_path, monkeypatch)
+    err = refused(CooperativeApplyError, "invalid-request", None, proposal, scan_root, monkeypatch)
     assert err.lock_path is None and scans == []
 
 
@@ -398,43 +398,43 @@ class Holder:
 
 
 @native
-def test_native_second_cooperating_writer_is_busy_then_stale(tmp_path, monkeypatch, scans):
-    loaded = experiment(tmp_path)
+def test_native_second_cooperating_writer_is_busy_then_stale(scan_root, monkeypatch, scans):
+    loaded = experiment(scan_root)
     first, second = add(loaded, "data"), add(loaded, "more")
     a = Holder(monkeypatch, loaded, first).start()
-    held_lock = lock_of(tmp_path).read_bytes()
+    held_lock = lock_of(scan_root).read_bytes()
 
     # B, while A holds the lock: busy, before any scan, and nothing written.
     me, already = threading.get_ident(), len(scans)  # the proposals were made by scanning
     with pytest.raises(CooperativeApplyError) as info:
         apply_directory_proposal_cooperatively(loaded, second, dry_run=False)
-    assert info.value.reason == "busy" and info.value.lock_path == lock_of(tmp_path) and not info.value.lock_left
+    assert info.value.reason == "busy" and info.value.lock_path == lock_of(scan_root) and not info.value.lock_left
     assert [s for s in scans[already:] if s[0] == me] == []
-    assert manifest_bytes(tmp_path) == loaded.source_bytes
-    assert lock_of(tmp_path).read_bytes() == held_lock  # still A's
+    assert manifest_bytes(scan_root) == loaded.source_bytes
+    assert lock_of(scan_root).read_bytes() == held_lock  # still A's
 
     assert a.finish().status == "written"
-    after_a = manifest_bytes(tmp_path)
-    assert after_a == expected_after(loaded, first) and not lock_of(tmp_path).exists()
+    after_a = manifest_bytes(scan_root)
+    assert after_a == expected_after(loaded, first) and not lock_of(scan_root).exists()
 
     # B again with its proposal from the old bytes: stale, A's save kept.
     with pytest.raises(DirectoryApplyError) as info:
         apply_directory_proposal_cooperatively(loaded, second, dry_run=False)
     assert info.value.reason == "stale-source"
-    assert manifest_bytes(tmp_path) == after_a and leftovers(tmp_path) == []
+    assert manifest_bytes(scan_root) == after_a and leftovers(scan_root) == []
 
     # Made again from the current manifest, B's change is added after A's.
-    reloaded = load_manifest(tmp_path)
+    reloaded = load_manifest(scan_root)
     assert apply_directory_proposal_cooperatively(reloaded, add(reloaded, "more"), dry_run=False).written
-    ids = [a["id"] for a in json.loads(manifest_bytes(tmp_path))["artifacts"]]
-    assert ids == ["notes", "data", "more"] and leftovers(tmp_path) == []
+    ids = [a["id"] for a in json.loads(manifest_bytes(scan_root))["artifacts"]]
+    assert ids == ["notes", "data", "more"] and leftovers(scan_root) == []
 
 
 @native
-def test_native_writer_that_loses_the_exclusive_create_is_busy(tmp_path, monkeypatch, locks):
+def test_native_writer_that_loses_the_exclusive_create_is_busy(scan_root, monkeypatch, locks):
     # B passes the first lock check; A takes the lock while B is scanning.
     # B's exclusive create then fails and B gives up without writing.
-    loaded = experiment(tmp_path)
+    loaded = experiment(scan_root)
     first, second = add(loaded, "data"), add(loaded, "more")
     a = Holder(monkeypatch, loaded, first)
     real = directory_scanner.scan_directory
@@ -450,9 +450,9 @@ def test_native_writer_that_loses_the_exclusive_create_is_busy(tmp_path, monkeyp
         apply_directory_proposal_cooperatively(loaded, second, dry_run=False)
     assert info.value.reason == "busy" and not info.value.lock_left
     assert len(locks) == 1  # only A's
-    assert manifest_bytes(tmp_path) == loaded.source_bytes
+    assert manifest_bytes(scan_root) == loaded.source_bytes
     assert a.finish().written
-    assert manifest_bytes(tmp_path) == expected_after(loaded, first) and leftovers(tmp_path) == []
+    assert manifest_bytes(scan_root) == expected_after(loaded, first) and leftovers(scan_root) == []
 
 
 CHILD = textwrap.dedent("""\
@@ -484,16 +484,16 @@ CHILD = textwrap.dedent("""\
 
 
 @native
-def test_native_cooperating_process_holds_the_lock_against_this_one(tmp_path, scans):
-    root = tmp_path / "exp"
+def test_native_cooperating_process_holds_the_lock_against_this_one(scan_root, scans):
+    root = scan_root / "exp"
     loaded = experiment(root)
     mine = add(loaded, "more")
-    script = tmp_path / "child_writer.py"
+    script = scan_root / "child_writer.py"
     script.write_text(CHILD, encoding="utf-8")
     src = Path(runevidence.__file__).resolve().parents[1]
     env = {**os.environ, "PYTHONPATH": os.pathsep.join([str(src), os.environ.get("PYTHONPATH", "")]),
            "PYTHONDONTWRITEBYTECODE": "1"}
-    child = subprocess.Popen([sys.executable, "-B", str(script), str(root), "data"], cwd=tmp_path, env=env,
+    child = subprocess.Popen([sys.executable, "-B", str(script), str(root), "data"], cwd=scan_root, env=env,
                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     watchdog = threading.Timer(TIMEOUT, child.kill)
     watchdog.start()
@@ -579,23 +579,23 @@ EXISTING = {"stale-token": _stale_file, "empty": _empty_file, "folder": _folder,
 
 @native
 @pytest.mark.parametrize("name", list(EXISTING))
-def test_native_existing_lock_is_never_overwritten_removed_or_waited_for(tmp_path, monkeypatch, scans, name):
-    root = tmp_path / "exp"
+def test_native_existing_lock_is_never_overwritten_removed_or_waited_for(scan_root, monkeypatch, scans, name):
+    root = scan_root / "exp"
     loaded = experiment(root)
     proposal = add(loaded)
     reason = EXISTING[name](lock_of(root))
-    whole = snapshot(tmp_path)
+    whole = snapshot(scan_root)
     scans.clear()
 
     with no_writes(monkeypatch) as used, pytest.raises(CooperativeApplyError) as info:
         apply_directory_proposal_cooperatively(loaded, proposal, dry_run=False)
     assert info.value.reason == reason and info.value.lock_path == lock_of(root) and not info.value.lock_left
-    assert used == [] and scans == [] and snapshot(tmp_path) == whole
+    assert used == [] and scans == [] and snapshot(scan_root) == whole
     assert os.path.lexists(lock_of(root))
 
     # A dry run does not take part in locking and leaves the lock alone too.
     assert apply_directory_proposal_cooperatively(loaded, proposal, dry_run=True).status == "dry-run"
-    assert snapshot(tmp_path) == whole
+    assert snapshot(scan_root) == whole
     if name.endswith("junction"):
         remove_dir_link(lock_of(root))
 
@@ -634,29 +634,29 @@ PATHS = {"relative": _relative, "dotdot": _dotdot, "through-junction": _through_
 
 @native
 @pytest.mark.parametrize("name", list(PATHS))
-def test_native_manifest_path_must_be_the_plain_resolved_file(tmp_path, monkeypatch, scans, name):
-    root = tmp_path / "exp"
+def test_native_manifest_path_must_be_the_plain_resolved_file(scan_root, monkeypatch, scans, name):
+    root = scan_root / "exp"
     loaded = experiment(root)
     proposal = add(loaded)
-    monkeypatch.chdir(tmp_path)
+    monkeypatch.chdir(scan_root)
     spelled = PATHS[name](root, loaded)
-    whole = snapshot(tmp_path)
+    whole = snapshot(scan_root)
     scans.clear()
     with no_writes(monkeypatch) as used, pytest.raises(CooperativeApplyError) as info:
         apply_directory_proposal_cooperatively(spelled, proposal, dry_run=False)
     assert info.value.reason == "invalid-lock-target", str(info.value)
-    assert used == [] and scans == [] and snapshot(tmp_path) == whole
+    assert used == [] and scans == [] and snapshot(scan_root) == whole
     if name == "through-junction":
-        remove_dir_link(tmp_path / "alias")
+        remove_dir_link(scan_root / "alias")
 
 
 @native
-def test_native_missing_manifest_is_stale_before_any_lock(tmp_path, monkeypatch, scans):
-    loaded = experiment(tmp_path)
+def test_native_missing_manifest_is_stale_before_any_lock(scan_root, monkeypatch, scans):
+    loaded = experiment(scan_root)
     proposal = add(loaded)
-    (tmp_path / MANIFEST_FILENAME).unlink()
+    (scan_root / MANIFEST_FILENAME).unlink()
     scans.clear()
-    refused(CooperativeApplyError, "stale-source", loaded, proposal, tmp_path, monkeypatch)
+    refused(CooperativeApplyError, "stale-source", loaded, proposal, scan_root, monkeypatch)
     assert scans == []
 
 
@@ -665,19 +665,19 @@ def test_native_missing_manifest_is_stale_before_any_lock(tmp_path, monkeypatch,
 
 @native
 @pytest.mark.parametrize("change", ["edited", "reformatted"])
-def test_native_manifest_changed_before_admission_is_stale(tmp_path, monkeypatch, change):
-    loaded = experiment(tmp_path)
+def test_native_manifest_changed_before_admission_is_stale(scan_root, monkeypatch, change):
+    loaded = experiment(scan_root)
     proposal = add(loaded)
     if change == "edited":
-        write_manifest(tmp_path, {**base_raw(), "project": {"name": "Edited", "id": "demo"}})
+        write_manifest(scan_root, {**base_raw(), "project": {"name": "Edited", "id": "demo"}})
     else:
-        (tmp_path / MANIFEST_FILENAME).write_text(json.dumps(base_raw()), encoding="utf-8", newline="\n")
-    refused(DirectoryApplyError, "stale-source", loaded, proposal, tmp_path, monkeypatch)
+        (scan_root / MANIFEST_FILENAME).write_text(json.dumps(base_raw()), encoding="utf-8", newline="\n")
+    refused(DirectoryApplyError, "stale-source", loaded, proposal, scan_root, monkeypatch)
 
 
 @native
-def test_injected_manifest_changed_after_the_check_is_stale_under_the_lock(tmp_path, monkeypatch, locks):
-    loaded = experiment(tmp_path)
+def test_injected_manifest_changed_after_the_check_is_stale_under_the_lock(scan_root, monkeypatch, locks):
+    loaded = experiment(scan_root)
     proposal = add(loaded)
     other = {**base_raw(), "project": {"name": "Another writer", "id": "demo"}}
     real = module.apply_directory_proposal
@@ -686,7 +686,7 @@ def test_injected_manifest_changed_after_the_check_is_stale_under_the_lock(tmp_p
     def check_then_other_writer(loaded_, proposal_, *, dry_run):
         calls.append(dry_run)
         out = real(loaded_, proposal_, dry_run=dry_run)
-        write_manifest(tmp_path, other)  # after the check, before the lock
+        write_manifest(scan_root, other)  # after the check, before the lock
         return out
 
     monkeypatch.setattr(module, "apply_directory_proposal", check_then_other_writer)
@@ -694,12 +694,12 @@ def test_injected_manifest_changed_after_the_check_is_stale_under_the_lock(tmp_p
         apply_directory_proposal_cooperatively(loaded, proposal, dry_run=False)
     assert info.value.reason == "stale-source" and info.value.result is None
     assert calls == [True] and len(locks) == 1  # locked, then refused without calling save
-    assert manifest_bytes(tmp_path) == dump_raw(other).encode("utf-8") and leftovers(tmp_path) == []
+    assert manifest_bytes(scan_root) == dump_raw(other).encode("utf-8") and leftovers(scan_root) == []
 
 
 @native
-def test_injected_manifest_changed_during_the_guarded_save_is_refused(tmp_path, monkeypatch, locks):
-    loaded = experiment(tmp_path)
+def test_injected_manifest_changed_during_the_guarded_save_is_refused(scan_root, monkeypatch, locks):
+    loaded = experiment(scan_root)
     proposal = add(loaded)
     other = {**base_raw(), "project": {"name": "Another writer", "id": "demo"}}
     real = directory_scanner.scan_directory
@@ -709,21 +709,21 @@ def test_injected_manifest_changed_during_the_guarded_save_is_refused(tmp_path, 
         out = real(root, *args, **kwargs)
         count.append(root)
         if len(count) == 2:  # the scan under the lock
-            write_manifest(tmp_path, other)
+            write_manifest(scan_root, other)
         return out
 
     monkeypatch.setattr("runevidence.directory_scanner.scan_directory", scan)
     with pytest.raises(DirectoryApplyError) as info:
         apply_directory_proposal_cooperatively(loaded, proposal, dry_run=False)
     assert info.value.reason == "stale-source" and len(locks) == 1
-    assert manifest_bytes(tmp_path) == dump_raw(other).encode("utf-8") and leftovers(tmp_path) == []
+    assert manifest_bytes(scan_root) == dump_raw(other).encode("utf-8") and leftovers(scan_root) == []
 
 
 @native
-def test_limitation_writer_ignoring_the_lock_in_the_save_gap_is_overwritten(tmp_path, monkeypatch):
+def test_limitation_writer_ignoring_the_lock_in_the_save_gap_is_overwritten(scan_root, monkeypatch):
     # save_raw compares bytes, then calls os.replace. A writer that does not
     # take the lock and writes in between is lost: this is not compare-and-swap.
-    loaded = experiment(tmp_path)
+    loaded = experiment(scan_root)
     proposal = add(loaded)
     other = dump_raw({**base_raw(), "project": {"name": "Lost writer", "id": "demo"}}).encode("utf-8")
     real = os.replace
@@ -736,8 +736,8 @@ def test_limitation_writer_ignoring_the_lock_in_the_save_gap_is_overwritten(tmp_
     monkeypatch.setattr("os.replace", gap_then_replace)
     result = apply_directory_proposal_cooperatively(loaded, proposal, dry_run=False)
     assert result.written
-    assert manifest_bytes(tmp_path) == expected_after(loaded, proposal) != other  # the other write is gone
-    assert leftovers(tmp_path) == []
+    assert manifest_bytes(scan_root) == expected_after(loaded, proposal) != other  # the other write is gone
+    assert leftovers(scan_root) == []
 
 
 # --- faults: no false success, the lock handled explicitly ---------------------------------------
@@ -745,10 +745,10 @@ def test_limitation_writer_ignoring_the_lock_in_the_save_gap_is_overwritten(tmp_
 
 @native
 @pytest.mark.parametrize("fault", ["os.replace", "tempfile.NamedTemporaryFile"])
-def test_injected_failed_save_releases_the_lock_and_keeps_the_manifest(tmp_path, monkeypatch, locks, fault):
-    loaded = experiment(tmp_path)
+def test_injected_failed_save_releases_the_lock_and_keeps_the_manifest(scan_root, monkeypatch, locks, fault):
+    loaded = experiment(scan_root)
     proposal = add(loaded)
-    before = snapshot(tmp_path)
+    before = snapshot(scan_root)
 
     def fail(*args, **kwargs):
         raise PermissionError(13, "injected failure")
@@ -757,14 +757,14 @@ def test_injected_failed_save_releases_the_lock_and_keeps_the_manifest(tmp_path,
         m.setattr(fault, fail)
         apply_directory_proposal_cooperatively(loaded, proposal, dry_run=False)
     assert info.value.reason == "write-failed" and "injected failure" in str(info.value)
-    assert len(locks) == 1 and snapshot(tmp_path) == before and leftovers(tmp_path) == []
+    assert len(locks) == 1 and snapshot(scan_root) == before and leftovers(scan_root) == []
 
 
 @native
-def test_injected_scan_crash_under_the_lock_propagates_and_releases(tmp_path, monkeypatch, locks):
-    loaded = experiment(tmp_path)
+def test_injected_scan_crash_under_the_lock_propagates_and_releases(scan_root, monkeypatch, locks):
+    loaded = experiment(scan_root)
     proposal = add(loaded)
-    before = snapshot(tmp_path)
+    before = snapshot(scan_root)
     real = directory_scanner.scan_directory
     count = []
 
@@ -777,18 +777,18 @@ def test_injected_scan_crash_under_the_lock_propagates_and_releases(tmp_path, mo
     monkeypatch.setattr("runevidence.directory_scanner.scan_directory", scan)
     with pytest.raises(RuntimeError, match="injected crash"):
         apply_directory_proposal_cooperatively(loaded, proposal, dry_run=False)
-    assert len(locks) == 1 and snapshot(tmp_path) == before and leftovers(tmp_path) == []
+    assert len(locks) == 1 and snapshot(scan_root) == before and leftovers(scan_root) == []
 
 
 @native
-def test_injected_lock_create_failure_is_lock_failed(tmp_path, monkeypatch, applies):
-    loaded = experiment(tmp_path)
+def test_injected_lock_create_failure_is_lock_failed(scan_root, monkeypatch, applies):
+    loaded = experiment(scan_root)
     proposal = add(loaded)
-    before = snapshot(tmp_path)
+    before = snapshot(scan_root)
     real = os.open
 
     def fail(path, flags, *args, **kwargs):
-        if Path(path) == lock_of(tmp_path):
+        if Path(path) == lock_of(scan_root):
             raise PermissionError(13, "injected failure")
         return real(path, flags, *args, **kwargs)
 
@@ -796,14 +796,14 @@ def test_injected_lock_create_failure_is_lock_failed(tmp_path, monkeypatch, appl
     with pytest.raises(CooperativeApplyError) as info:
         apply_directory_proposal_cooperatively(loaded, proposal, dry_run=False)
     assert info.value.reason == "lock-failed" and not info.value.lock_left and info.value.result is None
-    assert applies == [True] and snapshot(tmp_path) == before
+    assert applies == [True] and snapshot(scan_root) == before
 
 
 @native
-def test_injected_lock_write_failure_removes_only_its_own_lock(tmp_path, monkeypatch, applies):
-    loaded = experiment(tmp_path)
+def test_injected_lock_write_failure_removes_only_its_own_lock(scan_root, monkeypatch, applies):
+    loaded = experiment(scan_root)
     proposal = add(loaded)
-    before = snapshot(tmp_path)
+    before = snapshot(scan_root)
 
     real = os.write
 
@@ -816,7 +816,7 @@ def test_injected_lock_write_failure_removes_only_its_own_lock(tmp_path, monkeyp
     with pytest.raises(CooperativeApplyError) as info:
         apply_directory_proposal_cooperatively(loaded, proposal, dry_run=False)
     assert info.value.reason == "lock-failed" and not info.value.lock_left
-    assert applies == [True] and snapshot(tmp_path) == before
+    assert applies == [True] and snapshot(scan_root) == before
 
 
 def tamper(lock: Path) -> bytes:
@@ -830,8 +830,8 @@ def tamper(lock: Path) -> bytes:
 
 
 @native
-def test_native_lock_changed_before_the_save_is_left_and_nothing_written(tmp_path, monkeypatch, applies):
-    loaded = experiment(tmp_path)
+def test_native_lock_changed_before_the_save_is_left_and_nothing_written(scan_root, monkeypatch, applies):
+    loaded = experiment(scan_root)
     proposal = add(loaded)
     real = module._Lock.create.__func__
     seen = {}
@@ -846,13 +846,13 @@ def test_native_lock_changed_before_the_save_is_left_and_nothing_written(tmp_pat
         apply_directory_proposal_cooperatively(loaded, proposal, dry_run=False)
     assert info.value.reason == "lock-ownership-lost" and info.value.lock_left and info.value.result is None
     assert applies == [True]  # never saved
-    assert manifest_bytes(tmp_path) == loaded.source_bytes
-    assert lock_of(tmp_path).read_bytes() == seen["bytes"]  # left for a person; not removed
+    assert manifest_bytes(scan_root) == loaded.source_bytes
+    assert lock_of(scan_root).read_bytes() == seen["bytes"]  # left for a person; not removed
 
 
 @native
-def test_native_lock_changed_during_the_save_is_left_and_the_save_reported(tmp_path, monkeypatch):
-    loaded = experiment(tmp_path)
+def test_native_lock_changed_during_the_save_is_left_and_the_save_reported(scan_root, monkeypatch):
+    loaded = experiment(scan_root)
     proposal = add(loaded)
     real = directory_scanner.scan_directory
     count, seen = [], {}
@@ -860,7 +860,7 @@ def test_native_lock_changed_during_the_save_is_left_and_the_save_reported(tmp_p
     def scan(root, *args, **kwargs):
         count.append(root)
         if len(count) == 2:
-            seen["bytes"] = tamper(lock_of(tmp_path))
+            seen["bytes"] = tamper(lock_of(scan_root))
         return real(root, *args, **kwargs)
 
     monkeypatch.setattr("runevidence.directory_scanner.scan_directory", scan)
@@ -869,16 +869,16 @@ def test_native_lock_changed_during_the_save_is_left_and_the_save_reported(tmp_p
     err = info.value
     assert err.reason == "lock-ownership-lost" and err.lock_left
     assert err.result is not None and err.result.written  # the manifest WAS saved; not a silent success
-    assert manifest_bytes(tmp_path) == expected_after(loaded, proposal) == err.result.text.encode("utf-8")
-    assert lock_of(tmp_path).read_bytes() == seen["bytes"]
+    assert manifest_bytes(scan_root) == expected_after(loaded, proposal) == err.result.text.encode("utf-8")
+    assert lock_of(scan_root).read_bytes() == seen["bytes"]
 
 
 @native
-def test_injected_lock_replaced_by_same_token_file_is_not_removed(tmp_path, monkeypatch, locks):
+def test_injected_lock_replaced_by_same_token_file_is_not_removed(scan_root, monkeypatch, locks):
     # After this writer closes its lock and before it checks it, the file is
     # replaced by another one holding the same bytes. Only the identity
     # differs; the other file must not be removed.
-    loaded = experiment(tmp_path)
+    loaded = experiment(scan_root)
     proposal = add(loaded)
     real_close = os.close
     replaced = {}
@@ -886,27 +886,27 @@ def test_injected_lock_replaced_by_same_token_file_is_not_removed(tmp_path, monk
     def close_then_replace(fd):
         real_close(fd)
         if locks and fd == locks[0].fd and not replaced:
-            spare = tmp_path / "spare"
+            spare = scan_root / "spare"
             spare.write_bytes(locks[0].content)
-            os.replace(spare, lock_of(tmp_path))
-            replaced["identity"] = (os.lstat(lock_of(tmp_path)).st_dev, os.lstat(lock_of(tmp_path)).st_ino)
+            os.replace(spare, lock_of(scan_root))
+            replaced["identity"] = (os.lstat(lock_of(scan_root)).st_dev, os.lstat(lock_of(scan_root)).st_ino)
 
     monkeypatch.setattr("os.close", close_then_replace)
     with pytest.raises(CooperativeApplyError) as info:
         apply_directory_proposal_cooperatively(loaded, proposal, dry_run=False)
     assert info.value.reason == "lock-ownership-lost" and info.value.lock_left and info.value.result.written
     assert replaced["identity"] != locks[0].identity
-    assert lock_of(tmp_path).read_bytes() == locks[0].content  # the replacement is still there
+    assert lock_of(scan_root).read_bytes() == locks[0].content  # the replacement is still there
 
 
 @native
-def test_injected_lock_remove_failure_is_reported_with_the_saved_result(tmp_path, monkeypatch, locks):
-    loaded = experiment(tmp_path)
+def test_injected_lock_remove_failure_is_reported_with_the_saved_result(scan_root, monkeypatch, locks):
+    loaded = experiment(scan_root)
     proposal = add(loaded)
     real = os.unlink
 
     def fail(path, *args, **kwargs):
-        if Path(path) == lock_of(tmp_path):
+        if Path(path) == lock_of(scan_root):
             raise PermissionError(13, "injected failure")
         return real(path, *args, **kwargs)
 
@@ -915,13 +915,13 @@ def test_injected_lock_remove_failure_is_reported_with_the_saved_result(tmp_path
         apply_directory_proposal_cooperatively(loaded, proposal, dry_run=False)
     err = info.value
     assert err.reason == "lock-cleanup-failed" and err.lock_left and err.result.written and err.apply_error is None
-    assert manifest_bytes(tmp_path) == expected_after(loaded, proposal)
-    assert lock_of(tmp_path).read_bytes() == locks[0].content  # residual lock: left for a person
+    assert manifest_bytes(scan_root) == expected_after(loaded, proposal)
+    assert lock_of(scan_root).read_bytes() == locks[0].content  # residual lock: left for a person
 
 
 @native
-def test_injected_remove_failure_after_a_crash_keeps_the_crash(tmp_path, monkeypatch, locks):
-    loaded = experiment(tmp_path)
+def test_injected_remove_failure_after_a_crash_keeps_the_crash(scan_root, monkeypatch, locks):
+    loaded = experiment(scan_root)
     proposal = add(loaded)
     real_scan, real_unlink = directory_scanner.scan_directory, os.unlink
     count = []
@@ -933,7 +933,7 @@ def test_injected_remove_failure_after_a_crash_keeps_the_crash(tmp_path, monkeyp
         return real_scan(root, *args, **kwargs)
 
     def fail(path, *args, **kwargs):
-        if Path(path) == lock_of(tmp_path):
+        if Path(path) == lock_of(scan_root):
             raise PermissionError(13, "injected failure")
         return real_unlink(path, *args, **kwargs)
 
@@ -944,13 +944,13 @@ def test_injected_remove_failure_after_a_crash_keeps_the_crash(tmp_path, monkeyp
     err = info.value
     assert err.reason == "lock-cleanup-failed" and err.lock_left and err.result is None
     assert isinstance(err.apply_error, RuntimeError) and err.__cause__ is err.apply_error
-    assert manifest_bytes(tmp_path) == loaded.source_bytes and lock_of(tmp_path).exists()
+    assert manifest_bytes(scan_root) == loaded.source_bytes and lock_of(scan_root).exists()
 
 
 @native
 @pytest.mark.parametrize("change", [{"path": "."}, {"status": "written"}, {"manifest_path": Path("elsewhere")}])
-def test_injected_unusable_check_result_is_refused_without_a_lock(tmp_path, monkeypatch, change):
-    loaded = experiment(tmp_path)
+def test_injected_unusable_check_result_is_refused_without_a_lock(scan_root, monkeypatch, change):
+    loaded = experiment(scan_root)
     proposal = add(loaded)
     real = module.apply_directory_proposal
 
@@ -959,7 +959,7 @@ def test_injected_unusable_check_result_is_refused_without_a_lock(tmp_path, monk
 
     monkeypatch.setattr(module, "apply_directory_proposal", altered)
     reason = "invalid-lock-target" if "path" in change else "unexpected-outcome"
-    refused(CooperativeApplyError, reason, loaded, proposal, tmp_path, monkeypatch)
+    refused(CooperativeApplyError, reason, loaded, proposal, scan_root, monkeypatch)
 
 
 @native

@@ -78,9 +78,9 @@ def test_zero_only_explicit_directory_candidates_and_two_source_reads(tmp_path, 
 
 @native
 @pytest.mark.parametrize('vector', VECTORS, ids=[v['name'] for v in VECTORS])
-def test_native_vectors_original_preview_two_scans_and_determinism(tmp_path, monkeypatch, vector):
-    loaded = fixture(tmp_path, vector=vector)
-    (tmp_path / 'unrecorded').mkdir()
+def test_native_vectors_original_preview_two_scans_and_determinism(scan_root, monkeypatch, vector):
+    loaded = fixture(scan_root, vector=vector)
+    (scan_root / 'unrecorded').mkdir()
     scans, calls, previews = [], [], []
     real_scan = directory_scanner.scan_directory
     real_plan = directory_audit.plan_directory_change
@@ -95,9 +95,9 @@ def test_native_vectors_original_preview_two_scans_and_determinism(tmp_path, mon
         return value
     monkeypatch.setattr(directory_scanner, 'scan_directory', scan)
     monkeypatch.setattr(directory_audit, 'plan_directory_change', plan)
-    result = checked(tmp_path, loaded, monkeypatch)
+    result = checked(scan_root, loaded, monkeypatch)
     assert calls == [dict(operation='rehash', artifact_id='data')]
-    assert scans == [tmp_path / 'data'] * 2
+    assert scans == [scan_root / 'data'] * 2
     entry = result.entries[0]
     assert entry.preview is previews[0]
     assert (result.state, result.unchanged, result.would_change, result.refused) == ('advisory', 1, 0, 0)
@@ -106,28 +106,28 @@ def test_native_vectors_original_preview_two_scans_and_determinism(tmp_path, mon
         vector['sha256'], vector['sha256'], vector['size_bytes'], vector['size_bytes'], len(vector['layout']))
     assert p.status == entry.status == 'unchanged'
     assert 'Preview only, not a write authorization.' in p.caveats
-    assert result == checked(tmp_path, loaded, monkeypatch)
-    assert len(calls) == 2 and scans == [tmp_path / 'data'] * 4
+    assert result == checked(scan_root, loaded, monkeypatch)
+    assert len(calls) == 2 and scans == [scan_root / 'data'] * 4
     for obj, field in ((result, 'total'), (entry, 'status'), (p, 'status')):
         with pytest.raises(dataclasses.FrozenInstanceError): setattr(obj, field, None)
 
 
 @native
 @pytest.mark.parametrize('refuse', [False, True])
-def test_native_sorted_independent_mixed_totals(tmp_path, monkeypatch, refuse):
-    loaded = fixture(tmp_path, names=('z', 'b', 'a'))
-    (tmp_path / 'b/a').write_bytes(b'changed bytes')
+def test_native_sorted_independent_mixed_totals(scan_root, monkeypatch, refuse):
+    loaded = fixture(scan_root, names=('z', 'b', 'a'))
+    (scan_root / 'b/a').write_bytes(b'changed bytes')
     if refuse:
         raw = load_raw(loaded)
         raw['results'] = [dict(id='metric', run_id='run', name='private', artifact_id='z', locator='/x')]
-        loaded = write_manifest(tmp_path, raw)
+        loaded = write_manifest(scan_root, raw)
     calls = []
     real = directory_audit.plan_directory_change
     def plan(*a, **kw):
         calls.append(kw['artifact_id'])
         return real(*a, **kw)
     monkeypatch.setattr(directory_audit, 'plan_directory_change', plan)
-    result = checked(tmp_path, loaded, monkeypatch)
+    result = checked(scan_root, loaded, monkeypatch)
     assert calls == ['a', 'b', 'z']
     assert [e.artifact_id for e in result.entries] == calls
     assert (result.unchanged, result.would_change, result.refused, result.total) == (1 if refuse else 2, 1, int(refuse), 3)
@@ -141,7 +141,7 @@ def test_native_sorted_independent_mixed_totals(tmp_path, monkeypatch, refuse):
 
 
 @native
-def test_native_one_changed_and_impact_secrecy_clipping(tmp_path, monkeypatch):
+def test_native_one_changed_and_impact_secrecy_clipping(scan_root, monkeypatch):
     raw = raw_manifest()
     long_id = 'd' * 200
     for i in range(20):
@@ -150,13 +150,13 @@ def test_native_one_changed_and_impact_secrecy_clipping(tmp_path, monkeypatch):
         raw['results'].append(dict(id='result'+suffix, run_id='run', name='SECRET NAME', value='SECRET VALUE', artifact_id=long_id))
         raw['evidence'].append(dict(id='claim'+suffix, claim='SECRET CLAIM', supports=['result'+suffix]))
     # A long ID need not be a long filesystem path on Windows.
-    loaded = fixture(tmp_path, raw=raw)
+    loaded = fixture(scan_root, raw=raw)
     raw = load_raw(loaded)
     raw['artifacts'][-1]['id'] = long_id
     for a in raw['artifacts'][:-1]: a['path'] = 'data/' + a['path'].split('/')[-1]
-    loaded = write_manifest(tmp_path, raw)
-    (tmp_path / 'data/a').write_bytes(b'new content')
-    result = checked(tmp_path, loaded, monkeypatch)
+    loaded = write_manifest(scan_root, raw)
+    (scan_root / 'data/a').write_bytes(b'new content')
+    result = checked(scan_root, loaded, monkeypatch)
     e = result.entries[0]
     assert result.would_change == 1 and e.display_truncated and len(e.artifact_id) == 160
     assert e.artifact_id.endswith('...') and e.preview.display_truncated
@@ -168,20 +168,20 @@ def test_native_one_changed_and_impact_secrecy_clipping(tmp_path, monkeypatch):
 
 
 @native
-def test_native_sixteen_capacity_and_seventeen_before_plan_or_scan(tmp_path, monkeypatch):
+def test_native_sixteen_capacity_and_seventeen_before_plan_or_scan(scan_root, monkeypatch):
     names = tuple('d'+str(i).zfill(2) for i in range(16))
-    loaded = fixture(tmp_path, names=names, vector=VECTORS[0])
+    loaded = fixture(scan_root, names=names, vector=VECTORS[0])
     scans = []
     real = directory_scanner.scan_directory
     def scan(root, *a, **kw):
         scans.append(Path(root))
         return real(root, *a, **kw)
     monkeypatch.setattr(directory_scanner, 'scan_directory', scan)
-    result = checked(tmp_path, loaded, monkeypatch)
+    result = checked(scan_root, loaded, monkeypatch)
     assert result.total == result.unchanged == 16 and len(scans) == 32
     raw = load_raw(loaded)
     raw['artifacts'].append(dict(raw['artifacts'][0], id='d16', path='unopened'))
-    loaded = write_manifest(tmp_path, raw)
+    loaded = write_manifest(scan_root, raw)
     def forbid(*a, **kw): raise AssertionError('capacity refusal must precede planner and scans')
     monkeypatch.setattr(directory_audit, 'plan_directory_change', forbid)
     with no_writes(monkeypatch), pytest.raises(DirectoryAuditError) as info:
@@ -264,12 +264,12 @@ def test_stale_source_fatal_even_zero_and_after_last_refusal(tmp_path, monkeypat
 
 @native
 @pytest.mark.parametrize('change', ['manifest-between', 'manifest-last', 'tree-between'])
-def test_native_source_and_tree_boundary_mutations(tmp_path, monkeypatch, change):
-    loaded = fixture(tmp_path)
+def test_native_source_and_tree_boundary_mutations(scan_root, monkeypatch, change):
+    loaded = fixture(scan_root)
     real = directory_plan.preview_directory_proposal
     def boundary(*a):
         if change == 'manifest-between': loaded.path.write_bytes(loaded.source_bytes+b' ')
-        if change == 'tree-between': (tmp_path / 'data/a').write_bytes(b'boundary mutation')
+        if change == 'tree-between': (scan_root / 'data/a').write_bytes(b'boundary mutation')
         p = real(*a)
         if change == 'manifest-last': loaded.path.write_bytes(loaded.source_bytes+b' ')
         return p
@@ -284,18 +284,18 @@ def test_native_source_and_tree_boundary_mutations(tmp_path, monkeypatch, change
 
 
 @native
-def test_native_unsafe_hardlink_tree_refusal(tmp_path, monkeypatch):
-    loaded = fixture(tmp_path)
-    os.link(tmp_path / 'data/a', tmp_path / 'outside-hardlink')
-    result = checked(tmp_path, loaded, monkeypatch)
+def test_native_unsafe_hardlink_tree_refusal(scan_root, monkeypatch):
+    loaded = fixture(scan_root)
+    os.link(scan_root / 'data/a', scan_root / 'outside-hardlink')
+    result = checked(scan_root, loaded, monkeypatch)
     assert result.state == 'refused' and result.refused == 1
     assert (result.entries[0].reason, result.entries[0].scan_reason) == ('scan-failed', 'unsafe')
 
 
 @native
 @pytest.mark.parametrize('phase', ['proposal', 'preview'])
-def test_injected_backend_refusal_existing_error_at_planner_boundary(tmp_path, monkeypatch, phase):
-    loaded = fixture(tmp_path)
+def test_injected_backend_refusal_existing_error_at_planner_boundary(scan_root, monkeypatch, phase):
+    loaded = fixture(scan_root)
     def unsupported(): raise DirectoryScanError('unsupported-platform', 'SECRET exception')
     if phase == 'proposal': monkeypatch.setattr(directory_scanner, '_native_backend', unsupported)
     else:
@@ -312,7 +312,7 @@ def test_injected_backend_refusal_existing_error_at_planner_boundary(tmp_path, m
             errors.append(exc)
             raise
     monkeypatch.setattr(directory_audit, 'plan_directory_change', observe)
-    result = checked(tmp_path, loaded, monkeypatch)
+    result = checked(scan_root, loaded, monkeypatch)
     e = result.entries[0]
     assert len(errors) == 1 and type(errors[0]) is (DirectoryAuthoringError if phase == 'proposal' else DirectoryApplyError)
     assert errors[0].reason == e.reason == ('scan-failed' if phase == 'proposal' else 'recheck-failed')
@@ -352,15 +352,15 @@ def test_injected_reason_sanitation_and_no_retry(tmp_path, monkeypatch, hostile)
 
 
 @native
-def test_injected_maximum_serialization_and_capacity_refusal(tmp_path, monkeypatch):
-    loaded = fixture(tmp_path, names=tuple('d'+str(i) for i in range(16)))
+def test_injected_maximum_serialization_and_capacity_refusal(scan_root, monkeypatch):
+    loaded = fixture(scan_root, names=tuple('d'+str(i) for i in range(16)))
     seed = directory_plan.plan_directory_change(loaded, operation='rehash', artifact_id='d0')
     impact = dataclasses.replace(seed.claims, ids=('\uffff'*157+'...',)*16, total=100, omitted=84, truncated=True)
     preview = dataclasses.replace(seed, artifact_id='x'*160, path='\uffff'*1024,
                                   linked_results=impact, claims=impact, overlapping_files=impact,
                                   old_size=10**4000)
     monkeypatch.setattr(directory_audit, 'plan_directory_change', lambda *a, **kw: preview)
-    result = checked(tmp_path, loaded, monkeypatch)
+    result = checked(scan_root, loaded, monkeypatch)
     assert result.total == 16 and all(e.preview is preview for e in result.entries)
     size = len(json.dumps(dataclasses.asdict(result)).encode())
     assert 800_000 < size <= directory_audit.MAX_AUDIT_JSON_BYTES
