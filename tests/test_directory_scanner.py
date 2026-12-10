@@ -1,10 +1,11 @@
 """Directory scanner: native filesystem tests and injected race tests.
 
-``test_native_*`` tests read real folders under pytest's tmp_path on this
-machine. They skip, with the reason, where the platform or the user's
-privileges cannot create the case. ``test_injected_*`` tests drive the scanner
-through a fake in-memory backend to simulate races; they check the scanner's
-decisions, not the operating system, and are not evidence of native safety.
+``test_native_*`` tests read real folders under the shared ``scan_root`` or
+pytest's tmp_path on this machine. They skip, with the reason, where the
+platform or the user's privileges cannot create the case. ``test_injected_*``
+tests drive the scanner through a fake in-memory backend to simulate races;
+they check the scanner's decisions, not the operating system, and are not
+evidence of native safety.
 """
 
 from __future__ import annotations
@@ -30,7 +31,7 @@ import pytest
 
 import runevidence
 import runevidence.directory_scanner as ds
-from conftest import EXAMPLE, REPO, make_dir_link, remove_dir_link
+from conftest import EXAMPLE, REPO, make_dir_link, native_gate_tree, remove_dir_link
 from runevidence.directory_hashing import DirectoryLimits, encode_directory
 from runevidence.directory_scanner import DirectoryScanError, native_scan_support, scan_directory
 
@@ -216,7 +217,7 @@ def _native_root_filesystem_gate(request, directory_scanner_test_policy):
     """Skip a real Linux scan when any ancestor is outside the effective policy."""
     if not request.node.name.startswith("test_native_"):
         return
-    reason = _native_root_gate_reason(request.getfixturevalue("tmp_path"))
+    reason = _native_root_gate_reason(native_gate_tree(request))
     if reason:
         pytest.skip(reason)
     if "committed_fixture" in request.node.name:
@@ -362,7 +363,13 @@ def test_native_scan_does_not_modify_the_tree(scan_root):
 
 
 @native
-def test_native_scanning_a_committed_fixture_leaves_it_untouched():
+def test_native_scanning_a_committed_fixture_leaves_it_untouched(request):
+    # The autouse gate records the tree it selected in request.fixturenames.
+    # This node never requests the shared scan root, so the gate must keep
+    # selecting tmp_path; creating scan_root here would gate a supported scan
+    # on an unsupported scan-root filesystem.
+    assert "tmp_path" in request.fixturenames
+    assert "scan_root" not in request.fixturenames
     data = EXAMPLE / "data"
     reason = _non_ntfs_volume_skip_reason(data)
     if reason:
@@ -1490,11 +1497,11 @@ def test_valid_statx_mount_id_is_accepted_when_fdinfo_does_not_prove(scan_root, 
 
 
 @linux
-def test_no_mount_id_source_at_scan_time_is_unsupported_platform(tmp_path, monkeypatch):
-    reason = _native_root_gate_reason(tmp_path)
+def test_no_mount_id_source_at_scan_time_is_unsupported_platform(scan_root, monkeypatch):
+    reason = _native_root_gate_reason(scan_root)
     if reason:
         pytest.skip(reason)
-    root = tmp_path / "root"
+    root = scan_root / "root"
     root.mkdir()
     monkeypatch.setattr(ds, "_mount_id_from_fdinfo", lambda fd: None)
     monkeypatch.setattr(ds, "_mount_id_from_statx", lambda fd: None)

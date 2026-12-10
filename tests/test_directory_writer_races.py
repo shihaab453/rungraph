@@ -77,11 +77,13 @@ class Synthetic:
 
 
 @pytest.fixture
-def synthetic(tmp_path, monkeypatch):
+def synthetic(scan_root, monkeypatch):
     user_temp = Path(tempfile.gettempdir()).resolve()
-    assert tmp_path.resolve().is_relative_to(user_temp)
-    assert not tmp_path.is_symlink()
-    root = tmp_path / "s"
+    # scan_root exists and is resolved, so both invariants are meaningful here.
+    # The scanned tree is its fresh child, so it inherits both.
+    assert scan_root.resolve().is_relative_to(user_temp)
+    assert not scan_root.is_symlink()
+    root = scan_root / "s"
     root.mkdir(exist_ok=False)
     fixture = Synthetic(root.resolve())
     fixture.path.write_bytes(fixture.a)
