@@ -11,7 +11,9 @@ symlink ignored and untracked, the allowed untracked link inside ``.venv``,
 every collection config file including ``pytest.toml`` and an untracked
 ``pyproject.toml``, an ignored test file and an ignored directory holding one,
 the allowed caches and coverage output including a vendored repository and a
-link inside ``.venv``, a root pytest.ini, a change outside the ``--root``
+link inside ``.venv``, a root pytest.ini, an ignored root config file and an
+ignored root config link under a skipped directory, the allowed link and
+ignored build file below and outside that root, a change outside the ``--root``
 directory, the two allowed paths and a green record on a clean tree. The tree
 rule runs in the CLI entry point, so every node drives the tool as a child
 process and checks that no page byte changed on a refusal.
@@ -448,7 +450,7 @@ def test_the_status_parser_consumes_a_rename_source_once(tmp_path):
     )
 
     dirty, untracked, links = module._status_paths(
-        stream, {"report.xml"}, tmp_path
+        stream, {"report.xml"}, tmp_path, ""
     )
 
     assert dirty == ["copy.py", "real_code.py"]
@@ -755,6 +757,130 @@ def test_an_untracked_root_pytest_ini_is_refused(tmp_path):
     assert result.returncode == 2
     assert "untracked file(s) that would change what the suite collects" in result.stdout
     assert "pytest.ini" in result.stdout
+    assert _pages(root) == before
+
+
+def test_an_ignored_root_pytest_ini_below_a_skipped_directory_is_refused(
+    tmp_path,
+):
+    """--root inside build still loads the config named at that root."""
+    checkout = tmp_path / "checkout"
+    root = checkout / "build" / "pkg"
+    root.mkdir(parents=True)
+    _write_fixture_tree(root)
+    (checkout / ".gitignore").write_text(".pytest.ini\n", encoding="utf-8")
+    _git(checkout, "init", "-q")
+    _commit(checkout)
+    report = _report(tmp_path, GREEN_REPORT)
+    (root / ".pytest.ini").write_text("[pytest]\n", encoding="utf-8")
+    before = _pages(root)
+
+    # The hole the refusal closes: discovery starts at the root, not at the
+    # checkout top, so the ignored name is loaded even though its parent
+    # ``build`` is a directory pytest's default rule skips below the root.
+    loaded = subprocess.run(
+        [sys.executable, "-m", "pytest", "--collect-only", "-o", "addopts="],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        timeout=300,
+        check=False,
+        env=_env(),
+    )
+    assert loaded.returncode == 0, loaded.stdout + loaded.stderr
+    assert "configfile: .pytest.ini" in loaded.stdout, loaded.stdout
+
+    result = _run(root, "--record", str(report))
+
+    assert result.returncode == 2
+    assert "ignored file(s) that would change what the suite collects" in result.stdout
+    assert "build/pkg/.pytest.ini" in result.stdout
+    assert "Traceback" not in result.stdout + result.stderr
+    assert _pages(root) == before
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs POSIX symlinks")
+def test_an_ignored_root_pytest_config_symlink_below_a_skipped_directory_is_refused(
+    tmp_path,
+):
+    """A config link at a root under build refuses by its own name."""
+    checkout = tmp_path / "checkout"
+    root = checkout / "build" / "pkg"
+    root.mkdir(parents=True)
+    _write_fixture_tree(root)
+    (checkout / ".gitignore").write_text(".pytest.ini\n", encoding="utf-8")
+    _git(checkout, "init", "-q")
+    _commit(checkout)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "config").write_text("[pytest]\n", encoding="utf-8")
+    os.symlink(outside / "config", root / ".pytest.ini")
+    report = _report(tmp_path, GREEN_REPORT)
+    before = _pages(root)
+
+    loaded = subprocess.run(
+        [sys.executable, "-m", "pytest", "--collect-only", "-o", "addopts="],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        timeout=300,
+        check=False,
+        env=_env(),
+    )
+    assert loaded.returncode == 0, loaded.stdout + loaded.stderr
+    assert "configfile: .pytest.ini" in loaded.stdout, loaded.stdout
+
+    result = _run(root, "--record", str(report))
+
+    assert result.returncode == 2
+    assert "ignored symlink(s) that the record rule refuses" in result.stdout
+    assert "refuses: build/pkg/.pytest.ini;" in result.stdout
+    assert "ignored file(s)" not in result.stdout
+    assert "Traceback" not in result.stdout + result.stderr
+    assert _pages(root) == before
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs POSIX symlinks")
+def test_a_link_inside_a_skipped_directory_below_the_root_is_allowed(tmp_path):
+    """A skipped name below the root is not entered, so its link still records."""
+    checkout = tmp_path / "checkout"
+    root = checkout / "build" / "pkg"
+    root.mkdir(parents=True)
+    _write_fixture_tree(root)
+    (checkout / ".gitignore").write_text("build/elsewhere/\n", encoding="utf-8")
+    _git(checkout, "init", "-q")
+    _commit(checkout)
+    outside = tmp_path / "outside"
+    linked_test = outside / "tests" / "test_x.py"
+    linked_test.parent.mkdir(parents=True)
+    linked_test.write_text("def test_x():\n    assert True\n", encoding="utf-8")
+    (root / ".venv" / "bin").mkdir(parents=True)
+    os.symlink(outside, root / ".venv" / "bin" / "linked")
+    # An ignored build file outside the root keeps the whole-checkout rule: its
+    # own ``build`` component is skipped, exactly as it was before this change.
+    elsewhere = checkout / "build" / "elsewhere"
+    elsewhere.mkdir(parents=True)
+    (elsewhere / "test_built.py").write_text(
+        "def test_built():\n    assert True\n", encoding="utf-8"
+    )
+    report = _report(tmp_path, GREEN_REPORT)
+
+    allowed = _run(root, "--record", str(report))
+
+    assert allowed.returncode == 0, allowed.stdout + allowed.stderr
+    page = (root / "docs" / "qualification.md").read_text(encoding="utf-8")
+    assert "1 passed, 0 skipped" in page
+
+    # The same link name at the root itself is entered, so it refuses.
+    os.symlink(outside, root / "linked")
+    before = _pages(root)
+
+    refused = _run(root, "--record", str(report))
+
+    assert refused.returncode == 2
+    assert "untracked symlink(s) that the record rule refuses" in refused.stdout
+    assert "refuses: build/pkg/linked;" in refused.stdout
+    assert "Traceback" not in refused.stdout + refused.stderr
     assert _pages(root) == before
 
 
