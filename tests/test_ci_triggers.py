@@ -16,7 +16,7 @@ be exactly the three events, and ``pull_request`` must stay unfiltered. A bare
 ``push:``, a scalar or mapping branch filter, an added ``release:`` or
 ``schedule:`` trigger and a filter under ``pull_request`` each turn a named
 node red, so a later edit cannot quietly re-enable the duplicate run or add an
-event nobody reviewed.
+event the workflow never had.
 """
 
 from __future__ import annotations
