@@ -90,6 +90,16 @@ all is not a bite. Exit code 5, and an exit 4 that pytest reports as finding no
 collectors, mean nothing ran; a genuine pytest usage error and a per-entry
 timeout are refused as registry or tree faults instead of being counted.
 
+``id`` and ``node`` must each be encodable as UTF-8, because both are printed
+and the node is passed to a child process as an argument. A lone surrogate is
+valid JSON and a valid Python string, so it survives the decode and the anchor
+check; it fails only when stdout encodes it or the child is started, which used
+to print a traceback and exit 1. An entry whose ``id`` or ``node`` is not
+encodable is therefore refused by name at the read, with ``ENTRY NOT UTF-8``,
+the field and the entry index or id, and exit 2. The anchor and replacement are
+checked again where they are encoded, so a field that is missed at the read
+sinks into the same named refusal instead of a traceback.
+
 An exception the runner did not plan for is a fault, never a result. A node
 argument or source path that raises while it is validated or run, for example
 one carrying a NUL byte, is caught per entry, printed as a named ``FAULT`` for
@@ -104,10 +114,10 @@ virtualenv, so a node that needs either does not belong in a registry.
 Exit codes: 0 when every node fails under its mutation; 1 when at least one node
 still passes, which is a false pin named by id and node; 2 for a malformed
 entry, an anchor that is missing or duplicated, an empty, unreadable or
-non-UTF-8 registry, an anchor that cannot be encoded as UTF-8, a tree that is
-not a directory, a node that collects nothing, a timeout, an unexpected
-exception, or a copy, mutation, restore or cleanup failure. Each refusal prints
-a named message and names the file it refused.
+non-UTF-8 registry, an id, node, anchor or replacement that cannot be encoded as
+UTF-8, a tree that is not a directory, a node that collects nothing, a timeout,
+an unexpected exception, or a copy, mutation, restore or cleanup failure. Each
+refusal prints a named message and names the file it refused.
 """
 
 from __future__ import annotations
@@ -212,6 +222,15 @@ def _refuse(message: str) -> int:
     return 2
 
 
+def _encodable(value: str) -> bool:
+    """Say whether stdout and a child process can take this text as UTF-8."""
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
 def _load_registry(path_text: str) -> tuple[Optional[list[Any]], Optional[str]]:
     """Read the registry, refusing an unreadable, malformed or empty file."""
     path = Path(path_text)
@@ -241,7 +260,7 @@ def _validate_entries(entries: list[Any], tree: Path) -> list[str]:
         label = f"entry {index}"
         if isinstance(entry, dict):
             entry_id = entry.get("id")
-            if isinstance(entry_id, str) and entry_id.strip():
+            if isinstance(entry_id, str) and entry_id.strip() and _encodable(entry_id):
                 label = f"entry {index} ({entry_id})"
         try:
             problems.extend(_validate_entry(index, entry, root, seen))
@@ -266,7 +285,7 @@ def _validate_entry(
         problems.append(f"MALFORMED ENTRY {label}: expected a JSON object")
         return problems
     entry_id = entry.get("id")
-    if isinstance(entry_id, str) and entry_id.strip():
+    if isinstance(entry_id, str) and entry_id.strip() and _encodable(entry_id):
         label = f"entry {index} ({entry_id})"
         seen[entry_id] = seen.get(entry_id, 0) + 1
 
@@ -296,6 +315,13 @@ def _validate_entry(
         if node.startswith("-") or "\n" in node or "\r" in node:
             problems.append(
                 f"MALFORMED ENTRY {label}: node must be one pytest node id"
+            )
+    for key in ("id", "node"):
+        value = entry.get(key)
+        if isinstance(value, str) and value.strip() and not _encodable(value):
+            problems.append(
+                f"ENTRY NOT UTF-8 {key} {label}: the {key} cannot be encoded as "
+                "UTF-8, so it cannot be printed or passed to the node's process"
             )
 
     source = entry.get("source")
@@ -443,8 +469,18 @@ def _run_entry(
     node = entry["node"]
     source = entry["source"]
     path = copy_root / source
-    anchor = entry["anchor"].encode("utf-8")
-    replacement = entry["replacement"].encode("utf-8")
+    encoded: dict[str, bytes] = {}
+    for field in ("anchor", "replacement"):
+        try:
+            encoded[field] = entry[field].encode("utf-8")
+        except UnicodeEncodeError:
+            faults.append(
+                f"ENTRY NOT UTF-8 {field} {entry_id}: the {field} in {source} "
+                "cannot be encoded as UTF-8, so it cannot be written"
+            )
+            return
+    anchor = encoded["anchor"]
+    replacement = encoded["replacement"]
     mutated = original.replace(anchor, replacement, 1)
     if not _write_nofollow(
         path, mutated, "MUTATION WRITE FAILED", entry_id, faults, source
