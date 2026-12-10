@@ -112,6 +112,19 @@ def directory_native_gate() -> tuple:
     return True, "ok"
 
 
+def native_gate_tree(request):
+    """The tree whose ancestor chain gates a native test's real scan.
+
+    A native test that requests ``scan_root`` builds and scans its tree there,
+    so the gate follows the scan root. A fixture-less native test keeps its
+    tree on ``tmp_path``; selecting ``scan_root`` for it would create a
+    directory it never uses and could skip a supported scan just because the
+    scan root's filesystem is unsupported."""
+    if "scan_root" in request.fixturenames:
+        return request.getfixturevalue("scan_root")
+    return request.getfixturevalue("tmp_path")
+
+
 def directory_native_root_gate_reason(path) -> str:
     """The ancestor-aware root-filesystem gate under the test candidate policy."""
     if not sys.platform.startswith("linux"):
@@ -164,7 +177,7 @@ def _directory_native_pipeline_seam(request):
     if not sys.platform.startswith("linux"):
         yield
         return
-    reason = directory_native_root_gate_reason(request.getfixturevalue("scan_root"))
+    reason = directory_native_root_gate_reason(native_gate_tree(request))
     if reason:
         pytest.skip(reason)
     import runevidence.directory_scanner as ds

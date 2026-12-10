@@ -243,6 +243,22 @@ def test_native_no_records_and_explicit_empty_batch_are_distinct(tmp_path, monke
 
 
 @native
+def test_native_fixtureless_gate_follows_its_own_tree(request):
+    """A native node without ``scan_root`` is gated on ``tmp_path``.
+
+    The autouse seam records every fixture it pulls in
+    ``request.fixturenames``. This node requests neither tree, so those names
+    show exactly which tree the gate selected. Selecting ``scan_root`` would
+    create a directory this node never scans, and an unsupported scan-root
+    filesystem would then skip a node whose own tree is supported. This host
+    cannot show that skip in-suite because its scan root and basetemp are both
+    ext4, so the selection is pinned here instead.
+    """
+    assert "tmp_path" in request.fixturenames
+    assert "scan_root" not in request.fixturenames
+
+
+@native
 @pytest.mark.parametrize('vector', VECTORS, ids=[v['name'] for v in VECTORS])
 def test_native_vector_outputs_audit_and_batch_inherit_checked_previews(scan_root, monkeypatch, vector):
     loaded = fixture(scan_root, recorded=('recorded',), added=('new',), vector=vector)
