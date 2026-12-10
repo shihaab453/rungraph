@@ -13,7 +13,9 @@ every collection config file including ``pytest.toml`` and an untracked
 the allowed caches and coverage output including a vendored repository and a
 link inside ``.venv``, a root pytest.ini, an ignored root config file and an
 ignored root config link under a skipped directory, the allowed link and
-ignored build file below and outside that root, a change outside the ``--root``
+ignored build file below and outside that root, an ignored config file and an
+ignored conftest above the root and an ignored non-config file above it
+allowed, a change outside the ``--root``
 directory, the two allowed paths and a green record on a clean tree. The tree
 rule runs in the CLI entry point, so every node drives the tool as a child
 process and checks that no page byte changed on a refusal.
@@ -882,6 +884,87 @@ def test_a_link_inside_a_skipped_directory_below_the_root_is_allowed(tmp_path):
     assert "refuses: build/pkg/linked;" in refused.stdout
     assert "Traceback" not in refused.stdout + refused.stderr
     assert _pages(root) == before
+
+
+def test_an_ignored_pytest_ini_above_the_root_is_refused(tmp_path):
+    """--root build/pkg still loads the ignored config one level above it."""
+    checkout = tmp_path / "checkout"
+    root = checkout / "build" / "pkg"
+    root.mkdir(parents=True)
+    _write_fixture_tree(root)
+    # The root must carry no config of its own, or discovery would stop there.
+    (root / "pyproject.toml").unlink()
+    (checkout / ".gitignore").write_text(".pytest.ini\n", encoding="utf-8")
+    _git(checkout, "init", "-q")
+    _commit(checkout)
+    (checkout / "build" / ".pytest.ini").write_text("[pytest]\n", encoding="utf-8")
+    report = _report(tmp_path, GREEN_REPORT)
+    before = _pages(root)
+
+    # The hole the refusal closes: the root has no config of its own, so
+    # discovery climbs to ``build`` and loads the ignored name there.
+    loaded = subprocess.run(
+        [sys.executable, "-m", "pytest", "--collect-only", "-o", "addopts="],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        timeout=300,
+        check=False,
+        env=_env(),
+    )
+    assert loaded.returncode == 0, loaded.stdout + loaded.stderr
+    assert "configfile: .pytest.ini" in loaded.stdout, loaded.stdout
+
+    result = _run(root, "--record", str(report))
+
+    assert result.returncode == 2
+    assert "ignored file(s) that would change what the suite collects" in result.stdout
+    assert "build/.pytest.ini" in result.stdout
+    assert "Traceback" not in result.stdout + result.stderr
+    assert _pages(root) == before
+
+
+def test_an_ignored_conftest_above_the_root_is_refused(tmp_path):
+    """A conftest on the root's ancestor chain is judged without the skip list."""
+    checkout = tmp_path / "checkout"
+    root = checkout / "build" / "pkg"
+    root.mkdir(parents=True)
+    _write_fixture_tree(root)
+    (checkout / ".gitignore").write_text("build/conftest.py\n", encoding="utf-8")
+    _git(checkout, "init", "-q")
+    _commit(checkout)
+    (checkout / "build" / "conftest.py").write_text(
+        "collect_ignore = ['nothing']\n", encoding="utf-8"
+    )
+    report = _report(tmp_path, GREEN_REPORT)
+    before = _pages(root)
+
+    result = _run(root, "--record", str(report))
+
+    assert result.returncode == 2
+    assert "ignored file(s) that would change what the suite collects" in result.stdout
+    assert "build/conftest.py" in result.stdout
+    assert "Traceback" not in result.stdout + result.stderr
+    assert _pages(root) == before
+
+
+def test_an_ignored_non_config_file_above_the_root_is_allowed(tmp_path):
+    """Only config names and conftest.py lose the skip on the ancestor chain."""
+    checkout = tmp_path / "checkout"
+    root = checkout / "build" / "pkg"
+    root.mkdir(parents=True)
+    _write_fixture_tree(root)
+    (checkout / ".gitignore").write_text("build/notes.txt\n", encoding="utf-8")
+    _git(checkout, "init", "-q")
+    _commit(checkout)
+    (checkout / "build" / "notes.txt").write_text("notes\n", encoding="utf-8")
+    report = _report(tmp_path, GREEN_REPORT)
+
+    allowed = _run(root, "--record", str(report))
+
+    assert allowed.returncode == 0, allowed.stdout + allowed.stderr
+    page = (root / "docs" / "qualification.md").read_text(encoding="utf-8")
+    assert "1 passed, 0 skipped" in page
 
 
 def test_an_untracked_config_or_conftest_at_any_level_is_refused(tmp_path):
