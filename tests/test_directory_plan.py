@@ -52,8 +52,8 @@ def checked_plan(root, loaded, monkeypatch, operation='add', **kwargs):
 @native
 @pytest.mark.parametrize('vector', VECTORS, ids=[v['name'] for v in VECTORS])
 @pytest.mark.parametrize('operation', ['add', 'rehash'])
-def test_native_vectors_determinism_two_scans_and_no_writes(tmp_path, monkeypatch, vector, operation):
-    loaded = experiment(tmp_path, vector=vector) if operation == 'add' else recorded(tmp_path, vector=vector)
+def test_native_vectors_determinism_two_scans_and_no_writes(scan_root, monkeypatch, vector, operation):
+    loaded = experiment(scan_root, vector=vector) if operation == 'add' else recorded(scan_root, vector=vector)
     loaded.path.with_name(loaded.path.name + '.cooperative-writer.lock').write_bytes(b'disposable lock')
     scans, checks = [], []
     scan, apply = directory_scanner.scan_directory, directory_preview.apply_directory_proposal
@@ -66,10 +66,10 @@ def test_native_vectors_determinism_two_scans_and_no_writes(tmp_path, monkeypatc
     monkeypatch.setattr(directory_scanner, 'scan_directory', observed_scan)
     monkeypatch.setattr(directory_preview, 'apply_directory_proposal', observed_apply)
     kwargs = {'run_id': 'run', 'kind': 'dataset'} if operation == 'add' else {}
-    result = checked_plan(tmp_path, loaded, monkeypatch, operation, **kwargs)
-    assert scans == [tmp_path / 'data'] * 2 and checks == [{'dry_run': True}]
-    assert result == checked_plan(tmp_path, loaded, monkeypatch, operation, **kwargs)
-    assert scans == [tmp_path / 'data'] * 4 and checks == [{'dry_run': True}] * 2
+    result = checked_plan(scan_root, loaded, monkeypatch, operation, **kwargs)
+    assert scans == [scan_root / 'data'] * 2 and checks == [{'dry_run': True}]
+    assert result == checked_plan(scan_root, loaded, monkeypatch, operation, **kwargs)
+    assert scans == [scan_root / 'data'] * 4 and checks == [{'dry_run': True}] * 2
     assert (result.new_sha256, result.new_size, result.members) == (
         vector['sha256'], vector['size_bytes'], len(vector['layout']))
     assert result.status == ('would-change' if operation == 'add' else 'unchanged')
@@ -147,8 +147,8 @@ def test_existing_authoring_exclusions_precede_scan(tmp_path, monkeypatch, case,
 @native
 @pytest.mark.parametrize('operation', ['add', 'rehash'])
 @pytest.mark.parametrize('change', ['manifest-before', 'manifest-between', 'tree-between'])
-def test_native_stale_source_and_between_scan_changes_fail_closed(tmp_path, monkeypatch, operation, change):
-    loaded = experiment(tmp_path) if operation == 'add' else recorded(tmp_path)
+def test_native_stale_source_and_between_scan_changes_fail_closed(scan_root, monkeypatch, operation, change):
+    loaded = experiment(scan_root) if operation == 'add' else recorded(scan_root)
     if change == 'manifest-before': loaded.path.write_bytes(loaded.source_bytes + b' ')
     scans = []
     real_scan = directory_scanner.scan_directory
@@ -159,7 +159,7 @@ def test_native_stale_source_and_between_scan_changes_fail_closed(tmp_path, monk
     real_preview = directory_plan.preview_directory_proposal
     def boundary(loaded, proposal):
         if change == 'manifest-between': loaded.path.write_bytes(loaded.source_bytes + b' ')
-        if change == 'tree-between': (tmp_path / 'data/a').write_bytes(b'changed at boundary')
+        if change == 'tree-between': (scan_root / 'data/a').write_bytes(b'changed at boundary')
         return real_preview(loaded, proposal)
     monkeypatch.setattr(directory_plan, 'preview_directory_proposal', boundary)
     # The boundary write is deliberate fixture mutation; actual scans/checker stay real.
@@ -169,16 +169,16 @@ def test_native_stale_source_and_between_scan_changes_fail_closed(tmp_path, monk
 
 
 @native
-def test_native_changed_rehash_bounded_honest_impact_and_later_mutation(tmp_path, monkeypatch):
+def test_native_changed_rehash_bounded_honest_impact_and_later_mutation(scan_root, monkeypatch):
     raw = raw_manifest()
     raw['project']['metadata'] = {'secret': 'SECRET METADATA'}
     for i in range(20):
         raw['artifacts'].append({'id': f'child{i:02}', 'path': f'data/child{i:02}', 'sha256': 'a'*64, 'size_bytes': 999})
         raw['results'].append({'id': f'result{i:02}', 'run_id': 'run', 'name': 'private', 'value': 'SECRET VALUE', 'artifact_id': 'data'})
         raw['evidence'].append({'id': f'claim{i:02}', 'claim': 'SECRET CLAIM', 'supports': [f'result{i:02}']})
-    loaded = recorded(tmp_path, raw)
-    (tmp_path / 'data/a').write_bytes(b'new content')
-    result = checked_plan(tmp_path, loaded, monkeypatch, 'rehash', path=None, run_id=None, kind=None)
+    loaded = recorded(scan_root, raw)
+    (scan_root / 'data/a').write_bytes(b'new content')
+    result = checked_plan(scan_root, loaded, monkeypatch, 'rehash', path=None, run_id=None, kind=None)
     assert result.status == 'would-change' and result.old_sha256 != result.new_sha256
     for impact in (result.linked_results, result.claims, result.overlapping_files):
         assert impact.total == 20 and len(impact.ids) == 16 and impact.omitted == 4
@@ -186,8 +186,8 @@ def test_native_changed_rehash_bounded_honest_impact_and_later_mutation(tmp_path
     assert len(json.dumps(dataclasses.asdict(result))) < 12000
     for key in ('artifacts', 'results', 'evidence'):
         assert load_raw(loaded)[key][:20] == raw[key]
-    (tmp_path / 'data/a').write_bytes(b'later mutation')
-    later = checked_plan(tmp_path, loaded, monkeypatch, 'rehash')
+    (scan_root / 'data/a').write_bytes(b'later mutation')
+    later = checked_plan(scan_root, loaded, monkeypatch, 'rehash')
     assert later.new_sha256 != result.new_sha256
     assert 'Later operations must independently revalidate the manifest and directory.' in result.caveats
     assert 'Child file artifacts keep their own checks and were not rehashed.' in result.caveats
@@ -195,25 +195,25 @@ def test_native_changed_rehash_bounded_honest_impact_and_later_mutation(tmp_path
 
 @native
 @pytest.mark.parametrize('location', ['root', 'member'])
-def test_native_junction_refusal(tmp_path, monkeypatch, location):
-    loaded = experiment(tmp_path)
-    (tmp_path / 'outside').mkdir()
-    (tmp_path / 'outside/untouched').write_bytes(b'outside')
-    link = tmp_path / 'data' if location == 'root' else tmp_path / 'data/linked'
-    if location == 'root': (tmp_path / 'data').rename(tmp_path / 'original-data')
-    if not make_dir_link(link, tmp_path / 'outside'): pytest.skip('platform refused disposable directory link')
+def test_native_junction_refusal(scan_root, monkeypatch, location):
+    loaded = experiment(scan_root)
+    (scan_root / 'outside').mkdir()
+    (scan_root / 'outside/untouched').write_bytes(b'outside')
+    link = scan_root / 'data' if location == 'root' else scan_root / 'data/linked'
+    if location == 'root': (scan_root / 'data').rename(scan_root / 'original-data')
+    if not make_dir_link(link, scan_root / 'outside'): pytest.skip('platform refused disposable directory link')
     try:
-        before = snapshot(tmp_path)
+        before = snapshot(scan_root)
         with no_writes(monkeypatch), pytest.raises(DirectoryAuthoringError) as info: plan(loaded)
         assert (info.value.reason, info.value.scan_reason) == ('scan-failed', 'unsafe')
-        assert snapshot(tmp_path) == before
+        assert snapshot(scan_root) == before
     finally: remove_dir_link(link)
 
 
 @native
 @pytest.mark.parametrize('phase', ['proposal', 'preview'])
-def test_injected_backend_refusal_preserves_nested_reason(tmp_path, monkeypatch, phase):
-    loaded = experiment(tmp_path)
+def test_injected_backend_refusal_preserves_nested_reason(scan_root, monkeypatch, phase):
+    loaded = experiment(scan_root)
     def unsupported(): raise DirectoryScanError('unsupported-platform', 'injected refusal')
     if phase == 'proposal': monkeypatch.setattr(directory_scanner, '_native_backend', unsupported)
     else:
@@ -230,8 +230,8 @@ def test_injected_backend_refusal_preserves_nested_reason(tmp_path, monkeypatch,
 
 
 @native
-def test_injected_forged_intent_refused_by_real_checked_preview(tmp_path, monkeypatch):
-    loaded = experiment(tmp_path)
+def test_injected_forged_intent_refused_by_real_checked_preview(scan_root, monkeypatch):
+    loaded = experiment(scan_root)
     real = directory_plan.propose_add_directory
     def forged(*a, **kw): return dataclasses.replace(real(*a, **kw), add_kind='forged')
     monkeypatch.setattr(directory_plan, 'propose_add_directory', forged)

@@ -166,31 +166,31 @@ def build(root: Path, layout) -> None:
 
 @native
 @pytest.mark.parametrize("vector", VECTORS, ids=[v["name"] for v in VECTORS])
-def test_native_canonical_vectors_match_end_to_end(tmp_path, vector):
-    build(tmp_path / "data", vector["layout"])
+def test_native_canonical_vectors_match_end_to_end(scan_root, vector):
+    build(scan_root / "data", vector["layout"])
     art = directory(sha256=vector["sha256"], size_bytes=vector["size_bytes"])
-    report = run_checks(loaded(tmp_path, [art]), enable_directory_artifacts=True)
+    report = run_checks(loaded(scan_root, [art]), enable_directory_artifacts=True)
     assert report.findings == []
     changed = directory(sha256=vector["sha256"][::-1], size_bytes=vector["size_bytes"] + 1)
-    report = run_checks(loaded(tmp_path, [changed]), enable_directory_artifacts=True)
+    report = run_checks(loaded(scan_root, [changed]), enable_directory_artifacts=True)
     assert [f.code for f in report.findings] == [Code.directory_hash_mismatch, Code.directory_size_mismatch]
 
 
 @native
-def test_native_missing_and_not_a_directory(tmp_path):
-    report = run_checks(loaded(tmp_path), enable_directory_artifacts=True)
+def test_native_missing_and_not_a_directory(scan_root):
+    report = run_checks(loaded(scan_root), enable_directory_artifacts=True)
     assert [f.code for f in report.findings] == [Code.missing_directory]
-    (tmp_path / "data").write_bytes(b"not a folder")
-    report = run_checks(loaded(tmp_path), enable_directory_artifacts=True)
+    (scan_root / "data").write_bytes(b"not a folder")
+    report = run_checks(loaded(scan_root), enable_directory_artifacts=True)
     assert [f.code for f in report.findings] == [Code.not_a_directory]
 
 
 @native
-def test_native_untracked_coverage(tmp_path):
-    build(tmp_path / "data", VECTORS[2]["layout"])
-    (tmp_path / "stray.txt").write_bytes(b"s")
+def test_native_untracked_coverage(scan_root):
+    build(scan_root / "data", VECTORS[2]["layout"])
+    (scan_root / "stray.txt").write_bytes(b"s")
     art = directory(sha256=VECTORS[2]["sha256"], size_bytes=VECTORS[2]["size_bytes"])
-    report = run_checks(loaded(tmp_path, [art]), include_untracked=True, enable_directory_artifacts=True)
+    report = run_checks(loaded(scan_root, [art]), include_untracked=True, enable_directory_artifacts=True)
     assert [(f.code, f.path) for f in report.findings] == [(Code.untracked_file, "stray.txt")]
 
 

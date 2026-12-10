@@ -286,17 +286,17 @@ def test_in_memory_complete_utf8_capacity_exact_boundary_and_large_integer(monke
 
 @native
 @pytest.mark.parametrize('vector', VECTORS, ids=[v['name'] for v in VECTORS])
-def test_native_quiet_tree_vectors_add_rehash_audit_then_strict_pure_display(tmp_path, monkeypatch, vector):
-    loaded = fixture(tmp_path, recorded=('recorded',), added=('added',), vector=vector)
+def test_native_quiet_tree_vectors_add_rehash_audit_then_strict_pure_display(scan_root, monkeypatch, vector):
+    loaded = fixture(scan_root, recorded=('recorded',), added=('added',), vector=vector)
     # Native checked report construction is fixture setup, outside pure_call.
     reviewed = batch.review_directory_changes(loaded, (batch.DirectoryChangeRequest('add', 'added', 'added'),
                                                       batch.DirectoryChangeRequest('rehash', 'recorded')))
     audited = audit.audit_recorded_directories(loaded)
-    before = snapshot(tmp_path)
+    before = snapshot(scan_root)
     with pure_call(monkeypatch):
         batch_text, audit_text = render(reviewed), render(audited)
         assert batch_text == render(reviewed) and audit_text == render(audited)
-    assert snapshot(tmp_path) == before
+    assert snapshot(scan_root) == before
     for report, text in ((reviewed, batch_text), (audited, audit_text)):
         assert vector['sha256'] in text
         assert 'new='+str(vector['size_bytes'])+' members='+str(len(vector['layout'])) in text
@@ -305,26 +305,26 @@ def test_native_quiet_tree_vectors_add_rehash_audit_then_strict_pure_display(tmp
 
 
 @native
-def test_native_changed_unchanged_refused_and_linked_impact_without_values(tmp_path, monkeypatch):
+def test_native_changed_unchanged_refused_and_linked_impact_without_values(scan_root, monkeypatch):
     from test_directory_preview import raw_manifest
     raw = raw_manifest()
     raw['artifacts'] = [dict(id='child-file-id', path='same/a', sha256='0'*64)]
     raw['results'] = [dict(id='linked-result-id', run_id='run', name='metric',
                            artifact_id='same', value=12345.6789)]
     raw['evidence'] = [dict(id='claim-id', claim='SECRET CLAIM TEXT', supports=['linked-result-id'])]
-    loaded = fixture(tmp_path, recorded=('same', 'changed', 'lost'), added=('added',), raw=raw)
-    (tmp_path/'changed/a').write_bytes(b'new disposable content')
+    loaded = fixture(scan_root, recorded=('same', 'changed', 'lost'), added=('added',), raw=raw)
+    (scan_root/'changed/a').write_bytes(b'new disposable content')
     # Missing fixture member/root produces an ordinary read-only audit refusal.
-    (tmp_path/'lost/a').unlink()
-    (tmp_path/'lost').rmdir()
+    (scan_root/'lost/a').unlink()
+    (scan_root/'lost').rmdir()
     reviewed = batch.review_directory_changes(loaded, tuple(batch.DirectoryChangeRequest('rehash', n)
                                                             for n in ('same', 'changed')) +
                                              (batch.DirectoryChangeRequest('add', 'added', 'added'),))
     audited = audit.audit_recorded_directories(loaded)
-    before = snapshot(tmp_path)
+    before = snapshot(scan_root)
     with pure_call(monkeypatch):
         batch_text, audit_text = render(reviewed), render(audited)
-    assert snapshot(tmp_path) == before
+    assert snapshot(scan_root) == before
     assert 'total=3 adds=1 rehashes=2 would_change=2 unchanged=1' in batch_text
     assert 'total=3 unchanged=1 would_change=1 refused=1' in audit_text
     assert 'scan_reason="missing"' in audit_text
@@ -340,20 +340,20 @@ def test_native_changed_unchanged_refused_and_linked_impact_without_values(tmp_p
 
 @native
 @pytest.mark.parametrize('missing', [('sha256',), ('size_bytes',), ('sha256', 'size_bytes')])
-def test_native_missing_old_measurements_display_absent_values(tmp_path, monkeypatch, missing):
+def test_native_missing_old_measurements_display_absent_values(scan_root, monkeypatch, missing):
     from runevidence.manifest import load_raw
     from test_directory_preview import write_manifest
-    loaded = fixture(tmp_path, recorded=('data',))
+    loaded = fixture(scan_root, recorded=('data',))
     raw = load_raw(loaded)
     for field in missing:
         raw['artifacts'][0].pop(field)
-    loaded = write_manifest(tmp_path, raw)
+    loaded = write_manifest(scan_root, raw)
     reviewed = batch.review_directory_changes(loaded, (batch.DirectoryChangeRequest('rehash', 'data'),))
     audited = audit.audit_recorded_directories(loaded)
-    before = snapshot(tmp_path)
+    before = snapshot(scan_root)
     with pure_call(monkeypatch):
         texts = (render(reviewed), render(audited))
-    assert snapshot(tmp_path) == before
+    assert snapshot(scan_root) == before
     for text in texts:
         assert 'status="would-change"' in text
         if 'sha256' in missing:
