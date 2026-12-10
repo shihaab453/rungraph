@@ -25,6 +25,59 @@ separate "last recorded full-suite run" line. That line is filled from a real
 pytest JUnit XML report (``--record``) and the check enforces
 ``passed + skipped == selected`` so a stale record cannot hide.
 
+A report is refused unless it is green, uses pytest's flat report shape and
+adds up. A record is refused from a checkout whose tracked files are changed
+outside the generated count pages, or whose untracked or ignored files would
+change what the suite collects. The rule is exact: a path refuses the record,
+whether it is untracked or ignored, when it is one of these five. First, every
+config file pytest discovers by name at any level, which is pytest 9.2's own
+loader table: ``pytest.toml``, ``.pytest.toml``, ``pytest.ini``,
+``.pytest.ini``, ``pyproject.toml``, ``tox.ini`` and ``setup.cfg``. A
+``pytest.toml`` or an untracked ``pyproject.toml`` sets ``testpaths`` and
+changes what the suite walks, so it is in the set. Second, every
+``conftest.py``. Third, every collectable test file (``test_*.py`` or
+``*_test.py``) anywhere. Fourth, anything under a ``tests/`` directory. Fifth,
+a symlink entry: git lists a symlink to a directory as one ordinary file entry
+and lists nothing inside the target, while pytest follows the link and collects
+the tests there under a name git never reported, so an untracked or ignored
+symlink refuses by its own entry. A link whose own name pytest loads, such as
+a ``.pytest.ini`` link at the root, refuses for that reason too, because a
+leading-dot name is otherwise a directory discovery never enters. The target is
+never read to decide this; the entry is refused whether or not it resolves. The report path is the exception,
+because it is excluded before the entry is judged, so a report symlink still
+records. Ignored paths are read with
+``git ls-files --others --ignored --exclude-standard``, which recurses into an
+ignored directory; ``git status --ignored=matching`` reports such a directory
+but not the files inside it, so a test hidden behind an ignored directory would
+be missed. A path that git reports as a directory entry, which ends in a slash,
+is refused whatever else it is: that is how git names a nested repository, and
+the files inside it are not listed at all, so a committed test there would
+otherwise be collected unnoticed. A tracked submodule is not this shape,
+because a submodule is a gitlink with a named entry, and neither is a directory
+entry whose every component discovery never enters, such as a vendored checkout
+inside ``.venv``. What discovery never reads is allowed instead of refused: a
+directory pytest's default ``norecursedirs`` skips (``*.egg``, ``.*``,
+``_darcs``, ``build``, ``CVS``, ``dist``, ``node_modules``, ``venv`` and
+``{arch}``) and ``__pycache__``, which holds only byte caches. The same skip
+allows a symlink inside such a directory, which is why an installed package's
+links under ``.venv`` do not refuse a record. Coverage output needs no rule of
+its own, because none of its names is collectable:
+``.coverage``, ``.coverage.*``, ``coverage.xml``, ``coverage.json`` and
+``coverage.lcov`` are not test modules, and ``htmlcov`` holds only report pages.
+The rule is conservative: an unrelated untracked file under ``tests/``, such as
+a fixture data file that pytest would not collect, is still refused, because
+such a file can change what a fixture reads or what the run depends on. The
+report path is excluded from the untracked check. A root that is not a Git
+checkout, or a host without ``git``, cannot run this guard; that is reported as
+a named note on standard error instead of failing in silence. The guard is
+whole-repo, not per ``--root``: it reads the status of the checkout that
+contains the root, so a record from a subdirectory is judged by every other
+change in that checkout. Because the guard sees an uncommitted tree, the order
+is commit, run, record, amend: commit the guards and tests, run the suite on
+that clean tree, record the report, then amend the record into the same commit.
+The amend changes the commit and the page bytes, and the recorded counts still
+describe the code that ran.
+
 A refresh stages every page beside its target and replaces the targets only
 after every write and fsync succeeds. A ``SIGKILL`` cannot be caught, so two
 residuals remain. A kill between page replacements leaves a mixed page set;
@@ -77,6 +130,22 @@ DOC = Path("docs") / "qualification.md"
 SCALE_DOC = Path("docs") / "scale-measurement.md"
 FULL_SET_RFC = Path("docs") / "full-set-decomposition-rfc.md"
 COUNT_PAGES = (DOC, SCALE_DOC, FULL_SET_RFC)
+
+# Every config file pytest 9.2 discovers by name, in its precedence order, from
+# ``_pytest.config.findpaths.CONFIG_LOADERS_BY_NAME``. Any of them can set
+# ``testpaths``, ``norecursedirs`` or an addopts clause, so any of them can
+# change what the suite collects.
+CONFIG_FILES = frozenset(
+    {
+        "pytest.toml",
+        ".pytest.toml",
+        "pytest.ini",
+        ".pytest.ini",
+        "pyproject.toml",
+        "tox.ini",
+        "setup.cfg",
+    }
+)
 
 BEGIN = "<!-- counts:begin -->"
 END = "<!-- counts:end -->"
@@ -356,35 +425,487 @@ def collect_counts(root: Path) -> Counts:
     )
 
 
+def _plural(count: int, singular: str) -> str:
+    """The noun for a count: singular when it is one, plural otherwise."""
+    return singular if count == 1 else f"{singular}s"
+
+
+def _suite_count(suite: ElementTree.Element, attribute: str, path: Path) -> int:
+    """Read one testsuite count, refusing a non-integer or negative value."""
+    raw = suite.get(attribute, "0")
+    try:
+        value = int(raw)
+    except ValueError:
+        raise CountError(
+            f"the JUnit report {path} has a non-integer {attribute} {raw!r} on a "
+            f"testsuite; tests, failures, errors, skipped and the derived "
+            f"subtests total must each be a non-negative integer"
+        ) from None
+    if value < 0:
+        raise CountError(
+            f"the JUnit report {path} has a negative {attribute} {value} on a "
+            f"testsuite; tests, failures, errors, skipped and the derived "
+            f"subtests total must each be a non-negative integer"
+        )
+    return value
+
+
 def record_from_junit(path: Path) -> Record:
-    """Read passed, skipped and subtests from a pytest JUnit XML report.
+    """Read passed, skipped and subtests from a green pytest JUnit XML report.
 
     pytest writes one ``testcase`` element per test; ``pytest-subtests`` counts
     each subtest in the suite's ``tests`` attribute but writes no element, so
-    ``tests - testcases`` is the subtest total.
+    ``tests - testcases`` is the subtest total. Only the flat report pytest
+    writes is read: any testsuite inside another testsuite, however deeply it
+    sits, is refused rather than summed twice, and a report carrying any failure
+    or error is refused before its counts are used. Every declared count is
+    checked as a non-negative integer before the arithmetic, so a malformed
+    report cannot write a page or raise a traceback.
     """
     try:
         root = ElementTree.parse(path).getroot()
     except (OSError, ElementTree.ParseError) as error:
         raise CountError(f"cannot read JUnit report {path}: {error}") from error
-    suites = [root] if root.tag == "testsuite" else list(root)
-    tests = failures = errors = skipped = cases = 0
+    suites = list(root.iter("testsuite"))
     for suite in suites:
-        if suite.tag != "testsuite":
-            continue
-        tests += int(suite.get("tests", "0"))
-        failures += int(suite.get("failures", "0"))
-        errors += int(suite.get("errors", "0"))
-        skipped += int(suite.get("skipped", "0"))
-        cases += len(suite.findall("testcase"))
-    subtests = tests - cases
-    passed = cases - skipped - failures - errors
-    if subtests < 0 or passed < 0:
+        if suite.find(".//testsuite") is not None:
+            raise CountError(
+                f"the JUnit report {path} nests a testsuite inside a testsuite; "
+                f"this tool reads pytest's flat report shape only"
+            )
+    tests = failures = errors = skipped = 0
+    for suite in suites:
+        tests += _suite_count(suite, "tests", path)
+        failures += _suite_count(suite, "failures", path)
+        errors += _suite_count(suite, "errors", path)
+        skipped += _suite_count(suite, "skipped", path)
+    failure_elements = error_elements = cases = 0
+    for suite in suites:
+        for case in suite.findall("testcase"):
+            cases += 1
+            if case.find("failure") is not None:
+                failure_elements += 1
+            if case.find("error") is not None:
+                error_elements += 1
+    if failures or errors or failure_elements or error_elements:
         raise CountError(
-            f"JUnit report {path} is inconsistent: {tests} tests, {cases} cases, "
-            f"{skipped} skipped, {failures + errors} failed"
+            f"the JUnit report {path} is not green: {failures} failure(s) and "
+            f"{errors} error(s) declared, {failure_elements} failure and "
+            f"{error_elements} error element(s) present; a recorded line must "
+            f"come from a green run"
+        )
+    if cases == 0:
+        raise CountError(f"the JUnit report {path} has no test cases")
+    subtests = tests - cases
+    passed = cases - skipped
+    problems: list[str] = []
+    if subtests < 0:
+        problems.append(
+            f"it declares {tests} {_plural(tests, 'test')} but carries "
+            f"{cases} {_plural(cases, 'testcase element')}, so the subtest "
+            f"total would be {subtests} and subtests fall outside its testcases"
+        )
+    if passed < 0:
+        problems.append(
+            f"it declares {skipped} skipped but carries only {cases} "
+            f"{_plural(cases, 'testcase element')}, so the passed total would "
+            f"be {passed}"
+        )
+    if problems:
+        raise CountError(
+            f"the JUnit report {path} does not add up: "
+            + "; ".join(problems)
+            + "; a report with a negative passed or subtest total cannot be recorded"
         )
     return Record(passed=passed, skipped=skipped, subtests=subtests)
+
+
+def _skipped_directory(part: str) -> bool:
+    """True for a directory pytest's default ``norecursedirs`` never enters.
+
+    ``__pycache__`` is added because it holds only byte caches, so no test
+    module can be collected from it.
+    """
+    return (
+        part.startswith(".")
+        or part
+        in {
+            "build",
+            "dist",
+            "node_modules",
+            "venv",
+            "CVS",
+            "_darcs",
+            "{arch}",
+            "__pycache__",
+        }
+        or part.endswith(".egg")
+    )
+
+
+def _discovery_enters(relative: str) -> bool:
+    """True when pytest discovery could enter the directory path of ``relative``.
+
+    Every component is read, so a path inside ``.venv``, ``build`` or any other
+    name on pytest's default ``norecursedirs`` is never entered, and nothing
+    beneath it is collected, whatever the entry itself is called.
+    """
+    return not any(
+        _skipped_directory(part) for part in relative.split("/") if part
+    )
+
+
+def _symlink_entry(top: Path, relative: str) -> bool:
+    """True when the entry itself is a symlink, read without following it.
+
+    ``Path.is_symlink`` is an ``lstat``, so the target is never touched, and a
+    path that vanished between the status read and this call reports False
+    rather than raising.
+    """
+    return (top / relative).is_symlink()
+
+
+def _link_refuses(relative: str) -> bool:
+    """True when a symlink entry must refuse the record.
+
+    A link refuses for either reason a name can matter: discovery could walk
+    through it into the target, or its own name is one pytest reads by name
+    (a ``CONFIG_FILES`` entry or any ``conftest.py``). The second arm is why a
+    link called ``.pytest.ini`` at the root refuses, because pytest loads that
+    name as configuration whatever the entry is, while ``_discovery_enters``
+    alone treats the leading dot as a directory it never enters. A link inside
+    a directory discovery never enters is allowed with that directory, so an
+    installed environment's links under ``.venv`` still record.
+    """
+    return _discovery_enters(relative) or _collectable(relative)
+
+
+def _collectable(relative: str) -> bool:
+    """True when pytest discovery or a fixture could read this path.
+
+    The rule is exact: every config file pytest discovers by name (see
+    ``CONFIG_FILES``) at any level, any ``conftest.py``, any collectable test
+    file (``test_*.py`` or ``*_test.py``) anywhere, and anything under a
+    ``tests/`` directory. A directory pytest's default ``norecursedirs`` skips
+    is allowed, and so is one path component inside it, so a ``pytest.ini``
+    installed in a ``.venv`` and a ``.pyc`` in ``tests/__pycache__`` are both
+    allowed. The skip is applied to the directory part only, and then to the
+    last name, so ``.pytest.ini`` at the root is still refused. The rule is
+    deliberately conservative: an unrelated file under ``tests/`` is refused
+    even when pytest would not collect it, because a fixture there can still
+    change the run.
+
+    A path ending in a slash is a directory entry, which is what git reports
+    for a nested repository instead of the files inside it. Its contents are
+    hidden, so it is always refused unless every component is one of the
+    directories discovery never enters. Such a repository is not a submodule:
+    a submodule is a tracked gitlink and is listed as a named entry, and this
+    rule never sees it.
+
+    This rule reads names only. A symlink entry is judged by the readers that
+    can ``lstat`` it, by this name rule and by whether discovery would enter
+    through it: a link whose own name is collectable here is refused even when
+    its target is elsewhere, because pytest reads the target through the link;
+    see ``_link_refuses``, ``_status_paths`` and ``_ignored_paths``.
+    """
+    parts = [part for part in relative.split("/") if part]
+    if not parts:
+        return False
+    if relative.endswith("/"):
+        return _discovery_enters(relative)
+    directories, name = parts[:-1], parts[-1]
+    if any(_skipped_directory(part) for part in directories):
+        return False
+    if name in CONFIG_FILES or name == "conftest.py":
+        return True
+    return (
+        (name.startswith("test_") and name.endswith(".py"))
+        or name.endswith("_test.py")
+        or "tests" in directories
+    )
+
+
+def _repository_top(root: Path) -> Path | None:
+    """The checkout's top directory, or None when ``root`` is not a checkout."""
+    try:
+        completed = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "--show-toplevel"],
+            capture_output=True,
+            check=False,
+        )
+    except OSError:
+        return None
+    if completed.returncode != 0:
+        return None
+    return Path(
+        completed.stdout.decode("utf-8", "surrogateescape").strip()
+    ).resolve()
+
+
+def _status_paths(
+    stdout: bytes, excluded: set[str], top: Path
+) -> tuple[list[str], list[str], list[str]]:
+    """Split one ``git status --porcelain=v1 -z`` stream into three lists.
+
+    A rename or copy carries its destination first and its source as the next
+    field, so the source is consumed exactly once. A copy leaves the source
+    untouched, so only its destination is a change. A rename removes the
+    source, so both sides are changes: refusing only the destination would let
+    a rename into an excluded path hide a tracked deletion.
+
+    The three lists are the tracked changes, the untracked paths whose names
+    are collectable, and the untracked paths that are symlink entries. The last
+    list is separate because a symlink is refused by its own entry: git lists a
+    link to a directory as one plain file entry, so its name need not look
+    collectable while pytest still collects the target's tests through it, and
+    a link whose name is a config file is loaded by name even though the entry
+    is a link. A link inside a directory discovery never enters is allowed with
+    that directory, and an excluded path is skipped before either judgement,
+    which is what keeps a report symlink allowed.
+    """
+    fields = stdout.split(b"\0")
+    dirty: list[str] = []
+    untracked: list[str] = []
+    links: list[str] = []
+    index = 0
+    while index < len(fields):
+        field = fields[index]
+        index += 1
+        if not field:
+            continue
+        code = field[:2].decode("ascii", "replace")
+        relative = field[3:].decode("utf-8", "surrogateescape")
+        source = None
+        if code[:1] in {"R", "C"}:
+            if index < len(fields):
+                source = fields[index].decode("utf-8", "surrogateescape")
+                index += 1
+        paths = [(relative, code == "??")]
+        if source is not None and code[:1] == "R":
+            paths.append((source, False))
+        for path, is_untracked in paths:
+            if path in excluded:
+                continue
+            if is_untracked:
+                if _symlink_entry(top, path) and _link_refuses(path):
+                    links.append(path)
+                elif _collectable(path):
+                    untracked.append(path)
+            else:
+                dirty.append(path)
+    return dirty, untracked, links
+
+
+@dataclasses.dataclass(frozen=True)
+class TreeStatus:
+    """What ``git status`` and the ignored listing say about one checkout.
+
+    ``untracked`` and ``ignored`` hold the paths whose own names make them
+    collectable. ``untracked_links`` and ``ignored_links`` hold the symlink
+    entries, which refuse on the entry because the target is never read to
+    decide it, and because a link's own name can be one pytest reads even when
+    discovery would not enter it. ``dirty`` holds the tracked changes outside
+    the excluded paths.
+    """
+
+    dirty: list[str]
+    untracked: list[str]
+    untracked_links: list[str]
+    ignored: list[str]
+    ignored_links: list[str]
+
+
+def _status_problems(
+    root: Path, report: Path, given_report: Path | None = None
+) -> TreeStatus:
+    """Read ``git status`` and the ignored listing for one checkout.
+
+    The status output is NUL separated, so a path with a newline stays one
+    field; see ``_status_paths`` for the rename and copy rule.
+    ``--untracked-files=all`` lists the files inside an untracked directory
+    instead of hiding them behind the directory, so a new directory holding a
+    test file cannot collapse to one accepted entry. A nested repository is the
+    exception: git reports it as one directory entry with a trailing slash
+    whatever this flag says, so those entries are refused by name in
+    ``_collectable``. A symlink to a directory is another exception, and the
+    opposite one: git reports it as a plain file entry and never lists the
+    target, while pytest follows it, so it is refused as an entry by
+    ``_status_paths``. Ignored paths are read separately with
+    ``git ls-files --others --ignored --exclude-standard``,
+    which recurses into an ignored directory: ``git status --ignored=matching``
+    names such a directory and not the files inside it, so an ignored
+    ``tests/test_hidden.py`` reached through an ignored parent would be missed.
+    A nested repository inside an ignored directory is again a single
+    trailing-slash entry, so it goes through the same rule, and an ignored
+    symlink is refused by the same entry rule. The generated count
+    pages and the report path are excluded, so an excluded path is never judged
+    by either rule.
+
+    A root outside Git, or a host without ``git``, cannot run the guard; that
+    is a named note on standard error, not a silent pass.
+    """
+    top = _repository_top(root)
+    if top is None:
+        print(
+            "note: cannot run the record-time tree guard: "
+            f"{root} is not a git checkout or git is unavailable; untracked and "
+            "dirty files are not checked",
+            file=sys.stderr,
+        )
+        return TreeStatus([], [], [], [], [])
+    completed = subprocess.run(
+        [
+            "git",
+            "-C",
+            str(top),
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+        ],
+        capture_output=True,
+        check=False,
+    )
+    if completed.returncode != 0:
+        raise CountError(
+            f"cannot read git status in {root}: "
+            f"{completed.stderr.decode('utf-8', 'replace').strip()}"
+        )
+    excluded = set()
+    for relative in COUNT_PAGES:
+        try:
+            excluded.add((root / relative).relative_to(top).as_posix())
+        except ValueError:
+            pass
+    reports = [report]
+    if given_report is not None:
+        # Resolve the parent only, so a symlinked report keeps the name the
+        # checkout sees and is still recognised as the report it was given.
+        reports.append(given_report.parent.resolve() / given_report.name)
+    for candidate in reports:
+        try:
+            excluded.add(candidate.relative_to(top).as_posix())
+        except ValueError:
+            pass
+    dirty, untracked, untracked_links = _status_paths(
+        completed.stdout, excluded, top
+    )
+    ignored, ignored_links = _ignored_paths(top, root, excluded)
+    return TreeStatus(
+        dirty=dirty,
+        untracked=untracked,
+        untracked_links=untracked_links,
+        ignored=ignored,
+        ignored_links=ignored_links,
+    )
+
+
+def _ignored_paths(
+    top: Path, root: Path, excluded: set[str]
+) -> tuple[list[str], list[str]]:
+    """Ignored files that would change what the suite collects, by name.
+
+    ``git ls-files --others --ignored --exclude-standard`` lists every ignored
+    file, including the files inside an ignored directory, so a collectable test
+    cannot hide behind one. A nested repository is the exception, because git
+    names it as one trailing-slash entry, and ``_collectable`` refuses that
+    entry. A symlink entry is the other exception, and the second list: it is
+    refused on the entry by the same rule ``_status_paths`` applies, so a
+    hidden link to a directory of tests cannot be collected either, and a
+    hidden link named ``.pytest.ini`` cannot be loaded as configuration. Every
+    entry goes through one of those two judgements, which is
+    what keeps ``__pycache__``, the build directories pytest skips and coverage
+    output from refusing a record.
+    """
+    completed = subprocess.run(
+        [
+            "git",
+            "-C",
+            str(top),
+            "ls-files",
+            "-z",
+            "--others",
+            "--ignored",
+            "--exclude-standard",
+        ],
+        capture_output=True,
+        check=False,
+    )
+    if completed.returncode != 0:
+        raise CountError(
+            f"cannot read the ignored files in {root}: "
+            f"{completed.stderr.decode('utf-8', 'replace').strip()}"
+        )
+    ignored: list[str] = []
+    links: list[str] = []
+    for path in completed.stdout.decode("utf-8", "surrogateescape").split("\0"):
+        if not path or path in excluded:
+            continue
+        if _symlink_entry(top, path):
+            if _link_refuses(path):
+                links.append(path)
+        elif _collectable(path):
+            ignored.append(path)
+    return ignored, links
+
+
+def _refuse_unusable_tree(
+    root: Path, report: Path, given_report: Path | None = None
+) -> None:
+    """Refuse a record from a tree whose run would not be the recorded one."""
+    status = _status_problems(root, report, given_report)
+    if status.untracked_links:
+        raise CountError(
+            "the working tree has untracked symlink(s) that the record rule "
+            "refuses: "
+            + ", ".join(status.untracked_links)
+            + "; git lists a link as one file entry and never names what is "
+            "behind it, so a link can add tests or set configuration under a "
+            "name that looks harmless; commit the target or remove the link "
+            "before recording"
+        )
+    if status.untracked:
+        raise CountError(
+            "the working tree has untracked file(s) that would change what the "
+            "suite collects: "
+            + ", ".join(status.untracked)
+            + "; commit them or add them to .gitignore before recording"
+        )
+    if status.ignored_links:
+        raise CountError(
+            "the working tree has ignored symlink(s) that the record rule "
+            "refuses: "
+            + ", ".join(status.ignored_links)
+            + "; git status hides them, so a link can add tests or set "
+            "configuration under a name that looks harmless; commit the target "
+            "or remove the link before recording"
+        )
+    if status.ignored:
+        raise CountError(
+            "the working tree has ignored file(s) that would change what the "
+            "suite collects: "
+            + ", ".join(status.ignored)
+            + "; git status hides them, so commit them or delete them before "
+            "recording"
+        )
+    if status.dirty:
+        raise CountError(
+            "the working tree has changes outside the generated count pages: "
+            + ", ".join(status.dirty)
+            + "; commit them so the record names what ran"
+        )
+
+
+def _refuse_report_against_tree(record: Record, path: Path, selected: int) -> None:
+    """Refuse a report whose recorded total is not the tree's selected total."""
+    if record.passed + record.skipped != selected:
+        raise CountError(
+            f"the JUnit report {path} records {record.passed:,} passed + "
+            f"{record.skipped:,} skipped = {record.passed + record.skipped:,}, "
+            f"but the tree selects {selected:,}; run the default suite at this "
+            f"head and record that report"
+        )
+
 
 
 def render_block(counts: Counts, record: Record) -> str:
@@ -997,8 +1518,11 @@ def main(argv: list[str] | None = None) -> int:
     try:
         text = read_page(root)
         record = None
+        report = None
         if arguments.record is not None:
-            record = record_from_junit(arguments.record)
+            report = arguments.record.resolve()
+            _refuse_unusable_tree(root, report, arguments.record)
+            record = record_from_junit(report)
         else:
             try:
                 record = parse_record(extract_block(text))
@@ -1007,6 +1531,8 @@ def main(argv: list[str] | None = None) -> int:
                 print("record a run first: --record <pytest-junit-xml>")
                 return 2
         counts = collect_counts(root)
+        if report is not None:
+            _refuse_report_against_tree(record, report, counts.selected)
         return refresh(root, counts, record)
     except CountError as error:
         print(f"FAIL: {error}")
