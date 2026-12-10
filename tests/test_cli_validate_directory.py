@@ -385,76 +385,76 @@ def _release_scan(root: Path):
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="POSIX ext4 case")
-def test_real_ext4_scan_matches_and_does_not_write(tmp_path, capsys):
-    data = build_tree(tmp_path)
+def test_real_ext4_scan_matches_and_does_not_write(scan_root, capsys):
+    data = build_tree(scan_root)
     digest = _release_scan(data)
-    write_directory_manifest(tmp_path, sha256=digest.digest.sha256,
+    write_directory_manifest(scan_root, sha256=digest.digest.sha256,
                              size_bytes=digest.digest.size_bytes)
-    manifest = tmp_path / MANIFEST
+    manifest = scan_root / MANIFEST
     before_manifest = manifest.read_bytes()
     before_tree = sorted(
-        (p.relative_to(tmp_path).as_posix(), p.read_bytes() if p.is_file() else None)
-        for p in tmp_path.rglob("*")
+        (p.relative_to(scan_root).as_posix(), p.read_bytes() if p.is_file() else None)
+        for p in scan_root.rglob("*")
     )
-    mtimes = {p: p.stat().st_mtime_ns for p in tmp_path.rglob("*")}
+    mtimes = {p: p.stat().st_mtime_ns for p in scan_root.rglob("*")}
 
-    assert main(["validate", str(tmp_path), "--directory-artifacts"]) == 0
+    assert main(["validate", str(scan_root), "--directory-artifacts"]) == 0
     out = capsys.readouterr().out
     assert "OK:" in out
 
-    assert main(["inspect", str(tmp_path), "--directory-artifacts", "--json"]) == 0
+    assert main(["inspect", str(scan_root), "--directory-artifacts", "--json"]) == 0
     data_doc = json_doc(capsys)
     assert data_doc["findings"] == []
     assert data_doc["ok"] is True
 
     assert manifest.read_bytes() == before_manifest
     assert sorted(
-        (p.relative_to(tmp_path).as_posix(), p.read_bytes() if p.is_file() else None)
-        for p in tmp_path.rglob("*")
+        (p.relative_to(scan_root).as_posix(), p.read_bytes() if p.is_file() else None)
+        for p in scan_root.rglob("*")
     ) == before_tree
-    assert {p: p.stat().st_mtime_ns for p in tmp_path.rglob("*")} == mtimes
+    assert {p: p.stat().st_mtime_ns for p in scan_root.rglob("*")} == mtimes
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="POSIX ext4 case")
-def test_real_ext4_digest_mismatch_is_sanitized(tmp_path, capsys):
-    data = tmp_path / "data"
+def test_real_ext4_digest_mismatch_is_sanitized(scan_root, capsys):
+    data = scan_root / "data"
     (data / "nested").mkdir(parents=True)
     (data / "alpha.dat").write_bytes(b"a")
     (data / "nested" / "beta.dat").write_bytes(b"b")
     digest = _release_scan(data)
     assert digest.digest.sha256 != "0" * 64
     write_directory_manifest(
-        tmp_path,
+        scan_root,
         sha256="0" * 64,
         size_bytes=digest.digest.size_bytes + 1,
     )
-    scan_root = data.absolute()
+    recorded_root = data.absolute()
     member_names = ("alpha.dat", "beta.dat", "nested")
 
-    assert main(["validate", str(tmp_path), "--directory-artifacts", "--json"]) == 1
+    assert main(["validate", str(scan_root), "--directory-artifacts", "--json"]) == 1
     raw = capsys.readouterr().out
     document = json.loads(raw)
     assert [f["code"] for f in document["findings"]] == [
         "directory-hash-mismatch", "directory-size-mismatch",
     ]
     assert all(set(f) == FINDING_FIELDS for f in document["findings"])
-    assert str(scan_root) not in raw
-    assert str(scan_root.resolve()) not in raw
+    assert str(recorded_root) not in raw
+    assert str(recorded_root.resolve()) not in raw
     assert digest.digest.sha256 not in raw
     assert "[Errno " not in raw
     for name in member_names:
         assert name not in json.dumps(document["findings"], sort_keys=True)
     # The pre-existing manifest path is still present; output is not path-free.
-    assert document["manifest"] == str(tmp_path / MANIFEST)
+    assert document["manifest"] == str(scan_root / MANIFEST)
     assert_no_canary(raw)
 
-    assert main(["inspect", str(tmp_path), "--directory-artifacts", "--json"]) == 1
+    assert main(["inspect", str(scan_root), "--directory-artifacts", "--json"]) == 1
     raw = capsys.readouterr().out
     document = json.loads(raw)
     assert [f["code"] for f in document["findings"]] == [
         "directory-hash-mismatch", "directory-size-mismatch",
     ]
-    assert str(scan_root) not in raw
+    assert str(recorded_root) not in raw
     assert digest.digest.sha256 not in raw
     assert "[Errno " not in raw
     for name in member_names:
@@ -534,10 +534,10 @@ def test_real_tmpfs_refusal_does_not_echo_the_absolute_scan_root(capsys):
         root.rmdir()
 
 
-def test_validate_batch_accepts_the_directory_flag(tmp_path, capsys):
-    build_tree(tmp_path)
-    write_directory_manifest(tmp_path)
-    manifest = str(tmp_path / MANIFEST)
+def test_validate_batch_accepts_the_directory_flag(scan_root, capsys):
+    build_tree(scan_root)
+    write_directory_manifest(scan_root)
+    manifest = str(scan_root / MANIFEST)
 
     assert main(["validate-batch", "--json", manifest]) == 1
     data = json.loads(capsys.readouterr().out)

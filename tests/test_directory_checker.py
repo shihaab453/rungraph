@@ -64,12 +64,12 @@ def test_mismatched_size_missing_digest_and_volatile(tmp_path, monkeypatch):
 
 
 @native_test
-def test_native_directory_scan_when_supported(tmp_path):
+def test_native_directory_scan_when_supported(scan_root):
     from runevidence.directory_scanner import scan_directory
-    root = tmp_path / "data"
+    root = scan_root / "data"
     root.mkdir()
     (root / "example.txt").write_bytes(b"hello")
     digest = scan_directory(root).digest
-    result = check_files(loaded(tmp_path, sha256=digest.sha256, size_bytes=digest.size_bytes),
+    result = check_files(loaded(scan_root, sha256=digest.sha256, size_bytes=digest.size_bytes),
                          enable_directory_artifacts=True)
     assert not result.findings and not result.broken and not result.readable_paths

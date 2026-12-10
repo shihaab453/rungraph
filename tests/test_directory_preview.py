@@ -138,8 +138,8 @@ def checked_preview(root, loaded, proposal, monkeypatch):
 @native
 @pytest.mark.parametrize('vector', VECTORS, ids=[v['name'] for v in VECTORS])
 @pytest.mark.parametrize('operation', ['add', 'rehash'])
-def test_native_pinned_vectors_and_unchanged_are_read_only(tmp_path, monkeypatch, vector, operation):
-    loaded = experiment(tmp_path, vector=vector) if operation == 'add' else recorded(tmp_path, vector=vector)
+def test_native_pinned_vectors_and_unchanged_are_read_only(scan_root, monkeypatch, vector, operation):
+    loaded = experiment(scan_root, vector=vector) if operation == 'add' else recorded(scan_root, vector=vector)
     proposal = add(loaded) if operation == 'add' else rehash(loaded)
     # An existing synthetic lock is ignored, never inspected, opened or removed.
     lock = loaded.path.with_name(loaded.path.name + '.cooperative-writer.lock')
@@ -150,9 +150,9 @@ def test_native_pinned_vectors_and_unchanged_are_read_only(tmp_path, monkeypatch
         scans.append(Path(root))
         return real(root, *args, **kwargs)
     monkeypatch.setattr(directory_scanner, 'scan_directory', scan)
-    p = checked_preview(tmp_path, loaded, proposal, monkeypatch)
-    assert p == checked_preview(tmp_path, loaded, proposal, monkeypatch)
-    assert scans == [tmp_path / 'data', tmp_path / 'data']
+    p = checked_preview(scan_root, loaded, proposal, monkeypatch)
+    assert p == checked_preview(scan_root, loaded, proposal, monkeypatch)
+    assert scans == [scan_root / 'data', scan_root / 'data']
     assert (p.new_sha256, p.new_size, p.members) == (vector['sha256'], vector['size_bytes'], len(vector['layout']))
     assert (p.operation, p.artifact_id, p.path) == (operation, 'data', 'data')
     assert p.status == ('would-change' if operation == 'add' else 'unchanged')
@@ -164,20 +164,20 @@ def test_native_pinned_vectors_and_unchanged_are_read_only(tmp_path, monkeypatch
 
 
 @native
-def test_native_changed_rehash_has_new_digest_without_updating_child_or_values(tmp_path, monkeypatch):
+def test_native_changed_rehash_has_new_digest_without_updating_child_or_values(scan_root, monkeypatch):
     raw = raw_manifest()
     raw['artifacts'] = [{'id': 'child', 'path': 'data/a', 'sha256': 'a' * 64, 'size_bytes': 999}]
     raw['results'] = [{'id': 'count', 'run_id': 'run', 'name': 'count', 'value': 'UNREAD-RESULT-VALUE', 'artifact_id': 'data'}]
     raw['evidence'] = [{'id': 'direct', 'claim': 'PRIVATE CLAIM', 'supports': ['data']},
                        {'id': 'indirect', 'claim': 'PRIVATE CLAIM', 'contradicts': ['count']}]
-    loaded = experiment(tmp_path, raw)
-    added = checked_preview(tmp_path, loaded, add(loaded), monkeypatch)
+    loaded = experiment(scan_root, raw)
+    added = checked_preview(scan_root, loaded, add(loaded), monkeypatch)
     assert added.status == 'would-change'
     # Fixture authoring only, never the preview, records the synthetic directory.
-    loaded = write_manifest(tmp_path, add(loaded).raw)
-    (tmp_path / 'data/a').write_bytes(b'changed content')
+    loaded = write_manifest(scan_root, add(loaded).raw)
+    (scan_root / 'data/a').write_bytes(b'changed content')
     proposal = rehash(loaded)
-    p = checked_preview(tmp_path, loaded, proposal, monkeypatch)
+    p = checked_preview(scan_root, loaded, proposal, monkeypatch)
     assert p.status == 'would-change' and p.new_sha256 != p.old_sha256
     assert p.old_sha256 == added.new_sha256 and p.new_size == len(b'changed content')
     for preview in (added, p):
@@ -195,18 +195,18 @@ def test_native_changed_rehash_has_new_digest_without_updating_child_or_values(t
 @native
 @pytest.mark.parametrize('operation', ['add', 'rehash'])
 @pytest.mark.parametrize('change', ['manifest', 'content', 'new-member', 'removed-member'])
-def test_native_stale_state_fails_closed(tmp_path, monkeypatch, operation, change):
-    loaded = experiment(tmp_path) if operation == 'add' else recorded(tmp_path)
+def test_native_stale_state_fails_closed(scan_root, monkeypatch, operation, change):
+    loaded = experiment(scan_root) if operation == 'add' else recorded(scan_root)
     proposal = add(loaded) if operation == 'add' else rehash(loaded)
     if change == 'manifest': loaded.path.write_bytes(loaded.source_bytes + b' ')
-    elif change == 'content': (tmp_path / 'data/a').write_bytes(b'changed')
-    elif change == 'new-member': (tmp_path / 'data/new').write_bytes(b'new')
-    else: (tmp_path / 'data/a').unlink()
-    before = snapshot(tmp_path)
+    elif change == 'content': (scan_root / 'data/a').write_bytes(b'changed')
+    elif change == 'new-member': (scan_root / 'data/new').write_bytes(b'new')
+    else: (scan_root / 'data/a').unlink()
+    before = snapshot(scan_root)
     with no_writes(monkeypatch), pytest.raises(DirectoryApplyError) as info:
         preview_directory_proposal(loaded, proposal)
     assert info.value.reason == ('stale-source' if change == 'manifest' else 'stale-tree')
-    assert snapshot(tmp_path) == before
+    assert snapshot(scan_root) == before
 
 
 @native
@@ -216,19 +216,19 @@ def test_native_stale_state_fails_closed(tmp_path, monkeypatch, operation, chang
     ('overlapping_files', ('forged',)), ('notes', ('Approved to write',)),
     ('add_kind', 'forged-kind'), ('path', '../outside'),
 ])
-def test_native_forged_proposal_fields_are_refused(tmp_path, monkeypatch, field, value):
-    loaded = experiment(tmp_path)
+def test_native_forged_proposal_fields_are_refused(scan_root, monkeypatch, field, value):
+    loaded = experiment(scan_root)
     proposal = dataclasses.replace(add(loaded), **{field: value})
-    before = snapshot(tmp_path)
+    before = snapshot(scan_root)
     with no_writes(monkeypatch), pytest.raises(DirectoryApplyError) as info:
         preview_directory_proposal(loaded, proposal)
     assert info.value.reason in ('proposal-mismatch', 'stale-tree')
-    assert snapshot(tmp_path) == before
+    assert snapshot(scan_root) == before
 
 
 @native
-def test_native_mutable_entry_cannot_change_creation_intent(tmp_path, monkeypatch):
-    loaded = experiment(tmp_path)
+def test_native_mutable_entry_cannot_change_creation_intent(scan_root, monkeypatch):
+    loaded = experiment(scan_root)
     proposal = add(loaded, kind='dataset', run_id='run')
     proposal.entry['kind'] = proposal.raw['artifacts'][-1]['kind'] = 'other'
     with no_writes(monkeypatch), pytest.raises(DirectoryApplyError) as info:
@@ -238,30 +238,30 @@ def test_native_mutable_entry_cannot_change_creation_intent(tmp_path, monkeypatc
 
 @native
 @pytest.mark.parametrize('location', ['root', 'member'])
-def test_native_junction_and_linked_root_are_refused(tmp_path, monkeypatch, location):
-    loaded = experiment(tmp_path)
+def test_native_junction_and_linked_root_are_refused(scan_root, monkeypatch, location):
+    loaded = experiment(scan_root)
     proposal = add(loaded)
-    (tmp_path / 'outside').mkdir()
-    (tmp_path / 'outside/untouched').write_bytes(b'outside')
-    link = tmp_path / 'data' if location == 'root' else tmp_path / 'data/linked'
-    if location == 'root': (tmp_path / 'data').rename(tmp_path / 'original-data')
-    if not make_dir_link(link, tmp_path / 'outside'):
+    (scan_root / 'outside').mkdir()
+    (scan_root / 'outside/untouched').write_bytes(b'outside')
+    link = scan_root / 'data' if location == 'root' else scan_root / 'data/linked'
+    if location == 'root': (scan_root / 'data').rename(scan_root / 'original-data')
+    if not make_dir_link(link, scan_root / 'outside'):
         pytest.skip('platform refused disposable directory link')
     try:
-        before = snapshot(tmp_path)
+        before = snapshot(scan_root)
         with no_writes(monkeypatch), pytest.raises(DirectoryApplyError) as info:
             preview_directory_proposal(loaded, proposal)
         assert (info.value.reason, info.value.authoring_reason, info.value.scan_reason) == (
             'recheck-failed', 'scan-failed', 'unsafe')
-        assert snapshot(tmp_path) == before
+        assert snapshot(scan_root) == before
     finally:
         remove_dir_link(link)
 
 
 @native
 @pytest.mark.parametrize('refusal', ['locator', 'overlap'])
-def test_native_changed_locator_or_overlap_never_becomes_success(tmp_path, monkeypatch, refusal):
-    loaded = experiment(tmp_path)
+def test_native_changed_locator_or_overlap_never_becomes_success(scan_root, monkeypatch, refusal):
+    loaded = experiment(scan_root)
     proposal = add(loaded)
     raw = load_raw(loaded)
     if refusal == 'locator':
@@ -269,7 +269,7 @@ def test_native_changed_locator_or_overlap_never_becomes_success(tmp_path, monke
     else:
         raw['artifacts'] = [{'id': 'inner', 'path': 'data/n', 'artifact_type': 'directory',
                              'digest_format': 'runevidence-directory-v1'}]
-    reloaded = write_manifest(tmp_path, raw)
+    reloaded = write_manifest(scan_root, raw)
     with no_writes(monkeypatch), pytest.raises(DirectoryApplyError) as info:
         preview_directory_proposal(loaded, proposal)
     assert info.value.reason == 'stale-source'
@@ -282,8 +282,8 @@ def test_native_changed_locator_or_overlap_never_becomes_success(tmp_path, monke
 
 
 @native
-def test_injected_unsupported_backend_retains_classification(tmp_path, monkeypatch):
-    loaded = experiment(tmp_path)
+def test_injected_unsupported_backend_retains_classification(scan_root, monkeypatch):
+    loaded = experiment(scan_root)
     proposal = add(loaded)
     def unsupported(): raise DirectoryScanError('unsupported-platform', 'injected backend refusal')
     monkeypatch.setattr(directory_scanner, '_native_backend', unsupported)
@@ -308,7 +308,7 @@ def test_injected_errors_propagate_as_original_objects(monkeypatch, error):
 
 
 @native
-def test_native_bounded_impact_ids_and_no_secret_echo(tmp_path, monkeypatch):
+def test_native_bounded_impact_ids_and_no_secret_echo(scan_root, monkeypatch):
     raw = raw_manifest()
     raw['project']['metadata'] = {'secret': 'DO NOT ECHO THIS MANIFEST'}
     for i in range(40):
@@ -316,8 +316,8 @@ def test_native_bounded_impact_ids_and_no_secret_echo(tmp_path, monkeypatch):
         raw['results'].append({'id': f'result{i:02}', 'run_id': 'run', 'name': 'private',
                                'value': 'SECRET VALUE', 'artifact_id': 'data'})
         raw['evidence'].append({'id': f'claim{i:02}', 'claim': 'SECRET CLAIM', 'supports': [f'result{i:02}']})
-    loaded = experiment(tmp_path, raw)
-    p = checked_preview(tmp_path, loaded, add(loaded), monkeypatch)
+    loaded = experiment(scan_root, raw)
+    p = checked_preview(scan_root, loaded, add(loaded), monkeypatch)
     for impact in (p.linked_results, p.claims, p.overlapping_files):
         assert impact.total == 40 and impact.omitted == 24 and len(impact.ids) == 16
         assert impact.ids == tuple(sorted(impact.ids)) and not impact.truncated
@@ -328,12 +328,12 @@ def test_native_bounded_impact_ids_and_no_secret_echo(tmp_path, monkeypatch):
 
 
 @native
-def test_native_long_display_labels_are_explicitly_truncated(tmp_path, monkeypatch):
+def test_native_long_display_labels_are_explicitly_truncated(scan_root, monkeypatch):
     raw = raw_manifest()
     long_id = 'x' * 10000
     raw['results'] = [{'id': long_id, 'run_id': 'run', 'name': 'private', 'artifact_id': long_id + 'a'}]
-    loaded = experiment(tmp_path, raw)
-    p = checked_preview(tmp_path, loaded, add(loaded, artifact_id=long_id + 'a'), monkeypatch)
+    loaded = experiment(scan_root, raw)
+    p = checked_preview(scan_root, loaded, add(loaded, artifact_id=long_id + 'a'), monkeypatch)
     assert p.display_truncated and len(p.artifact_id) == 160 and p.artifact_id.endswith('...')
     assert p.linked_results.total == 1 and p.linked_results.truncated
     assert len(p.linked_results.ids[0]) == 160
@@ -341,8 +341,8 @@ def test_native_long_display_labels_are_explicitly_truncated(tmp_path, monkeypat
 
 
 @native
-def test_injected_unexpected_write_result_is_refused(tmp_path, monkeypatch):
-    loaded = experiment(tmp_path)
+def test_injected_unexpected_write_result_is_refused(scan_root, monkeypatch):
+    loaded = experiment(scan_root)
     proposal = add(loaded)
     result = DirectoryApplyResult('written', 'add', 'data', 'data', loaded.path,
                                   None, proposal.new_sha256, None, proposal.new_size, proposal.members, 'SECRET', ())

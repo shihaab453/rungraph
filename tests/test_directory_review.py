@@ -244,8 +244,8 @@ def test_native_no_records_and_explicit_empty_batch_are_distinct(tmp_path, monke
 
 @native
 @pytest.mark.parametrize('vector', VECTORS, ids=[v['name'] for v in VECTORS])
-def test_native_vector_outputs_audit_and_batch_inherit_checked_previews(tmp_path, monkeypatch, vector):
-    loaded = fixture(tmp_path, recorded=('recorded',), added=('new',), vector=vector)
+def test_native_vector_outputs_audit_and_batch_inherit_checked_previews(scan_root, monkeypatch, vector):
+    loaded = fixture(scan_root, recorded=('recorded',), added=('new',), vector=vector)
     audit_previews = []
     real = audit.plan_directory_change
 
@@ -256,16 +256,16 @@ def test_native_vector_outputs_audit_and_batch_inherit_checked_previews(tmp_path
 
     monkeypatch.setattr(audit, 'plan_directory_change', audited)
     calls, scans, previews = observe(monkeypatch, loaded)
-    result = checked(tmp_path, loaded, None, monkeypatch)
+    result = checked(scan_root, loaded, None, monkeypatch)
     p = result.report.entries[0].preview
     assert p is audit_previews[0] and p.status == 'unchanged'
-    assert scans == [tmp_path/'recorded']*2 and calls == []
+    assert scans == [scan_root/'recorded']*2 and calls == []
     assert (p.new_sha256, p.new_size, p.members) == (vector['sha256'], vector['size_bytes'], len(vector['layout']))
     requests = (Request('add', 'new', 'new'), Request('rehash', 'recorded'))
-    result = checked(tmp_path, loaded, requests, monkeypatch)
+    result = checked(scan_root, loaded, requests, monkeypatch)
     assert [p.artifact_id for p in result.report.previews] == ['new', 'recorded']
     assert len(calls) == 2
-    assert scans == [tmp_path/n for n in ('recorded', 'recorded', 'new', 'new', 'recorded', 'recorded')]
+    assert scans == [scan_root/n for n in ('recorded', 'recorded', 'new', 'new', 'recorded', 'recorded')]
     assert all(p is original for p, original in zip(result.report.previews, previews))
     assert [p.status for p in result.report.previews] == ['would-change', 'unchanged']
     for p in result.report.previews:
@@ -273,34 +273,34 @@ def test_native_vector_outputs_audit_and_batch_inherit_checked_previews(tmp_path
 
 
 @native
-def test_native_audit_changed_unchanged_and_safe_refused_are_visible(tmp_path, monkeypatch):
-    loaded = fixture(tmp_path, recorded=('z', 'a', 'missing'))
-    (tmp_path/'a/a').write_bytes(b'changed bytes')
-    (tmp_path/'missing').rename(tmp_path/'moved')
-    result = checked(tmp_path, loaded, None, monkeypatch)
+def test_native_audit_changed_unchanged_and_safe_refused_are_visible(scan_root, monkeypatch):
+    loaded = fixture(scan_root, recorded=('z', 'a', 'missing'))
+    (scan_root/'a/a').write_bytes(b'changed bytes')
+    (scan_root/'missing').rename(scan_root/'moved')
+    result = checked(scan_root, loaded, None, monkeypatch)
     report = result.report
     assert (report.state, report.total, report.unchanged, report.would_change, report.refused) == ('refused', 3, 1, 1, 1)
     assert [e.artifact_id for e in report.entries] == ['a', 'missing', 'z']
     assert report.entries[0].preview.new_size == len(b'changed bytes')
     assert (report.entries[1].reason, report.entries[1].scan_reason) == ('scan-failed', 'missing')
     assert 'status="refused"' in result.text and 'all-clear inference' in result.text
-    assert checked(tmp_path, loaded, None, monkeypatch) == result
+    assert checked(scan_root, loaded, None, monkeypatch) == result
 
 
 @native
-def test_native_mixed_batch_preserves_order_and_each_checked_preview(tmp_path, monkeypatch):
-    loaded = fixture(tmp_path, recorded=('z', 'a'), added=('m',))
-    (tmp_path/'a/a').write_bytes(b'changed bytes')
+def test_native_mixed_batch_preserves_order_and_each_checked_preview(scan_root, monkeypatch):
+    loaded = fixture(scan_root, recorded=('z', 'a'), added=('m',))
+    (scan_root/'a/a').write_bytes(b'changed bytes')
     requests = (Request('rehash', 'z'), Request('add', 'm', 'm'), Request('rehash', 'a'))
     calls, scans, previews = observe(monkeypatch, loaded)
-    result = checked(tmp_path, loaded, requests, monkeypatch)
+    result = checked(scan_root, loaded, requests, monkeypatch)
     assert (result.report.total, result.report.would_change, result.report.unchanged) == (3, 2, 1)
     assert calls == [dataclasses.asdict(r) for r in requests]
-    assert scans == [tmp_path/n for n in ('z', 'z', 'm', 'm', 'a', 'a')]
+    assert scans == [scan_root/n for n in ('z', 'z', 'm', 'm', 'a', 'a')]
     assert all(p is original for p, original in zip(result.report.previews, previews))
     assert [p.artifact_id for p in result.report.previews] == ['z', 'm', 'a']
     assert result.report.previews[-1].old_sha256 != result.report.previews[-1].new_sha256
-    assert checked(tmp_path, loaded, requests, monkeypatch) == result
+    assert checked(scan_root, loaded, requests, monkeypatch) == result
 
 
 @pytest.mark.parametrize('requests,reason', [
@@ -317,10 +317,10 @@ def test_actual_batch_rejects_shape_before_any_io(requests, reason, monkeypatch)
 
 @native
 @pytest.mark.parametrize('paths', [('data', 'data'), ('data', 'data/n')])
-def test_native_batch_overlap_retains_existing_classification(tmp_path, monkeypatch, paths):
-    loaded = fixture(tmp_path, added=paths, vector=VECTORS[0])
+def test_native_batch_overlap_retains_existing_classification(scan_root, monkeypatch, paths):
+    loaded = fixture(scan_root, added=paths, vector=VECTORS[0])
     requests = tuple(Request('add', 'id'+str(i), path) for i, path in enumerate(paths))
-    error = checked(tmp_path, loaded, requests, monkeypatch, batch.DirectoryBatchError)
+    error = checked(scan_root, loaded, requests, monkeypatch, batch.DirectoryBatchError)
     assert error.reason == 'batch-overlap'
 
 
@@ -343,21 +343,21 @@ def test_actual_fatal_source_model_drift_in_both_modes(tmp_path, monkeypatch, re
 
 @native
 @pytest.mark.parametrize('mode', ['audit', 'batch'])
-def test_native_linked_root_refusal_stays_refusal(tmp_path, monkeypatch, mode):
-    loaded = fixture(tmp_path, recorded=('data',))
-    (tmp_path/'data').rename(tmp_path/'original')
-    if not make_dir_link(tmp_path/'data', tmp_path/'original'):
+def test_native_linked_root_refusal_stays_refusal(scan_root, monkeypatch, mode):
+    loaded = fixture(scan_root, recorded=('data',))
+    (scan_root/'data').rename(scan_root/'original')
+    if not make_dir_link(scan_root/'data', scan_root/'original'):
         pytest.skip('platform refused disposable directory link')
     try:
         requests = None if mode == 'audit' else (Request('rehash', 'data'),)
-        result = checked(tmp_path, loaded, requests, monkeypatch,
+        result = checked(scan_root, loaded, requests, monkeypatch,
                          DirectoryAuthoringError if mode == 'batch' else None)
         if mode == 'batch':
             assert (result.reason, result.scan_reason) == ('scan-failed', 'unsafe')
         else:
             entry = result.report.entries[0]
             assert (entry.status, entry.reason, entry.scan_reason) == ('refused', 'scan-failed', 'unsafe')
-    finally: remove_dir_link(tmp_path/'data')
+    finally: remove_dir_link(scan_root/'data')
 
 
 @native
@@ -385,14 +385,14 @@ def test_injected_backend_outcomes_preserve_native_workflow_semantics(tmp_path, 
 
 @native
 @pytest.mark.parametrize('change', ['source-between-scans', 'tree-between-scans', 'source-between-requests', 'source-last', 'model-last'])
-def test_native_scans_with_injected_cross_phase_mutation_abort(tmp_path, monkeypatch, change):
-    loaded = fixture(tmp_path, added=('x', 'y'))
+def test_native_scans_with_injected_cross_phase_mutation_abort(scan_root, monkeypatch, change):
+    loaded = fixture(scan_root, added=('x', 'y'))
     real_preview, real_plan = plan.preview_directory_proposal, batch.plan_directory_change
     calls, errors = [], []
 
     def preview(*a):
         if change == 'source-between-scans': loaded.path.write_bytes(loaded.source_bytes+b' ')
-        if change == 'tree-between-scans': (tmp_path/'x/a').write_bytes(b'boundary mutation')
+        if change == 'tree-between-scans': (scan_root/'x/a').write_bytes(b'boundary mutation')
         return real_preview(*a)
 
     def planned(*a, **kw):

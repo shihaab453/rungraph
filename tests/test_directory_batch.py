@@ -114,34 +114,34 @@ def test_empty_has_two_source_model_checks_no_planner_or_scan(tmp_path, monkeypa
 @native
 @pytest.mark.parametrize('vector', VECTORS, ids=[v['name'] for v in VECTORS])
 @pytest.mark.parametrize('operation', ['add', 'rehash'])
-def test_native_vectors_identity_exact_planner_and_two_scans(tmp_path, monkeypatch, vector, operation):
-    loaded = fixture(tmp_path, recorded=('data',) if operation == 'rehash' else (),
+def test_native_vectors_identity_exact_planner_and_two_scans(scan_root, monkeypatch, vector, operation):
+    loaded = fixture(scan_root, recorded=('data',) if operation == 'rehash' else (),
                      added=('data',) if operation == 'add' else (), vector=vector)
     request = Request(operation, 'data', 'data' if operation == 'add' else None)
     calls, scans, previews = observe(monkeypatch, loaded)
-    result = checked(tmp_path, loaded, (request,), monkeypatch)
+    result = checked(scan_root, loaded, (request,), monkeypatch)
     assert calls == [dataclasses.asdict(request)]
-    assert scans == [tmp_path / 'data'] * 2
+    assert scans == [scan_root / 'data'] * 2
     p = result.previews[0]
     assert p is previews[0]
     assert (p.new_sha256, p.new_size, p.members) == (vector['sha256'], vector['size_bytes'], len(vector['layout']))
     assert p.status == ('would-change' if operation == 'add' else 'unchanged')
     assert 'Preview only, not a write authorization.' in p.caveats
-    assert result == checked(tmp_path, loaded, (request,), monkeypatch)
-    assert scans == [tmp_path / 'data'] * 4 and len(calls) == 2
+    assert result == checked(scan_root, loaded, (request,), monkeypatch)
+    assert scans == [scan_root / 'data'] * 4 and len(calls) == 2
     for obj, field in ((request, 'operation'), (result, 'total'), (p, 'status')):
         with pytest.raises(dataclasses.FrozenInstanceError): setattr(obj, field, None)
 
 
 @native
-def test_native_mixed_order_independent_baseline_and_changed_rehash(tmp_path, monkeypatch):
-    loaded = fixture(tmp_path, recorded=('z', 'a'), added=('m',))
-    (tmp_path / 'a/a').write_bytes(b'changed bytes')
+def test_native_mixed_order_independent_baseline_and_changed_rehash(scan_root, monkeypatch):
+    loaded = fixture(scan_root, recorded=('z', 'a'), added=('m',))
+    (scan_root / 'a/a').write_bytes(b'changed bytes')
     requests = (Request('rehash', 'z'), Request('add', 'm', 'm', 'run', 'dataset'), Request('rehash', 'a'))
     calls, scans, previews = observe(monkeypatch, loaded)
-    result = checked(tmp_path, loaded, requests, monkeypatch)
+    result = checked(scan_root, loaded, requests, monkeypatch)
     assert calls == [dataclasses.asdict(r) for r in requests]
-    assert scans == [tmp_path / name for name in ('z', 'z', 'm', 'm', 'a', 'a')]
+    assert scans == [scan_root / name for name in ('z', 'z', 'm', 'm', 'a', 'a')]
     assert all(p is original for p, original in zip(result.previews, previews))
     assert [p.artifact_id for p in result.previews] == ['z', 'm', 'a']
     assert (result.total, result.adds, result.rehashes, result.would_change, result.unchanged) == (3, 1, 2, 2, 1)
@@ -155,14 +155,14 @@ def test_native_mixed_order_independent_baseline_and_changed_rehash(tmp_path, mo
     (('data', 'data'), True), (('data', 'data/n'), True),
     (('data/n', 'data'), True), (('data', 'DATA'), True), (('data/a', 'data/ab'), False),
 ])
-def test_native_cross_add_checked_path_collisions(tmp_path, monkeypatch, paths, overlap):
-    loaded = fixture(tmp_path, added=paths, vector=VECTORS[0])
+def test_native_cross_add_checked_path_collisions(scan_root, monkeypatch, paths, overlap):
+    loaded = fixture(scan_root, added=paths, vector=VECTORS[0])
     requests = tuple(Request('add', 'id'+str(i), p) for i, p in enumerate(paths))
     calls, scans, previews = observe(monkeypatch, loaded)
     alias = os.name == 'nt' and paths == ('data', 'DATA')
     posix_case_pair = os.name != 'nt' and paths == ('data', 'DATA')
     error = DirectoryAuthoringError if alias else DirectoryBatchError if (overlap and not posix_case_pair) else None
-    result = checked(tmp_path, loaded, requests, monkeypatch, error)
+    result = checked(scan_root, loaded, requests, monkeypatch, error)
     assert len(calls) == 2 and len(scans) == (3 if alias else 4) and len(previews) == (1 if alias else 2)
     if alias: assert (result.reason, result.scan_reason) == ('scan-failed', 'unsafe')
     elif posix_case_pair:
@@ -212,11 +212,11 @@ def test_signature_refuses_unknown_keywords_before_work(monkeypatch):
 
 
 @native
-def test_native_eight_distinct_adds_bounded_and_exact(tmp_path, monkeypatch):
+def test_native_eight_distinct_adds_bounded_and_exact(scan_root, monkeypatch):
     names = tuple('d'+str(i) for i in range(8))
-    loaded = fixture(tmp_path, added=names, vector=VECTORS[0])
+    loaded = fixture(scan_root, added=names, vector=VECTORS[0])
     calls, scans, previews = observe(monkeypatch, loaded)
-    result = checked(tmp_path, loaded, tuple(Request('add', n, n) for n in names), monkeypatch)
+    result = checked(scan_root, loaded, tuple(Request('add', n, n) for n in names), monkeypatch)
     assert (result.total, result.adds, result.would_change) == (8, 8, 8)
     assert len(calls) == 8 and len(scans) == 16
     assert all(p is original for p, original in zip(result.previews, previews))
@@ -314,13 +314,13 @@ def test_injected_final_guards_and_initial_staleness(tmp_path, monkeypatch, empt
 
 @native
 @pytest.mark.parametrize('change', ['source-between-scans', 'tree-between-scans', 'source-between-requests', 'source-last', 'model-last'])
-def test_native_scans_with_injected_timing_mutations_are_fatal(tmp_path, monkeypatch, change):
-    loaded = fixture(tmp_path, added=('x', 'y'))
+def test_native_scans_with_injected_timing_mutations_are_fatal(scan_root, monkeypatch, change):
+    loaded = fixture(scan_root, added=('x', 'y'))
     calls, errors = [], []
     real_preview, real_plan = directory_plan.preview_directory_proposal, directory_batch.plan_directory_change
     def preview(*a):
         if change == 'source-between-scans': loaded.path.write_bytes(loaded.source_bytes+b' ')
-        if change == 'tree-between-scans': (tmp_path / 'x/a').write_bytes(b'boundary change')
+        if change == 'tree-between-scans': (scan_root / 'x/a').write_bytes(b'boundary change')
         return real_preview(*a)
     def plan(*a, **kw):
         calls.append(1)
@@ -344,8 +344,8 @@ def test_native_scans_with_injected_timing_mutations_are_fatal(tmp_path, monkeyp
 
 @native
 @pytest.mark.parametrize('phase', ['proposal', 'preview'])
-def test_injected_backend_refusal_preserves_nested_error_object(tmp_path, monkeypatch, phase):
-    loaded = fixture(tmp_path, added=('x', 'y'))
+def test_injected_backend_refusal_preserves_nested_error_object(scan_root, monkeypatch, phase):
+    loaded = fixture(scan_root, added=('x', 'y'))
     def unsupported(): raise DirectoryScanError('unsupported-platform', 'SECRET exception')
     if phase == 'proposal': monkeypatch.setattr(directory_scanner, '_native_backend', unsupported)
     else:
@@ -363,7 +363,7 @@ def test_injected_backend_refusal_preserves_nested_error_object(tmp_path, monkey
             errors.append(exc)
             raise
     monkeypatch.setattr(directory_batch, 'plan_directory_change', plan)
-    error = checked(tmp_path, loaded, (Request('add', 'x', 'x'), Request('add', 'y', 'y')), monkeypatch,
+    error = checked(scan_root, loaded, (Request('add', 'x', 'x'), Request('add', 'y', 'y')), monkeypatch,
                     DirectoryAuthoringError if phase == 'proposal' else DirectoryApplyError)
     assert error is errors[0] and calls == [1]
     assert error.reason == ('scan-failed' if phase == 'proposal' else 'recheck-failed')
@@ -373,21 +373,21 @@ def test_injected_backend_refusal_preserves_nested_error_object(tmp_path, monkey
 
 @native
 @pytest.mark.parametrize('location', ['root', 'member'])
-def test_native_junction_and_linked_root_refusal(tmp_path, monkeypatch, location):
-    loaded = fixture(tmp_path, added=('data',))
-    (tmp_path / 'outside').mkdir()
-    (tmp_path / 'outside/untouched').write_bytes(b'outside')
-    link = tmp_path / 'data' if location == 'root' else tmp_path / 'data/linked'
-    if location == 'root': (tmp_path / 'data').rename(tmp_path / 'original')
-    if not make_dir_link(link, tmp_path / 'outside'): pytest.skip('platform refused disposable directory link')
+def test_native_junction_and_linked_root_refusal(scan_root, monkeypatch, location):
+    loaded = fixture(scan_root, added=('data',))
+    (scan_root / 'outside').mkdir()
+    (scan_root / 'outside/untouched').write_bytes(b'outside')
+    link = scan_root / 'data' if location == 'root' else scan_root / 'data/linked'
+    if location == 'root': (scan_root / 'data').rename(scan_root / 'original')
+    if not make_dir_link(link, scan_root / 'outside'): pytest.skip('platform refused disposable directory link')
     try:
-        error = checked(tmp_path, loaded, (Request('add', 'data', 'data'),), monkeypatch, DirectoryAuthoringError)
+        error = checked(scan_root, loaded, (Request('add', 'data', 'data'),), monkeypatch, DirectoryAuthoringError)
         assert (error.reason, error.scan_reason) == ('scan-failed', 'unsafe')
     finally: remove_dir_link(link)
 
 
 @native
-def test_native_clipped_impacts_secrets_and_child_records_preserved(tmp_path, monkeypatch):
+def test_native_clipped_impacts_secrets_and_child_records_preserved(scan_root, monkeypatch):
     raw = raw_manifest()
     directory_id = 'd'*200
     raw['project']['metadata'] = {'secret': 'SECRET METADATA'}
@@ -396,12 +396,12 @@ def test_native_clipped_impacts_secrets_and_child_records_preserved(tmp_path, mo
         raw['artifacts'].append(dict(id='child'+suffix, path='data/child'+str(i), sha256='a'*64, size_bytes=999))
         raw['results'].append(dict(id='result'+suffix, run_id='run', name='SECRET NAME', value='SECRET VALUE', artifact_id=directory_id))
         raw['evidence'].append(dict(id='claim'+suffix, claim='SECRET CLAIM', supports=['result'+suffix]))
-    loaded = fixture(tmp_path, recorded=('data',), raw=raw)
+    loaded = fixture(scan_root, recorded=('data',), raw=raw)
     raw = load_raw(loaded)
     raw['artifacts'][-1]['id'] = directory_id
-    loaded = write_manifest(tmp_path, raw)
-    (tmp_path / 'data/a').write_bytes(b'new content')
-    result = checked(tmp_path, loaded, (Request('rehash', directory_id),), monkeypatch)
+    loaded = write_manifest(scan_root, raw)
+    (scan_root / 'data/a').write_bytes(b'new content')
+    result = checked(scan_root, loaded, (Request('rehash', directory_id),), monkeypatch)
     p = result.previews[0]
     assert p.display_truncated and len(p.artifact_id) == 160 and result.would_change == 1
     for impact in (p.linked_results, p.claims, p.overlapping_files):
@@ -415,24 +415,24 @@ def test_native_clipped_impacts_secrets_and_child_records_preserved(tmp_path, mo
 
 
 @native
-def test_injected_checked_paths_not_request_strings_and_capacity(tmp_path, monkeypatch):
-    loaded = fixture(tmp_path, added=('data',))
+def test_injected_checked_paths_not_request_strings_and_capacity(scan_root, monkeypatch):
+    loaded = fixture(scan_root, added=('data',))
     seed = directory_plan.plan_directory_change(loaded, operation='add', artifact_id='data', path='data')
     requests = (Request('add', 'x', 'unverified/x'), Request('add', 'y', 'unverified/y'))
     monkeypatch.setattr(directory_batch, 'plan_directory_change', lambda *a, **kw: seed)
-    error = checked(tmp_path, loaded, requests, monkeypatch, DirectoryBatchError)
+    error = checked(scan_root, loaded, requests, monkeypatch, DirectoryBatchError)
     assert error.reason == 'batch-overlap'
     # Native scanning rejects case-mismatched spelling earlier. This injection
     # independently covers the batch's Windows casefold comparison only.
     if os.name == 'nt':
         aliases = iter((seed, dataclasses.replace(seed, path='DATA')))
         monkeypatch.setattr(directory_batch, 'plan_directory_change', lambda *a, **kw: next(aliases))
-        error = checked(tmp_path, loaded, requests, monkeypatch, DirectoryBatchError)
+        error = checked(scan_root, loaded, requests, monkeypatch, DirectoryBatchError)
         assert error.reason == 'batch-overlap'
     for length in (1024, 1025):
         clipped = dataclasses.replace(seed, path='x'*length, display_truncated=True)
         monkeypatch.setattr(directory_batch, 'plan_directory_change', lambda *a, **kw: clipped)
-        error = checked(tmp_path, loaded, requests, monkeypatch, DirectoryBatchError)
+        error = checked(scan_root, loaded, requests, monkeypatch, DirectoryBatchError)
         assert error.reason == 'path-summary-capacity-exceeded'
     # Unusually large but immutable previews exercise only the report guard.
     impact = dataclasses.replace(seed.claims, ids=('\uffff'*157+'...',)*16, total=100, omitted=84, truncated=True)
@@ -441,20 +441,20 @@ def test_injected_checked_paths_not_request_strings_and_capacity(tmp_path, monke
                                 overlapping_files=impact, old_size=10**4000)
     monkeypatch.setattr(directory_batch, 'plan_directory_change', lambda *a, **kw: large)
     rehashes = tuple(Request('rehash', 'id'+str(i)) for i in range(8))
-    result = checked(tmp_path, loaded, rehashes, monkeypatch)
+    result = checked(scan_root, loaded, rehashes, monkeypatch)
     assert result.unchanged == 8 and all(p is large for p in result.previews)
     assert 400_000 < len(json.dumps(dataclasses.asdict(result)).encode()) <= directory_batch.MAX_BATCH_JSON_BYTES
     excessive = dataclasses.replace(large, caveats=('x'*directory_batch.MAX_BATCH_JSON_BYTES,))
     monkeypatch.setattr(directory_batch, 'plan_directory_change', lambda *a, **kw: excessive)
-    error = checked(tmp_path, loaded, rehashes, monkeypatch, DirectoryBatchError)
+    error = checked(scan_root, loaded, rehashes, monkeypatch, DirectoryBatchError)
     assert error.reason == 'report-capacity-exceeded' and 'x'*100 not in str(error)
 
 
 @native
 @pytest.mark.parametrize('error', [DirectoryAuthoringError('scan-failed', 'SECRET', scan_reason='unsafe'),
                                  DirectoryApplyError('proposal-mismatch', 'SECRET'), RuntimeError('SECRET')])
-def test_injected_second_request_errors_propagate_without_partial_report_or_retry(tmp_path, monkeypatch, error):
-    loaded = fixture(tmp_path, added=('x', 'y', 'z'))
+def test_injected_second_request_errors_propagate_without_partial_report_or_retry(scan_root, monkeypatch, error):
+    loaded = fixture(scan_root, added=('x', 'y', 'z'))
     calls = []
     real = directory_batch.plan_directory_change
     def plan(*a, **kw):
@@ -462,7 +462,7 @@ def test_injected_second_request_errors_propagate_without_partial_report_or_retr
         if len(calls) == 2: raise error
         return real(*a, **kw)
     monkeypatch.setattr(directory_batch, 'plan_directory_change', plan)
-    actual = checked(tmp_path, loaded, tuple(Request('add', n, n) for n in ('x', 'y', 'z')), monkeypatch, type(error))
+    actual = checked(scan_root, loaded, tuple(Request('add', n, n) for n in ('x', 'y', 'z')), monkeypatch, type(error))
     assert actual is error and calls == ['x', 'y']
 
 
