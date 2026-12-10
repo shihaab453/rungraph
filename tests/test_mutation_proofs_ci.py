@@ -11,6 +11,14 @@ The workflow is parsed with ``yaml.safe_load`` so a misindented key cannot hide
 behind a text search, and the job's command is asserted as one whole line, so a
 trailing fallback command cannot ride along in the same ``run`` string.
 
+A run that cannot fail is not a run, so the job's failure signal is pinned as
+unsoftened: no ``continue-on-error`` may appear on the job or on any of its
+steps, whatever its value, and no step may carry an ``if``. The only condition
+in the job is its own ``pull_request`` guard, and it is pinned by name. Without
+those two pins a later edit could set ``continue-on-error: true`` or a step-level
+``if: false`` and stop the job reporting a false pin, while every other pin here,
+which reads the name, the trigger and the command, stayed green.
+
 PyYAML is not a direct dependency of this package: the ``dev`` extra installs
 pytest and jsonschema only, and PyYAML arrives with the adapter packages under
 ``packages/``. The test job installs those adapters before it runs pytest (see
@@ -78,6 +86,29 @@ def _job_comment() -> str:
     return " ".join(reversed(block))
 
 
+def _step_label(step: dict, index: int) -> str:
+    """Name a step by its own name, its action, or its position."""
+    return step.get("name") or step.get("uses") or f"step {index}"
+
+
+def _softened_locations(job: dict) -> list[str]:
+    """Return every place that sets ``continue-on-error``, by location."""
+    found = [f"the {JOB_KEY} job"] if "continue-on-error" in job else []
+    for index, step in enumerate(job.get("steps") or []):
+        if "continue-on-error" in step:
+            found.append(f"step {_step_label(step, index)!r}")
+    return found
+
+
+def _conditional_steps(job: dict) -> list[str]:
+    """Return every step that carries an ``if``, by name."""
+    return [
+        _step_label(step, index)
+        for index, step in enumerate(job.get("steps") or [])
+        if "if" in step
+    ]
+
+
 def test_the_job_runs_the_runner_against_the_shipped_registry() -> None:
     job = _job()
     assert job["name"] == JOB_TITLE
@@ -104,3 +135,13 @@ def test_the_job_is_advisory_and_outside_the_required_set() -> None:
     comment = _job_comment()
     assert "NOT a required ruleset context" in comment, comment
     assert "owner must add" in comment, comment
+
+
+def test_nothing_in_the_job_softens_a_failure_with_continue_on_error() -> None:
+    softened = _softened_locations(_job())
+    assert softened == [], softened
+
+
+def test_no_step_carries_an_unexpected_condition() -> None:
+    conditional = _conditional_steps(_job())
+    assert conditional == [], conditional
