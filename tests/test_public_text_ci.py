@@ -295,12 +295,18 @@ def test_public_text_job_reads_the_event_payload_through_the_environment() -> No
         "the only condition must be the pull_request guard"
     )
 
-    # The trigger block is the three bare keys and nothing indented under them.
-    # A `paths` filter is a line inside the block, so it fails this comparison.
+    # The trigger block is the four keys, with the push branch filter that
+    # keeps a branch push from running the matrix twice and the other three
+    # bare. A `paths` or `branches` filter under `pull_request` is a line
+    # inside the block, so it fails this comparison.
     trigger = significant(on_block())
-    assert trigger == ["on:", "push:", "pull_request:", "workflow_dispatch:"], (
-        f"the on block must be the three bare triggers, found {trigger}"
-    )
+    assert trigger == [
+        "on:",
+        "push:",
+        "branches: [main]",
+        "pull_request:",
+        "workflow_dispatch:",
+    ], f"the on block must be the three events with the main push filter, found {trigger}"
 
     # Ubuntu only: the checker needs nothing else and a matrix would add no
     # coverage.
