@@ -6,6 +6,7 @@ import hashlib
 import json
 import math
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -88,6 +89,34 @@ def _codes(report):
 
 def _finding(report, code):
     return next(finding for finding in report.findings if finding.code.value == code)
+
+
+@pytest.fixture
+def scan_root():
+    """A scan root whose ancestor chain leaves out pytest's session base.
+
+    The scanner requires the exact on-disk spelling of every ancestor and
+    raises ``limit-exceeded`` once one of them holds 4096 entries. ``tmp_path``
+    lives under the session base, which gains one directory for every test
+    that requests it, so in a full run the guard can fire on the session base
+    for reasons that have nothing to do with the scan under test. A private
+    directory under the system temp keeps the ancestor chain short and is
+    removed even when the test fails.
+    """
+    with tempfile.TemporaryDirectory(prefix="rv-scan-root-") as directory:
+        yield Path(directory)
+
+
+def test_scan_root_fixture_stays_outside_the_session_base(scan_root, tmp_path_factory):
+    """Pin the isolation the directory scans below depend on.
+
+    Building the fixture on ``tmp_path`` puts it under the session base and
+    makes this node fail."""
+    session_base = tmp_path_factory.getbasetemp().resolve()
+    root = scan_root.resolve()
+    assert not root.is_relative_to(session_base), (
+        f"the scan root {root} is inside the pytest session base {session_base}"
+    )
 
 
 def test_jsonl_object_locator_matches_and_string_locator_matches(tmp_path):
@@ -610,8 +639,8 @@ def test_targeted_missing_directory_keeps_normal_finding(tmp_path, flag):
 
 
 @pytest.mark.skipif(sys.platform == "darwin", reason="directory scanning is Linux-only")
-def test_targeted_wrong_digest_directory_keeps_normal_finding(tmp_path):
-    root = tmp_path / "targeted-directory-digest"
+def test_targeted_wrong_digest_directory_keeps_normal_finding(scan_root):
+    root = scan_root / "targeted-directory-digest"
     _write(
         root,
         data=b"",
@@ -625,10 +654,10 @@ def test_targeted_wrong_digest_directory_keeps_normal_finding(tmp_path):
 
 
 @pytest.mark.skipif(sys.platform == "darwin", reason="directory scanning is Linux-only")
-def test_targeted_matching_directory_only_adds_the_locator_finding(tmp_path):
+def test_targeted_matching_directory_only_adds_the_locator_finding(scan_root):
     from runevidence.directory_scanner import scan_directory
 
-    root = tmp_path / "targeted-directory-match"
+    root = scan_root / "targeted-directory-match"
     data_dir = root / "data"
     data_dir.mkdir(parents=True)
     (data_dir / "a.txt").write_bytes(b"a")
