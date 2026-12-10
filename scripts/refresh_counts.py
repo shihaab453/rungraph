@@ -78,11 +78,18 @@ inside the root is judged by its root-relative form, so ``--root build/pkg``
 still loads an ignored ``.pytest.ini`` named there and refuses it, while the
 root's own components are not treated as skipped. A path outside the root
 keeps the whole-checkout form, so an installed environment elsewhere in the
-checkout still records. Because the guard sees an uncommitted tree, the order
-is commit, run, record, amend: commit the guards and tests, run the suite on
-that clean tree, record the report, then amend the record into the same commit.
-The amend changes the commit and the page bytes, and the recorded counts still
-describe the code that ran.
+checkout still records. The one exception on the ancestor chain between the
+checkout top and the root is a config file pytest discovers by name or a
+``conftest.py``, which config discovery walks on that chain and which is
+therefore judged without the skip list, so ``--root build/pkg`` also refuses an
+ignored ``build/.pytest.ini``. The ``conftest.py`` arm there is conservative
+rather than a demonstrated load: ``confcutdir`` defaults to ``rootdir``, so
+when the root carries a config of its own an ignored ``build/conftest.py``
+above it is never imported. Because the guard sees an uncommitted tree, the
+order is commit, run, record, amend: commit the guards and tests, run the
+suite on that clean tree, record the report, then amend the record into the
+same commit. The amend changes the commit and the page bytes, and the recorded
+counts still describe the code that ran.
 
 A refresh stages every page beside its target and replaces the targets only
 after every write and fsync succeeds. A ``SIGKILL`` cannot be caught, so two
@@ -568,6 +575,37 @@ def _root_relative(path: str, root_prefix: str) -> str:
     return path
 
 
+def _ancestor_config(path: str, root_prefix: str) -> bool:
+    """True for a config file or ``conftest.py`` strictly above the record root.
+
+    pytest starts config discovery at the recorded root and walks the ancestor
+    chain up to the checkout top, so a config file on that chain is read even
+    when one of its own components is a directory the default ``norecursedirs``
+    skips below the root. With ``--root build/pkg``, an ignored
+    ``build/.pytest.ini`` there is loaded, so it is judged without the skip
+    list. A ``conftest.py`` on the chain is judged the same way, which is
+    conservative rather than a demonstrated load: ``confcutdir`` defaults to
+    ``rootdir``, so when the root carries a config of its own an ignored
+    ``build/conftest.py`` above it is never imported. A non-config path on the
+    chain keeps the whole-checkout judgement, and a path below the root keeps
+    the ``_root_relative`` form.
+
+    Only a strict ancestor of the root needs this arm. A config file at the
+    root itself is judged by ``_root_relative``, whose relative form has no
+    directory component left to skip, and a config file at the checkout top is
+    outside the root prefix, so it keeps the whole-checkout form with no
+    directory component either. Neither can be hidden by a skipped name, so an
+    arm for either of them could not change an outcome.
+    """
+    if not root_prefix:
+        return False
+    name = path.rsplit("/", 1)[-1]
+    if name not in CONFIG_FILES and name != "conftest.py":
+        return False
+    parent = path.rsplit("/", 1)[0] if "/" in path else ""
+    return root_prefix.startswith(parent + "/")
+
+
 def _discovery_enters(relative: str) -> bool:
     """True when pytest discovery could enter the directory path of ``relative``.
 
@@ -590,7 +628,7 @@ def _symlink_entry(top: Path, relative: str) -> bool:
     return (top / relative).is_symlink()
 
 
-def _link_refuses(relative: str) -> bool:
+def _link_refuses(relative: str, *, ancestor_config: bool = False) -> bool:
     """True when a symlink entry must refuse the record.
 
     A link refuses for either reason a name can matter: discovery could walk
@@ -601,11 +639,16 @@ def _link_refuses(relative: str) -> bool:
     alone treats the leading dot as a directory it never enters. A link inside
     a directory discovery never enters is allowed with that directory, so an
     installed environment's links under ``.venv`` still record.
+    ``ancestor_config`` marks a link on the recorded root's ancestor chain,
+    which is judged without the skip list for the same reason a plain config
+    file there is; see ``_ancestor_config``.
     """
-    return _discovery_enters(relative) or _collectable(relative)
+    return _discovery_enters(relative) or _collectable(
+        relative, ancestor_config=ancestor_config
+    )
 
 
-def _collectable(relative: str) -> bool:
+def _collectable(relative: str, *, ancestor_config: bool = False) -> bool:
     """True when pytest discovery or a fixture could read this path.
 
     The rule is exact: every config file pytest discovers by name (see
@@ -632,6 +675,12 @@ def _collectable(relative: str) -> bool:
     through it: a link whose own name is collectable here is refused even when
     its target is elsewhere, because pytest reads the target through the link;
     see ``_link_refuses``, ``_status_paths`` and ``_ignored_paths``.
+
+    ``ancestor_config`` marks a path on the recorded root's ancestor chain that
+    carries a config name or ``conftest.py``. pytest starts config discovery at
+    the root and walks that chain, so such a path is judged without the skip
+    list, even though one of its components is a directory the default rule
+    skips below the root; see ``_ancestor_config``.
     """
     parts = [part for part in relative.split("/") if part]
     if not parts:
@@ -639,7 +688,9 @@ def _collectable(relative: str) -> bool:
     if relative.endswith("/"):
         return _discovery_enters(relative)
     directories, name = parts[:-1], parts[-1]
-    if any(_skipped_directory(part) for part in directories):
+    if not ancestor_config and any(
+        _skipped_directory(part) for part in directories
+    ):
         return False
     if name in CONFIG_FILES or name == "conftest.py":
         return True
@@ -686,9 +737,13 @@ def _status_paths(
     a link whose name is a config file is loaded by name even though the entry
     is a link. A link inside a directory discovery never enters is allowed with
     that directory, and an excluded path is skipped before either judgement,
-    which is what keeps a report symlink allowed. Each path is judged by
-    ``_root_relative``, so a path inside the recorded root is not skipped for a
-    component that belongs to the root itself.
+    which is what keeps a report symlink allowed. An untracked path is judged
+    by ``_root_relative``, so a path inside the recorded root is not skipped for
+    a component that belongs to the root itself, and a config name on the
+    root's ancestor chain is judged without the skip list; see
+    ``_ancestor_config``. A tracked change is recorded as ``dirty`` with no
+    skip or name judgement at all, because a tracked path is already a change
+    the run must name.
     """
     fields = stdout.split(b"\0")
     dirty: list[str] = []
@@ -715,9 +770,12 @@ def _status_paths(
                 continue
             if is_untracked:
                 judged = _root_relative(path, root_prefix)
-                if _symlink_entry(top, path) and _link_refuses(judged):
+                ancestor_config = _ancestor_config(path, root_prefix)
+                if _symlink_entry(top, path) and _link_refuses(
+                    judged, ancestor_config=ancestor_config
+                ):
                     links.append(path)
-                elif _collectable(judged):
+                elif _collectable(judged, ancestor_config=ancestor_config):
                     untracked.append(path)
             else:
                 dirty.append(path)
@@ -769,7 +827,9 @@ def _status_problems(
     pages and the report path are excluded, so an excluded path is never judged
     by either rule. Every status path is in checkout-relative form, so the
     recorded root's own prefix is stripped before the skip rule reads a path
-    inside it; see ``_root_relative``.
+    inside it; see ``_root_relative``. A config file or ``conftest.py`` on the
+    root's ancestor chain is judged without the skip list, because pytest's
+    config discovery walks that chain; see ``_ancestor_config``.
 
     A root outside Git, or a host without ``git``, cannot run the guard; that
     is a named note on standard error, not a silent pass.
@@ -851,7 +911,10 @@ def _ignored_paths(
     hidden link named ``.pytest.ini`` cannot be loaded as configuration. Every
     entry goes through one of those two judgements, which is
     what keeps ``__pycache__``, the build directories pytest skips and coverage
-    output from refusing a record.
+    output from refusing a record. The exception is a config name or
+    ``conftest.py`` on the recorded root's ancestor chain, which pytest's
+    config discovery walks, so the skip list is not applied to it; the
+    ``conftest.py`` arm is conservative there, see ``_ancestor_config``.
     """
     completed = subprocess.run(
         [
@@ -878,10 +941,11 @@ def _ignored_paths(
         if not path or path in excluded:
             continue
         judged = _root_relative(path, root_prefix)
+        ancestor_config = _ancestor_config(path, root_prefix)
         if _symlink_entry(top, path):
-            if _link_refuses(judged):
+            if _link_refuses(judged, ancestor_config=ancestor_config):
                 links.append(path)
-        elif _collectable(judged):
+        elif _collectable(judged, ancestor_config=ancestor_config):
             ignored.append(path)
     return ignored, links
 

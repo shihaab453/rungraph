@@ -13,7 +13,9 @@ every collection config file including ``pytest.toml`` and an untracked
 the allowed caches and coverage output including a vendored repository and a
 link inside ``.venv``, a root pytest.ini, an ignored root config file and an
 ignored root config link under a skipped directory, the allowed link and
-ignored build file below and outside that root, a change outside the ``--root``
+ignored build file below and outside that root, an ignored config file, config
+link and conftest above the root and an ignored non-config file above it
+allowed, a change outside the ``--root``
 directory, the two allowed paths and a green record on a clean tree. The tree
 rule runs in the CLI entry point, so every node drives the tool as a child
 process and checks that no page byte changed on a refusal.
@@ -882,6 +884,154 @@ def test_a_link_inside_a_skipped_directory_below_the_root_is_allowed(tmp_path):
     assert "refuses: build/pkg/linked;" in refused.stdout
     assert "Traceback" not in refused.stdout + refused.stderr
     assert _pages(root) == before
+
+
+def test_an_ignored_pytest_ini_above_the_root_is_refused(tmp_path):
+    """--root build/pkg still loads the ignored config one level above it."""
+    checkout = tmp_path / "checkout"
+    root = checkout / "build" / "pkg"
+    root.mkdir(parents=True)
+    _write_fixture_tree(root)
+    # The root must carry no config of its own, or discovery would stop there.
+    (root / "pyproject.toml").unlink()
+    (checkout / ".gitignore").write_text(".pytest.ini\n", encoding="utf-8")
+    _git(checkout, "init", "-q")
+    _commit(checkout)
+    (checkout / "build" / ".pytest.ini").write_text("[pytest]\n", encoding="utf-8")
+    report = _report(tmp_path, GREEN_REPORT)
+    before = _pages(root)
+
+    # The hole the refusal closes: the root has no config of its own, so
+    # discovery climbs to ``build`` and loads the ignored name there.
+    loaded = subprocess.run(
+        [sys.executable, "-m", "pytest", "--collect-only", "-o", "addopts="],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        timeout=300,
+        check=False,
+        env=_env(),
+    )
+    assert loaded.returncode == 0, loaded.stdout + loaded.stderr
+    assert "configfile: .pytest.ini" in loaded.stdout, loaded.stdout
+
+    result = _run(root, "--record", str(report))
+
+    assert result.returncode == 2
+    assert "ignored file(s) that would change what the suite collects" in result.stdout
+    assert "build/.pytest.ini" in result.stdout
+    assert "Traceback" not in result.stdout + result.stderr
+    assert _pages(root) == before
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs POSIX symlinks")
+def test_an_ignored_pytest_ini_symlink_above_the_root_is_refused(tmp_path):
+    """A config link above the root refuses by its own entry, not by its ids."""
+    checkout = tmp_path / "checkout"
+    root = checkout / "build" / "pkg"
+    root.mkdir(parents=True)
+    _write_fixture_tree(root)
+    # Without this the root carries a config, discovery stops there, and the
+    # ancestor link is never loaded. That shape is the recorded over-refusal.
+    (root / "pyproject.toml").unlink()
+    (checkout / ".gitignore").write_text(".pytest.ini\n", encoding="utf-8")
+    _git(checkout, "init", "-q")
+    _commit(checkout)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "config").write_text("[pytest]\n", encoding="utf-8")
+    os.symlink(outside / "config", checkout / "build" / ".pytest.ini")
+    report = _report(tmp_path, GREEN_REPORT)
+    before = _pages(root)
+
+    loaded = subprocess.run(
+        [sys.executable, "-m", "pytest", "--collect-only", "-o", "addopts="],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        timeout=300,
+        check=False,
+        env=_env(),
+    )
+    assert loaded.returncode == 0, loaded.stdout + loaded.stderr
+    assert "configfile: .pytest.ini" in loaded.stdout, loaded.stdout
+
+    result = _run(root, "--record", str(report))
+
+    # The link message, not the id-parse refusal the record falls back to when
+    # the path rule misses this entry: the two outcomes are both exit 2, so
+    # only the named message pins the link arm of the ancestor rule.
+    assert result.returncode == 2
+    assert "ignored symlink(s) that the record rule refuses" in result.stdout
+    assert "refuses: build/.pytest.ini;" in result.stdout
+    assert "ignored file(s)" not in result.stdout
+    assert "test_scale_memory" not in result.stdout
+    assert "Traceback" not in result.stdout + result.stderr
+    assert _pages(root) == before
+
+
+def test_an_ignored_conftest_above_the_root_is_refused(tmp_path):
+    """The conftest arm is conservative: it refuses a file never imported.
+
+    ``confcutdir`` defaults to ``rootdir``, and the fixture root carries its own
+    ``pyproject.toml``, so ``rootdir`` sits at the root and an ignored
+    ``build/conftest.py`` above it is never imported. The record refuses it
+    anyway, which is the safe direction.
+    """
+    checkout = tmp_path / "checkout"
+    root = checkout / "build" / "pkg"
+    root.mkdir(parents=True)
+    _write_fixture_tree(root)
+    (checkout / ".gitignore").write_text("build/conftest.py\n", encoding="utf-8")
+    _git(checkout, "init", "-q")
+    _commit(checkout)
+    imported = tmp_path / "imported"
+    (checkout / "build" / "conftest.py").write_text(
+        f"from pathlib import Path\n\nPath({str(imported)!r}).write_text('x')\n",
+        encoding="utf-8",
+    )
+    report = _report(tmp_path, GREEN_REPORT)
+    before = _pages(root)
+
+    collected = subprocess.run(
+        [sys.executable, "-m", "pytest", "--collect-only", "-o", "addopts="],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        timeout=300,
+        check=False,
+        env=_env(),
+    )
+    assert collected.returncode == 0, collected.stdout + collected.stderr
+    assert f"rootdir: {root}" in collected.stdout, collected.stdout
+    assert not imported.exists(), collected.stdout
+
+    result = _run(root, "--record", str(report))
+
+    assert result.returncode == 2
+    assert "ignored file(s) that would change what the suite collects" in result.stdout
+    assert "build/conftest.py" in result.stdout
+    assert "Traceback" not in result.stdout + result.stderr
+    assert _pages(root) == before
+
+
+def test_an_ignored_non_config_file_above_the_root_is_allowed(tmp_path):
+    """Only config names and conftest.py lose the skip on the ancestor chain."""
+    checkout = tmp_path / "checkout"
+    root = checkout / "build" / "pkg"
+    root.mkdir(parents=True)
+    _write_fixture_tree(root)
+    (checkout / ".gitignore").write_text("build/notes.txt\n", encoding="utf-8")
+    _git(checkout, "init", "-q")
+    _commit(checkout)
+    (checkout / "build" / "notes.txt").write_text("notes\n", encoding="utf-8")
+    report = _report(tmp_path, GREEN_REPORT)
+
+    allowed = _run(root, "--record", str(report))
+
+    assert allowed.returncode == 0, allowed.stdout + allowed.stderr
+    page = (root / "docs" / "qualification.md").read_text(encoding="utf-8")
+    assert "1 passed, 0 skipped" in page
 
 
 def test_an_untracked_config_or_conftest_at_any_level_is_refused(tmp_path):
