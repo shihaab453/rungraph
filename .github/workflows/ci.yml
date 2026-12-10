@@ -1,4 +1,5 @@
-# Continuous integration: run the test suite on every push and pull request.
+# Continuous integration: run the test suite on a push to main and on every
+# pull request.
 #
 # Matrix: the oldest Python we promise in pyproject.toml (requires-python
 # ">=3.10") and the newest we develop on, on both Linux and Windows. Windows
@@ -9,8 +10,12 @@
 
 name: CI
 
+# Pull request branches are already covered by the pull_request event, so only
+# main needs a push run, for post-merge verification. This also stops tag
+# pushes from running the matrix, which is intended because nothing publishes.
 on:
   push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
