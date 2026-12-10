@@ -6,14 +6,15 @@ with no test cases, an uncounted failure or error element, a dirty tree, a
 rename into the excluded report path, untracked files inside and outside a new
 directory, a non-test file under ``tests/``, a ``*_test.py`` file outside
 ``tests/``, an untracked nested repository and an ignored one, an untracked
-symlink to an outside directory of tests and an ignored one, every collection
-config file including ``pytest.toml`` and an untracked ``pyproject.toml``, an
-ignored test file and an ignored directory holding one, the allowed caches and
-coverage output including a vendored repository and a link inside ``.venv``, a
-root pytest.ini, a change outside the ``--root`` directory, the two allowed paths
-and a green record on a clean tree. The tree rule runs in the CLI entry point, so
-every node drives the tool as a child process and checks that no page byte
-changed on a refusal.
+symlink to an outside directory of tests and an ignored one, a config-named
+symlink ignored and untracked, the allowed untracked link inside ``.venv``,
+every collection config file including ``pytest.toml`` and an untracked
+``pyproject.toml``, an ignored test file and an ignored directory holding one,
+the allowed caches and coverage output including a vendored repository and a
+link inside ``.venv``, a root pytest.ini, a change outside the ``--root``
+directory, the two allowed paths and a green record on a clean tree. The tree
+rule runs in the CLI entry point, so every node drives the tool as a child
+process and checks that no page byte changed on a refusal.
 """
 
 from __future__ import annotations
@@ -602,7 +603,7 @@ def test_an_untracked_symlink_to_an_outside_test_directory_is_refused(tmp_path):
     result = _run(root, "--record", str(report))
 
     assert result.returncode == 2
-    assert "untracked symlink(s) that pytest would collect through" in result.stdout
+    assert "untracked symlink(s) that the record rule refuses" in result.stdout
     assert "linked" in result.stdout
     assert "commit the target or remove the link" in result.stdout
     assert _pages(root) == before
@@ -627,10 +628,116 @@ def test_an_ignored_symlink_to_an_outside_test_directory_is_refused(tmp_path):
     result = _run(root, "--record", str(report))
 
     assert result.returncode == 2
-    assert "ignored symlink(s) that pytest would collect through" in result.stdout
+    assert "ignored symlink(s) that the record rule refuses" in result.stdout
     assert "linked" in result.stdout
     assert "untracked symlink(s)" not in result.stdout
     assert "commit the target or remove the link" in result.stdout
+    assert _pages(root) == before
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs POSIX symlinks")
+def test_an_ignored_pytest_config_symlink_is_refused(tmp_path):
+    """A root config name is loaded through an ignored link, so it refuses."""
+    root = tmp_path / "repo"
+    root.mkdir()
+    _write_fixture_tree(root)
+    _git(root, "init", "-q")
+    (root / ".gitignore").write_text(
+        ".pytest.ini\n.pytest.toml\n", encoding="utf-8"
+    )
+    _commit(root, "ignore")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "config").write_text("[pytest]\n", encoding="utf-8")
+    report = _report(tmp_path, GREEN_REPORT)
+    before = _pages(root)
+
+    for name in (".pytest.ini", ".pytest.toml"):
+        link = root / name
+        os.symlink(outside / "config", link)
+
+        # The hole the refusal closes: discovery never enters a leading-dot
+        # name, but pytest loads this file as configuration at the root and
+        # ignores the tracked pyproject.toml behind it.
+        loaded = subprocess.run(
+            [sys.executable, "-m", "pytest", "--collect-only", "-o", "addopts="],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            timeout=300,
+            check=False,
+            env=_env(),
+        )
+        assert loaded.returncode == 0, loaded.stdout + loaded.stderr
+        assert f"configfile: {name}" in loaded.stdout, (name, loaded.stdout)
+
+        result = _run(root, "--record", str(report))
+
+        assert result.returncode == 2, (name, result.stdout)
+        assert "ignored symlink(s) that the record rule refuses" in result.stdout, (
+            name,
+            result.stdout,
+        )
+        assert f"refuses: {name};" in result.stdout, (name, result.stdout)
+        assert "ignored file(s)" not in result.stdout, (name, result.stdout)
+        assert "Traceback" not in result.stdout + result.stderr, (name, result.stdout)
+        assert _pages(root) == before
+        link.unlink()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs POSIX symlinks")
+def test_an_untracked_pytest_config_symlink_is_refused(tmp_path):
+    """An untracked link named .pytest.ini refuses as an entry, not as a file."""
+    root = tmp_path / "repo"
+    root.mkdir()
+    _write_checkout(root)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "config").write_text("[pytest]\n", encoding="utf-8")
+    os.symlink(outside / "config", root / ".pytest.ini")
+    report = _report(tmp_path, GREEN_REPORT)
+    before = _pages(root)
+
+    result = _run(root, "--record", str(report))
+
+    assert result.returncode == 2
+    assert "untracked symlink(s) that the record rule refuses" in result.stdout
+    assert "refuses: .pytest.ini;" in result.stdout
+    assert "untracked file(s)" not in result.stdout
+    assert "Traceback" not in result.stdout + result.stderr
+    assert _pages(root) == before
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs POSIX symlinks")
+def test_an_untracked_symlink_inside_a_skipped_directory_is_allowed(tmp_path):
+    """Discovery never enters .venv, so a link there records; a root one refuses."""
+    root = tmp_path / "repo"
+    root.mkdir()
+    _write_checkout(root)
+    outside = tmp_path / "outside"
+    linked_test = outside / "tests" / "test_x.py"
+    linked_test.parent.mkdir(parents=True)
+    linked_test.write_text("def test_x():\n    assert True\n", encoding="utf-8")
+    (root / ".venv" / "bin").mkdir(parents=True)
+    os.symlink(outside, root / ".venv" / "bin" / "linked")
+    report = _report(tmp_path, GREEN_REPORT)
+
+    allowed = _run(root, "--record", str(report))
+
+    assert allowed.returncode == 0, allowed.stdout + allowed.stderr
+    page = (root / "docs" / "qualification.md").read_text(encoding="utf-8")
+    assert "1 passed, 0 skipped" in page
+
+    # The same shape outside a skipped directory is entered, so it refuses.
+    os.symlink(outside, root / "linked")
+    before = _pages(root)
+
+    refused = _run(root, "--record", str(report))
+
+    assert refused.returncode == 2
+    assert "untracked symlink(s) that the record rule refuses" in refused.stdout
+    assert "refuses: linked;" in refused.stdout
+    assert "Traceback" not in refused.stdout + refused.stderr
     assert _pages(root) == before
 
 

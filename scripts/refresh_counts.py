@@ -40,8 +40,10 @@ changes what the suite walks, so it is in the set. Second, every
 a symlink entry: git lists a symlink to a directory as one ordinary file entry
 and lists nothing inside the target, while pytest follows the link and collects
 the tests there under a name git never reported, so an untracked or ignored
-symlink refuses by its own name. The target is never read to decide this; the
-entry is refused whether or not it resolves. The report path is the exception,
+symlink refuses by its own entry. A link whose own name pytest loads, such as
+a ``.pytest.ini`` link at the root, refuses for that reason too, because a
+leading-dot name is otherwise a directory discovery never enters. The target is
+never read to decide this; the entry is refused whether or not it resolves. The report path is the exception,
 because it is excluded before the entry is judged, so a report symlink still
 records. Ignored paths are read with
 ``git ls-files --others --ignored --exclude-standard``, which recurses into an
@@ -574,6 +576,21 @@ def _symlink_entry(top: Path, relative: str) -> bool:
     return (top / relative).is_symlink()
 
 
+def _link_refuses(relative: str) -> bool:
+    """True when a symlink entry must refuse the record.
+
+    A link refuses for either reason a name can matter: discovery could walk
+    through it into the target, or its own name is one pytest reads by name
+    (a ``CONFIG_FILES`` entry or any ``conftest.py``). The second arm is why a
+    link called ``.pytest.ini`` at the root refuses, because pytest loads that
+    name as configuration whatever the entry is, while ``_discovery_enters``
+    alone treats the leading dot as a directory it never enters. A link inside
+    a directory discovery never enters is allowed with that directory, so an
+    installed environment's links under ``.venv`` still record.
+    """
+    return _discovery_enters(relative) or _collectable(relative)
+
+
 def _collectable(relative: str) -> bool:
     """True when pytest discovery or a fixture could read this path.
 
@@ -596,9 +613,11 @@ def _collectable(relative: str) -> bool:
     a submodule is a tracked gitlink and is listed as a named entry, and this
     rule never sees it.
 
-    This rule reads names only. A symlink entry is refused by the readers that
-    can ``lstat`` it, because its name may be collection-neutral while its
-    target holds tests; see ``_status_paths`` and ``_ignored_paths``.
+    This rule reads names only. A symlink entry is judged by the readers that
+    can ``lstat`` it, by this name rule and by whether discovery would enter
+    through it: a link whose own name is collectable here is refused even when
+    its target is elsewhere, because pytest reads the target through the link;
+    see ``_link_refuses``, ``_status_paths`` and ``_ignored_paths``.
     """
     parts = [part for part in relative.split("/") if part]
     if not parts:
@@ -649,10 +668,11 @@ def _status_paths(
     are collectable, and the untracked paths that are symlink entries. The last
     list is separate because a symlink is refused by its own entry: git lists a
     link to a directory as one plain file entry, so its name need not look
-    collectable while pytest still collects the target's tests through it. A
-    link inside a directory discovery never enters is allowed with that
-    directory, and an excluded path is skipped before either judgement, which
-    is what keeps a report symlink allowed.
+    collectable while pytest still collects the target's tests through it, and
+    a link whose name is a config file is loaded by name even though the entry
+    is a link. A link inside a directory discovery never enters is allowed with
+    that directory, and an excluded path is skipped before either judgement,
+    which is what keeps a report symlink allowed.
     """
     fields = stdout.split(b"\0")
     dirty: list[str] = []
@@ -678,7 +698,7 @@ def _status_paths(
             if path in excluded:
                 continue
             if is_untracked:
-                if _symlink_entry(top, path) and _discovery_enters(path):
+                if _symlink_entry(top, path) and _link_refuses(path):
                     links.append(path)
                 elif _collectable(path):
                     untracked.append(path)
@@ -693,8 +713,10 @@ class TreeStatus:
 
     ``untracked`` and ``ignored`` hold the paths whose own names make them
     collectable. ``untracked_links`` and ``ignored_links`` hold the symlink
-    entries, which refuse on the entry because the target is never read.
-    ``dirty`` holds the tracked changes outside the excluded paths.
+    entries, which refuse on the entry because the target is never read to
+    decide it, and because a link's own name can be one pytest reads even when
+    discovery would not enter it. ``dirty`` holds the tracked changes outside
+    the excluded paths.
     """
 
     dirty: list[str]
@@ -800,8 +822,9 @@ def _ignored_paths(
     names it as one trailing-slash entry, and ``_collectable`` refuses that
     entry. A symlink entry is the other exception, and the second list: it is
     refused on the entry by the same rule ``_status_paths`` applies, so a
-    hidden link to a directory of tests cannot be collected either. Every entry
-    goes through one of those two judgements, which is
+    hidden link to a directory of tests cannot be collected either, and a
+    hidden link named ``.pytest.ini`` cannot be loaded as configuration. Every
+    entry goes through one of those two judgements, which is
     what keeps ``__pycache__``, the build directories pytest skips and coverage
     output from refusing a record.
     """
@@ -830,7 +853,7 @@ def _ignored_paths(
         if not path or path in excluded:
             continue
         if _symlink_entry(top, path):
-            if _discovery_enters(path):
+            if _link_refuses(path):
                 links.append(path)
         elif _collectable(path):
             ignored.append(path)
@@ -844,11 +867,12 @@ def _refuse_unusable_tree(
     status = _status_problems(root, report, given_report)
     if status.untracked_links:
         raise CountError(
-            "the working tree has untracked symlink(s) that pytest would collect "
-            "through: "
+            "the working tree has untracked symlink(s) that the record rule "
+            "refuses: "
             + ", ".join(status.untracked_links)
-            + "; git lists a link to a directory as one file entry and never "
-            "names the files behind it, so commit the target or remove the link "
+            + "; git lists a link as one file entry and never names what is "
+            "behind it, so a link can add tests or set configuration under a "
+            "name that looks harmless; commit the target or remove the link "
             "before recording"
         )
     if status.untracked:
@@ -860,11 +884,12 @@ def _refuse_unusable_tree(
         )
     if status.ignored_links:
         raise CountError(
-            "the working tree has ignored symlink(s) that pytest would collect "
-            "through: "
+            "the working tree has ignored symlink(s) that the record rule "
+            "refuses: "
             + ", ".join(status.ignored_links)
-            + "; git status hides them, so commit the target or remove the link "
-            "before recording"
+            + "; git status hides them, so a link can add tests or set "
+            "configuration under a name that looks harmless; commit the target "
+            "or remove the link before recording"
         )
     if status.ignored:
         raise CountError(
