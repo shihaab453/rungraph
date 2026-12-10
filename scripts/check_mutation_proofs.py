@@ -100,6 +100,17 @@ the field and the entry index or id, and exit 2. The anchor and replacement are
 checked again where they are encoded, so a field that is missed at the read
 sinks into the same named refusal instead of a traceback.
 
+Printing is not limited to the stream's encoding. A valid non-ASCII character,
+such as the ``é`` in an id, node, source path or refusal, is encodable as UTF-8
+but not as ASCII, and ``print`` used the stream's default ``strict`` handler.
+On an ASCII stream (``PYTHONIOENCODING=ascii``) the encode therefore raised
+``UnicodeEncodeError``, printed a traceback and exited 1, which is the false-pin
+code, or replaced an intended exit 2 refusal. The runner reconfigures stdout
+and stderr once at startup with ``backslashreplace``, so such a character is
+written as an escape such as ``\\xe9``. The visible text stays readable, a
+UTF-8 stream is unchanged, and every exit code below is the same on any stream
+encoding.
+
 An exception the runner did not plan for is a fault, never a result. A node
 argument or source path that raises while it is validated or run, for example
 one carrying a NUL byte, is caught per entry, printed as a named ``FAULT`` for
@@ -154,6 +165,7 @@ IGNORED_NAMES = (
 
 def main(argv: Optional[list[str]] = None) -> int:
     """Run every registered proof and return the exit code."""
+    _make_stream_safe()
     parser = argparse.ArgumentParser(
         description="Prove every registered guard fails its test when removed.",
     )
@@ -222,8 +234,30 @@ def _refuse(message: str) -> int:
     return 2
 
 
+def _make_stream_safe() -> None:
+    """Escape characters the output encoding cannot take, instead of crashing.
+
+    ``print`` encodes with the stream's configured error handler, which is
+    ``strict`` by default, so an ASCII stream such as ``PYTHONIOENCODING=ascii``
+    raises ``UnicodeEncodeError`` on any non-ASCII character in an id, node,
+    path or message. The run then dies with a traceback and exit 1, the false-pin
+    code, or loses an intended exit 2 refusal. Both standard streams are
+    reconfigured once here with ``backslashreplace``, which shows an unencodable
+    character as an escape such as ``\\xe9``. A UTF-8 stream is unchanged, and a
+    stream that has no ``reconfigure`` (an in-process replacement) is left alone.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is None:
+            continue
+        try:
+            reconfigure(errors="backslashreplace")
+        except (OSError, ValueError):
+            continue
+
+
 def _encodable(value: str) -> bool:
-    """Say whether stdout and a child process can take this text as UTF-8."""
+    """Say whether this text is valid UTF-8 and usable as a node argument."""
     try:
         value.encode("utf-8")
     except UnicodeEncodeError:
