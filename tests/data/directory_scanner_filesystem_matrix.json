@@ -17,7 +17,7 @@
   "hashes": {
     "rfc_sha256": "1920b272849279c8ce132145d6206ef44d5c333b2f54a2071fd11fcb399463b2",
     "scanner_sha256": "db86c9a5e9edb138f8064a49292de215494ee54143e143ad1cb5e9d1f003d512",
-    "tests_sha256": "2f4d250e0ef7c40ccfc08cf461a7821fe6f9e2286a85f4c6a649165568ccdc05",
+    "tests_sha256": "3fe2890a412e5f8e48ec8af27bf94b1c4fc364b615aabb8e843bb3ea65b5e997",
     "vectors_sha256": "cbdaf1e07db967f1083c8fa94cf1e293911a31f0a301e8e488ac874626b932f1"
   },
   "kernel": "6.8.0-117-generic",
@@ -28,7 +28,7 @@
     "No public CLI flag or route is added by S3a; default validate/inspect still report a directory record as not-a-file (S3b HOLD).",
     "No cross-platform byte-identical directory digest claim."
   ],
-  "matrix_payload_sha256": "08b331e73f64ddc5c97ff63c45887e72fc185844838386d915d2382b95f73ad3",
+  "matrix_payload_sha256": "ac31b01f589f254edc5f21c8aed731b8e92280a8d23433eaca53f4a6b63e5a37",
   "milestone": "M41-SCANNER-S3A",
   "mount": {
     "fstype": "ext4",

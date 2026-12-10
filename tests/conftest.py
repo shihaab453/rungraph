@@ -173,7 +173,7 @@ def _directory_native_pipeline_seam(request):
     if not sys.platform.startswith("linux"):
         yield
         return
-    reason = directory_native_root_gate_reason(request.getfixturevalue("tmp_path"))
+    reason = directory_native_root_gate_reason(request.getfixturevalue("scan_root"))
     if reason:
         pytest.skip(reason)
     import runevidence.directory_scanner as ds

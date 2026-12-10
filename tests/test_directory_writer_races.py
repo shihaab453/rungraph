@@ -77,11 +77,11 @@ class Synthetic:
 
 
 @pytest.fixture
-def synthetic(tmp_path, monkeypatch):
+def synthetic(scan_root, monkeypatch):
     user_temp = Path(tempfile.gettempdir()).resolve()
-    assert tmp_path.resolve().is_relative_to(user_temp)
-    assert not tmp_path.is_symlink()
-    root = tmp_path / "s"
+    root = scan_root / "s"
+    assert root.resolve().is_relative_to(user_temp)
+    assert not root.is_symlink()
     root.mkdir(exist_ok=False)
     fixture = Synthetic(root.resolve())
     fixture.path.write_bytes(fixture.a)
