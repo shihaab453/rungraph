@@ -27,12 +27,14 @@ import stat
 import subprocess
 import sys
 from pathlib import Path
+from typing import Optional
 
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 RUNNER = ROOT / "scripts" / "check_mutation_proofs.py"
 NODE = "tests/test_guard.py::test_a_negative_value_is_named"
+NON_ASCII_ID = "guard-caf\u00e9"
 
 GUARD = '''"""A guarded refusal used by the runner fixtures."""
 
@@ -230,7 +232,15 @@ def _registry(path: Path, entries: object) -> Path:
     return path
 
 
-def _run(tree: Path, registry: Path, *extra: str) -> subprocess.CompletedProcess:
+def _run(
+    tree: Path,
+    registry: Path,
+    *extra: str,
+    env: Optional[dict[str, str]] = None,
+) -> subprocess.CompletedProcess:
+    environment = dict(os.environ)
+    if env:
+        environment.update(env)
     return subprocess.run(
         [
             sys.executable,
@@ -245,6 +255,7 @@ def _run(tree: Path, registry: Path, *extra: str) -> subprocess.CompletedProcess
         stderr=subprocess.PIPE,
         text=True,
         check=False,
+        env=environment,
     )
 
 
@@ -449,6 +460,67 @@ def test_a_lone_surrogate_in_a_node_is_refused_by_name(tmp_path: Path) -> None:
     assert "Traceback" not in output
     after = _tree_state(tree)
     assert after == before, _changed_paths(before, after)
+
+
+def test_a_non_ascii_result_line_survives_an_ascii_stream(tmp_path: Path) -> None:
+    """A named result line prints on a stream that cannot encode its id.
+
+    A valid non-ASCII id passes the UTF-8 read, so the entry is accepted. The
+    bite line printed it with the stream's default ``strict`` handler, so an
+    ASCII stream (``PYTHONIOENCODING=ascii``) raised ``UnicodeEncodeError``,
+    printed a traceback and exited 1 instead of the intended bite and exit 0.
+    With ``backslashreplace`` the id is shown as a readable escape, the run
+    prints no traceback, and its exit code matches the same run on a UTF-8
+    stream.
+    """
+    tree = _make_tree(tmp_path / "tree")
+    registry = _registry(tmp_path / "registry.json", [_entry(id=NON_ASCII_ID)])
+
+    utf8 = _run(tree, registry, env={"PYTHONIOENCODING": "utf-8"})
+    ascii_run = _run(tree, registry, env={"PYTHONIOENCODING": "ascii"})
+    output = ascii_run.stdout + ascii_run.stderr
+
+    assert utf8.returncode == 0, utf8.stdout + utf8.stderr
+    assert ascii_run.returncode == utf8.returncode, output
+    assert "BITE guard-caf\\xe9" in ascii_run.stdout
+    assert "0 false pins" in ascii_run.stdout
+    assert "Traceback" not in output
+    assert "UnicodeEncodeError" not in output
+
+
+def test_a_non_ascii_id_in_a_refusal_survives_an_ascii_stream(
+    tmp_path: Path,
+) -> None:
+    """A refusal prints its non-ASCII id on a stream that cannot encode it.
+
+    The missing-anchor refusal names the entry id. That id is valid UTF-8, so
+    the read accepts it, but the refusal's ``print`` used the stream's default
+    ``strict`` handler: on an ASCII stream it raised ``UnicodeEncodeError``,
+    printed a traceback and exited 1 instead of the intended exit 2. With
+    ``backslashreplace`` the id appears as a readable escape, the refusal is
+    still named, no traceback is printed, and the exit code matches the same
+    refusal on a UTF-8 stream.
+    """
+    tree = _make_tree(tmp_path / "tree")
+    registry = _registry(
+        tmp_path / "registry.json",
+        [
+            _entry(
+                id=NON_ASCII_ID,
+                anchor='    if value < 0:\n        return "absent"\n',
+            )
+        ],
+    )
+
+    utf8 = _run(tree, registry, env={"PYTHONIOENCODING": "utf-8"})
+    ascii_run = _run(tree, registry, env={"PYTHONIOENCODING": "ascii"})
+    output = ascii_run.stdout + ascii_run.stderr
+
+    assert utf8.returncode == 2, utf8.stdout + utf8.stderr
+    assert ascii_run.returncode == utf8.returncode, output
+    assert "MISSING ANCHOR guard-caf\\xe9" in ascii_run.stdout
+    assert "Traceback" not in output
+    assert "UnicodeEncodeError" not in output
 
 
 def test_a_tree_that_is_not_a_directory_is_refused_by_name(
