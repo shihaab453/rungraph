@@ -90,6 +90,21 @@ def _finding(report, code):
     return next(finding for finding in report.findings if finding.code.value == code)
 
 
+def test_scan_root_fixture_stays_outside_the_session_base(scan_root, tmp_path_factory):
+    """Pin the isolation the directory scans in this suite depend on.
+
+    Building the fixture on ``tmp_path`` puts it under the session base and
+    makes this node fail. The fixture must also hand back an already resolved
+    path, because a symlinked ``TMPDIR`` makes the scanner refuse the ancestor
+    as ``unsafe``."""
+    session_base = tmp_path_factory.getbasetemp().resolve()
+    root = scan_root.resolve()
+    assert scan_root == root, f"the fixture yielded the unresolved path {scan_root}"
+    assert not root.is_relative_to(session_base), (
+        f"the scan root {root} is inside the pytest session base {session_base}"
+    )
+
+
 def test_jsonl_object_locator_matches_and_string_locator_matches(tmp_path):
     root = tmp_path / "jsonl"
     _write(root, locator={"kind": "jsonl", "line": 1, "pointer": "/val"})
@@ -139,9 +154,10 @@ def test_dangling_artifact_reference_marks_result_broken(tmp_path):
     assert "dangling-reference" in _codes(report)
 
 
+@pytest.mark.skipif(sys.platform == "darwin", reason="directory scanning is Linux-only")
 @pytest.mark.parametrize("flag", [False, True])
-def test_directory_artifact_locator_is_refused_regardless_of_flag(tmp_path, flag):
-    root = tmp_path / f"directory-{flag}"
+def test_directory_artifact_locator_is_refused_regardless_of_flag(scan_root, flag):
+    root = scan_root / f"directory-{flag}"
     _write(
         root,
         data=b"",
@@ -150,10 +166,15 @@ def test_directory_artifact_locator_is_refused_regardless_of_flag(tmp_path, flag
         artifact_type="directory",
     )
     report = _report(root, flag=flag)
-    assert "directory-locator-unsupported" in _codes(report)
+    codes = _codes(report)
+    assert "directory-locator-unsupported" in codes
+    # A scan that gives up at an ancestor limit is not the refusal under test.
+    assert "directory-limit-exceeded" not in codes
     # The normal artifact-level check still runs on top: without the flag the
     # directory is not-a-file, with it the directory policy check runs.
-    assert ("not-a-file" in _codes(report)) is (not flag)
+    assert ("not-a-file" in codes) is (not flag)
+    if flag:
+        assert "directory-hash-mismatch" in codes
 
 
 def test_not_a_file_reference_is_reported_once(tmp_path):
@@ -591,8 +612,8 @@ def test_targeted_size_mismatch_with_matching_digest_is_reported(tmp_path):
 
 @pytest.mark.skipif(sys.platform == "darwin", reason="directory scanning is Linux-only")
 @pytest.mark.parametrize("flag", [False, True])
-def test_targeted_missing_directory_keeps_normal_finding(tmp_path, flag):
-    root = tmp_path / f"targeted-directory-{flag}"
+def test_targeted_missing_directory_keeps_normal_finding(scan_root, flag):
+    root = scan_root / f"targeted-directory-{flag}"
     _write(
         root,
         data=b"",
@@ -610,8 +631,8 @@ def test_targeted_missing_directory_keeps_normal_finding(tmp_path, flag):
 
 
 @pytest.mark.skipif(sys.platform == "darwin", reason="directory scanning is Linux-only")
-def test_targeted_wrong_digest_directory_keeps_normal_finding(tmp_path):
-    root = tmp_path / "targeted-directory-digest"
+def test_targeted_wrong_digest_directory_keeps_normal_finding(scan_root):
+    root = scan_root / "targeted-directory-digest"
     _write(
         root,
         data=b"",
@@ -625,10 +646,10 @@ def test_targeted_wrong_digest_directory_keeps_normal_finding(tmp_path):
 
 
 @pytest.mark.skipif(sys.platform == "darwin", reason="directory scanning is Linux-only")
-def test_targeted_matching_directory_only_adds_the_locator_finding(tmp_path):
+def test_targeted_matching_directory_only_adds_the_locator_finding(scan_root):
     from runevidence.directory_scanner import scan_directory
 
-    root = tmp_path / "targeted-directory-match"
+    root = scan_root / "targeted-directory-match"
     data_dir = root / "data"
     data_dir.mkdir(parents=True)
     (data_dir / "a.txt").write_bytes(b"a")
