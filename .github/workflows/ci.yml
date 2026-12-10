@@ -624,6 +624,46 @@ jobs:
       - name: Run durability mutations
         run: python scripts/check_durability_mutations.py
 
+  # Advisory run of the shipped mutation-proof registry. Each entry names one
+  # exact guard removal and the node that must fail once the removal is
+  # applied, so a test that only shows the guard is present cannot stay green
+  # while the guard is gone. A nonzero exit fails this job: exit 1 names a
+  # false pin and exit 2 names a registry, tree or cleanup fault. The job runs
+  # the tracked registry only, so the entries that ship are the entries that
+  # are proven.
+  #
+  # This job is advisory. It is NOT a required ruleset context. `main` is
+  # protected by the `main-pr-ci-guardrails` ruleset, which requires the six
+  # pytest checks, and a repository change cannot add a context to that
+  # ruleset, so the owner must add "mutation proofs (advisory)" to its
+  # required status checks by hand. Until then a false pin is reported here
+  # without blocking a merge.
+  mutation-proofs-advisory:
+    name: mutation proofs (advisory)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            pyproject.toml
+            .github/constraints-minimum.txt
+            packages/runevidence-*/pyproject.toml
+      - name: Install package and test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install ".[dev]"
+      - name: Run the mutation proofs
+        run: python scripts/check_mutation_proofs.py --tree . --registry scripts/mutation_proofs.json
+
   # Advisory check that runs the public text checker over a pull request title
   # and body, so the checker has a caller instead of relying on someone
   # remembering to run it.
