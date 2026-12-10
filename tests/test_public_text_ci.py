@@ -295,10 +295,10 @@ def test_public_text_job_reads_the_event_payload_through_the_environment() -> No
         "the only condition must be the pull_request guard"
     )
 
-    # The trigger block is the four keys, with the push branch filter that
-    # keeps a branch push from running the matrix twice and the other three
-    # bare. A `paths` or `branches` filter under `pull_request` is a line
-    # inside the block, so it fails this comparison.
+    # The trigger block must carry the push branch filter that keeps a branch
+    # push from running the matrix twice, and no filter under any other event.
+    # A `paths` or `branches` filter under `pull_request` is a line inside the
+    # block, so it fails this comparison.
     trigger = significant(on_block())
     assert trigger == [
         "on:",
