@@ -16,7 +16,7 @@ python -m pytest
 
 ## Continuous integration
 
-Every push and pull request runs the test suite on GitHub Actions
+A push to `main` and every pull request run the test suite on GitHub Actions
 ([.github/workflows/ci.yml](.github/workflows/ci.yml)): Linux and Windows,
 each on Python 3.10 (the oldest version we support) and 3.14, plus Linux and
 Windows on Python 3.10 with the lowest dependency versions the packages

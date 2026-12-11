@@ -80,18 +80,18 @@ def _host_fstype(path: Path) -> str:
 
 
 @pytest.fixture
-def ext4(tmp_path: Path) -> Path:
-    fstype = _host_fstype(tmp_path)
+def ext4(scan_root: Path) -> Path:
+    fstype = _host_fstype(scan_root)
     if fstype != "ext4":
         pytest.skip(f"host temp is {fstype!r}, not release-qualified ext4: ext4 evidence missing")
-    probe = tmp_path / ".flags-probe"
+    probe = scan_root / ".flags-probe"
     probe.write_bytes(b"probe")
     try:
         if not ioctl_available(probe):
             pytest.skip("FS_IOC_GETFLAGS unavailable: inode-flag evidence missing (S4-1 refuses closed)")
     finally:
         probe.unlink()
-    return tmp_path
+    return scan_root
 
 
 def base_raw(*artifacts, runs=(), results=(), evidence=()):
@@ -122,8 +122,8 @@ def make_exp(root: Path, *, files=None, mode=0o644, raw=None, name="exp", folder
 
 
 @pytest.fixture
-def exp(ext4: Path, tmp_path: Path) -> tuple[Path, dict]:
-    return make_exp(tmp_path)
+def exp(ext4: Path) -> tuple[Path, dict]:
+    return make_exp(ext4)
 
 
 def names(exp: Path) -> list[str]:
@@ -465,8 +465,8 @@ def test_a_hardlinked_manifest_is_refused(ext4, tmp_path):
     assert (tmp_path / "other-name.json").read_bytes() == before
 
 
-def test_two_processes_serialize_two_adds(ext4, tmp_path):
-    exp, _ = make_exp(tmp_path)
+def test_two_processes_serialize_two_adds(ext4, scan_root):
+    exp, _ = make_exp(scan_root)
     (exp / "data2").mkdir()
     holder = Holder(exp, mode="add")
     try:
@@ -592,8 +592,8 @@ def test_dry_run_while_another_process_holds_the_lock(exp):
         holder.release()
 
 
-def test_dry_run_does_not_require_write_permission(ext4, tmp_path):
-    exp, _ = make_exp(tmp_path)
+def test_dry_run_does_not_require_write_permission(ext4, scan_root):
+    exp, _ = make_exp(scan_root)
     manifest = exp / MANIFEST_FILENAME
     old = manifest.read_bytes()
     os.chmod(manifest, 0o444)
@@ -691,8 +691,8 @@ def test_proposal_refusals_are_fixed_and_map_to_publication_reasons():
     assert dp._map_authoring(DirectoryAuthoringError("limit-exceeded", "x")).reason == "limit-exceeded"
 
 
-def test_real_write_performs_exactly_two_native_scans(ext4, tmp_path, monkeypatch):
-    exp, _ = make_exp(tmp_path)
+def test_real_write_performs_exactly_two_native_scans(ext4, scan_root, monkeypatch):
+    exp, _ = make_exp(scan_root)
     calls = []
     real = ds.scan_directory
 
@@ -704,7 +704,7 @@ def test_real_write_performs_exactly_two_native_scans(ext4, tmp_path, monkeypatc
     publish_add(exp)
     assert len(calls) == 2, calls
     calls.clear()
-    other, _ = make_exp(tmp_path, name="exp2", folder="other")
+    other, _ = make_exp(scan_root, name="exp2", folder="other")
     loaded = load_manifest(other)
     proposal = propose_add_directory(loaded, load_raw(loaded), path="other", artifact_id="other")
     assert dp.publish_directory_proposal(None, proposal, dry_run=True, loaded=loaded).status == "dry-run"
@@ -813,8 +813,8 @@ def test_final_parent_fsync_failure_reports_written_plus_durability_unknown(exp,
 
 
 @pytest.mark.parametrize("mode", [0o600, 0o640, 0o660, 0o755])
-def test_mode_uid_and_gid_are_preserved_exactly(ext4, tmp_path, mode):
-    exp, _ = make_exp(tmp_path, mode=mode)
+def test_mode_uid_and_gid_are_preserved_exactly(ext4, scan_root, mode):
+    exp, _ = make_exp(scan_root, mode=mode)
     manifest = exp / MANIFEST_FILENAME
     result = publish_add(exp)
     assert result.status == "written"
@@ -830,8 +830,8 @@ def test_unsupported_platform_is_refused_without_fallback(exp, monkeypatch):
     refused("unsupported-platform", lambda: dry_run(directory), phase="before-cell")
 
 
-def test_read_only_manifest_is_refused_before_the_checked_rebuild(ext4, tmp_path, monkeypatch):
-    exp, _ = make_exp(tmp_path, mode=0o444)
+def test_read_only_manifest_is_refused_before_the_checked_rebuild(ext4, scan_root, monkeypatch):
+    exp, _ = make_exp(scan_root, mode=0o444)
     before = manifest_bytes(exp)
     calls = []
     real = ds.scan_directory
@@ -939,13 +939,13 @@ def _owner_only(path: Path, expected_mode: int) -> None:
         assert dp._acl_is_owner_only(os.getxattr(path, "system.posix_acl_access"))
 
 
-def test_second_user_access_at_every_publication_boundary(ext4, tmp_path, monkeypatch):
+def test_second_user_access_at_every_publication_boundary(ext4, scan_root, monkeypatch):
     """Exercise cell, staged-file and backup exposure at each boundary.
 
     Where this process can drop to uid 65534, every boundary is probed live.
     Where it cannot (unprivileged host), the same boundaries are still checked
     by mode/ACL and the missing live-user evidence is reported as a skip."""
-    exp, _ = make_exp(tmp_path, mode=0o600)
+    exp, _ = make_exp(scan_root, mode=0o600)
     live = _can_drop_to_second_uid()
     state = {"cell": None, "staged": None}
     live_results = []
@@ -1247,8 +1247,8 @@ def test_immutable_append_and_unknown_inode_flags_refuse(exp, monkeypatch):
         assert info.value.reason == "metadata-unsupported"
 
 
-def test_unavailable_inode_flags_refuse_closed(ext4, tmp_path, monkeypatch):
-    exp, _ = make_exp(tmp_path)
+def test_unavailable_inode_flags_refuse_closed(ext4, scan_root, monkeypatch):
+    exp, _ = make_exp(scan_root)
     real = dp._read_inode_flags
 
     def unavailable(fd):
@@ -1603,8 +1603,8 @@ def test_backup_directory_at_a_candidate_generation_is_skipped(exp):
     assert (directory / (MANIFEST_FILENAME + ".bak.2")).is_dir()
 
 
-def test_read_only_parent_refuses_before_scanning(ext4, tmp_path):
-    exp, _ = make_exp(tmp_path)
+def test_read_only_parent_refuses_before_scanning(ext4, scan_root):
+    exp, _ = make_exp(scan_root)
     before = manifest_bytes(exp)
     os.chmod(exp, 0o555)
     try:
@@ -1643,8 +1643,8 @@ def test_publication_never_reads_the_manifest_by_path(exp, monkeypatch):
     assert_complete_manifest(directory, new=True)
 
 
-def test_manifest_name_swapped_to_fifo_refuses_promptly(ext4, tmp_path):
-    exp, _ = make_exp(tmp_path)
+def test_manifest_name_swapped_to_fifo_refuses_promptly(ext4, scan_root):
+    exp, _ = make_exp(scan_root)
     proc = run_fifo_swap(exp, timeout=20)
     assert proc.returncode == 0, (proc.returncode, proc.stdout, proc.stderr)
     assert proc.stdout.split()[0] == "stale-source", proc.stdout
@@ -1652,8 +1652,8 @@ def test_manifest_name_swapped_to_fifo_refuses_promptly(ext4, tmp_path):
     assert not stage_cells(exp) and not backups(exp)
 
 
-def test_dry_run_refuses_a_fifo_manifest_name_promptly(ext4, tmp_path):
-    exp, _ = make_exp(tmp_path)
+def test_dry_run_refuses_a_fifo_manifest_name_promptly(ext4, scan_root):
+    exp, _ = make_exp(scan_root)
     loaded = load_manifest(exp)
     proposal = propose_add_directory(loaded, load_raw(loaded), path="data", artifact_id="data")
     manifest = exp / MANIFEST_FILENAME
@@ -1891,9 +1891,9 @@ def test_existing_backup_with_a_permissive_mode_is_never_reused(exp):
     ],
 )
 def test_subprocess_crash_at_each_boundary_leaves_old_or_new_complete(
-    ext4, tmp_path, boundary, expect_cell, expect_backup
+    ext4, scan_root, boundary, expect_cell, expect_backup
 ):
-    exp, _ = make_exp(tmp_path)
+    exp, _ = make_exp(scan_root)
     old = manifest_bytes(exp)
     proc = run_crash(exp, boundary)
     assert proc.returncode == 97, (proc.returncode, proc.stdout, proc.stderr)
@@ -1917,11 +1917,11 @@ def test_subprocess_crash_at_each_boundary_leaves_old_or_new_complete(
         pass
 
 
-def test_process_crash_is_not_described_as_power_loss(ext4, tmp_path):
+def test_process_crash_is_not_described_as_power_loss(ext4, scan_root):
     """A process crash keeps the page cache; the old source stays readable.
     This is not a power-loss proof and does not claim old-or-new recovery
     without the source-durability precondition."""
-    exp, _ = make_exp(tmp_path)
+    exp, _ = make_exp(scan_root)
     old = manifest_bytes(exp)
     proc = run_crash(exp, "_boundary_staged_written")
     assert proc.returncode == 97
@@ -1929,8 +1929,8 @@ def test_process_crash_is_not_described_as_power_loss(ext4, tmp_path):
     assert not backups(exp)
 
 
-def test_crash_inside_backup_cell_write_leaves_no_backup_name(ext4, tmp_path):
-    exp, _ = make_exp(tmp_path)
+def test_crash_inside_backup_cell_write_leaves_no_backup_name(ext4, scan_root):
+    exp, _ = make_exp(scan_root)
     old = manifest_bytes(exp)
     proc = run_crash(exp, "fsync:backup")
     assert proc.returncode == 97
@@ -1939,8 +1939,8 @@ def test_crash_inside_backup_cell_write_leaves_no_backup_name(ext4, tmp_path):
     assert stage_cells(exp)
 
 
-def test_crash_after_backup_before_replace_keeps_a_complete_backup(ext4, tmp_path):
-    exp, _ = make_exp(tmp_path)
+def test_crash_after_backup_before_replace_keeps_a_complete_backup(ext4, scan_root):
+    exp, _ = make_exp(scan_root)
     old = manifest_bytes(exp)
     proc = run_crash(exp, "_boundary_backup_linked")
     assert proc.returncode == 97
@@ -2050,8 +2050,8 @@ def test_tree_change_after_final_scan_is_not_detected(exp):
 # --- mount-info classification ----------------------------------------------
 
 
-def test_manifest_folder_is_classified_by_mountinfo_mount_id(ext4, tmp_path):
-    exp, _ = make_exp(tmp_path)
+def test_manifest_folder_is_classified_by_mountinfo_mount_id(ext4, scan_root):
+    exp, _ = make_exp(scan_root)
     source = (Path(runevidence.__file__).parent / "directory_publication.py").read_text(encoding="utf-8")
     assert "statvfs" not in source and "statfs" not in source
     fd = os.open(exp, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
@@ -2119,8 +2119,8 @@ def test_root_depth_limit_is_refused_before_any_cell_or_scan(exp, monkeypatch):
     assert not stage_cells(directory) and not backups(directory)
 
 
-def test_member_limit_overflow_refuses_as_scan_failure(ext4, tmp_path):
-    exp, _ = make_exp(tmp_path, files={})
+def test_member_limit_overflow_refuses_as_scan_failure(ext4, scan_root):
+    exp, _ = make_exp(scan_root, files={})
     data = exp / "data"
     for index in range(10_001):
         (data / f"d{index:05d}").mkdir()

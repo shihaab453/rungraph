@@ -112,6 +112,19 @@ def directory_native_gate() -> tuple:
     return True, "ok"
 
 
+def native_gate_tree(request):
+    """The tree whose ancestor chain gates a native test's real scan.
+
+    A native test that requests ``scan_root`` builds and scans its tree there,
+    so the gate follows the scan root. A fixture-less native test keeps its
+    tree on ``tmp_path``; selecting ``scan_root`` for it would create a
+    directory it never uses and could skip a supported scan just because the
+    scan root's filesystem is unsupported."""
+    if "scan_root" in request.fixturenames:
+        return request.getfixturevalue("scan_root")
+    return request.getfixturevalue("tmp_path")
+
+
 def directory_native_root_gate_reason(path) -> str:
     """The ancestor-aware root-filesystem gate under the test candidate policy."""
     if not sys.platform.startswith("linux"):
@@ -142,6 +155,15 @@ def native_test(func):
 
 def pytest_configure(config):
     config.addinivalue_line("markers", "native: native directory scanner evidence")
+    import runtime_pin_guard
+
+    if not config.pluginmanager.hasplugin("runtime_pin_guard"):
+        config.pluginmanager.register(runtime_pin_guard, "runtime_pin_guard")
+    if not config.pluginmanager.hasplugin("runtime_pin_guard"):
+        raise pytest.UsageError(
+            "the runtime pin guard plugin (runtime_pin_guard) is required but "
+            "was blocked or failed to register"
+        )
 
 
 @pytest.fixture(autouse=True)
@@ -164,7 +186,7 @@ def _directory_native_pipeline_seam(request):
     if not sys.platform.startswith("linux"):
         yield
         return
-    reason = directory_native_root_gate_reason(request.getfixturevalue("tmp_path"))
+    reason = directory_native_root_gate_reason(native_gate_tree(request))
     if reason:
         pytest.skip(reason)
     import runevidence.directory_scanner as ds
@@ -235,6 +257,25 @@ def short_socket_dir():
         yield path
     finally:
         shutil.rmtree(path, ignore_errors=True)
+
+
+@pytest.fixture
+def scan_root():
+    """A scan root whose ancestor chain leaves out pytest's session base.
+
+    The directory scanner requires the exact on-disk spelling of every
+    ancestor and raises ``limit-exceeded`` once one of them holds 4096
+    entries. ``tmp_path`` lives under the session base, which gains one
+    directory for every test that requests it, so in a full run the guard can
+    fire on the session base for reasons that have nothing to do with the scan
+    under test. A private directory under the system temp keeps the ancestor
+    chain short and is removed even when the test fails.
+
+    The yielded path is resolved: a symlinked ``TMPDIR`` would otherwise give
+    the scanner a spelling it refuses as ``unsafe``.
+    """
+    with tempfile.TemporaryDirectory(prefix="rv-scan-root-") as directory:
+        yield Path(directory).resolve()
 
 
 @pytest.fixture

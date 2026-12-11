@@ -1,10 +1,11 @@
 """Directory scanner: native filesystem tests and injected race tests.
 
-``test_native_*`` tests read real folders under pytest's tmp_path on this
-machine. They skip, with the reason, where the platform or the user's
-privileges cannot create the case. ``test_injected_*`` tests drive the scanner
-through a fake in-memory backend to simulate races; they check the scanner's
-decisions, not the operating system, and are not evidence of native safety.
+``test_native_*`` tests read real folders under the shared ``scan_root`` or
+pytest's tmp_path on this machine. They skip, with the reason, where the
+platform or the user's privileges cannot create the case. ``test_injected_*``
+tests drive the scanner through a fake in-memory backend to simulate races;
+they check the scanner's decisions, not the operating system, and are not
+evidence of native safety.
 """
 
 from __future__ import annotations
@@ -30,7 +31,7 @@ import pytest
 
 import runevidence
 import runevidence.directory_scanner as ds
-from conftest import EXAMPLE, REPO, make_dir_link, remove_dir_link
+from conftest import EXAMPLE, REPO, make_dir_link, native_gate_tree, remove_dir_link
 from runevidence.directory_hashing import DirectoryLimits, encode_directory
 from runevidence.directory_scanner import DirectoryScanError, native_scan_support, scan_directory
 
@@ -72,10 +73,10 @@ def test_windows_record_parser_bounds():
             parse(data, length)
 
 
-def test_posix_and_unknown_platforms_fail_closed(tmp_path, monkeypatch):
+def test_posix_and_unknown_platforms_fail_closed(scan_root, monkeypatch):
     import runevidence.directory_scanner as ds
 
-    root = tmp_path / "root"
+    root = scan_root / "root"
     root.mkdir()
     (root / "a").write_bytes(b"x")
     if sys.platform.startswith("linux"):
@@ -98,10 +99,10 @@ def test_posix_and_unknown_platforms_fail_closed(tmp_path, monkeypatch):
         assert error.value.reason == "unsupported-platform"
 
 
-def test_native_large_directory_enumeration(tmp_path):
+def test_native_large_directory_enumeration(scan_root):
     if not NATIVE_READY:
         pytest.skip(f"no native scanner facilities here: {SUPPORT.reason}")
-    root = tmp_path / "root"
+    root = scan_root / "root"
     root.mkdir()
     for index in range(900):
         (root / f"entry-{index:04d}-{'x' * 80}.txt").write_bytes(b"x")
@@ -216,7 +217,7 @@ def _native_root_filesystem_gate(request, directory_scanner_test_policy):
     """Skip a real Linux scan when any ancestor is outside the effective policy."""
     if not request.node.name.startswith("test_native_"):
         return
-    reason = _native_root_gate_reason(request.getfixturevalue("tmp_path"))
+    reason = _native_root_gate_reason(native_gate_tree(request))
     if reason:
         pytest.skip(reason)
     if "committed_fixture" in request.node.name:
@@ -291,8 +292,8 @@ def test_scanner_is_imported_from_this_checkout_or_an_install():
 
 @native
 @pytest.mark.parametrize("vector", VECTORS, ids=lambda v: v["name"])
-def test_native_scan_reproduces_each_fixed_vector(tmp_path, vector):
-    root = build(tmp_path / "root", vector["layout"])
+def test_native_scan_reproduces_each_fixed_vector(scan_root, vector):
+    root = build(scan_root / "root", vector["layout"])
 
     result = scan_directory(root)
 
@@ -302,19 +303,19 @@ def test_native_scan_reproduces_each_fixed_vector(tmp_path, vector):
 
 
 @native
-def test_native_moving_or_renaming_the_root_keeps_the_digest(tmp_path):
-    first = scan_directory(nested(tmp_path / "a")).digest
-    (tmp_path / "a").rename(tmp_path / "moved")
-    (tmp_path / "deeper").mkdir()
-    (tmp_path / "moved").rename(tmp_path / "deeper" / "b")
+def test_native_moving_or_renaming_the_root_keeps_the_digest(scan_root):
+    first = scan_directory(nested(scan_root / "a")).digest
+    (scan_root / "a").rename(scan_root / "moved")
+    (scan_root / "deeper").mkdir()
+    (scan_root / "moved").rename(scan_root / "deeper" / "b")
 
-    assert scan_directory(tmp_path / "deeper" / "b").digest == first
+    assert scan_directory(scan_root / "deeper" / "b").digest == first
 
 
 @native
-def test_native_file_bytes_are_hashed_raw(tmp_path):
+def test_native_file_bytes_are_hashed_raw(scan_root):
     content = bytes(range(256)) + b"line\r\nline\n\x00"
-    root = tmp_path / "root"
+    root = scan_root / "root"
     root.mkdir()
     (root / "blob.bin").write_bytes(content)
 
@@ -325,9 +326,9 @@ def test_native_file_bytes_are_hashed_raw(tmp_path):
 
 
 @native
-def test_native_large_file_spans_several_read_chunks(tmp_path):
+def test_native_large_file_spans_several_read_chunks(scan_root):
     content = os.urandom(ds._CHUNK * 2 + 17)
-    root = tmp_path / "root"
+    root = scan_root / "root"
     root.mkdir()
     (root / "big").write_bytes(content)
 
@@ -335,8 +336,8 @@ def test_native_large_file_spans_several_read_chunks(tmp_path):
 
 
 @native
-def test_native_member_changes_change_the_digest(tmp_path):
-    root = nested(tmp_path / "root")
+def test_native_member_changes_change_the_digest(scan_root):
+    root = nested(scan_root / "root")
     digests = {scan_directory(root).digest.sha256}
 
     (root / "n" / "x.bin").write_bytes(b"\x00\x01\x02\xfe")
@@ -352,8 +353,8 @@ def test_native_member_changes_change_the_digest(tmp_path):
 
 
 @native
-def test_native_scan_does_not_modify_the_tree(tmp_path):
-    root = nested(tmp_path / "root")
+def test_native_scan_does_not_modify_the_tree(scan_root):
+    root = nested(scan_root / "root")
     before = snapshot(root)
 
     scan_directory(root)
@@ -362,7 +363,13 @@ def test_native_scan_does_not_modify_the_tree(tmp_path):
 
 
 @native
-def test_native_scanning_a_committed_fixture_leaves_it_untouched():
+def test_native_scanning_a_committed_fixture_leaves_it_untouched(request):
+    # The autouse gate records the tree it selected in request.fixturenames.
+    # This node never requests the shared scan root, so the gate must keep
+    # selecting tmp_path; creating scan_root here would gate a supported scan
+    # on an unsupported scan-root filesystem.
+    assert "tmp_path" in request.fixturenames
+    assert "scan_root" not in request.fixturenames
     data = EXAMPLE / "data"
     reason = _non_ntfs_volume_skip_reason(data)
     if reason:
@@ -425,25 +432,25 @@ def test_only_the_windows_non_ntfs_refusal_is_skipped():
 
 
 @native
-def test_native_root_problems(tmp_path):
-    assert scan_error(tmp_path / "absent").reason == "missing"
-    assert scan_error(tmp_path / "absent" / "deeper").reason == "missing"
-    (tmp_path / "file").write_bytes(b"x")
-    assert scan_error(tmp_path / "file").reason == "not-a-directory"
-    assert scan_error(tmp_path / "file" / "below").reason == "not-a-directory"
+def test_native_root_problems(scan_root):
+    assert scan_error(scan_root / "absent").reason == "missing"
+    assert scan_error(scan_root / "absent" / "deeper").reason == "missing"
+    (scan_root / "file").write_bytes(b"x")
+    assert scan_error(scan_root / "file").reason == "not-a-directory"
+    assert scan_error(scan_root / "file" / "below").reason == "not-a-directory"
     assert scan_error("relative/path").reason == "invalid-root"
-    assert scan_error(os.fspath(tmp_path) + os.sep + ".." + os.sep + tmp_path.name).reason == "invalid-root"
+    assert scan_error(os.fspath(scan_root) + os.sep + ".." + os.sep + scan_root.name).reason == "invalid-root"
 
 
 @native
-def test_native_wrong_case_root_is_refused(tmp_path):
-    (tmp_path / "Data").mkdir()
-    (tmp_path / "Data" / "inner").mkdir()
-    insensitive = (tmp_path / "data").exists()
+def test_native_wrong_case_root_is_refused(scan_root):
+    (scan_root / "Data").mkdir()
+    (scan_root / "Data" / "inner").mkdir()
+    insensitive = (scan_root / "data").exists()
 
-    assert scan_error(tmp_path / "data").reason == ("unsafe" if insensitive else "missing")
-    assert scan_error(tmp_path / "data" / "inner").reason == ("unsafe" if insensitive else "missing")
-    scan_directory(tmp_path / "Data")
+    assert scan_error(scan_root / "data").reason == ("unsafe" if insensitive else "missing")
+    assert scan_error(scan_root / "data" / "inner").reason == ("unsafe" if insensitive else "missing")
+    scan_directory(scan_root / "Data")
 
 
 # --- native: names, collisions, limits -------------------------------------
@@ -453,8 +460,8 @@ def test_native_wrong_case_root_is_refused(tmp_path):
 @pytest.mark.parametrize(
     "parts", [(".git",), ("venv",), ("__pycache__",), ("sub", "runevidence.json"), ("runevidence.json.bak.2",), ("caf\u00e9.txt",)]
 )
-def test_native_disallowed_names_are_unsafe(tmp_path, parts):
-    root = tmp_path / "root"
+def test_native_disallowed_names_are_unsafe(scan_root, parts):
+    root = scan_root / "root"
     target = root.joinpath(*parts)
     target.parent.mkdir(parents=True)
     target.write_bytes(b"x")
@@ -466,8 +473,8 @@ def test_native_disallowed_names_are_unsafe(tmp_path, parts):
 
 
 @native
-def test_native_case_collision_where_the_filesystem_allows_it(tmp_path):
-    root = tmp_path / "root"
+def test_native_case_collision_where_the_filesystem_allows_it(scan_root):
+    root = scan_root / "root"
     root.mkdir()
     (root / "A").write_bytes(b"1")
     (root / "a").write_bytes(b"2")
@@ -478,8 +485,8 @@ def test_native_case_collision_where_the_filesystem_allows_it(tmp_path):
 
 
 @native
-def test_native_limits(tmp_path):
-    root = nested(tmp_path / "root")
+def test_native_limits(scan_root):
+    root = nested(scan_root / "root")
 
     assert scan_error(root, DirectoryLimits(depth=1)).reason == "limit-exceeded"
     assert scan_error(root, DirectoryLimits(members=2)).reason == "limit-exceeded"
@@ -494,11 +501,11 @@ def test_native_limits(tmp_path):
 
 
 @native
-def test_native_directory_link_member_is_never_followed(tmp_path):
-    outside = tmp_path / "outside"
+def test_native_directory_link_member_is_never_followed(scan_root):
+    outside = scan_root / "outside"
     outside.mkdir()
     (outside / "secret").write_bytes(b"not part of the artifact")
-    root = tmp_path / "root"
+    root = scan_root / "root"
     root.mkdir()
     link = root / "linked"
     if not make_dir_link(link, outside):
@@ -512,10 +519,10 @@ def test_native_directory_link_member_is_never_followed(tmp_path):
 
 
 @native
-def test_native_directory_link_as_root_or_ancestor_is_refused(tmp_path):
-    real = tmp_path / "real"
+def test_native_directory_link_as_root_or_ancestor_is_refused(scan_root):
+    real = scan_root / "real"
     nested(real / "inner")
-    link = tmp_path / "link"
+    link = scan_root / "link"
     if not make_dir_link(link, real):
         pytest.skip("this platform refused to create a directory link")
     try:
@@ -537,13 +544,13 @@ def _symlink_or_skip(link: Path, target: Path, **kwargs) -> None:
 
 @native
 @pytest.mark.parametrize("case", ["file", "directory", "dangling", "cyclic"])
-def test_native_symbolic_link_members_are_unsafe(tmp_path, case):
-    root = tmp_path / "root"
+def test_native_symbolic_link_members_are_unsafe(scan_root, case):
+    root = scan_root / "root"
     root.mkdir()
     target = {
-        "file": tmp_path / "outside-file",
-        "directory": tmp_path / "outside-dir",
-        "dangling": tmp_path / "does-not-exist",
+        "file": scan_root / "outside-file",
+        "directory": scan_root / "outside-dir",
+        "dangling": scan_root / "does-not-exist",
         "cyclic": root / "loop",
     }[case]
     if case == "file":
@@ -557,10 +564,10 @@ def test_native_symbolic_link_members_are_unsafe(tmp_path, case):
 
 
 @native
-def test_native_hardlinked_members_are_unsafe(tmp_path):
-    root = tmp_path / "root"
+def test_native_hardlinked_members_are_unsafe(scan_root):
+    root = scan_root / "root"
     root.mkdir()
-    outside = tmp_path / "outside"
+    outside = scan_root / "outside"
     outside.write_bytes(b"shared bytes")
     try:
         os.link(outside, root / "alias")
@@ -574,8 +581,8 @@ def test_native_hardlinked_members_are_unsafe(tmp_path):
 
 @native
 @posix
-def test_native_fifo_is_unsafe_and_not_opened(tmp_path):
-    root = tmp_path / "root"
+def test_native_fifo_is_unsafe_and_not_opened(scan_root):
+    root = scan_root / "root"
     root.mkdir()
     try:
         os.mkfifo(root / "pipe")  # opening it for reading would block
@@ -587,8 +594,8 @@ def test_native_fifo_is_unsafe_and_not_opened(tmp_path):
 
 @native
 @posix
-def test_native_unix_socket_is_unsafe(tmp_path):
-    root = tmp_path / "root"
+def test_native_unix_socket_is_unsafe(scan_root):
+    root = scan_root / "root"
     root.mkdir()
     try:
         sock = socket.socket(socket.AF_UNIX)
@@ -630,8 +637,8 @@ def _deny_read(path: Path):
 
 @native
 @pytest.mark.parametrize("what", ["file", "folder"])
-def test_native_unreadable_member_is_unreadable(tmp_path, what):
-    root = tmp_path / "root"
+def test_native_unreadable_member_is_unreadable(scan_root, what):
+    root = scan_root / "root"
     root.mkdir()
     target = root / "locked"
     if what == "file":
@@ -750,18 +757,18 @@ def swap_error(backend: SwapBefore, root: Path) -> DirectoryScanError:
 
 
 @native
-def test_native_folder_swapped_for_a_link_just_before_open_is_not_followed(tmp_path):
-    outside = tmp_path / "outside"
+def test_native_folder_swapped_for_a_link_just_before_open_is_not_followed(scan_root):
+    outside = scan_root / "outside"
     outside.mkdir()
     (outside / "secret").write_bytes(b"not part of the artifact")
-    root = tmp_path / "root"
+    root = scan_root / "root"
     (root / "d").mkdir(parents=True)
     (root / "d" / "inner").write_bytes(b"inside")
     link = root / "d"
     made = []
 
     def swap():
-        (root / "d").rename(away(tmp_path) / "d")
+        (root / "d").rename(away(scan_root) / "d")
         made.append(make_dir_link(link, outside))
 
     backend = SwapBefore("open_dir", "d", swap)
@@ -779,16 +786,16 @@ def test_native_folder_swapped_for_a_link_just_before_open_is_not_followed(tmp_p
 
 
 @native
-def test_native_file_replaced_just_before_open_is_not_read(tmp_path):
-    outside = tmp_path / "outside"
+def test_native_file_replaced_just_before_open_is_not_read(scan_root):
+    outside = scan_root / "outside"
     outside.write_bytes(b"not part of the artifact")
-    root = tmp_path / "root"
+    root = scan_root / "root"
     root.mkdir()
     (root / "a").write_bytes(b"inside")
     how = []
 
     def swap():
-        (root / "a").rename(away(tmp_path) / "a")
+        (root / "a").rename(away(scan_root) / "a")
         try:
             os.link(outside, root / "a")  # POSIX allows this; Windows refuses it in a held folder
             how.append("hard link to an outside file")
@@ -1220,11 +1227,11 @@ def test_seam_token_does_not_leak_to_another_thread_and_resets_after_errors():
 
 
 @linux
-def test_seam_is_candidate_only_and_the_release_policy_scans_ext4(tmp_path):
-    reason = _release_root_gate_reason(tmp_path)
+def test_seam_is_candidate_only_and_the_release_policy_scans_ext4(scan_root):
+    reason = _release_root_gate_reason(scan_root)
     if reason:
         pytest.skip(reason)
-    root = tmp_path / "root"
+    root = scan_root / "root"
     root.mkdir()
     (root / "a").write_bytes(b"x")
 
@@ -1473,13 +1480,13 @@ def test_statx_mount_id_requires_the_classic_mask_and_a_nonzero_id(monkeypatch, 
 
 
 @linux
-def test_valid_statx_mount_id_is_accepted_when_fdinfo_does_not_prove(tmp_path, monkeypatch):
-    reason = _native_root_gate_reason(tmp_path)
+def test_valid_statx_mount_id_is_accepted_when_fdinfo_does_not_prove(scan_root, monkeypatch):
+    reason = _native_root_gate_reason(scan_root)
     if reason:
         pytest.skip(reason)
     if ds._statx_function() is None:
         pytest.skip("libc statx is unavailable here")
-    root = tmp_path / "root"
+    root = scan_root / "root"
     root.mkdir()
     (root / "a").write_bytes(b"x")
     monkeypatch.setattr(ds, "_mount_id_from_fdinfo", lambda fd: None)
@@ -1490,11 +1497,11 @@ def test_valid_statx_mount_id_is_accepted_when_fdinfo_does_not_prove(tmp_path, m
 
 
 @linux
-def test_no_mount_id_source_at_scan_time_is_unsupported_platform(tmp_path, monkeypatch):
-    reason = _native_root_gate_reason(tmp_path)
+def test_no_mount_id_source_at_scan_time_is_unsupported_platform(scan_root, monkeypatch):
+    reason = _native_root_gate_reason(scan_root)
     if reason:
         pytest.skip(reason)
-    root = tmp_path / "root"
+    root = scan_root / "root"
     root.mkdir()
     monkeypatch.setattr(ds, "_mount_id_from_fdinfo", lambda fd: None)
     monkeypatch.setattr(ds, "_mount_id_from_statx", lambda fd: None)
@@ -1503,11 +1510,11 @@ def test_no_mount_id_source_at_scan_time_is_unsupported_platform(tmp_path, monke
 
 
 @linux
-def test_missing_nanosecond_resolution_is_unsupported(tmp_path, monkeypatch):
-    reason = _native_root_gate_reason(tmp_path)
+def test_missing_nanosecond_resolution_is_unsupported(scan_root, monkeypatch):
+    reason = _native_root_gate_reason(scan_root)
     if reason:
         pytest.skip(reason)
-    root = tmp_path / "root"
+    root = scan_root / "root"
     root.mkdir()
     (root / "a").write_bytes(b"x")
     coarse = {"mask": ds._STATX_MTIME | ds._STATX_CTIME, "mtime_ns": 0, "ctime_ns": 0, "mnt_id": 29}
@@ -1616,8 +1623,8 @@ def test_failure_codes_map_without_key_errors():
 
 @native
 @posix
-def test_native_empty_root_reproduces_the_empty_vector(tmp_path):
-    root = tmp_path / "root"
+def test_native_empty_root_reproduces_the_empty_vector(scan_root):
+    root = scan_root / "root"
     root.mkdir()
 
     result = scan_directory(root)
@@ -1628,8 +1635,8 @@ def test_native_empty_root_reproduces_the_empty_vector(tmp_path):
 
 
 @native
-def test_native_scans_are_deterministic(tmp_path):
-    root = nested(tmp_path / "root")
+def test_native_scans_are_deterministic(scan_root):
+    root = nested(scan_root / "root")
 
     first = scan_directory(root)
     second = scan_directory(root)
@@ -1658,8 +1665,8 @@ def test_native_root_component_cap_is_limit_exceeded():
 
 @native
 @linux
-def test_native_ancestor_readdir_cap_is_limit_exceeded(tmp_path):
-    parent = tmp_path / "huge"
+def test_native_ancestor_readdir_cap_is_limit_exceeded(scan_root):
+    parent = scan_root / "huge"
     parent.mkdir()
     for index in range(ds._ANCESTOR_ENTRY_CAP):
         (parent / f"f{index}").mkdir()
@@ -1702,8 +1709,8 @@ def test_native_ancestor_readdir_stops_at_an_early_exact_name(monkeypatch):
 
 @native
 @linux
-def test_native_ancestor_names_are_not_profile_checked(tmp_path):
-    root = tmp_path / "caf\u00e9" / "CON" / "a b" / "root"
+def test_native_ancestor_names_are_not_profile_checked(scan_root):
+    root = scan_root / "caf\u00e9" / "CON" / "a b" / "root"
     root.mkdir(parents=True)
     (root / "x").write_bytes(b"1")
 
@@ -1714,8 +1721,8 @@ def test_native_ancestor_names_are_not_profile_checked(tmp_path):
 
 @native
 @linux
-def test_native_invalid_utf8_member_name_is_unsafe(tmp_path):
-    root = tmp_path / "root"
+def test_native_invalid_utf8_member_name_is_unsafe(scan_root):
+    root = scan_root / "root"
     root.mkdir()
     raw = os.fsencode(root) + b"/bad\xff"
     fd = os.open(raw, os.O_CREAT | os.O_WRONLY, 0o600)
@@ -1729,8 +1736,8 @@ def test_native_invalid_utf8_member_name_is_unsafe(tmp_path):
 
 @native
 @posix
-def test_native_file_swapped_to_fifo_before_open_is_not_read(tmp_path):
-    root = tmp_path / "root"
+def test_native_file_swapped_to_fifo_before_open_is_not_read(scan_root):
+    root = scan_root / "root"
     root.mkdir()
     (root / "a").write_bytes(b"inside")
 
@@ -1750,8 +1757,8 @@ def test_native_file_swapped_to_fifo_before_open_is_not_read(tmp_path):
 
 @native
 @linux
-def test_native_mount_ids_are_consistent_across_operations(tmp_path):
-    root = nested(tmp_path / "root")
+def test_native_mount_ids_are_consistent_across_operations(scan_root):
+    root = nested(scan_root / "root")
     backend = ds._native_backend()
     held, info = backend.open_root(os.fspath(root))
     try:
@@ -1837,11 +1844,11 @@ def test_release_policy_refuses_every_non_promoted_filesystem(fstype):
 
 
 @linux
-def test_environment_variables_cannot_change_the_release_policy(tmp_path, monkeypatch):
-    reason = _release_root_gate_reason(tmp_path)
+def test_environment_variables_cannot_change_the_release_policy(scan_root, monkeypatch):
+    reason = _release_root_gate_reason(scan_root)
     if reason:
         pytest.skip(reason)
-    root = tmp_path / "root"
+    root = scan_root / "root"
     root.mkdir()
     (root / "a").write_bytes(b"x")
     monkeypatch.setenv("RUNEVIDENCE_DIRECTORY_BACKEND", "posix")
@@ -1869,11 +1876,11 @@ def test_environment_variables_cannot_change_the_release_policy(tmp_path, monkey
         OSError(errno.EIO, "synthetic I/O failure"),
     ],
 )
-def test_initial_root_open_os_error_is_normalized(tmp_path, monkeypatch, failure):
-    reason = _native_root_gate_reason(tmp_path)
+def test_initial_root_open_os_error_is_normalized(scan_root, monkeypatch, failure):
+    reason = _native_root_gate_reason(scan_root)
     if reason:
         pytest.skip(reason)
-    root = tmp_path / "root"
+    root = scan_root / "root"
     root.mkdir()
     backend = ds._native_backend()
     real_open = ds.os.open
@@ -1893,11 +1900,11 @@ def test_initial_root_open_os_error_is_normalized(tmp_path, monkeypatch, failure
 
 @linux
 @pytest.mark.parametrize("code", [errno.EACCES, errno.EMFILE, errno.EIO])
-def test_reopen_fstat_os_error_is_normalized(tmp_path, monkeypatch, code):
-    reason = _native_root_gate_reason(tmp_path)
+def test_reopen_fstat_os_error_is_normalized(scan_root, monkeypatch, code):
+    reason = _native_root_gate_reason(scan_root)
     if reason:
         pytest.skip(reason)
-    root = tmp_path / "root"
+    root = scan_root / "root"
     root.mkdir()
     backend = ds._native_backend()
     real_open = ds.os.open
@@ -1972,11 +1979,11 @@ def _stateful_root_mountinfo(monkeypatch, backend, parts, preflight, fresh, fres
 
 
 @linux
-def test_open_root_validates_the_proven_root_against_the_fresh_table(tmp_path, monkeypatch):
-    reason = _native_root_gate_reason(tmp_path)
+def test_open_root_validates_the_proven_root_against_the_fresh_table(scan_root, monkeypatch):
+    reason = _native_root_gate_reason(scan_root)
     if reason:
         pytest.skip(reason)
-    root = tmp_path / "root"
+    root = scan_root / "root"
     root.mkdir()
     (root / "a").write_bytes(b"x")
     parts = ds._root_components(os.fspath(root))
@@ -2002,11 +2009,11 @@ def test_open_root_validates_the_proven_root_against_the_fresh_table(tmp_path, m
 
 
 @linux
-def test_open_root_revalidates_after_the_post_info_mount_read(tmp_path, monkeypatch):
-    reason = _native_root_gate_reason(tmp_path)
+def test_open_root_revalidates_after_the_post_info_mount_read(scan_root, monkeypatch):
+    reason = _native_root_gate_reason(scan_root)
     if reason:
         pytest.skip(reason)
-    root = tmp_path / "root"
+    root = scan_root / "root"
     root.mkdir()
     (root / "a").write_bytes(b"x")
     parts = ds._root_components(os.fspath(root))
@@ -2032,8 +2039,8 @@ def test_open_root_revalidates_after_the_post_info_mount_read(tmp_path, monkeypa
 
 
 @linux
-def test_open_file_does_not_reopen_a_non_file_probe(tmp_path, monkeypatch):
-    root = tmp_path / "root"
+def test_open_file_does_not_reopen_a_non_file_probe(scan_root, monkeypatch):
+    root = scan_root / "root"
     root.mkdir()
     (root / "a").write_bytes(b"inside")
     reason = _native_root_gate_reason(root)
@@ -2071,11 +2078,11 @@ def test_open_file_does_not_reopen_a_non_file_probe(tmp_path, monkeypatch):
 
 
 @linux
-def test_open_root_does_not_require_ancestor_mount_equality(tmp_path, monkeypatch):
-    reason = _native_root_gate_reason(tmp_path)
+def test_open_root_does_not_require_ancestor_mount_equality(scan_root, monkeypatch):
+    reason = _native_root_gate_reason(scan_root)
     if reason:
         pytest.skip(reason)
-    root = tmp_path / "root"
+    root = scan_root / "root"
     root.mkdir()
     (root / "a").write_bytes(b"x")
     parts = ds._root_components(os.fspath(root))
@@ -2104,12 +2111,12 @@ def test_open_root_does_not_require_ancestor_mount_equality(tmp_path, monkeypatc
 
 
 @linux
-def test_open_root_requires_the_stat_and_probe_identity_to_match(tmp_path, monkeypatch):
-    reason = _native_root_gate_reason(tmp_path)
+def test_open_root_requires_the_stat_and_probe_identity_to_match(scan_root, monkeypatch):
+    reason = _native_root_gate_reason(scan_root)
     if reason:
         pytest.skip(reason)
-    root = tmp_path / "root"
-    other = tmp_path / "other"
+    root = scan_root / "root"
+    other = scan_root / "other"
     root.mkdir()
     other.mkdir()
     backend = ds._native_backend()
@@ -2219,8 +2226,8 @@ def test_filesystem_matrix_evidence_shape_and_hashes():
 
 
 @linux
-def test_filesystem_matrix_is_evidence_only_and_not_packaged(tmp_path, monkeypatch):
-    reason = _native_root_gate_reason(tmp_path)
+def test_filesystem_matrix_is_evidence_only_and_not_packaged(scan_root, monkeypatch):
+    reason = _native_root_gate_reason(scan_root)
     if reason:
         pytest.skip(reason)
     scanner_source = Path(ds.__file__).read_text(encoding="utf-8")
@@ -2234,7 +2241,7 @@ def test_filesystem_matrix_is_evidence_only_and_not_packaged(tmp_path, monkeypat
             raise AssertionError("the scanner read the test evidence matrix")
         return real_open(file, *args, **kwargs)
 
-    root = tmp_path / "root"
+    root = scan_root / "root"
     root.mkdir()
     (root / "a").write_bytes(b"x")
     monkeypatch.setattr(builtins, "open", guarded_open)

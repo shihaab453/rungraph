@@ -82,11 +82,11 @@ def quiet(root, target, requests, monkeypatch, error=None):
 
 @native
 @pytest.mark.parametrize('vector', VECTORS, ids=[v['name'] for v in VECTORS])
-def test_native_file_and_folder_locators_pinned_audit_and_ordered_batch(tmp_path, monkeypatch, vector):
-    loaded = fixture(tmp_path, recorded=('recorded',), added=('new',), vector=vector)
+def test_native_file_and_folder_locators_pinned_audit_and_ordered_batch(scan_root, monkeypatch, vector):
+    loaded = fixture(scan_root, recorded=('recorded',), added=('new',), vector=vector)
     lock = loaded.path.with_name(loaded.path.name+'.cooperative-writer.lock')
     lock.write_bytes(b'synthetic lock sentinel, never inspect during review')
-    audited = quiet(tmp_path, tmp_path, None, monkeypatch)
+    audited = quiet(scan_root, scan_root, None, monkeypatch)
     p = audited.report.entries[0].preview
     assert p.status == 'unchanged'
     assert (p.new_sha256, p.new_size, p.members) == (vector['sha256'], vector['size_bytes'], len(vector['layout']))
@@ -98,10 +98,10 @@ def test_native_file_and_folder_locators_pinned_audit_and_ordered_batch(tmp_path
         scans.append(root)
         return real_scan(root, *a, **kw)
     monkeypatch.setattr(scanner, 'scan_directory', scan)
-    result = quiet(tmp_path, loaded.path, requests, monkeypatch)
+    result = quiet(scan_root, loaded.path, requests, monkeypatch)
     assert [p.artifact_id for p in result.report.previews] == ['new', 'recorded']
     assert [p.status for p in result.report.previews] == ['would-change', 'unchanged']
-    assert scans == [tmp_path/n for n in ('new', 'new', 'recorded', 'recorded')]*2
+    assert scans == [scan_root/n for n in ('new', 'new', 'recorded', 'recorded')]*2
     for p in result.report.previews:
         assert (p.new_sha256, p.new_size, p.members) == (vector['sha256'], vector['size_bytes'], len(vector['layout']))
 

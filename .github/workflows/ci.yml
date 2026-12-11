@@ -1,4 +1,5 @@
-# Continuous integration: run the test suite on every push and pull request.
+# Continuous integration: run the test suite on a push to main and on every
+# pull request.
 #
 # Matrix: the oldest Python we promise in pyproject.toml (requires-python
 # ">=3.10") and the newest we develop on, on both Linux and Windows. Windows
@@ -9,8 +10,12 @@
 
 name: CI
 
+# Pull request branches are already covered by the pull_request event, so only
+# main needs a push run, for post-merge verification. This also stops tag
+# pushes from running the matrix, which is intended because nothing publishes.
 on:
   push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
@@ -584,19 +589,21 @@ jobs:
   # claim the job is required.
   #
   # The harness restores every caught failure, including SIGTERM. A SIGKILL
-  # cannot run its restore, so the harness writes a recovery record to the
-  # system temp directory before each mutation. It also stages each mutation in
-  # a sibling named for the target, the pid and a serial, then renames it onto
-  # the target, so a kill leaves the complete original or the complete mutation
-  # rather than a prefix, and the sibling takes the target's mode so the rename
-  # keeps it. The next local run restores the original bytes before it does
-  # anything else, restores a proper prefix of the mutation when it finds one,
-  # and sweeps only that exact stage-sibling shape beside the two mutation
-  # targets, reporting each removal. A file matching neither the original nor a
-  # prefix of the complete mutation is refused rather than overwritten: undo
-  # the edit or reset the tree from git, then rerun. The sweep does not probe
-  # the pid, so two concurrent runs in one checkout are unsupported. A CI run
-  # uses a throwaway checkout and is unaffected.
+  # cannot run its restore, so the harness writes a recovery record beside its
+  # run lock in the checkout's Git directory before each mutation. It also
+  # stages each mutation in a sibling named for the target, the pid and a
+  # serial, then renames it onto the target, so a kill leaves the complete
+  # original or the complete mutation rather than a prefix, and the sibling
+  # takes the target's mode so the rename keeps it. The next local run restores
+  # the original bytes before it does anything else, restores a proper prefix of
+  # the mutation when it finds one, and sweeps only that exact stage-sibling
+  # shape beside the two mutation targets, reporting each removal. A file
+  # matching neither the original nor a prefix of the complete mutation is
+  # refused rather than overwritten: undo the edit or reset the tree from git,
+  # then rerun. The run holds an exclusive kernel lock on the lock file, so a
+  # second run in the same checkout is refused with exit 2 instead of racing
+  # the first, and a run after a killed one finds the lock free. A CI run uses
+  # a throwaway checkout and is unaffected.
   durability-mutations:
     name: durability mutations
     runs-on: ubuntu-latest
@@ -621,3 +628,94 @@ jobs:
           python -m pip install ".[dev]"
       - name: Run durability mutations
         run: python scripts/check_durability_mutations.py
+
+  # Advisory run of the shipped mutation-proof registry. Each entry names one
+  # exact guard removal and the node that must fail once the removal is
+  # applied, so a test that only shows the guard is present cannot stay green
+  # while the guard is gone. A nonzero exit fails this job: exit 1 names a
+  # false pin and exit 2 names a registry, tree or cleanup fault. The job runs
+  # the tracked registry only, so the entries that ship are the entries that
+  # are proven.
+  #
+  # This job is advisory. It is NOT a required ruleset context. `main` is
+  # protected by the `main-pr-ci-guardrails` ruleset, which requires the six
+  # pytest checks, and a repository change cannot add a context to that
+  # ruleset, so the owner must add "mutation proofs (advisory)" to its
+  # required status checks by hand. Until then a false pin is reported here
+  # without blocking a merge.
+  mutation-proofs-advisory:
+    name: mutation proofs (advisory)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            pyproject.toml
+            .github/constraints-minimum.txt
+            packages/runevidence-*/pyproject.toml
+      - name: Install package and test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install ".[dev]"
+      - name: Run the mutation proofs
+        run: python scripts/check_mutation_proofs.py --tree . --registry scripts/mutation_proofs.json
+
+  # Advisory check that runs the public text checker over a pull request title
+  # and body, so the checker has a caller instead of relying on someone
+  # remembering to run it.
+  #
+  # This job is not in the recorded required checks, and a repository change
+  # cannot add it. `main` is protected by the `main-pr-ci-guardrails` ruleset,
+  # so the owner must add "public text (advisory)" to that ruleset's required
+  # status checks by hand; until then a failing check is visible but does not
+  # block a merge. This workflow does not claim the job is required.
+  #
+  # It runs on `pull_request` only. A push to `main` carries no pull request
+  # payload, so there is no title or body to read; the guard below skips the
+  # job on every other event rather than reading a missing field.
+  public-text-advisory:
+    name: public text (advisory)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      # The title and body arrive through the environment and are written by a
+      # program that reads `os.environ`, never through a shell interpolation of
+      # the body. A body containing quotes, backticks or a dollar sign is
+      # therefore data, not part of the command that runs.
+      - name: Write the pull request title and body to files
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import os
+          for name, path in (("PR_TITLE", "pr-title.txt"), ("PR_BODY", "pr-body.txt")):
+              with open(path, "w", encoding="utf-8", newline="\n") as handle:
+                  handle.write(os.environ.get(name) or "")
+          PY
+      # No name list is passed, so only the objective rules run: an em dash, an
+      # HTML comment and a co-author trailer. A flagged line exits 2 and fails
+      # the job.
+      - name: Check the title and body for objective hazards
+        shell: bash
+        run: python scripts/check_public_text.py pr-title.txt pr-body.txt

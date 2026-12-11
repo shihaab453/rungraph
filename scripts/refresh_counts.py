@@ -25,6 +25,72 @@ separate "last recorded full-suite run" line. That line is filled from a real
 pytest JUnit XML report (``--record``) and the check enforces
 ``passed + skipped == selected`` so a stale record cannot hide.
 
+A report is refused unless it is green, uses pytest's flat report shape and
+adds up. A record is refused from a checkout whose tracked files are changed
+outside the generated count pages, or whose untracked or ignored files would
+change what the suite collects. The rule is exact: a path refuses the record,
+whether it is untracked or ignored, when it is one of these five. First, every
+config file pytest discovers by name at any level, which is pytest 9.2's own
+loader table: ``pytest.toml``, ``.pytest.toml``, ``pytest.ini``,
+``.pytest.ini``, ``pyproject.toml``, ``tox.ini`` and ``setup.cfg``. A
+``pytest.toml`` or an untracked ``pyproject.toml`` sets ``testpaths`` and
+changes what the suite walks, so it is in the set. Second, every
+``conftest.py``. Third, every collectable test file (``test_*.py`` or
+``*_test.py``) anywhere. Fourth, anything under a ``tests/`` directory. Fifth,
+a symlink entry: git lists a symlink to a directory as one ordinary file entry
+and lists nothing inside the target, while pytest follows the link and collects
+the tests there under a name git never reported, so an untracked or ignored
+symlink refuses by its own entry. A link whose own name pytest loads, such as
+a ``.pytest.ini`` link at the root, refuses for that reason too, because a
+leading-dot name is otherwise a directory discovery never enters. The target is
+never read to decide this; the entry is refused whether or not it resolves. The report path is the exception,
+because it is excluded before the entry is judged, so a report symlink still
+records. Ignored paths are read with
+``git ls-files --others --ignored --exclude-standard``, which recurses into an
+ignored directory; ``git status --ignored=matching`` reports such a directory
+but not the files inside it, so a test hidden behind an ignored directory would
+be missed. A path that git reports as a directory entry, which ends in a slash,
+is refused whatever else it is: that is how git names a nested repository, and
+the files inside it are not listed at all, so a committed test there would
+otherwise be collected unnoticed. A tracked submodule is not this shape,
+because a submodule is a gitlink with a named entry, and neither is a directory
+entry whose every component discovery never enters, such as a vendored checkout
+inside ``.venv``. What discovery never reads is allowed instead of refused: a
+directory pytest's default ``norecursedirs`` skips (``*.egg``, ``.*``,
+``_darcs``, ``build``, ``CVS``, ``dist``, ``node_modules``, ``venv`` and
+``{arch}``) and ``__pycache__``, which holds only byte caches. The same skip
+allows a symlink inside such a directory, which is why an installed package's
+links under ``.venv`` do not refuse a record. Coverage output needs no rule of
+its own, because none of its names is collectable:
+``.coverage``, ``.coverage.*``, ``coverage.xml``, ``coverage.json`` and
+``coverage.lcov`` are not test modules, and ``htmlcov`` holds only report pages.
+The rule is conservative: an unrelated untracked file under ``tests/``, such as
+a fixture data file that pytest would not collect, is still refused, because
+such a file can change what a fixture reads or what the run depends on. The
+report path is excluded from the untracked check. A root that is not a Git
+checkout, or a host without ``git``, cannot run this guard; that is reported as
+a named note on standard error instead of failing in silence. The guard is
+whole-repo, not per ``--root``: it reads the status of the checkout that
+contains the root, so a record from a subdirectory is judged by every other
+change in that checkout. The discovery skip list is applied below the recorded
+root only, because pytest starts its config and discovery at that root: a path
+inside the root is judged by its root-relative form, so ``--root build/pkg``
+still loads an ignored ``.pytest.ini`` named there and refuses it, while the
+root's own components are not treated as skipped. A path outside the root
+keeps the whole-checkout form, so an installed environment elsewhere in the
+checkout still records. The one exception on the ancestor chain between the
+checkout top and the root is a config file pytest discovers by name or a
+``conftest.py``, which config discovery walks on that chain and which is
+therefore judged without the skip list, so ``--root build/pkg`` also refuses an
+ignored ``build/.pytest.ini``. The ``conftest.py`` arm there is conservative
+rather than a demonstrated load: ``confcutdir`` defaults to ``rootdir``, so
+when the root carries a config of its own an ignored ``build/conftest.py``
+above it is never imported. Because the guard sees an uncommitted tree, the
+order is commit, run, record, amend: commit the guards and tests, run the
+suite on that clean tree, record the report, then amend the record into the
+same commit. The amend changes the commit and the page bytes, and the recorded
+counts still describe the code that ran.
+
 A refresh stages every page beside its target and replaces the targets only
 after every write and fsync succeeds. A ``SIGKILL`` cannot be caught, so two
 residuals remain. A kill between page replacements leaves a mixed page set;
@@ -40,15 +106,27 @@ stale when its pid is not alive, probed with signal 0, and this process's own
 pid is never swept, so a concurrent run's temporary survives. A platform without
 that safe probe uses an age rule instead: a temporary is stale only when its
 ``st_mtime`` is older than ``STALE_TEMPORARY_GRACE_SECONDS`` (one hour), so a
-live run's seconds-old temporary survives. Three costs follow. A reused pid can
-retain a dead run's temporary until that pid dies, and a pid outside the
-platform's range is treated as alive. On the age rule a killed run's temporary
-waits out the grace period, so the sweep no longer reclaims it immediately. And
-a killed ``_restore_bytes`` leaves a ``mkstemp`` name whose random suffix this
-shape does not match, so that leftover is never swept and needs a manual
-cleanup. A user file that happens to have the exact ``digits-digits.tmp`` name
-is still swept once the rule calls it stale. A resolved page parent must be
-readable: a directory listing failure exits 2 before any staging or replace.
+live run's seconds-old temporary survives. Some costs follow, each a way the
+rule can keep a file too long or take one too early. A reused pid can retain a
+dead run's temporary until that pid dies, and a pid outside the platform's range
+is treated as alive. A leftover whose pid this run reuses is kept by the own-pid
+rule, so the next staging create on that serial fails with EEXIST and exits 2 for
+a manual cleanup. On the age rule a temporary is reclaimed only once its
+``st_mtime`` is older than the grace period, so a killed run's fresh temporary
+waits, and the sharper cost is that a live run's temporary older than the grace
+period is swept while that run still holds it. A killed ``_restore_bytes`` now
+leaves the same deterministic name as staging, so a later run's sweep reclaims
+it once that writer is gone on POSIX, or after the grace period on the age rule.
+A user file whose whole name is exactly
+``.<page>.<ASCII digits>-<ASCII digits>.tmp`` is swept once the rule calls it
+stale, while a file with any other shape, including an unprefixed
+``<pid>-<serial>.tmp``, is left alone. The sweep runs once per page in
+``COUNT_PAGES``, so a temporary for a page this revision no longer writes is
+left alone until the page returns and the rule then calls that name stale. On
+the signal-0 path a temporary whose recorded pid is still live survives, while
+the age rule never consults the pid, so an old one can still be swept.
+Separately, a resolved page parent must be readable: a directory listing failure
+exits 2 before any staging or replace.
 
 Usage::
 
@@ -66,7 +144,6 @@ import re
 import stat
 import subprocess
 import sys
-import tempfile
 import textwrap
 import time
 import xml.etree.ElementTree as ElementTree
@@ -77,6 +154,22 @@ DOC = Path("docs") / "qualification.md"
 SCALE_DOC = Path("docs") / "scale-measurement.md"
 FULL_SET_RFC = Path("docs") / "full-set-decomposition-rfc.md"
 COUNT_PAGES = (DOC, SCALE_DOC, FULL_SET_RFC)
+
+# Every config file pytest 9.2 discovers by name, in its precedence order, from
+# ``_pytest.config.findpaths.CONFIG_LOADERS_BY_NAME``. Any of them can set
+# ``testpaths``, ``norecursedirs`` or an addopts clause, so any of them can
+# change what the suite collects.
+CONFIG_FILES = frozenset(
+    {
+        "pytest.toml",
+        ".pytest.toml",
+        "pytest.ini",
+        ".pytest.ini",
+        "pyproject.toml",
+        "tox.ini",
+        "setup.cfg",
+    }
+)
 
 BEGIN = "<!-- counts:begin -->"
 END = "<!-- counts:end -->"
@@ -356,35 +449,575 @@ def collect_counts(root: Path) -> Counts:
     )
 
 
+def _plural(count: int, singular: str) -> str:
+    """The noun for a count: singular when it is one, plural otherwise."""
+    return singular if count == 1 else f"{singular}s"
+
+
+def _suite_count(suite: ElementTree.Element, attribute: str, path: Path) -> int:
+    """Read one testsuite count, refusing a non-integer or negative value."""
+    raw = suite.get(attribute, "0")
+    try:
+        value = int(raw)
+    except ValueError:
+        raise CountError(
+            f"the JUnit report {path} has a non-integer {attribute} {raw!r} on a "
+            f"testsuite; tests, failures, errors, skipped and the derived "
+            f"subtests total must each be a non-negative integer"
+        ) from None
+    if value < 0:
+        raise CountError(
+            f"the JUnit report {path} has a negative {attribute} {value} on a "
+            f"testsuite; tests, failures, errors, skipped and the derived "
+            f"subtests total must each be a non-negative integer"
+        )
+    return value
+
+
 def record_from_junit(path: Path) -> Record:
-    """Read passed, skipped and subtests from a pytest JUnit XML report.
+    """Read passed, skipped and subtests from a green pytest JUnit XML report.
 
     pytest writes one ``testcase`` element per test; ``pytest-subtests`` counts
     each subtest in the suite's ``tests`` attribute but writes no element, so
-    ``tests - testcases`` is the subtest total.
+    ``tests - testcases`` is the subtest total. Only the flat report pytest
+    writes is read: any testsuite inside another testsuite, however deeply it
+    sits, is refused rather than summed twice, and a report carrying any failure
+    or error is refused before its counts are used. Every declared count is
+    checked as a non-negative integer before the arithmetic, so a malformed
+    report cannot write a page or raise a traceback.
     """
     try:
         root = ElementTree.parse(path).getroot()
     except (OSError, ElementTree.ParseError) as error:
         raise CountError(f"cannot read JUnit report {path}: {error}") from error
-    suites = [root] if root.tag == "testsuite" else list(root)
-    tests = failures = errors = skipped = cases = 0
+    suites = list(root.iter("testsuite"))
     for suite in suites:
-        if suite.tag != "testsuite":
-            continue
-        tests += int(suite.get("tests", "0"))
-        failures += int(suite.get("failures", "0"))
-        errors += int(suite.get("errors", "0"))
-        skipped += int(suite.get("skipped", "0"))
-        cases += len(suite.findall("testcase"))
-    subtests = tests - cases
-    passed = cases - skipped - failures - errors
-    if subtests < 0 or passed < 0:
+        if suite.find(".//testsuite") is not None:
+            raise CountError(
+                f"the JUnit report {path} nests a testsuite inside a testsuite; "
+                f"this tool reads pytest's flat report shape only"
+            )
+    tests = failures = errors = skipped = 0
+    for suite in suites:
+        tests += _suite_count(suite, "tests", path)
+        failures += _suite_count(suite, "failures", path)
+        errors += _suite_count(suite, "errors", path)
+        skipped += _suite_count(suite, "skipped", path)
+    failure_elements = error_elements = cases = 0
+    for suite in suites:
+        for case in suite.findall("testcase"):
+            cases += 1
+            if case.find("failure") is not None:
+                failure_elements += 1
+            if case.find("error") is not None:
+                error_elements += 1
+    if failures or errors or failure_elements or error_elements:
         raise CountError(
-            f"JUnit report {path} is inconsistent: {tests} tests, {cases} cases, "
-            f"{skipped} skipped, {failures + errors} failed"
+            f"the JUnit report {path} is not green: {failures} failure(s) and "
+            f"{errors} error(s) declared, {failure_elements} failure and "
+            f"{error_elements} error element(s) present; a recorded line must "
+            f"come from a green run"
+        )
+    if cases == 0:
+        raise CountError(f"the JUnit report {path} has no test cases")
+    subtests = tests - cases
+    passed = cases - skipped
+    problems: list[str] = []
+    if subtests < 0:
+        problems.append(
+            f"it declares {tests} {_plural(tests, 'test')} but carries "
+            f"{cases} {_plural(cases, 'testcase element')}, so the subtest "
+            f"total would be {subtests} and subtests fall outside its testcases"
+        )
+    if passed < 0:
+        problems.append(
+            f"it declares {skipped} skipped but carries only {cases} "
+            f"{_plural(cases, 'testcase element')}, so the passed total would "
+            f"be {passed}"
+        )
+    if problems:
+        raise CountError(
+            f"the JUnit report {path} does not add up: "
+            + "; ".join(problems)
+            + "; a report with a negative passed or subtest total cannot be recorded"
         )
     return Record(passed=passed, skipped=skipped, subtests=subtests)
+
+
+def _skipped_directory(part: str) -> bool:
+    """True for a directory pytest's default ``norecursedirs`` never enters.
+
+    ``__pycache__`` is added because it holds only byte caches, so no test
+    module can be collected from it.
+    """
+    return (
+        part.startswith(".")
+        or part
+        in {
+            "build",
+            "dist",
+            "node_modules",
+            "venv",
+            "CVS",
+            "_darcs",
+            "{arch}",
+            "__pycache__",
+        }
+        or part.endswith(".egg")
+    )
+
+
+def _root_relative(path: str, root_prefix: str) -> str:
+    """The path the skip rule judges, relative to the recorded root when inside.
+
+    Discovery starts at the recorded root, so the root's own components are
+    never skipped: ``--root build/pkg`` still loads ``build/pkg/.pytest.ini``
+    even though pytest's default ``norecursedirs`` skips ``build``. A path
+    inside the root is therefore judged by its root-relative form, and a path
+    outside the root keeps the whole-checkout form, which is the judgement the
+    guard made before this rule. An empty ``root_prefix`` means the root is the
+    checkout top, so every path is already root-relative.
+    """
+    if not root_prefix:
+        return path
+    prefix = root_prefix + "/"
+    if path.startswith(prefix):
+        return path[len(prefix) :]
+    return path
+
+
+def _ancestor_config(path: str, root_prefix: str) -> bool:
+    """True for a config file or ``conftest.py`` strictly above the record root.
+
+    pytest starts config discovery at the recorded root and walks the ancestor
+    chain up to the checkout top, so a config file on that chain is read even
+    when one of its own components is a directory the default ``norecursedirs``
+    skips below the root. With ``--root build/pkg``, an ignored
+    ``build/.pytest.ini`` there is loaded, so it is judged without the skip
+    list. A ``conftest.py`` on the chain is judged the same way, which is
+    conservative rather than a demonstrated load: ``confcutdir`` defaults to
+    ``rootdir``, so when the root carries a config of its own an ignored
+    ``build/conftest.py`` above it is never imported. A non-config path on the
+    chain keeps the whole-checkout judgement, and a path below the root keeps
+    the ``_root_relative`` form.
+
+    Only a strict ancestor of the root needs this arm. A config file at the
+    root itself is judged by ``_root_relative``, whose relative form has no
+    directory component left to skip, and a config file at the checkout top is
+    outside the root prefix, so it keeps the whole-checkout form with no
+    directory component either. Neither can be hidden by a skipped name, so an
+    arm for either of them could not change an outcome.
+    """
+    if not root_prefix:
+        return False
+    name = path.rsplit("/", 1)[-1]
+    if name not in CONFIG_FILES and name != "conftest.py":
+        return False
+    parent = path.rsplit("/", 1)[0] if "/" in path else ""
+    return root_prefix.startswith(parent + "/")
+
+
+def _discovery_enters(relative: str) -> bool:
+    """True when pytest discovery could enter the directory path of ``relative``.
+
+    Every component is read, so a path inside ``.venv``, ``build`` or any other
+    name on pytest's default ``norecursedirs`` is never entered, and nothing
+    beneath it is collected, whatever the entry itself is called.
+    """
+    return not any(
+        _skipped_directory(part) for part in relative.split("/") if part
+    )
+
+
+def _symlink_entry(top: Path, relative: str) -> bool:
+    """True when the entry itself is a symlink, read without following it.
+
+    ``Path.is_symlink`` is an ``lstat``, so the target is never touched, and a
+    path that vanished between the status read and this call reports False
+    rather than raising.
+    """
+    return (top / relative).is_symlink()
+
+
+def _link_refuses(relative: str, *, ancestor_config: bool = False) -> bool:
+    """True when a symlink entry must refuse the record.
+
+    A link refuses for either reason a name can matter: discovery could walk
+    through it into the target, or its own name is one pytest reads by name
+    (a ``CONFIG_FILES`` entry or any ``conftest.py``). The second arm is why a
+    link called ``.pytest.ini`` at the root refuses, because pytest loads that
+    name as configuration whatever the entry is, while ``_discovery_enters``
+    alone treats the leading dot as a directory it never enters. A link inside
+    a directory discovery never enters is allowed with that directory, so an
+    installed environment's links under ``.venv`` still record.
+    ``ancestor_config`` marks a link on the recorded root's ancestor chain,
+    which is judged without the skip list for the same reason a plain config
+    file there is; see ``_ancestor_config``.
+    """
+    return _discovery_enters(relative) or _collectable(
+        relative, ancestor_config=ancestor_config
+    )
+
+
+def _collectable(relative: str, *, ancestor_config: bool = False) -> bool:
+    """True when pytest discovery or a fixture could read this path.
+
+    The rule is exact: every config file pytest discovers by name (see
+    ``CONFIG_FILES``) at any level, any ``conftest.py``, any collectable test
+    file (``test_*.py`` or ``*_test.py``) anywhere, and anything under a
+    ``tests/`` directory. A directory pytest's default ``norecursedirs`` skips
+    is allowed, and so is one path component inside it, so a ``pytest.ini``
+    installed in a ``.venv`` and a ``.pyc`` in ``tests/__pycache__`` are both
+    allowed. The skip is applied to the directory part only, and then to the
+    last name, so ``.pytest.ini`` at the root is still refused. The rule is
+    deliberately conservative: an unrelated file under ``tests/`` is refused
+    even when pytest would not collect it, because a fixture there can still
+    change the run.
+
+    A path ending in a slash is a directory entry, which is what git reports
+    for a nested repository instead of the files inside it. Its contents are
+    hidden, so it is always refused unless every component is one of the
+    directories discovery never enters. Such a repository is not a submodule:
+    a submodule is a tracked gitlink and is listed as a named entry, and this
+    rule never sees it.
+
+    This rule reads names only. A symlink entry is judged by the readers that
+    can ``lstat`` it, by this name rule and by whether discovery would enter
+    through it: a link whose own name is collectable here is refused even when
+    its target is elsewhere, because pytest reads the target through the link;
+    see ``_link_refuses``, ``_status_paths`` and ``_ignored_paths``.
+
+    ``ancestor_config`` marks a path on the recorded root's ancestor chain that
+    carries a config name or ``conftest.py``. pytest starts config discovery at
+    the root and walks that chain, so such a path is judged without the skip
+    list, even though one of its components is a directory the default rule
+    skips below the root; see ``_ancestor_config``.
+    """
+    parts = [part for part in relative.split("/") if part]
+    if not parts:
+        return False
+    if relative.endswith("/"):
+        return _discovery_enters(relative)
+    directories, name = parts[:-1], parts[-1]
+    if not ancestor_config and any(
+        _skipped_directory(part) for part in directories
+    ):
+        return False
+    if name in CONFIG_FILES or name == "conftest.py":
+        return True
+    return (
+        (name.startswith("test_") and name.endswith(".py"))
+        or name.endswith("_test.py")
+        or "tests" in directories
+    )
+
+
+def _repository_top(root: Path) -> Path | None:
+    """The checkout's top directory, or None when ``root`` is not a checkout."""
+    try:
+        completed = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "--show-toplevel"],
+            capture_output=True,
+            check=False,
+        )
+    except OSError:
+        return None
+    if completed.returncode != 0:
+        return None
+    return Path(
+        completed.stdout.decode("utf-8", "surrogateescape").strip()
+    ).resolve()
+
+
+def _status_paths(
+    stdout: bytes, excluded: set[str], top: Path, root_prefix: str
+) -> tuple[list[str], list[str], list[str]]:
+    """Split one ``git status --porcelain=v1 -z`` stream into three lists.
+
+    A rename or copy carries its destination first and its source as the next
+    field, so the source is consumed exactly once. A copy leaves the source
+    untouched, so only its destination is a change. A rename removes the
+    source, so both sides are changes: refusing only the destination would let
+    a rename into an excluded path hide a tracked deletion.
+
+    The three lists are the tracked changes, the untracked paths whose names
+    are collectable, and the untracked paths that are symlink entries. The last
+    list is separate because a symlink is refused by its own entry: git lists a
+    link to a directory as one plain file entry, so its name need not look
+    collectable while pytest still collects the target's tests through it, and
+    a link whose name is a config file is loaded by name even though the entry
+    is a link. A link inside a directory discovery never enters is allowed with
+    that directory, and an excluded path is skipped before either judgement,
+    which is what keeps a report symlink allowed. An untracked path is judged
+    by ``_root_relative``, so a path inside the recorded root is not skipped for
+    a component that belongs to the root itself, and a config name on the
+    root's ancestor chain is judged without the skip list; see
+    ``_ancestor_config``. A tracked change is recorded as ``dirty`` with no
+    skip or name judgement at all, because a tracked path is already a change
+    the run must name.
+    """
+    fields = stdout.split(b"\0")
+    dirty: list[str] = []
+    untracked: list[str] = []
+    links: list[str] = []
+    index = 0
+    while index < len(fields):
+        field = fields[index]
+        index += 1
+        if not field:
+            continue
+        code = field[:2].decode("ascii", "replace")
+        relative = field[3:].decode("utf-8", "surrogateescape")
+        source = None
+        if code[:1] in {"R", "C"}:
+            if index < len(fields):
+                source = fields[index].decode("utf-8", "surrogateescape")
+                index += 1
+        paths = [(relative, code == "??")]
+        if source is not None and code[:1] == "R":
+            paths.append((source, False))
+        for path, is_untracked in paths:
+            if path in excluded:
+                continue
+            if is_untracked:
+                judged = _root_relative(path, root_prefix)
+                ancestor_config = _ancestor_config(path, root_prefix)
+                if _symlink_entry(top, path) and _link_refuses(
+                    judged, ancestor_config=ancestor_config
+                ):
+                    links.append(path)
+                elif _collectable(judged, ancestor_config=ancestor_config):
+                    untracked.append(path)
+            else:
+                dirty.append(path)
+    return dirty, untracked, links
+
+
+@dataclasses.dataclass(frozen=True)
+class TreeStatus:
+    """What ``git status`` and the ignored listing say about one checkout.
+
+    ``untracked`` and ``ignored`` hold the paths whose own names make them
+    collectable. ``untracked_links`` and ``ignored_links`` hold the symlink
+    entries, which refuse on the entry because the target is never read to
+    decide it, and because a link's own name can be one pytest reads even when
+    discovery would not enter it. ``dirty`` holds the tracked changes outside
+    the excluded paths.
+    """
+
+    dirty: list[str]
+    untracked: list[str]
+    untracked_links: list[str]
+    ignored: list[str]
+    ignored_links: list[str]
+
+
+def _status_problems(
+    root: Path, report: Path, given_report: Path | None = None
+) -> TreeStatus:
+    """Read ``git status`` and the ignored listing for one checkout.
+
+    The status output is NUL separated, so a path with a newline stays one
+    field; see ``_status_paths`` for the rename and copy rule.
+    ``--untracked-files=all`` lists the files inside an untracked directory
+    instead of hiding them behind the directory, so a new directory holding a
+    test file cannot collapse to one accepted entry. A nested repository is the
+    exception: git reports it as one directory entry with a trailing slash
+    whatever this flag says, so those entries are refused by name in
+    ``_collectable``. A symlink to a directory is another exception, and the
+    opposite one: git reports it as a plain file entry and never lists the
+    target, while pytest follows it, so it is refused as an entry by
+    ``_status_paths``. Ignored paths are read separately with
+    ``git ls-files --others --ignored --exclude-standard``,
+    which recurses into an ignored directory: ``git status --ignored=matching``
+    names such a directory and not the files inside it, so an ignored
+    ``tests/test_hidden.py`` reached through an ignored parent would be missed.
+    A nested repository inside an ignored directory is again a single
+    trailing-slash entry, so it goes through the same rule, and an ignored
+    symlink is refused by the same entry rule. The generated count
+    pages and the report path are excluded, so an excluded path is never judged
+    by either rule. Every status path is in checkout-relative form, so the
+    recorded root's own prefix is stripped before the skip rule reads a path
+    inside it; see ``_root_relative``. A config file or ``conftest.py`` on the
+    root's ancestor chain is judged without the skip list, because pytest's
+    config discovery walks that chain; see ``_ancestor_config``.
+
+    A root outside Git, or a host without ``git``, cannot run the guard; that
+    is a named note on standard error, not a silent pass.
+    """
+    top = _repository_top(root)
+    if top is None:
+        print(
+            "note: cannot run the record-time tree guard: "
+            f"{root} is not a git checkout or git is unavailable; untracked and "
+            "dirty files are not checked",
+            file=sys.stderr,
+        )
+        return TreeStatus([], [], [], [], [])
+    completed = subprocess.run(
+        [
+            "git",
+            "-C",
+            str(top),
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+        ],
+        capture_output=True,
+        check=False,
+    )
+    if completed.returncode != 0:
+        raise CountError(
+            f"cannot read git status in {root}: "
+            f"{completed.stderr.decode('utf-8', 'replace').strip()}"
+        )
+    try:
+        root_prefix = root.relative_to(top).as_posix()
+    except ValueError:
+        root_prefix = ""
+    if root_prefix == ".":
+        root_prefix = ""
+    excluded = set()
+    for relative in COUNT_PAGES:
+        try:
+            excluded.add((root / relative).relative_to(top).as_posix())
+        except ValueError:
+            pass
+    reports = [report]
+    if given_report is not None:
+        # Resolve the parent only, so a symlinked report keeps the name the
+        # checkout sees and is still recognised as the report it was given.
+        reports.append(given_report.parent.resolve() / given_report.name)
+    for candidate in reports:
+        try:
+            excluded.add(candidate.relative_to(top).as_posix())
+        except ValueError:
+            pass
+    dirty, untracked, untracked_links = _status_paths(
+        completed.stdout, excluded, top, root_prefix
+    )
+    ignored, ignored_links = _ignored_paths(top, root, excluded, root_prefix)
+    return TreeStatus(
+        dirty=dirty,
+        untracked=untracked,
+        untracked_links=untracked_links,
+        ignored=ignored,
+        ignored_links=ignored_links,
+    )
+
+
+def _ignored_paths(
+    top: Path, root: Path, excluded: set[str], root_prefix: str
+) -> tuple[list[str], list[str]]:
+    """Ignored files that would change what the suite collects, by name.
+
+    ``git ls-files --others --ignored --exclude-standard`` lists every ignored
+    file, including the files inside an ignored directory, so a collectable test
+    cannot hide behind one. A nested repository is the exception, because git
+    names it as one trailing-slash entry, and ``_collectable`` refuses that
+    entry. A symlink entry is the other exception, and the second list: it is
+    refused on the entry by the same rule ``_status_paths`` applies, so a
+    hidden link to a directory of tests cannot be collected either, and a
+    hidden link named ``.pytest.ini`` cannot be loaded as configuration. Every
+    entry goes through one of those two judgements, which is
+    what keeps ``__pycache__``, the build directories pytest skips and coverage
+    output from refusing a record. The exception is a config name or
+    ``conftest.py`` on the recorded root's ancestor chain, which pytest's
+    config discovery walks, so the skip list is not applied to it; the
+    ``conftest.py`` arm is conservative there, see ``_ancestor_config``.
+    """
+    completed = subprocess.run(
+        [
+            "git",
+            "-C",
+            str(top),
+            "ls-files",
+            "-z",
+            "--others",
+            "--ignored",
+            "--exclude-standard",
+        ],
+        capture_output=True,
+        check=False,
+    )
+    if completed.returncode != 0:
+        raise CountError(
+            f"cannot read the ignored files in {root}: "
+            f"{completed.stderr.decode('utf-8', 'replace').strip()}"
+        )
+    ignored: list[str] = []
+    links: list[str] = []
+    for path in completed.stdout.decode("utf-8", "surrogateescape").split("\0"):
+        if not path or path in excluded:
+            continue
+        judged = _root_relative(path, root_prefix)
+        ancestor_config = _ancestor_config(path, root_prefix)
+        if _symlink_entry(top, path):
+            if _link_refuses(judged, ancestor_config=ancestor_config):
+                links.append(path)
+        elif _collectable(judged, ancestor_config=ancestor_config):
+            ignored.append(path)
+    return ignored, links
+
+
+def _refuse_unusable_tree(
+    root: Path, report: Path, given_report: Path | None = None
+) -> None:
+    """Refuse a record from a tree whose run would not be the recorded one."""
+    status = _status_problems(root, report, given_report)
+    if status.untracked_links:
+        raise CountError(
+            "the working tree has untracked symlink(s) that the record rule "
+            "refuses: "
+            + ", ".join(status.untracked_links)
+            + "; git lists a link as one file entry and never names what is "
+            "behind it, so a link can add tests or set configuration under a "
+            "name that looks harmless; commit the target or remove the link "
+            "before recording"
+        )
+    if status.untracked:
+        raise CountError(
+            "the working tree has untracked file(s) that would change what the "
+            "suite collects: "
+            + ", ".join(status.untracked)
+            + "; commit them or add them to .gitignore before recording"
+        )
+    if status.ignored_links:
+        raise CountError(
+            "the working tree has ignored symlink(s) that the record rule "
+            "refuses: "
+            + ", ".join(status.ignored_links)
+            + "; git status hides them, so a link can add tests or set "
+            "configuration under a name that looks harmless; commit the target "
+            "or remove the link before recording"
+        )
+    if status.ignored:
+        raise CountError(
+            "the working tree has ignored file(s) that would change what the "
+            "suite collects: "
+            + ", ".join(status.ignored)
+            + "; git status hides them, so commit them or delete them before "
+            "recording"
+        )
+    if status.dirty:
+        raise CountError(
+            "the working tree has changes outside the generated count pages: "
+            + ", ".join(status.dirty)
+            + "; commit them so the record names what ran"
+        )
+
+
+def _refuse_report_against_tree(record: Record, path: Path, selected: int) -> None:
+    """Refuse a report whose recorded total is not the tree's selected total."""
+    if record.passed + record.skipped != selected:
+        raise CountError(
+            f"the JUnit report {path} records {record.passed:,} passed + "
+            f"{record.skipped:,} skipped = {record.passed + record.skipped:,}, "
+            f"but the tree selects {selected:,}; run the default suite at this "
+            f"head and record that report"
+        )
+
 
 
 def render_block(counts: Counts, record: Record) -> str:
@@ -661,12 +1294,162 @@ def _fsync_directory(directory: Path) -> None:
             pass
 
 
-def _remove_temporary(temporary: Path) -> None:
-    """Remove a staged file, reporting a failure without masking the cause."""
+def _remove_temporary(temporary: Path, parent: int | None = None) -> bool:
+    """Remove a staged file, retrying a transient failure once.
+
+    Returns True once the path is gone, and reports only after the retry, so a
+    transient error does not leave this run's own temporary behind. A failure
+    that survives the retry leaves the name to a later sweep.
+
+    With ``parent``, the name is removed inside that already opened directory,
+    which is how the caller avoids following a symlink at the parent or at the
+    temporary's own name.
+
+    One residual is recorded here rather than fixed. The caller's identity
+    check and this unlink are separate steps, so a same-pid, same-parent name
+    swap in the microseconds between them can point the unlink at a file this
+    run did not create. That is a hostile local racer and is out of scope for
+    this tool. O_TMPFILE was rejected because it still needs linkat plus a
+    name-based unlink, so the same gap returns, and it is Linux only. A random
+    nonce was rejected because it would break the deterministic pid-carrying
+    name that lets a later sweep heal a killed run's leftover.
+    """
+    error = None
+    for _ in range(2):
+        try:
+            if parent is None:
+                temporary.unlink(missing_ok=True)
+            else:
+                os.unlink(temporary.name, dir_fd=parent)
+        except FileNotFoundError:
+            return True
+        except OSError as failure:
+            error = failure
+        else:
+            return True
+    print(f"FAIL: cannot remove {temporary}: {error}")
+    return False
+
+
+def _temporary_identity(descriptor: int) -> tuple[int, int]:
+    """The device and inode that name the file behind an open descriptor."""
+    stats = os.fstat(descriptor)
+    return (stats.st_dev, stats.st_ino)
+
+
+def _create_owned_temporary(
+    claims: dict[Path, tuple[int, int]], temporary: Path
+) -> int:
+    """Create a temporary exclusively, claim it, and return its descriptor.
+
+    The descriptor is closed and the name removed if the new file cannot be
+    identified or claimed, so a failed stat or claim leaves neither an open
+    handle nor a file for the caller to clean up.
+    """
+    descriptor = os.open(
+        temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600
+    )
+    claimed = False
     try:
-        temporary.unlink(missing_ok=True)
+        claims[temporary] = _temporary_identity(descriptor)
+        claimed = True
+    finally:
+        if not claimed:
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
+            _remove_temporary(temporary)
+    return descriptor
+
+
+def _open_temporary_parent(temporary: Path) -> int | None:
+    """Open a temporary's parent without following a symlink at its path."""
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    flags |= getattr(os, "O_NOFOLLOW", 0)
+    try:
+        return os.open(temporary.parent, flags)
     except OSError as error:
         print(f"FAIL: cannot remove {temporary}: {error}")
+        return None
+
+
+def _remove_owned_temporary_at(
+    claims: dict[Path, tuple[int, int]],
+    parent: int,
+    temporary: Path,
+    identity: tuple[int, int],
+) -> None:
+    """Remove a name inside an opened parent only if it is still this run's."""
+    try:
+        current = os.stat(
+            temporary.name, dir_fd=parent, follow_symlinks=False
+        )
+    except FileNotFoundError:
+        claims.pop(temporary, None)
+        return
+    except OSError as error:
+        print(f"FAIL: cannot remove {temporary}: {error}")
+        return
+    if (current.st_dev, current.st_ino) != identity:
+        # A symlink or another file now sits at the name. Leave it alone.
+        claims.pop(temporary, None)
+        return
+    if _remove_temporary(temporary, parent):
+        claims.pop(temporary, None)
+
+
+def _remove_owned_temporary_by_path(
+    claims: dict[Path, tuple[int, int]],
+    temporary: Path,
+    identity: tuple[int, int],
+) -> None:
+    """Remove a temporary where the platform has no directory descriptors."""
+    try:
+        current = os.stat(temporary, follow_symlinks=False)
+    except FileNotFoundError:
+        claims.pop(temporary, None)
+        return
+    except OSError as error:
+        print(f"FAIL: cannot remove {temporary}: {error}")
+        return
+    if (current.st_dev, current.st_ino) != identity:
+        # A symlink or another file now sits at the name. Leave it alone.
+        claims.pop(temporary, None)
+        return
+    if _remove_temporary(temporary):
+        claims.pop(temporary, None)
+
+
+def _remove_owned_temporary(
+    claims: dict[Path, tuple[int, int]], temporary: Path
+) -> None:
+    """Remove a temporary only while the name refers to this run's file.
+
+    The claim is the identity of the file this run created from its open
+    descriptor. The name is checked without following a symlink, so a link
+    whose target matches cannot authorise removing the link or its target. A
+    replace consumes that file, and a later occupant at the same name has a
+    different identity, so it survives here. A transient unlink failure keeps
+    the claim until a later removal attempt succeeds; a failure that survives
+    is reported and the name is left for a later sweep.
+    """
+    identity = claims.get(temporary)
+    if identity is None:
+        return
+    if os.name == "nt":
+        _remove_owned_temporary_by_path(claims, temporary, identity)
+        return
+    parent = _open_temporary_parent(temporary)
+    if parent is None:
+        return
+    try:
+        _remove_owned_temporary_at(claims, parent, temporary, identity)
+    finally:
+        try:
+            os.close(parent)
+        except OSError:
+            pass
 
 
 def _register_staged(staged, target, real, temporary):
@@ -748,15 +1531,25 @@ def _sweep_stale_temporaries(target: Path, real: Path) -> bool:
     temporary survives. A removal failure goes through the same write error
     path as staging, and the caller exits 2 before replacing anything.
 
-    The narrowed shape still has limits. A user file whose name happens to have
-    the exact ``<ASCII digits>-<ASCII digits>.tmp`` tail is swept once the rule
-    calls it stale. A reused pid can retain a dead run's temporary until that
-    pid dies. On the age rule a killed run's temporary waits out the grace
-    period before the sweep can reclaim it, so it is no longer removed
-    immediately. A ``_restore_bytes`` leftover from a killed run carries
-    ``mkstemp``'s random suffix, does not match, and stays. A resolved page
-    parent must be readable: a directory listing failure exits 2 before any
-    staging or replace.
+    The narrowed shape still has limits. A user file whose whole name matches
+    ``.<page>.<ASCII digits>-<ASCII digits>.tmp`` is swept once the rule calls
+    it stale, while a name of any other shape survives. A reused pid can retain
+    a dead run's temporary until that pid dies, and a pid outside the platform's
+    range is treated as alive. A leftover whose pid this run reuses is kept by
+    the own-pid rule, so the next staging create on that serial fails with
+    EEXIST and exits 2 for a manual cleanup. On the age rule a temporary is
+    reclaimed only once its ``st_mtime`` is older than the grace period, so a
+    killed run's fresh temporary waits, and a live run's temporary older than
+    the grace period is swept while that run still holds it. A killed
+    ``_restore_bytes`` leaves the same deterministic name as staging, so a later
+    run's sweep reclaims it once that writer is gone on POSIX, or after the
+    grace period on the age rule. The sweep runs once per page in
+    ``COUNT_PAGES``, so a temporary for a page this revision no longer writes is
+    left alone until the page returns and the rule then calls that name stale.
+    On the signal-0 path a temporary whose recorded pid is still live survives,
+    while the age rule never consults the pid, so an old one can still be
+    swept. A resolved page parent must be readable: a directory listing failure
+    exits 2 before any staging or replace.
     """
     pattern = _temporary_pattern(real)
     try:
@@ -781,12 +1574,26 @@ def _sweep_stale_temporaries(target: Path, real: Path) -> bool:
     return True
 
 
-def _restore_bytes(real: Path, original: bytes) -> None:
-    """Put the original bytes back through a temporary file and a rename."""
-    descriptor, name = tempfile.mkstemp(
-        dir=real.parent, prefix=f".{real.name}.", suffix=".tmp"
-    )
-    temporary = Path(name)
+def _restore_bytes(
+    real: Path, original: bytes, serial: int, claims: dict[Path, tuple[int, int]]
+) -> None:
+    """Put the original bytes back through a temporary file and a rename.
+
+    The temporary carries the same deterministic name a staged page uses, so a
+    kill during the restore leaves a name with this run's pid that a later
+    run's sweep reclaims. The create is exclusive: an occupied slot is an error
+    rather than a file this call writes through, and this call did not create
+    the occupant, so it is never removed here. The claim records this call's own
+    file, so the cleanup removes the temporary only while the name, checked
+    without following a symlink, still refers to it: a replace consumes it, and
+    a later occupant at the same name survives.
+    """
+    temporary = _temporary_path(real, serial)
+    # The create stays outside the try/finally. If it raises, the helper has
+    # already closed and removed anything it made, so the finally must not
+    # unlink a name this call does not own.
+    descriptor = _create_owned_temporary(claims, temporary)
+    consumed = False
     try:
         try:
             handle = os.fdopen(descriptor, "wb")
@@ -805,9 +1612,12 @@ def _restore_bytes(real: Path, original: bytes) -> None:
         if os.name != "nt":
             os.chmod(temporary, stat.S_IMODE(real.stat().st_mode))
         os.replace(temporary, real)
+        consumed = True
+        claims.pop(temporary, None)
         _fsync_directory(real.parent)
     finally:
-        _remove_temporary(temporary)
+        if not consumed:
+            _remove_owned_temporary(claims, temporary)
 
 
 def refresh(root: Path, counts: Counts, record: Record) -> int:
@@ -817,7 +1627,11 @@ def refresh(root: Path, counts: Counts, record: Record) -> int:
     each resolved page parent first. Each rendered page is registered under a
     deterministic temporary name before its exclusive create, so a kill between
     the create and the cleanup leaves only a name the next run's sweep knows how
-    to remove.
+    to remove. The cleanup unlinks a temporary only while the name, checked
+    without following a symlink, still names the file this run created, and it
+    retries a transient failure once: a replace consumes its temporary, a later
+    restore that finds an occupant at the same name leaves that occupant alone,
+    and a restore's own temporary is removed only by its own identity.
     The targets are replaced only once every temporary write has succeeded. A
     failure before that point removes the temporary files and leaves every
     target byte-identical. If a replace fails partway through, the pages already
@@ -883,6 +1697,7 @@ def refresh(root: Path, counts: Counts, record: Record) -> int:
     # `write_text` followed the link, while `os.replace` on the link would swap
     # it for a regular file.
     staged: list[tuple[Path, Path, Path]] = []
+    claims: dict[Path, tuple[int, int]] = {}
     try:
         resolved: list[tuple[Path, Path]] = []
         for relative, _ in updated_pages:
@@ -908,13 +1723,11 @@ def refresh(root: Path, counts: Counts, record: Record) -> int:
             # next run's sweep knows how to remove.
             _register_staged(staged, target, real, temporary)
             try:
-                descriptor = os.open(
-                    temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600
-                )
+                descriptor = _create_owned_temporary(claims, temporary)
             except OSError as error:
-                # The exclusive create did not make this path. Drop the
-                # registration so the cleanup cannot unlink a file that was
-                # already there under the same name.
+                # The exclusive create or the claim failed after cleaning up
+                # after itself. Drop the registration so the cleanup cannot
+                # unlink anything this run does not own.
                 staged.pop()
                 print(f"FAIL: cannot write {target}: {error}")
                 return 2
@@ -950,23 +1763,33 @@ def refresh(root: Path, counts: Counts, record: Record) -> int:
             except OSError as error:
                 print(f"FAIL: cannot read {target}: {error}")
                 return 2
-        replaced: list[tuple[Path, bytes]] = []
+        replaced: list[tuple[int, Path, bytes]] = []
         for index, (target, real, temporary) in enumerate(staged):
             try:
                 os.replace(temporary, real)
             except OSError as error:
                 print(f"FAIL: cannot replace {real}: {error}")
                 restored = 0
-                for done_real, original in reversed(replaced):
+                # Each restored page reuses the slot its own staging create
+                # proved free: this run created that exact name exclusively for
+                # this page, and this page's replace consumed it, so the
+                # rollback can take the name again without a race.
+                for done_index, done_real, original in reversed(replaced):
                     try:
-                        _restore_bytes(done_real, original)
+                        _restore_bytes(
+                            done_real, original, done_index, claims
+                        )
                     except OSError as restore_error:
                         print(f"FAIL: cannot restore {done_real}: {restore_error}")
                     else:
                         restored += 1
                 print(f"restored {restored} replaced page(s)")
                 return 2
-            replaced.append((real, originals[index]))
+            # The replace moved this run's file to the target, so the path is
+            # free and this run owns nothing there. A restore that recreates
+            # the name claims it again with its own identity.
+            claims.pop(temporary, None)
+            replaced.append((index, real, originals[index]))
             # A rename is durable only once the parent directory is fsynced.
             _fsync_directory(real.parent)
             print(
@@ -977,7 +1800,7 @@ def refresh(root: Path, counts: Counts, record: Record) -> int:
         return 0
     finally:
         for _, _, temporary in staged:
-            _remove_temporary(temporary)
+            _remove_owned_temporary(claims, temporary)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -997,8 +1820,11 @@ def main(argv: list[str] | None = None) -> int:
     try:
         text = read_page(root)
         record = None
+        report = None
         if arguments.record is not None:
-            record = record_from_junit(arguments.record)
+            report = arguments.record.resolve()
+            _refuse_unusable_tree(root, report, arguments.record)
+            record = record_from_junit(report)
         else:
             try:
                 record = parse_record(extract_block(text))
@@ -1007,6 +1833,8 @@ def main(argv: list[str] | None = None) -> int:
                 print("record a run first: --record <pytest-junit-xml>")
                 return 2
         counts = collect_counts(root)
+        if report is not None:
+            _refuse_report_against_tree(record, report, counts.selected)
         return refresh(root, counts, record)
     except CountError as error:
         print(f"FAIL: {error}")
